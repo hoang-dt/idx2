@@ -1058,7 +1058,12 @@ ChooseSeparableAxesV11(idx2_file* Idx2, const params& P, brick_copier& Copier)
   extent Ext(From3, Dims3);
   brick_volume C;
   Resize(&C.Vol, Dims3, dtype::float64, &Mallocator());
-  Copier.Copy(Ext, extent(Dims3), &C);
+  v2d Range = Copier.Copy(Ext, extent(Dims3), &C);
+  /* the layout is judged at a fixed, mid-range quantization step (2^-14 of the value range), so that
+  the choice does not depend on the tolerance (the cost proxy is unreliable at coarse steps) */
+  int EstBitPlane = Idx2->MinBitPlane;
+  if (Range.Max > Range.Min)
+    EstBitPlane = Exponent(ldexp(Range.Max - Range.Min, -14)) - 1;
   f64 Cost[2] = { 0, 0 };
   for (int I = 0; I < 2; ++I)
   {
@@ -1071,7 +1076,7 @@ ChooseSeparableAxesV11(idx2_file* Idx2, const params& P, brick_copier& Copier)
     SetNumLevels(&T, 0);
     T.WaveletKind = Idx2->WaveletKind;
     T.GlobalTransform = 1;
-    T.MinBitPlane = Idx2->MinBitPlane;
+    T.MinBitPlane = EstBitPlane;
     params Pt = P;
     Pt.SeparableAxes = I == 0 ? 0 : Cand;
     Pt.NLevels = 0;

@@ -155,18 +155,21 @@ def codec_idx2(exe, path, dims, dtype, tol, work, core, reps, extra):
   return nbytes, enc_s, dec_s, dec
 
 
-def codec_tthresh(exe, path, dims, dtype, psnr, work, core, reps, extra):
+def codec_tthresh(exe, path, dims, dtype, psnr, work, core, reps, extra, threads=1):
+  env = dict(os.environ, OMP_NUM_THREADS=str(threads))
   comp = f"{work}/c.tthresh"; dec = f"{work}/dec.raw"
   t = "float" if dtype == "float32" else "double"
   enc_cmd = [exe, "-i", path, "-t", t, "-s", *map(str, dims), "-p", repr(psnr), "-c", comp]
-  enc_s = best_of(lambda: run(enc_cmd, core)[0], reps)
+  enc_s = best_of(lambda: run(enc_cmd, core, env)[0], reps)
   dec_cmd = [exe, "-c", comp, "-o", dec]
-  dec_s = best_of(lambda: run(dec_cmd, core)[0], reps)
+  dec_s = best_of(lambda: run(dec_cmd, core, env)[0], reps)
   return os.path.getsize(comp), enc_s, dec_s, dec
 
 
 def codec_szx(exe, path, dims, dtype, eb, work, core, reps, extra):
   env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/SZx/install-marie/lib")
+  if len(extra) > 1:
+    env["OMP_NUM_THREADS"] = extra[1]
   comp = f"{work}/c.szx"; dec = f"{work}/dec.raw"
   t = "-f" if dtype == "float32" else "-d"
   mode = extra[0] if extra else "2"
@@ -212,6 +215,16 @@ def codec_mgard(exe, path, dims, dtype, tol, work, core, reps, extra, threads=1)
   return os.path.getsize(comp), enc_s, dec_s, dec
 
 
+SPEED_SWEEPS = {  # fewer points, roughly 50-130 dB, for timing runs
+  "idx2": lambda rng: [("tol", rng * 2.0 ** -k) for k in (8, 12, 16, 20)],
+  "sz3": lambda rng: [("eb", rng * 2.0 ** -k) for k in (8, 12, 16, 20)],
+  "sperr": lambda rng: [("psnr", float(p)) for p in (60, 80, 100, 120)],
+  "tthresh": lambda rng: [("psnr", float(p)) for p in (60, 80, 100, 120)],
+  "mgard": lambda rng: [("tol", rng * 2.0 ** -k) for k in (8, 12, 16, 20)],
+  "szx": lambda rng: [("eb", rng * 10.0 ** -k) for k in (2, 3, 4, 5)],
+}
+
+
 def sweep(codec, rng):
   if codec.startswith("idx2"):
     return [("tol", rng * 2.0 ** -k) for k in range(5, 33, 3)]
@@ -245,6 +258,7 @@ def main():
   ap.add_argument("--mgard", default=f"{EXT}/MGARD/install-marie/bin/mgard-x")
   ap.add_argument("--mgard-extra", default="")
   ap.add_argument("--sperr-extra", default="")
+  ap.add_argument("--speed-sweep", action="store_true", help="use the short sweeps of SPEED_SWEEPS")
   ap.add_argument("--threads", type=int, default=1, help="threads for idx2 (--threads), sperr (--omp), mgard (OMP)")
   ap.add_argument("--tag", default="")
   ap.add_argument("--out", required=True)
@@ -267,7 +281,7 @@ def main():
         rng = float(a.max() - a.min())
         nvals = a.size
         for codec in codecs:
-          pts = sweep(codec, rng)
+          pts = SPEED_SWEEPS[codec.split("-")[0]](rng) if args.speed_sweep else sweep(codec, rng)
           if codec.startswith("idx2") and args.kmin is not None:
             pts = [("tol", rng * 2.0 ** -k) for k in range(args.kmin, args.kmax + 1, args.kstep)]
           for pname, pval in pts:
@@ -287,9 +301,11 @@ def main():
                 nb, es, ds, dec = codec_mgard(args.mgard, path, dims, dtype, pval, work, args.core, args.reps,
                                               args.mgard_extra.split() if args.mgard_extra else [], threads=args.threads)
               elif codec == "tthresh":
-                nb, es, ds, dec = codec_tthresh(args.tthresh, path, dims, dtype, pval, work, args.core, args.reps, [])
+                nb, es, ds, dec = codec_tthresh(args.tthresh, path, dims, dtype, pval, work, args.core, args.reps, [],
+                                                threads=args.threads)
               elif codec == "szx":
-                nb, es, ds, dec = codec_szx(args.szx, path, dims, dtype, pval, work, args.core, args.reps, [args.szx_mode])
+                nb, es, ds, dec = codec_szx(args.szx, path, dims, dtype, pval, work, args.core, args.reps,
+                                            [args.szx_mode, str(args.threads)])
               m = metrics(path, dec, dtype)
             except Exception as e:  # keep sweeping
               print(f"FAIL {key} {codec} {pname}={pval}: {e}", file=sys.stderr)

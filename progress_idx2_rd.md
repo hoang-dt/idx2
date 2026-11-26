@@ -52,13 +52,31 @@ Targets:
   - [~] C5. Wavelet packets on low-pass axes of detail subbands (IDX2_PKT=1): -10% at mid/high rate,
         worse at low rate, +60% encode time -> off by default. Could be made adaptive.
   - [~] C6. Brick size 64: -11% (-16% at low rate) vs 32. Kept 32 default (layout granularity), reported both.
+  - [x] C7. Global (whole-level) transform, bricks only as coding/storage units; region decode with
+        lifting margins (JPEG2000-precinct style). Controlled test: at equal chunk size idx2 beats SPERR
+        (32^3: +17.6% vs +162%; 128^3: -16% vs +26%); global transform took Miranda from +37% to +1.6%
+        vs SPERR(256^3 chunks).
+  - [x] C8. Separable axes (SPERR-like packets): an axis with a much shallower wavelet depth (z in
+        Hurricane 100, SCALE 98) is decomposed alone (1D, Mallat order) before the xy hierarchy.
+        Interleaved order was worse (scales mixed in octrees); Mallat order: SCALE T +83% -> +6%,
+        Hurricane TC +26% -> +13.5% vs SPERR, but sparse QCLOUD worse -> chosen by a cost estimate on
+        a central crop. [~] estimator flips to dyadic at low rate; checking if that is right.
+  - [-] C9. Minimum lifting length (skip short lines): no effect. Brick shapes 32x32x8..64x64x32 for
+        separable data: no gain.
 - [x] D. Side info: Bpc 2/4 only -1..-3%; metadata 1.7-4.6% of the stream; RecOffset 0.375-0.5 ~no effect.
+  - [x] D2. Quantizer rounding offset theta=21/64 (from new-codec: theta~0.33): -1.4%.
+  - [-] D3. Context-adaptive entropy coding: ideal gain 7-14%, but per-unit AC termination conflicts
+        with idx2's small random-access units; SPERR has none either. Not pursued.
 - [x] E. Speed
   - [x] E0. Removed msync(MS_SYNC) on output unmap (decode 1.12 -> 0.44 s).
   - [x] E1. Row copies, X-lifting vectorized via 8-line transpose, table-driven leaf coding, fast int<->double.
   - [x] E3. Multi-threaded encode (subtree tasks, ordered replay, byte-identical) and v1.1 parallel decode.
-  - [ ] E2. Fused lifting steps.
-  - [ ] E4. Finer task granularity for datasets with few coarsest bricks (SCALE: 9 tasks).
+  - [x] E2. Fused lifting sweep (bit-identical): no gain (compute bound, not memory bound).
+  - [x] E4. Task level K with >= 4*threads bricks (brick-local mode); global mode: parallel bricks per
+        level + OpenMP lifting/copies; multi-thread output byte-identical to single-thread.
+  - [x] E5. Octree splits the longest axes first: non-cubic subbands get 2x2x2 leaf groups (2x faster coding).
+  - [x] E6. Local brick copies for gather/scatter (small gain).
+  - [ ] E7. f32 working arrays for f32 inputs when the quantization step allows (halves memory traffic).
 
 ## Log
 - Baselines (dev set): tthresh/SZx/idx2-base. Gap analysis with rd_model.py.
