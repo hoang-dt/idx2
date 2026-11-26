@@ -30,7 +30,7 @@ struct prof_scope
   prof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
   ~prof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
 };
-static f64 ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
+static f64 ProfGather_ = 0, ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
 
 
 void
@@ -452,7 +452,7 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
 
   /* gather the coefficients in tree order */
   {
-    prof_scope Ps(&ProfCopy_);
+    prof_scope Ps(&ProfGather_);
     Resize(&Ws->Vals, T->NLeaves);
     f64* Vals = Begin(Ws->Vals);
     const f64* Src = (const f64*)BVol.Buffer.Data;
@@ -461,14 +461,32 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
     i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
     i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
     bool Full = SbValid3 == D3;
-    for (int I = 0; I < T->NLeaves; ++I)
+    int PktAxes = PacketAxes(S, D3);
+    if (PktAxes)
     {
-      u32 Pos = T->LeafPos[I];
-      int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
-      if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
-        Vals[I] = (W3[0][X] * W3[1][Y] * W3[2][Z]) * Src[Base + X * Sx + Y * Sy + Z * Sz];
-      else
-        Vals[I] = 0;
+      Resize(&Ws->Raster, T->NLeaves);
+      f64* R = Begin(Ws->Raster);
+      memset(R, 0, sizeof(f64) * T->NLeaves);
+      for (int Z = 0; Z < SbValid3.Z; ++Z)
+        for (int Y = 0; Y < SbValid3.Y; ++Y)
+          for (int X = 0; X < SbValid3.X; ++X)
+            R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] =
+              (W3[0][X] * W3[1][Y] * W3[2][Z]) * Src[Base + X * Sx + Y * Sy + Z * Sz];
+      PacketTransform(true, wavelet_kind(Idx2->WaveletKind), R, D3, SbValid3, PktAxes);
+      for (int I = 0; I < T->NLeaves; ++I)
+        Vals[I] = R[T->LeafOffset[I]];
+    }
+    else
+    {
+      for (int I = 0; I < T->NLeaves; ++I)
+      {
+        u32 Pos = T->LeafPos[I];
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+          Vals[I] = (W3[0][X] * W3[1][Y] * W3[2][Z]) * Src[Base + X * Sx + Y * Sy + Z * Sz];
+        else
+          Vals[I] = 0;
+      }
     }
   }
 
@@ -604,9 +622,9 @@ brick_copier::Copy(const extent& ExtentGlobal, const extent& ExtentLocal, brick_
 {
   v2d MinMax;
   if (Volume->Type == dtype::float32)
-    MinMax = (CopyExtentExtentMinMax<f32, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
+    MinMax = (CopyExtentExtentMinMaxRows<f32, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
   else if (Volume->Type == dtype::float64)
-    MinMax = (CopyExtentExtentMinMax<f64, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
+    MinMax = (CopyExtentExtentMinMaxRows<f64, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
 
   return MinMax;
 }
@@ -664,9 +682,10 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
     idx2_PropagateIfError(FlushChunkExponents(*Idx2, &E));
   }
   TotalTime_ += Seconds(ElapsedTime(&Timer));
+  PrintCoderStats();
   if (getenv("IDX2_PROF"))
-    printf("prof: copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f\n",
-           ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_);
+    printf("prof: gather %.3f copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f\n",
+           ProfGather_, ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_);
 
   cstr MetaFileName = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
   WriteMetaFile(*Idx2, P, MetaFileName);

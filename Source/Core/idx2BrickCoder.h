@@ -62,6 +62,16 @@ SubbandAxisWeights(wavelet_kind Kind, int Level, const subband& S, const v3i& Br
                    const v3i& Valid3, f64* W[3]);
 
 
+/* Wavelet packets inside a subband (experimental, IDX2_PKT): which axes of a subband of dims D3 are
+decomposed further, and the forward/inverse transform of a raster array R (dims D3, valid V3). The
+result is in Mallat order and already multiplied by the synthesis norms of the extra transform. */
+int
+PacketAxes(const subband& S, const v3i& D3);
+
+void
+PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3i& V3, int AxisMask);
+
+
 /* Number of valid coefficients of a subband (grid) given the valid extent of the brick */
 idx2_Inline v3i
 SubbandValidDims(const grid& SbGrid, const v3i& Valid3)
@@ -118,6 +128,7 @@ InitRead(bit_reader* Br, const u8* Begin, const u8* End);
 struct brick_coder_ws
 {
   array<f64> Vals;     // coefficient values in tree order
+  array<f64> Raster;   // coefficient values in raster order (wavelet packets)
   array<u64> Mags;     // quantized magnitudes in tree order
   array<u8> Signs;     // signs in tree order
   array<u64> Ors[10];  // OR of the magnitudes of each node, per depth
@@ -164,6 +175,11 @@ Writes the reconstructed (still weighted) values into Ws->Vals (tree order). */
 void
 DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
                   i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset);
+
+
+/* Print bit statistics (only when compiled with IDX2_CODER_STATS) */
+void
+PrintCoderStats();
 
 
 /* plane-key helpers (same convention as v1.0: BpKey = (plane + bias) / Bpc) */

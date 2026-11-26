@@ -464,12 +464,29 @@ DecodeSubbandV11(const idx2_file& Idx2,
   i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
   i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
   bool Full = SbValid3 == D3;
-  for (int I = 0; I < T->NLeaves; ++I)
+  int PktAxes = PacketAxes(S, D3);
+  if (PktAxes)
   {
-    u32 Pos = T->LeafPos[I];
-    int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
-    if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
-      Dst[Base + X * Sx + Y * Sy + Z * Sz] = Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
+    Resize(&Ws->Raster, T->NLeaves);
+    f64* R = Begin(Ws->Raster);
+    for (int I = 0; I < T->NLeaves; ++I)
+      R[T->LeafOffset[I]] = Vals[I];
+    PacketTransform(false, wavelet_kind(Idx2.WaveletKind), R, D3, SbValid3, PktAxes);
+    for (int Z = 0; Z < SbValid3.Z; ++Z)
+      for (int Y = 0; Y < SbValid3.Y; ++Y)
+        for (int X = 0; X < SbValid3.X; ++X)
+          Dst[Base + X * Sx + Y * Sy + Z * Sz] =
+            R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
+  }
+  else
+  {
+    for (int I = 0; I < T->NLeaves; ++I)
+    {
+      u32 Pos = T->LeafPos[I];
+      int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+      if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+        Dst[Base + X * Sx + Y * Sy + Z * Sz] = Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
+    }
   }
   ++D->NSignificantBlocks;
   return true;
@@ -692,8 +709,8 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
                 P.OutMode == params::out_mode::RegularGridMem)
             {
               auto OutputVol = P.OutMode == params::out_mode::RegularGridFile ? &OutVol.Vol : &OutVolMem;
-              auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGrid<f64, f32>)
-                                                                : (CopyGridGrid<f64, f64>);
+              auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGridRows<f64, f32>)
+                                                                : (CopyGridGridRows<f64, f64>);
               dprof_scope Ps(&DProfOut_);
               CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol);
               Dealloc(&BVol);
@@ -733,6 +750,9 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     WriteBricks(&D.BrickPool, "bricks");
   }
 
+  void PrintDecCycles();
+  if (getenv("IDX2_PROF"))
+    PrintDecCycles();
   if (getenv("IDX2_PROF"))
     printf("dprof: exp %.3f locate %.3f tree %.3f scatter %.3f lift %.3f parent %.3f brick %.3f out %.3f all %.3f\n",
            DProfExp_, DProfLocate_, DProfTree_, DProfScatter_, DProfLift_, DProfParent_, DProfBrick_, DProfOut_, DProfAll_);

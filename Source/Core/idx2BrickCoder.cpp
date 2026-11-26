@@ -6,6 +6,11 @@
 #include <math.h>
 #include <stdlib.h>
 #include <mutex>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 #include <string.h>
 
 
@@ -168,9 +173,28 @@ LiftAxis(bool Forward, wavelet_kind Kind, f64* Base, const v3i& N3, const v3i& V
   v3i n3((Valid3.X + S - 1) / S, (Valid3.Y + S - 1) / S, (Valid3.Z + S - 1) / S);
   i64 Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
   if (D == 0)
-  { // lines along X, vector over Y
+  { // lines along X: transpose groups of 8 lines into a small buffer so the lifting vectorizes
+    constexpr int Lanes = 8;
+    alignas(64) f64 T[256 * Lanes];
+    int N = n3.X;
     for (int Z = 0; Z < n3.Z; ++Z)
-      LiftLines(Forward, Kind, Base + Z * Sz, n3.X, Sx, n3.Y, Sy);
+    {
+      for (int Y0 = 0; Y0 < n3.Y; Y0 += Lanes)
+      {
+        int Nl = Min(Lanes, n3.Y - Y0);
+        f64* P = Base + Z * Sz + Y0 * Sy;
+        for (int L = 0; L < Nl; ++L)
+          for (int I = 0; I < N; ++I)
+            T[I * Lanes + L] = P[L * Sy + I * Sx];
+        for (int L = Nl; L < Lanes; ++L) // unused lanes: keep them finite (no NaN/denormal slowdowns)
+          for (int I = 0; I < N; ++I)
+            T[I * Lanes + L] = 0;
+        LiftLines(Forward, Kind, T, N, Lanes, Lanes, 1);
+        for (int L = 0; L < Nl; ++L)
+          for (int I = 0; I < N; ++I)
+            P[L * Sy + I * Sx] = T[I * Lanes + L];
+      }
+    }
   }
   else if (D == 1)
   { // lines along Y, vector over X
@@ -364,6 +388,177 @@ SubbandAxisWeights(wavelet_kind Kind, int Level, const subband& S, const v3i& Br
 
 
 /* ------------------------------------------------------------------------------------------------
+Wavelet packets inside a subband
+------------------------------------------------------------------------------------------------ */
+
+static int PacketMode_ = []() { const char* E = getenv("IDX2_PKT"); return E ? atoi(E) : 0; }();
+static int PacketLevels_ = []() { const char* E = getenv("IDX2_PKT_LEVELS"); return E ? atoi(E) : 1; }();
+
+
+int
+PacketAxes(const subband& S, const v3i& D3)
+{
+  int Mask = 0;
+  for (int A = 0; A < 3; ++A)
+  {
+    if (D3[A] < 8)
+      continue;
+    bool High = S.LowHigh3[A] != 0;
+    if ((High && (PacketMode_ & 2)) || (!High && (PacketMode_ & 1)))
+      Mask |= 1 << A;
+  }
+  return Mask;
+}
+
+
+/* Move the even samples of each line along axis A (within [0, E3[A])) to the front */
+static void
+Deinterleave(f64* R, const v3i& D3, const v3i& E3, int A, bool Forward)
+{
+  f64 Tmp[256];
+  int N = E3[A];
+  int H = (N + 1) / 2;
+  i64 St = A == 0 ? 1 : A == 1 ? D3.X : i64(D3.X) * D3.Y;
+  int B = A == 0 ? 1 : 0, C = A == 2 ? 1 : 2; // the two other axes
+  i64 Sb = B == 0 ? 1 : B == 1 ? D3.X : i64(D3.X) * D3.Y;
+  i64 Sc = C == 0 ? 1 : C == 1 ? D3.X : i64(D3.X) * D3.Y;
+  for (int K = 0; K < E3[C]; ++K)
+    for (int J = 0; J < E3[B]; ++J)
+    {
+      f64* L = R + J * Sb + K * Sc;
+      for (int I = 0; I < N; ++I)
+        Tmp[I] = L[I * St];
+      if (Forward)
+      {
+        for (int I = 0; I < N; ++I)
+          L[((I & 1) ? H + I / 2 : I / 2) * St] = Tmp[I];
+      }
+      else
+      {
+        for (int I = 0; I < N; ++I)
+          L[I * St] = Tmp[(I & 1) ? H + I / 2 : I / 2];
+      }
+    }
+}
+
+
+/* Lift the lines along axis A within the box [0, E3) of a raster array of dims D3 */
+static void
+LiftBox(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3i& E3, int A)
+{
+  i64 Sx = 1, Sy = D3.X, Sz = i64(D3.X) * D3.Y;
+  if (A == 0)
+  {
+    for (int Z = 0; Z < E3.Z; ++Z)
+      LiftLines(Forward, Kind, R + Z * Sz, E3.X, Sx, E3.Y, Sy);
+  }
+  else if (A == 1)
+  {
+    for (int Z = 0; Z < E3.Z; ++Z)
+      LiftLines(Forward, Kind, R + Z * Sz, E3.Y, Sy, E3.X, Sx);
+  }
+  else
+  {
+    for (int Y = 0; Y < E3.Y; ++Y)
+      LiftLines(Forward, Kind, R + Y * Sy, E3.Z, Sz, E3.X, Sx);
+  }
+}
+
+
+/* Synthesis norms of the packet transform along one axis, in Mallat (deinterleaved) order */
+static void
+PacketAxisNorms(wavelet_kind Kind, int N, int Levels, f64* W)
+{
+  const f64* Nu = GetLineNorms(Kind, N, Levels);
+  for (int I = 0; I < N; ++I)
+    W[I] = Nu[I];
+  f64 Tmp[256];
+  int E = N;
+  for (int L = 0; L < Levels && E >= 2; ++L)
+  {
+    int H = (E + 1) / 2;
+    for (int I = 0; I < E; ++I)
+      Tmp[I] = W[I];
+    for (int I = 0; I < E; ++I)
+      W[(I & 1) ? H + I / 2 : I / 2] = Tmp[I];
+    E = H;
+  }
+}
+
+
+void
+PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3i& V3, int AxisMask)
+{
+  if (!AxisMask)
+    return;
+  int Levels = PacketLevels_;
+  f64 Wn[3][256];
+  for (int A = 0; A < 3; ++A)
+    if (AxisMask & (1 << A))
+      PacketAxisNorms(Kind, Max(V3[A], 1), Levels, Wn[A]);
+  i64 Sy = D3.X, Sz = i64(D3.X) * D3.Y;
+  auto ApplyNorms = [&](bool Multiply)
+  {
+    for (int Z = 0; Z < V3.Z; ++Z)
+      for (int Y = 0; Y < V3.Y; ++Y)
+        for (int X = 0; X < V3.X; ++X)
+        {
+          f64 W = 1;
+          if (AxisMask & 1)
+            W *= Wn[0][X];
+          if (AxisMask & 2)
+            W *= Wn[1][Y];
+          if (AxisMask & 4)
+            W *= Wn[2][Z];
+          f64& V = R[X + Y * Sy + Z * Sz];
+          V = Multiply ? V * W : V / W;
+        }
+  };
+  if (Forward)
+  {
+    v3i E3 = V3;
+    for (int L = 0; L < Levels; ++L)
+    {
+      for (int A = 0; A < 3; ++A)
+      {
+        if (!(AxisMask & (1 << A)) || E3[A] < 2)
+          continue;
+        LiftBox(true, Kind, R, D3, E3, A);
+        Deinterleave(R, D3, E3, A, true);
+      }
+      for (int A = 0; A < 3; ++A)
+        if (AxisMask & (1 << A))
+          E3[A] = (E3[A] + 1) / 2;
+    }
+    ApplyNorms(true);
+  }
+  else
+  {
+    ApplyNorms(false);
+    v3i Ext[16];
+    v3i E3 = V3;
+    for (int L = 0; L < Levels; ++L)
+    {
+      Ext[L] = E3;
+      for (int A = 0; A < 3; ++A)
+        if (AxisMask & (1 << A))
+          E3[A] = (E3[A] + 1) / 2;
+    }
+    for (int L = Levels - 1; L >= 0; --L)
+    {
+      for (int A = 2; A >= 0; --A)
+      {
+        if (!(AxisMask & (1 << A)) || Ext[L][A] < 2)
+          continue;
+        Deinterleave(R, D3, Ext[L], A, false);
+        LiftBox(false, Kind, R, D3, Ext[L], A);
+      }
+    }
+  }
+}
+
+
+/* ------------------------------------------------------------------------------------------------
 Subband trees
 ------------------------------------------------------------------------------------------------ */
 
@@ -444,6 +639,22 @@ Put(bit_writer* W, u64 Bit)
 }
 
 
+/* Put N <= 32 bits (Bits must not have bits set at or above N) */
+static idx2_Inline void
+PutBits(bit_writer* W, u64 Bits, int N)
+{
+  W->Buf |= Bits << W->NBits;
+  int NB = W->NBits + N;
+  if (NB >= 64)
+  {
+    W->Data[W->NWords++] = W->Buf;
+    W->Buf = Bits >> (64 - W->NBits); // NBits > 0 here since N <= 32
+    NB -= 64;
+  }
+  W->NBits = NB;
+}
+
+
 static void
 Reset(bit_writer* W, i64 MinWords)
 {
@@ -478,22 +689,27 @@ InitRead(bit_reader* Br, const u8* Begin, const u8* End)
 }
 
 
+/* Make sure the buffer holds at least 57 bits (zeros are read past the end of the stream) */
 static idx2_Inline void
 Refill(bit_reader* R)
 {
   if (R->Ptr + 8 <= R->End)
   {
-    memcpy(&R->Buf, R->Ptr, 8);
-    R->Ptr += 8;
-    R->NBits = 64;
+    u64 W;
+    memcpy(&W, R->Ptr, 8);
+    R->Buf |= W << R->NBits; // the extra bits of the partial byte are re-loaded identically later
+    int Bytes = (63 - R->NBits) >> 3;
+    R->Ptr += Bytes;
+    R->NBits += Bytes * 8;
   }
   else
   {
-    R->Buf = 0;
-    int K = 0;
-    while (R->Ptr < R->End)
-      R->Buf |= u64(*R->Ptr++) << (8 * K++);
-    R->NBits = 64; // past the end we read zeros
+    while (R->NBits <= 56)
+    {
+      u64 B = R->Ptr < R->End ? *R->Ptr++ : 0;
+      R->Buf |= B << R->NBits;
+      R->NBits += 8;
+    }
   }
 }
 
@@ -510,10 +726,29 @@ Get(bit_reader* R)
 }
 
 
+/* Peek at the next N <= 56 bits */
+static idx2_Inline u64
+Peek(bit_reader* R, int N)
+{
+  if (R->NBits < N)
+    Refill(R);
+  return R->Buf & ((u64(1) << N) - 1);
+}
+
+
+static idx2_Inline void
+Consume(bit_reader* R, int N)
+{
+  R->Buf >>= N;
+  R->NBits -= N;
+}
+
+
 void
 Dealloc(brick_coder_ws* Ws)
 {
   Dealloc(&Ws->Vals);
+  Dealloc(&Ws->Raster);
   Dealloc(&Ws->Mags);
   Dealloc(&Ws->Signs);
   for (int I = 0; I < 10; ++I)
@@ -589,9 +824,142 @@ EncNode(tree_ctx& C, int Depth, int Node, int Ps, bool Implied)
 }
 
 
+/* Children are leaves: emit their bits plane by plane (same stream contents as calling EncNode on
+each leaf, since within a plane stream the leaves' bits are in leaf order) */
+/* Nibble tables (groups of 4 leaves) for the leaf-level bit-plane coding.
+Decoder: index [significance mask (4)][next 8 bits] -> consumed bits | newly significant << 4 |
+value bits (bit B of each magnitude) << 8 | signs of the newly significant << 12.
+Encoder: index [newly (4) | value bits (4) << 4 | signs (4) << 8] -> bits | count << 8. */
+struct leaf_tables
+{
+  u16 Dec[16][256];
+  u16 Enc[4096];
+};
+
+static const leaf_tables&
+GetLeafTables()
+{
+  static const leaf_tables* Tables = []()
+  {
+    leaf_tables* T = new leaf_tables;
+    for (int Sg = 0; Sg < 16; ++Sg)
+      for (int W = 0; W < 256; ++W)
+      {
+        int Pos = 0, Newly = 0, Vb = 0, Sn = 0;
+        for (int K = 0; K < 4; ++K)
+        {
+          int Bit = (W >> Pos++) & 1;
+          if ((Sg >> K) & 1)
+          {
+            Vb |= Bit << K;
+          }
+          else if (Bit)
+          {
+            Newly |= 1 << K;
+            Vb |= 1 << K;
+            Sn |= ((W >> Pos++) & 1) << K;
+          }
+        }
+        T->Dec[Sg][W] = u16(Pos | (Newly << 4) | (Vb << 8) | (Sn << 12));
+      }
+    for (int I = 0; I < 4096; ++I)
+    {
+      int Newly = I & 15, Vb = (I >> 4) & 15, Sn = (I >> 8) & 15;
+      int Bits = 0, N = 0;
+      for (int K = 0; K < 4; ++K)
+      {
+        Bits |= ((Vb >> K) & 1) << N++;
+        if ((Newly >> K) & 1)
+          Bits |= ((Sn >> K) & 1) << N++;
+      }
+      T->Enc[I] = u16(Bits | (N << 8));
+    }
+    return T;
+  }();
+  return *Tables;
+}
+
+
+static void
+EncLeafGroup(tree_ctx& C, int Depth, int Node, int Ps)
+{
+  int Nc = C.T->NChildren[Depth];
+  int C0 = Node * Nc;
+  int Idx[8], Ne = 0;
+  for (int I = 0; I < Nc; ++I)
+    if (C.Full || NodeExists(C, Depth + 1, C0 + I))
+      Idx[Ne++] = C0 + I;
+  u64 M[8];
+  u32 SignMask = 0;
+  for (int K = 0; K < Ne; ++K)
+  {
+    M[K] = C.Mags[Idx[K]];
+    SignMask |= u32(C.Signs[Idx[K]]) << K;
+  }
+  /* At plane B, the first bit of every leaf is bit B of its magnitude: a refinement bit if the
+  leaf is already significant, otherwise its significance. A newly significant leaf is followed by
+  its sign. At plane Ps the significance of the last leaf is implied if no earlier leaf is
+  significant (some child must be, since the parent became significant at Ps). */
+  u32 Sig = 0;
+  const u32 EarlierMask = (u32(1) << (Ne - 1)) - 1;
+  const leaf_tables& LeafTabs = GetLeafTables();
+  for (int B = Ps; B >= 0; --B)
+  {
+    u32 BVec = 0;
+    for (int K = 0; K < Ne; ++K)
+      BVec |= u32((M[K] >> B) & 1) << K;
+    u32 Newly = BVec & ~Sig;
+    Sig |= BVec;
+    bit_writer* W = &C.W[C.Group[B]];
+    if (!Newly)
+    {
+      PutBits(W, BVec, Ne);
+      continue;
+    }
+    bool Implied = (B == Ps) && !(BVec & EarlierMask);
+    if (!Implied && (Ne == 8 || Ne == 4))
+    {
+      const u16* Enc = LeafTabs.Enc;
+      u32 E0 = Enc[(Newly & 15) | ((BVec & 15) << 4) | ((SignMask & 15) << 8)];
+      u64 Chunk = E0 & 255;
+      int Nb = E0 >> 8;
+      if (Ne == 8)
+      {
+        u32 E1 = Enc[((Newly >> 4) & 15) | (((BVec >> 4) & 15) << 4) | (((SignMask >> 4) & 15) << 8)];
+        Chunk |= u64(E1 & 255) << Nb;
+        Nb += E1 >> 8;
+      }
+      PutBits(W, Chunk, Nb);
+      continue;
+    }
+    u64 Chunk = 0;
+    int Nb = 0;
+    for (int K = 0; K < Ne; ++K)
+    {
+      if (!(Implied && K == Ne - 1))
+      {
+        Chunk |= u64((BVec >> K) & 1) << Nb;
+        ++Nb;
+      }
+      if ((Newly >> K) & 1)
+      {
+        Chunk |= u64((SignMask >> K) & 1) << Nb;
+        ++Nb;
+      }
+    }
+    PutBits(W, Chunk, Nb);
+  }
+}
+
+
 static void
 EncChildren(tree_ctx& C, int Depth, int Node, int Ps)
 {
+  if (Depth + 1 == C.T->Height)
+  {
+    EncLeafGroup(C, Depth, Node, Ps);
+    return;
+  }
   int Nc = C.T->NChildren[Depth];
   int C0 = Node * Nc;
   int Last = Nc - 1;
@@ -614,6 +982,118 @@ EncChildren(tree_ctx& C, int Depth, int Node, int Ps)
     AnySig = AnySig || (Or && Msb(Or) == Ps);
   }
 }
+
+
+#if defined(IDX2_CODER_STATS)
+/* Bit statistics with candidate contexts, to estimate what adaptive entropy coding would gain.
+Mirrors the bits emitted by EncNode (same order, same implied bits). */
+struct coder_stats
+{
+  u64 Sig[10][4][3][2]; // [depth][min(Ps - B, 3)][min(#earlier siblings significant at >= B, 2)][bit]
+  u64 Sign[3][2];       // [previous significant sibling: none/+/-][bit]
+  u64 Ref[2][2];        // [first refinement][bit]
+  u64 Implied = 0;
+};
+coder_stats CoderStats_ = {};
+
+static void
+StatsNode(tree_ctx& C, int Depth, int Node, int Ps, bool Implied, const int* SibSig, int NSib, int PrevSign)
+{
+  u64 Or = C.Ors[Depth][Node];
+  int Sig = Or ? Msb(Or) : -1;
+  int Lo = Sig < 0 ? 0 : Sig;
+  for (int B = Ps; B >= Lo; --B)
+  {
+    int Bit = (B == Sig);
+    if (Implied && B == Ps)
+    {
+      ++CoderStats_.Implied;
+      continue;
+    }
+    int NS = 0;
+    for (int K = 0; K < NSib; ++K)
+      NS += SibSig[K] >= B;
+    ++CoderStats_.Sig[Depth][Min(Ps - B, 3)][Min(NS, 2)][Bit];
+  }
+  if (Sig < 0)
+    return;
+  if (Depth == C.T->Height)
+  {
+    ++CoderStats_.Sign[PrevSign][C.Signs[Node]];
+    for (int B = Sig - 1; B >= 0; --B)
+      ++CoderStats_.Ref[B == Sig - 1][(C.Mags[Node] >> B) & 1];
+    return;
+  }
+  int Nc = C.T->NChildren[Depth];
+  int C0 = Node * Nc;
+  int Last = -1;
+  for (int I = 0; I < Nc; ++I)
+    if (NodeExists(C, Depth + 1, C0 + I))
+      Last = I;
+  bool AnySig = false;
+  int Sibs[8], NS = 0, PS = 0;
+  for (int I = 0; I <= Last; ++I)
+  {
+    if (!NodeExists(C, Depth + 1, C0 + I))
+      continue;
+    u64 COr = C.Ors[Depth + 1][C0 + I];
+    int CSig = COr ? Msb(COr) : -1;
+    bool CImplied = (I == Last) && !AnySig;
+    StatsNode(C, Depth + 1, C0 + I, Sig, CImplied, Sibs, NS, PS);
+    Sibs[NS++] = CSig;
+    if (CSig >= 0 && Depth + 1 == C.T->Height)
+      PS = C.Signs[C0 + I] ? 2 : 1;
+    AnySig = AnySig || (CSig == Sig);
+  }
+}
+
+static f64
+Entropy2(u64 N0, u64 N1)
+{
+  f64 N = f64(N0 + N1);
+  if (N0 == 0 || N1 == 0)
+    return 0;
+  f64 P = N0 / N;
+  return -N * (P * log2(P) + (1 - P) * log2(1 - P));
+}
+
+void
+PrintCoderStats()
+{
+  const coder_stats& S = CoderStats_;
+  f64 RawSig = 0, HSig = 0, HSigDepth = 0;
+  for (int D = 0; D < 10; ++D)
+  {
+    u64 D0 = 0, D1 = 0;
+    for (int A = 0; A < 4; ++A)
+      for (int B = 0; B < 3; ++B)
+      {
+        RawSig += f64(S.Sig[D][A][B][0] + S.Sig[D][A][B][1]);
+        HSig += Entropy2(S.Sig[D][A][B][0], S.Sig[D][A][B][1]);
+        D0 += S.Sig[D][A][B][0];
+        D1 += S.Sig[D][A][B][1];
+      }
+    HSigDepth += Entropy2(D0, D1);
+    if (D0 + D1)
+      printf("stats: depth %d sig bits %llu p1 %.3f\n", D, (unsigned long long)(D0 + D1), f64(D1) / (D0 + D1));
+  }
+  f64 RawSign = f64(S.Sign[0][0] + S.Sign[0][1] + S.Sign[1][0] + S.Sign[1][1] + S.Sign[2][0] + S.Sign[2][1]);
+  f64 HSign = Entropy2(S.Sign[0][0], S.Sign[0][1]) + Entropy2(S.Sign[1][0], S.Sign[1][1]) + Entropy2(S.Sign[2][0], S.Sign[2][1]);
+  f64 RawRef = f64(S.Ref[0][0] + S.Ref[0][1] + S.Ref[1][0] + S.Ref[1][1]);
+  f64 HRef = Entropy2(S.Ref[0][0], S.Ref[0][1]) + Entropy2(S.Ref[1][0], S.Ref[1][1]);
+  f64 Raw = RawSig + RawSign + RawRef;
+  printf("stats: raw bits sig %.0f (%.1f%%) sign %.0f (%.1f%%) ref %.0f (%.1f%%) implied %llu\n", RawSig,
+         100 * RawSig / Raw, RawSign, 100 * RawSign / Raw, RawRef, 100 * RawRef / Raw,
+         (unsigned long long)S.Implied);
+  printf("stats: ideal sig (depth ctx) %.0f (full ctx) %.0f; sign %.0f; ref %.0f; total %.0f vs raw %.0f (%.1f%% saved)\n",
+         HSigDepth, HSig, HSign, HRef, HSig + HSign + HRef, Raw, 100 * (1 - (HSig + HSign + HRef) / Raw));
+}
+#else
+void
+PrintCoderStats()
+{
+}
+#endif
 
 
 subband_code
@@ -642,9 +1122,9 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   u8* Signs = &Ws->Signs[0];
   f64 Scale = ldexp(1.0, -CutAbs);
   for (int I = 0; I < N; ++I)
-  {
+  { // magnitudes are < 2^62: the signed conversion is exact and much faster than the unsigned one
     f64 V = Vals[I];
-    Mags[I] = u64(fabs(V) * Scale);
+    Mags[I] = u64(i64(fabs(V) * Scale));
     Signs[I] = V < 0;
   }
 
@@ -700,6 +1180,9 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   else
   {
     EncChildren(C, 0, 0, P);
+#if defined(IDX2_CODER_STATS)
+    StatsNode(C, 0, 0, P, true, nullptr, 0, 0);
+#endif
   }
 
   Res.Empty = false;
@@ -745,8 +1228,91 @@ DecNode(tree_ctx& C, int Depth, int Node, int Ps, bool Implied)
 
 
 static void
+DecLeafGroup(tree_ctx& C, int Depth, int Node, int Ps)
+{
+  int Nc = C.T->NChildren[Depth];
+  int C0 = Node * Nc;
+  int Idx[8], Ne = 0;
+  for (int I = 0; I < Nc; ++I)
+    if (C.Full || NodeExists(C, Depth + 1, C0 + I))
+      Idx[Ne++] = C0 + I;
+  u64 M[8] = {};
+  u32 Sig = 0, SignMask = 0;
+  const u32 All = (u32(1) << Ne) - 1;
+  const leaf_tables& Tabs = GetLeafTables();
+  for (int B = Ps; B >= C.Low; --B)
+  {
+    bit_reader* R = &C.R[C.Group[B]];
+    if (B < Ps)
+    {
+      if (Ne == 8 || Ne == 4)
+      { // table-driven: two nibbles of 4 leaves
+        u64 W = Peek(R, 16);
+        u32 E0 = Tabs.Dec[Sig & 15][W & 255];
+        int C0n = E0 & 15;
+        u32 Newly = (E0 >> 4) & 15, Vb = (E0 >> 8) & 15, Sn = E0 >> 12;
+        int Used = C0n;
+        if (Ne == 8)
+        {
+          u32 E1 = Tabs.Dec[(Sig >> 4) & 15][(W >> C0n) & 255];
+          Used += E1 & 15;
+          Newly |= ((E1 >> 4) & 15) << 4;
+          Vb |= ((E1 >> 8) & 15) << 4;
+          Sn |= (E1 >> 12) << 4;
+        }
+        Consume(R, Used);
+        Sig |= Newly;
+        SignMask |= Sn;
+        for (int K = 0; K < Ne; ++K)
+          M[K] |= u64((Vb >> K) & 1) << B;
+        continue;
+      }
+      // fast path: no leaf becomes significant in this plane -> exactly Ne bits
+      u32 W = u32(Peek(R, Ne));
+      if ((W & ~Sig & All) == 0)
+      {
+        Consume(R, Ne);
+        for (int K = 0; K < Ne; ++K)
+          M[K] |= u64((W >> K) & 1) << B;
+        continue;
+      }
+    }
+    bool AnySig = false;
+    for (int K = 0; K < Ne; ++K)
+    {
+      if ((Sig >> K) & 1)
+      {
+        M[K] |= Get(R) << B;
+      }
+      else
+      {
+        u64 Bit = (B == Ps && K == Ne - 1 && !AnySig) ? 1 : Get(R);
+        if (Bit)
+        {
+          Sig |= u32(1) << K;
+          M[K] = u64(1) << B;
+          SignMask |= u32(Get(R)) << K;
+          AnySig = true;
+        }
+      }
+    }
+  }
+  for (int K = 0; K < Ne; ++K)
+  {
+    C.Mags[Idx[K]] = M[K];
+    C.Signs[Idx[K]] = u8((SignMask >> K) & 1);
+  }
+}
+
+
+static void
 DecChildren(tree_ctx& C, int Depth, int Node, int Ps)
 {
+  if (Depth + 1 == C.T->Height)
+  {
+    DecLeafGroup(C, Depth, Node, Ps);
+    return;
+  }
   int Nc = C.T->NChildren[Depth];
   int C0 = Node * Nc;
   int Last = Nc - 1;
@@ -769,16 +1335,26 @@ DecChildren(tree_ctx& C, int Depth, int Node, int Ps)
 }
 
 
+u64 DecCyc_[4] = {};
+void
+PrintDecCycles()
+{
+  printf("deccyc: setup %.3g dfs %.3g deq %.3g (Gcycles)\n", DecCyc_[0] * 1e-9, DecCyc_[1] * 1e-9, DecCyc_[2] * 1e-9);
+}
+
 void
 DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
                   i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset)
 {
+  u64 Cy0 = __rdtsc();
   const int N = T.NLeaves;
   Resize(&Ws->Vals, N);
   f64* Vals = &Ws->Vals[0];
-  memset(Vals, 0, sizeof(f64) * N);
   if (LowAbs > TopAbs)
+  {
+    memset(Vals, 0, sizeof(f64) * N);
     return;
+  }
   Resize(&Ws->Mags, N);
   Resize(&Ws->Signs, N);
   u64* Mags = &Ws->Mags[0];
@@ -799,6 +1375,8 @@ DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   for (int B = Low; B <= P; ++B)
     C.Group[B] = i8(TopKey - PlaneKey(CutAbs + B, Bpc));
 
+  u64 Cy1 = __rdtsc();
+  DecCyc_[0] += Cy1 - Cy0;
   if (T.Height == 0)
   {
     C.Signs[0] = u8(Get(&C.R[C.Group[P]]));
@@ -812,18 +1390,38 @@ DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
     DecChildren(C, 0, 0, P);
   }
 
+  u64 Cy2 = __rdtsc();
+  DecCyc_[1] += Cy2 - Cy1;
   /* dequantize */
   f64 Scale = ldexp(1.0, CutAbs);
   f64 Bias = RecOffset * f64(u64(1) << Low);
-  for (int I = 0; I < N; ++I)
-  {
-    u64 M = Mags[I];
-    if (M)
+  const u8* Signs = C.Signs;
+  if (P < 52)
+  { // magnitudes < 2^52: convert with the 2^52 magic number (vectorizable, no int64->double op)
+    for (int I = 0; I < N; ++I)
     {
-      f64 V = (f64(M) + Bias) * Scale;
-      Vals[I] = C.Signs[I] ? -V : V;
+      u64 M = Mags[I];
+      u64 Bits = M | 0x4330000000000000ull;
+      f64 D;
+      memcpy(&D, &Bits, 8);
+      f64 V = (D - 4503599627370496.0 + Bias) * Scale;
+      u64 Vb;
+      memcpy(&Vb, &V, 8);
+      Vb ^= u64(Signs[I]) << 63;
+      Vb &= u64(0) - u64(M != 0);
+      memcpy(&Vals[I], &Vb, 8);
     }
   }
+  else
+  {
+    for (int I = 0; I < N; ++I)
+    { // magnitudes are < 2^62: the signed conversion is exact and much faster than the unsigned one
+      i64 M = i64(Mags[I]);
+      f64 V = M ? (f64(M) + Bias) * Scale : 0.0;
+      Vals[I] = Signs[I] ? -V : V;
+    }
+  }
+  DecCyc_[2] += __rdtsc() - Cy2;
 }
 
 
