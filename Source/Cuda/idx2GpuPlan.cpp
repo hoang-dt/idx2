@@ -30,8 +30,19 @@ UseF32(double Tolerance, double Range)
 }
 
 
+static bool BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan, int SepBrick);
+
 bool
 BuildPlan(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan)
+{
+  /* bricks along the separable axes: SepBrick samples (default 16: the units of level 0 are then 16^3 like the
+  others, which suits the GPU coder; the CPU layout uses 32) */
+  static const int SepBrick = getenv("IDX2GPU_SEPBRICK") ? atoi(getenv("IDX2GPU_SEPBRICK")) : 16;
+  return BuildPlanB(InDims, F64Input, SepAxes, NLevels, Plan, SepBrick);
+}
+
+static bool
+BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan, int SepBrick)
 {
   idx2_file Idx2;
   params P;
@@ -39,6 +50,10 @@ BuildPlan(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pla
   P.Meta.Dims3 = v3i(InDims[0], InDims[1], InDims[2]);
   P.Meta.DType = F64Input ? dtype::float64 : dtype::float32;
   P.BrickDims3 = v3i(InDims[0] > 1 ? 32 : 1, InDims[1] > 1 ? 32 : 1, InDims[2] > 1 ? 32 : 1);
+  if (SepAxes > 0 && SepBrick > 0)
+    for (int A = 0; A < 3; ++A)
+      if ((SepAxes & (1 << A)) && InDims[A] > 1)
+        P.BrickDims3[A] = SepBrick;
   P.Tolerance = 1; // the layout does not depend on the tolerance (the cut is set per compression)
   P.WaveletKind = 1;
   P.GlobalTransform = 1;
@@ -64,6 +79,12 @@ BuildPlan(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pla
   auto Ok = Finalize(&Idx2, &P);
   if (Ok.Code != idx2_err_code::NoError)
     return false;
+  if (SepAxes < 0 && Idx2.SeparableAxes && SepBrick > 0 && SepBrick != 32)
+  { // the automatic choice found separable axes: plan again with them fixed and SepBrick bricks along them
+    const int Sa = Idx2.SeparableAxes;
+    Dealloc(&Idx2);
+    return BuildPlanB(InDims, F64Input, Sa, NLevels, Plan, SepBrick);
+  }
 
   plan_desc& D = Plan->Desc;
   memset(&D, 0, sizeof(D));
