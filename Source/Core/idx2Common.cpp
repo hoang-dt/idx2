@@ -694,7 +694,27 @@ ComputeWaveletTransformDetails(idx2_file* Idx2)
 static void
 GuessNumLevelsIfNeeded(idx2_file* Idx2)
 {
-  if (Idx2->NLevels == 0)
+  if (Idx2->NLevels == 0 && IsV11(*Idx2))
+  { /* v1.1: use as many levels as the brick ordering allows (each level needs at least one bit of
+    brick order per transformed axis), so that thin dimensions do not limit the hierarchy */
+    int NAxes = 0;
+    idx2_For (int, D, 0, 3)
+      NAxes += Idx2->BrickDims3[D] > 1;
+    v3i NBricks3 = (Idx2->Dims3 + Idx2->BrickDims3 - 1) / Idx2->BrickDims3;
+    while (Idx2->NLevels < idx2_file::MaxLevels)
+    {
+      int Bits = 0;
+      idx2_For (int, D, 0, 3)
+        Bits += Log2Ceil(NBricks3[D]);
+      if (Bits < NAxes)
+        break;
+      ++Idx2->NLevels;
+      idx2_For (int, D, 0, 3)
+        NBricks3[D] = Idx2->BrickDims3[D] > 1 ? (NBricks3[D] + 1) / 2 : NBricks3[D];
+    }
+    Idx2->NLevels = Max(Idx2->NLevels, i8(1));
+  }
+  else if (Idx2->NLevels == 0)
   {
     v3i BrickDims3 = Idx2->BrickDims3;
     while (BrickDims3 <= Idx2->Dims3)
