@@ -40,6 +40,7 @@ struct decode_data
   BS::thread_pool ThreadPool;
 
   std::mutex FileCacheMutex;
+  std::condition_variable ChunkLoaded; // signaled when a chunk has been decompressed
   std::mutex BrickPoolMutex;
   std::mutex Mutex;
   std::condition_variable AllTasksDone;

@@ -48,6 +48,7 @@ struct channel
   u64 LastChunk = 0;     // current chunk
   u64 LastBrick = 0;
   i32 NBricks = 0;
+  array<u8> Ready;       // (v1.1) the assembled (and possibly compressed) chunk, prepared in parallel
 };
 
 

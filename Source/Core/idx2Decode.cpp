@@ -1114,6 +1114,25 @@ DecompressChunk(bitstream* ChunkStream, chunk_cache* ChunkCache, u64 ChunkAddres
   (void)L;
   u64 Brk = ((ChunkAddress >> 18) & 0x3FFFFFFFFFFull);
   (void)Brk;
+  /* (v1.1) a chunk that starts with a zero byte is zstd-compressed (see MaybeCompressChunk); the
+  buffer may hold a few bytes past the chunk, so the frame size is looked up first */
+  if (Size(ChunkStream->Stream) > 1 && ChunkStream->Stream.Data[0] == 0)
+  {
+    const byte* Src = ChunkStream->Stream.Data + 1;
+    size_t SrcCap = size_t(Size(ChunkStream->Stream) - 1);
+    size_t FrameBytes = ZSTD_findFrameCompressedSize(Src, SrcCap);
+    unsigned long long RawBytes = ZSTD_getFrameContentSize(Src, SrcCap);
+    idx2_Assert(!ZSTD_isError(FrameBytes) && RawBytes != ZSTD_CONTENTSIZE_ERROR &&
+                RawBytes != ZSTD_CONTENTSIZE_UNKNOWN);
+    bitstream Raw;
+    InitWrite(&Raw, i64(RawBytes) + 8); // zero padding: the bit readers refill 8 bytes at a time
+    size_t Got = ZSTD_decompress(Raw.Stream.Data, size_t(RawBytes), Src, FrameBytes);
+    idx2_Assert(!ZSTD_isError(Got) && Got == RawBytes);
+    (void)Got;
+    memset(Raw.Stream.Data + RawBytes, 0, size_t(Size(Raw.Stream)) - size_t(RawBytes));
+    Dealloc(ChunkStream);
+    *ChunkStream = Raw;
+  }
   InitRead(ChunkStream, ChunkStream->Stream);
   int NBricks = (int)ReadVarByte(ChunkStream);
   idx2_Assert(NBricks > 0);

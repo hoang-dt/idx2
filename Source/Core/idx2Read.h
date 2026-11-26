@@ -17,6 +17,7 @@ struct chunk_cache
   array<i32> BrickOffsets;
   bitstream ChunkStream;
   bool Ready = false;
+  bool Loading = false; // (parallel decode) a thread is decompressing this chunk
 };
 
 void

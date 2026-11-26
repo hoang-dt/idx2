@@ -1296,6 +1296,7 @@ Dealloc(channel* C)
   Dealloc(&C->BrickSizeStream);
   Dealloc(&C->BrickStream);
   Dealloc(&C->BlockStream);
+  Dealloc(&C->Ready);
 }
 
 
