@@ -192,6 +192,330 @@ KConvert(To* Dst, const Ti* Src, int64_t N)
 
 
 /* ------------------------------------------------------------------------------------------------
+Fused one-level 3D lifting (single pass per level). A block owns an XY tile (TX x TY interior, 4-sample
+halo on the lifted axes) and streams through z. Forward: per z-slice, X then Y lifting in shared memory,
+then each interior column feeds a streaming Z lifting (in-place in a 16-slot ring per column, steps
+scheduled lazily so that every step sees the same operands as the CPU's whole-line lifting, including the
+order-2 polynomial extension at both ends). Inverse: Z first on every column of the halo tile, then per
+output slice Y and X. Same arithmetic as KLift/StepRow (bit-identical with --fmad=false).
+------------------------------------------------------------------------------------------------ */
+
+constexpr int ZRing = 16;
+
+template <typename Real> struct zsteps
+{
+  int Q[4];     // parity updated by each step
+  Real C[4];    // coefficients
+};
+
+/* streaming state (block-uniform) */
+struct zstate
+{
+  int N, R, O; // line length, samples received, samples emitted
+  int Nx[4];   // next position of each step
+};
+
+template <typename Real> __device__ __forceinline__ Real
+ZAt(const Real* Rg, int NT, int P)
+{
+  return Rg[(P & (ZRing - 1)) * NT];
+}
+
+template <typename Real> __device__ __forceinline__ Real
+ZExtL(const Real* Rg, int NT, int N)
+{
+  Real A = ZAt(Rg, NT, 1);
+  if (N >= 6)
+    return Real(3) * A - Real(3) * ZAt(Rg, NT, 3) + ZAt(Rg, NT, 5);
+  if (N >= 4)
+    return Real(2) * A - ZAt(Rg, NT, 3);
+  return A;
+}
+
+template <typename Real> __device__ __forceinline__ Real
+ZExtR(const Real* Rg, int NT, int N)
+{
+  Real A = ZAt(Rg, NT, N - 2);
+  if (N >= 6)
+    return Real(3) * A - Real(3) * ZAt(Rg, NT, N - 4) + ZAt(Rg, NT, N - 6);
+  if (N >= 4)
+    return Real(2) * A - ZAt(Rg, NT, N - 4);
+  return A;
+}
+
+__device__ __forceinline__ int
+ZAvail(const zstate& S, int Upto)
+{ // samples (prefix) on which steps 1 .. Upto are complete
+  int A = S.R;
+  for (int K = 0; K < Upto; ++K)
+    if (S.Nx[K] < S.N)
+      A = min(A, S.Nx[K]);
+  return A;
+}
+
+/* run every step that can run; Emit(o) for each sample that became final. Rg: this thread's ring. */
+template <typename Real, typename EmitF> __device__ __forceinline__ void
+ZAdvance(zstate& S, const zsteps<Real>& St, Real* Rg, int NT, EmitF&& Emit)
+{
+  const int N = S.N;
+  bool Prog = true;
+  while (Prog)
+  {
+    Prog = false;
+#pragma unroll
+    for (int K = 0; K < 4; ++K)
+    {
+      const int P = S.Nx[K];
+      if (P >= N)
+        continue;
+      const int Av = ZAvail(S, K);
+      int Need = (P + 1 >= N) ? N : P + 2;
+      if (P == 0)
+        Need = max(Need, min(N, 6));
+      if (Av < Need)
+        continue;
+      if (K > 0 && P >= N - 7 && S.Nx[K - 1] < N)
+        continue; // the previous step's right extension still needs this parity's samples
+      Real L = P > 0 ? ZAt(Rg, NT, P - 1) : ZExtL(Rg, NT, N);
+      Real Rr = P + 1 < N ? ZAt(Rg, NT, P + 1) : ZExtR(Rg, NT, N);
+      Rg[(P & (ZRing - 1)) * NT] += St.C[K] * (L + Rr);
+      S.Nx[K] = P + 2;
+      Prog = true;
+    }
+  }
+  const int Av = ZAvail(S, 4);
+  while (S.O < Av)
+  {
+    Emit(S.O);
+    ++S.O;
+  }
+}
+
+__device__ __forceinline__ void
+ZInit(zstate& S, int N, const int* Q)
+{
+  S.N = N;
+  S.R = 0;
+  S.O = 0;
+  for (int K = 0; K < 4; ++K)
+    S.Nx[K] = Q[K];
+}
+
+/* lifting of the rows (Dir 0) or columns (Dir 1) of a tile segment in shared memory: T[y * Ld + x];
+the segment covers global positions [G0, G0 + W) of a line of N samples (W: extent along the lifted
+direction, Nl lines, lines [L0, L0 + Nl) of the tile are processed). Positions whose neighbours are outside
+the segment (and not at the line ends) are left as they are (halo). */
+template <typename Real> __device__ __forceinline__ void
+TileStep(Real* T, int Ld, int Dir, int G0, int W, int N, int L0, int Nl, int Q, Real C)
+{
+  const int First = ((G0 & 1) == Q) ? 0 : 1; // local index of the first position of parity Q
+  const int Cnt = W > First ? (W - First + 1) / 2 : 0;
+  for (int Idx = threadIdx.x; Idx < Cnt * Nl; Idx += blockDim.x)
+  {
+    const int Li = L0 + Idx / Cnt, I = First + 2 * (Idx % Cnt), G = G0 + I;
+    Real* X = Dir == 0 ? T + Li * Ld : T + Li;
+    const int S = Dir == 0 ? 1 : Ld;
+    Real L, R;
+    if (I > 0)
+      L = X[(I - 1) * S];
+    else if (G == 0)
+    { // ExtL from positions 1, 3, 5 (local = global here)
+      Real A = X[1 * S];
+      L = N >= 6 ? Real(3) * A - Real(3) * X[3 * S] + X[5 * S] : (N >= 4 ? Real(2) * A - X[3 * S] : A);
+    }
+    else
+      continue;
+    if (I + 1 < W)
+      R = X[(I + 1) * S];
+    else if (G + 1 == N)
+    {
+      Real A = X[(I - 1) * S]; // N - 2
+      R = N >= 6 ? Real(3) * A - Real(3) * X[(I - 3) * S] + X[(I - 5) * S] : (N >= 4 ? Real(2) * A - X[(I - 3) * S] : A);
+    }
+    else
+      continue;
+    X[I * S] += C * (L + R);
+  }
+  __syncthreads();
+}
+
+template <typename Real> __device__ __forceinline__ void
+TileScale(Real* T, int Ld, int Dir, int G0, int W, int L0, int Nl, Real Even, Real Odd)
+{
+  for (int Idx = threadIdx.x; Idx < W * Nl; Idx += blockDim.x)
+  {
+    const int Li = L0 + Idx / W, I = Idx % W;
+    Real& V = Dir == 0 ? T[Li * Ld + I] : T[I * Ld + Li];
+    V *= ((G0 + I) & 1) ? Odd : Even;
+  }
+  __syncthreads();
+}
+
+template <typename Real> __device__ __forceinline__ void
+TileLift(Real* T, int Ld, int Dir, int G0, int W, int N, int L0, int Nl, bool Fwd)
+{
+  if (N < 2)
+    return;
+  if (Fwd)
+  {
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(Alpha97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(Beta97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(Gamma97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(Delta97));
+    TileScale(T, Ld, Dir, G0, W, L0, Nl, Real(1.0 / K97), Real(K97));
+  }
+  else
+  {
+    TileScale(T, Ld, Dir, G0, W, L0, Nl, Real(K97), Real(1.0 / K97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(-Delta97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(-Gamma97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(-Beta97));
+    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(-Alpha97));
+  }
+}
+
+struct lift3_args
+{
+  int Nx, Ny, Nz; // level dims
+  int Axes;       // lifted axes (bit a: axis a)
+  int64_t Isx, Isy, Isz; // forward: input element strides (low pass of the finer level: 2 on lifted axes)
+  int Lx, Ly, Lz; // inverse: low-pass array dims
+};
+
+/* Forward: In (type Ti, strided) -> Out (dense Real, level dims) */
+template <typename Ti, typename Real, int TX, int TY> __global__ void __launch_bounds__(TX * TY)
+KLift3F(const Ti* In, Real* Out, lift3_args A)
+{
+  extern __shared__ unsigned char SmemRaw[];
+  constexpr int NT = TX * TY;
+  const int Hx = (A.Axes & 1) && A.Nx >= 2 ? 4 : 0, Hy = (A.Axes & 2) && A.Ny >= 2 ? 4 : 0;
+  const bool LiftZ = (A.Axes & 4) && A.Nz >= 2;
+  const int X0 = blockIdx.x * TX, Y0 = blockIdx.y * TY;
+  // segments: 4-sample halo; a tile at the far end starts at <= N - 12 so that the right extension (N - 2, N - 4,
+  // N - 6) sees samples that are still exact after the 4 steps
+  const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
+  const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
+  const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
+  constexpr int Ld = TX + 8 + 1;
+  Real* T = (Real*)SmemRaw;                       // [(TY + 8) * Ld]
+  Real* Ring = T + (TY + 8) * Ld;                 // [ZRing * NT]
+  const int Tid = threadIdx.x, Tx = Tid % TX, Ty = Tid / TX;
+  const int X = X0 + Tx, Y = Y0 + Ty;
+  const bool Mine = X < A.Nx && Y < A.Ny;
+  Real* Rg = Ring + Tid;
+  zsteps<Real> St = { { 1, 0, 1, 0 }, { Real(Alpha97), Real(Beta97), Real(Gamma97), Real(Delta97) } };
+  zstate S;
+  ZInit(S, A.Nz, St.Q);
+  const int64_t Plane = int64_t(A.Nx) * A.Ny;
+  auto Emit = [&](int O) {
+    if (Mine)
+      Out[O * Plane + int64_t(Y) * A.Nx + X] = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
+  };
+  for (int K = 0; K < A.Nz; ++K)
+  {
+    for (int Idx = Tid; Idx < Wx * Wy; Idx += NT)
+    {
+      int Iy = Idx / Wx, Ix = Idx % Wx;
+      T[Iy * Ld + Ix] = Real(In[int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy + int64_t(K) * A.Isz]);
+    }
+    __syncthreads();
+    if (Hx)
+      TileLift(T, Ld, 0, Gx0, Wx, A.Nx, 0, Wy, true);
+    if (Hy)
+      TileLift(T, Ld, 1, Gy0, Wy, A.Ny, X0 - Gx0, min(TX, A.Nx - X0), true);
+    Real V = Mine ? T[(Y - Gy0) * Ld + (X - Gx0)] : Real(0);
+    __syncthreads();
+    if (LiftZ)
+    {
+      Rg[(K & (ZRing - 1)) * NT] = V;
+      S.R = K + 1;
+      ZAdvance(S, St, Rg, NT, Emit);
+    }
+    else if (Mine)
+      Out[K * Plane + int64_t(Y) * A.Nx + X] = V;
+  }
+}
+
+/* Inverse: coefficients Coef (dense Real, level dims) with the low pass taken from Low (dims Lx, Ly, Lz) at
+the even positions of the lifted axes -> Out (type To, dense) */
+template <typename To, typename Real, int TX, int TY> __global__ void __launch_bounds__((TX + 8) * (TY + 8))
+KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
+{
+  extern __shared__ unsigned char SmemRaw[];
+  constexpr int NT = (TX + 8) * (TY + 8);
+  const int Hx = (A.Axes & 1) && A.Nx >= 2 ? 4 : 0, Hy = (A.Axes & 2) && A.Ny >= 2 ? 4 : 0;
+  const bool LiftZ = (A.Axes & 4) && A.Nz >= 2;
+  const int X0 = blockIdx.x * TX, Y0 = blockIdx.y * TY;
+  // segments: 4-sample halo; a tile at the far end starts at <= N - 12 so that the right extension (N - 2, N - 4,
+  // N - 6) sees samples that are still exact after the 4 steps
+  const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
+  const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
+  const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
+  constexpr int Ld = TX + 8 + 1;
+  Real* T = (Real*)SmemRaw;
+  Real* Ring = T + (TY + 8) * Ld;
+  const int Tid = threadIdx.x, Ix = Tid % (TX + 8), Iy = Tid / (TX + 8);
+  const bool Col = Ix < Wx && Iy < Wy;
+  const int X = Gx0 + Ix, Y = Gy0 + Iy;
+  Real* Rg = Ring + Tid;
+  zsteps<Real> St = { { 0, 1, 0, 1 }, { Real(-Delta97), Real(-Gamma97), Real(-Beta97), Real(-Alpha97) } };
+  zstate S;
+  ZInit(S, A.Nz, St.Q);
+  const int64_t Plane = int64_t(A.Nx) * A.Ny, LPlane = int64_t(A.Lx) * A.Ly;
+  const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0, Sz = (A.Axes & 4) ? 1 : 0;
+  const int Ox = X0 - Gx0, Nox = min(TX, A.Nx - X0), Oy = Y0 - Gy0, Noy = min(TY, A.Ny - Y0);
+  auto Slice = [&](int O, Real V) { // V: this column's sample at z = O after the Z inverse
+    if (Col)
+      T[Iy * Ld + Ix] = V;
+    __syncthreads();
+    if (Hy)
+      TileLift(T, Ld, 1, Gy0, Wy, A.Ny, 0, Wx, false);
+    if (Hx)
+      TileLift(T, Ld, 0, Gx0, Wx, A.Nx, Oy, Noy, false);
+    for (int Idx = Tid; Idx < Nox * Noy; Idx += NT)
+    {
+      int Jy = Idx / Nox, Jx = Idx % Nox;
+      Out[O * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = To(T[(Oy + Jy) * Ld + Ox + Jx]);
+    }
+    __syncthreads();
+  };
+  auto Emit = [&](int O) { Slice(O, ZAt(Rg, NT, O)); };
+  for (int K = 0; K < A.Nz; ++K)
+  {
+    Real V = 0;
+    if (Col)
+    {
+      const bool IsLow = (!Sx || !(X & 1)) && (!Sy || !(Y & 1)) && (!Sz || !(K & 1));
+      if (IsLow)
+        V = Low[int64_t(K >> Sz) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)];
+      else
+        V = Coef[K * Plane + int64_t(Y) * A.Nx + X];
+    }
+    if (LiftZ)
+    {
+      Rg[(K & (ZRing - 1)) * NT] = V * ((K & 1) ? Real(1.0 / K97) : Real(K97));
+      S.R = K + 1;
+      ZAdvance(S, St, Rg, NT, Emit);
+    }
+    else
+      Slice(K, V);
+  }
+}
+
+template <typename Real, int TX, int TY> static size_t
+Lift3SmemF()
+{
+  return sizeof(Real) * (size_t(TY + 8) * (TX + 9) + size_t(ZRing) * TX * TY);
+}
+
+template <typename Real, int TX, int TY> static size_t
+Lift3SmemI()
+{
+  return sizeof(Real) * (size_t(TY + 8) * (TX + 9) + size_t(ZRing) * (TX + 8) * (TY + 8));
+}
+
+
+/* ------------------------------------------------------------------------------------------------
 Coder
 ------------------------------------------------------------------------------------------------ */
 
@@ -295,82 +619,61 @@ Msb32(uint32_t M)
 }
 
 /* Shared memory of the coder kernels */
+constexpr int LPT = 16; // leaves per thread (bit-sliced in 16-bit masks)
+
 struct coder_smem
 {
-  uint32_t* Mags;    // transposed: leaf (t, k) at [k * BS + t]
-  int8_t* Sig;       // significance plane of the internal nodes (NodeBase indexed, depths < Height)
-  uint8_t* Flag;     // per internal node: some non-last child became significant at this plane
-  int* WarpSums;     // [MaxSeg][32]
-  int* SegBase;      // [MaxSeg + 1]
+  uint16_t* PW;  // bit plane words: PW[b * BS + t] = bit b of the 16 magnitudes of thread t
+  int8_t* Sig;   // significance plane of the internal nodes (NodeBase indexed, depths < Height), -1: not yet
+  int* Buf;      // [2][3][32]: block scan buffers (two, alternating)
 };
 
 __device__ __forceinline__ void
-CoderSmem(unsigned char* Raw, int BS, int MaxLeaves, int MaxInternal, coder_smem* S)
+CoderSmem(unsigned char* Raw, int BS, int MaxInternal, coder_smem* S)
 {
   size_t Off = 0;
-  S->Mags = (uint32_t*)(Raw + Off);
-  Off += size_t(BS) * MaxLPT * 4;
-  S->WarpSums = (int*)(Raw + Off);
-  Off += size_t(MaxSeg) * 32 * 4;
-  S->SegBase = (int*)(Raw + Off);
-  Off += size_t(MaxSeg + 1) * 4;
+  S->Buf = (int*)(Raw + Off);
+  Off += 2 * 3 * 32 * 4;
+  S->PW = (uint16_t*)(Raw + Off);
+  Off += size_t(MaxNP) * BS * 2;
   S->Sig = (int8_t*)(Raw + Off);
-  Off += size_t(MaxInternal + 1);
-  S->Flag = (uint8_t*)(Raw + Off);
 }
 
 static size_t
 CoderSmemBytes(int BS, int MaxInternal)
 {
-  return size_t(BS) * MaxLPT * 4 + size_t(MaxSeg) * 32 * 4 + size_t(MaxSeg + 1) * 4 + 2 * size_t(MaxInternal + 1) + 16;
+  return 2 * 3 * 32 * 4 + size_t(MaxNP) * BS * 2 + size_t(MaxInternal + 1) + 16;
 }
 
-/* Exclusive block scan of NS counters per thread. Out[s] = offset of this thread's bits in segment s,
-counted from the start of the plane stream (segments are consecutive). Returns the total. */
-__device__ __forceinline__ int
-BlockScanSegs(const int* C, int NS, int* Out, coder_smem& Sm)
+/* gather the bits of X at the set bits of M (in order) / scatter them back */
+__device__ __forceinline__ uint32_t
+Pext(uint32_t X, uint32_t M)
 {
-  const int Lane = threadIdx.x & 31, Warp = threadIdx.x >> 5, NW = (blockDim.x + 31) >> 5;
-  int Incl[MaxSeg];
-#pragma unroll
-  for (int S = 0; S < MaxSeg; ++S)
+  uint32_t R = 0;
+  int N = 0;
+  while (M)
   {
-    if (S >= NS)
-      break;
-    int V = C[S];
-#pragma unroll
-    for (int D = 1; D < 32; D <<= 1)
-    {
-      int U = __shfl_up_sync(0xFFFFFFFFu, V, D);
-      if (Lane >= D)
-        V += U;
-    }
-    Incl[S] = V;
-    if (Lane == 31)
-      Sm.WarpSums[S * 32 + Warp] = V;
+    int I = __ffs(M) - 1;
+    R |= ((X >> I) & 1u) << N;
+    ++N;
+    M &= M - 1;
   }
-  __syncthreads();
-  if (threadIdx.x == 0)
+  return R;
+}
+
+__device__ __forceinline__ uint32_t
+Pdep(uint32_t X, uint32_t M)
+{
+  uint32_t R = 0;
+  int N = 0;
+  while (M)
   {
-    int Acc = 0;
-    for (int S = 0; S < NS; ++S)
-    {
-      Sm.SegBase[S] = Acc;
-      for (int W = 0; W < NW; ++W)
-      {
-        int V = Sm.WarpSums[S * 32 + W];
-        Sm.WarpSums[S * 32 + W] = Acc;
-        Acc += V;
-      }
-    }
-    Sm.SegBase[NS] = Acc;
+    int I = __ffs(M) - 1;
+    R |= ((X >> N) & 1u) << I;
+    ++N;
+    M &= M - 1;
   }
-  __syncthreads();
-  for (int S = 0; S < NS; ++S)
-    Out[S] = Sm.WarpSums[S * 32 + Warp] + Incl[S] - C[S];
-  int Total = Sm.SegBase[NS];
-  __syncthreads();
-  return Total;
+  return R;
 }
 
 /* Write Len (<= 32) bits at bit offset Off of a zeroed word array */
@@ -400,10 +703,68 @@ GetRun(const uint32_t* W, uint64_t Off, int Len)
   return Len == 32 ? R : (R & ((1u << Len) - 1));
 }
 
+__device__ __forceinline__ int
+WarpExcl(int V, int* Tot)
+{
+  const int Lane = threadIdx.x & 31;
+  int X = V;
+#pragma unroll
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    int Y = __shfl_up_sync(0xFFFFFFFFu, X, D);
+    if (Lane >= D)
+      X += Y;
+  }
+  *Tot = __shfl_sync(0xFFFFFFFFu, X, 31);
+  return X - V;
+}
+
+/* Block exclusive scan of two counters (layout: all A then all B); Buf: 3 * 32 ints (Buf[64] carries an
+extra block-uniform value written before the call). One __syncthreads. */
+__device__ __forceinline__ void
+BlockScan2(int A, int B, int* Buf, int* OffA, int* OffB, int* TotA, int* TotB)
+{
+  const int Lane = threadIdx.x & 31, Warp = threadIdx.x >> 5, NW = blockDim.x >> 5;
+  int Xa = A, Xb = B;
+#pragma unroll
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    int Ya = __shfl_up_sync(0xFFFFFFFFu, Xa, D);
+    int Yb = __shfl_up_sync(0xFFFFFFFFu, Xb, D);
+    if (Lane >= D)
+    {
+      Xa += Ya;
+      Xb += Yb;
+    }
+  }
+  if (Lane == 31)
+  {
+    Buf[Warp] = Xa;
+    Buf[32 + Warp] = Xb;
+  }
+  __syncthreads();
+  int Pa = 0, Pb = 0, Ta = 0, Tb = 0;
+  for (int W = 0; W < NW; ++W)
+  {
+    int Va = Buf[W], Vb = Buf[32 + W];
+    if (W < Warp)
+    {
+      Pa += Va;
+      Pb += Vb;
+    }
+    Ta += Va;
+    Tb += Vb;
+  }
+  *OffA = Pa + Xa - A;
+  *OffB = Pb + Xb - B;
+  *TotA = Ta;
+  *TotB = Tb;
+}
+
 struct enc_out
 {
   uint8_t* Exps;         // per unit: 0 = empty, else Top - Cut + 1
-  uint32_t* Sizes;       // [unit * MaxNP + p] bits of plane Cut + p
+  uint32_t* Sizes;       // [unit * MaxNP + p] bits written while coding plane Cut + p
   uint64_t* UnitBase;    // bit offset of the unit's streams in the scratch
   uint32_t* Scratch;
   uint64_t* Cursor;
@@ -411,33 +772,218 @@ struct enc_out
   int* Error;
 };
 
-/* Ownership: thread t owns the leaves [t * KH, (t + 1) * KH) and the nodes [t * Kd, (t + 1) * Kd) of
-depth d (Kd = ceil(Nd / BS)), so that each segment's bits come out in node order. */
+/* Last existing child of internal group Gi at depth Dp (child index, -1: none) */
+__device__ __forceinline__ int
+LastChildOf(const unit_geo& G, int Dp, int Gi, int Nc)
+{
+  if (G.Full)
+    return Nc - 1;
+  for (int C = Nc - 1; C >= 0; --C)
+    if (NodeExists(G, Dp, Gi * Nc + C))
+      return C;
+  return -1;
+}
+
+/* The internal-node segment of plane B (warp 0): for each depth 1 .. H - 1, [pass 1 bits][candidate bits].
+Pass 1: the active children of significant parents that are not candidates (candidate: the last existing child
+of a parent that became significant at B). Candidate bits: only for parents where an earlier child became
+significant at B (otherwise the candidate is implied significant). Enc: Sig holds the final planes.
+Returns the number of bits (warp-uniform). */
+template <bool Enc>
+__device__ __forceinline__ int
+InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint32_t* Wr, const uint32_t* Rd, uint64_t C0)
+{
+  const tree_desc& T = *G.T;
+  const int Lane = threadIdx.x & 31;
+  uint64_t C = C0;
+  for (int Dp = 1; Dp < H; ++Dp)
+  {
+    const int Nc = T.NChildren[Dp - 1], Ngr = (NLeaves / T.NodeLeaves[Dp]) / Nc, Kg = (Ngr + 31) / 32;
+    const int G0 = Lane * Kg, G1 = min(Ngr, G0 + Kg);
+    const int PBase = T.NodeBase[Dp - 1], CBase = T.NodeBase[Dp];
+    /* pass 1 counts */
+    int N1 = 0;
+    for (int Gi = G0; Gi < G1; ++Gi)
+    {
+      int Ps = Sig[PBase + Gi];
+      if (Ps < B)
+        continue;
+      int Lc = (Ps == B) ? LastChildOf(G, Dp, Gi, Nc) : -1;
+      for (int Ch = 0; Ch < Nc; ++Ch)
+      {
+        int J = Gi * Nc + Ch;
+        if (Ch == Lc || Sig[CBase + J] > B || !NodeExists(G, Dp, J))
+          continue;
+        ++N1;
+      }
+    }
+    int T1, O1 = WarpExcl(N1, &T1);
+    uint64_t Pos = C + O1;
+    uint32_t FlagG = 0; // groups (relative to G0) with a child significant in pass 1
+    for (int Gi = G0; Gi < G1; ++Gi)
+    {
+      int Ps = Sig[PBase + Gi];
+      if (Ps < B)
+        continue;
+      int Lc = (Ps == B) ? LastChildOf(G, Dp, Gi, Nc) : -1;
+      uint32_t Bits = 0;
+      int N = 0;
+      if (!Enc)
+      { // count this group's bits, then read them at once
+        for (int Ch = 0; Ch < Nc; ++Ch)
+        {
+          int J = Gi * Nc + Ch;
+          if (Ch == Lc || Sig[CBase + J] > B || !NodeExists(G, Dp, J))
+            continue;
+          ++N;
+        }
+        Bits = GetRun(Rd, Pos, N);
+        N = 0;
+      }
+      for (int Ch = 0; Ch < Nc; ++Ch)
+      {
+        int J = Gi * Nc + Ch;
+        if (Ch == Lc || Sig[CBase + J] > B || !NodeExists(G, Dp, J))
+          continue;
+        bool Bit;
+        if (Enc)
+        {
+          Bit = Sig[CBase + J] == B;
+          Bits |= uint32_t(Bit) << N;
+        }
+        else
+        {
+          Bit = (Bits >> N) & 1u;
+          if (Bit)
+            Sig[CBase + J] = int8_t(B);
+        }
+        ++N;
+        if (Bit)
+          FlagG |= 1u << (Gi - G0);
+      }
+      if (Enc)
+        PutRun(Wr, Pos, Bits, N);
+      Pos += N;
+    }
+    /* candidates */
+    int N2 = 0;
+    for (int Gi = G0; Gi < G1; ++Gi)
+      if (Sig[PBase + Gi] == B && ((FlagG >> (Gi - G0)) & 1) && LastChildOf(G, Dp, Gi, Nc) >= 0)
+        ++N2;
+    int T2, O2 = WarpExcl(N2, &T2);
+    Pos = C + T1 + O2;
+    for (int Gi = G0; Gi < G1; ++Gi)
+    {
+      if (Sig[PBase + Gi] != B)
+        continue;
+      int Lc = LastChildOf(G, Dp, Gi, Nc);
+      if (Lc < 0)
+        continue;
+      int J = CBase + Gi * Nc + Lc;
+      if ((FlagG >> (Gi - G0)) & 1)
+      {
+        if (Enc)
+          PutRun(Wr, Pos, uint32_t(Sig[J] == B), 1);
+        else if (GetRun(Rd, Pos, 1))
+          Sig[J] = int8_t(B);
+        ++Pos;
+      }
+      else if (!Enc)
+        Sig[J] = int8_t(B); // implied
+    }
+    C += uint64_t(T1 + T2);
+    __syncwarp();
+  }
+  return int(C - C0);
+}
+
+/* Leaf state of a thread: 16 leaves [16 t, 16 t + 16), groups of Ncp siblings (Ncp | 16) */
+struct leaf_state
+{
+  uint32_t Valid, Last;
+  int Ncp, NG, PBase; // groups of this thread, index of the parent of its first group
+};
+
+__device__ __forceinline__ void
+LeafMasks(const leaf_state& L, int H, int P, int B, const int8_t* Sig, uint32_t* Open, uint32_t* Eq)
+{
+  uint32_t O = 0, E = 0;
+  const uint32_t GM0 = (1u << L.Ncp) - 1u;
+  for (int G = 0; G < L.NG; ++G)
+  {
+    int Ps = H > 0 ? Sig[L.PBase + G] : P;
+    uint32_t Gm = GM0 << (G * L.Ncp);
+    if (Ps >= B)
+      O |= Gm;
+    if (Ps == B)
+      E |= Gm;
+  }
+  *Open = O;
+  *Eq = E;
+}
+
+__device__ __forceinline__ uint32_t
+GroupFlags(const leaf_state& L, uint32_t New1)
+{
+  uint32_t F = 0;
+  const uint32_t GM0 = (1u << L.Ncp) - 1u;
+  for (int G = 0; G < L.NG; ++G)
+  {
+    uint32_t Gm = GM0 << (G * L.Ncp);
+    if (New1 & Gm)
+      F |= Gm;
+  }
+  return F;
+}
+
+__device__ __forceinline__ void
+LeafSetup(const unit_geo& G, int NLeaves, int H, int Tid, uint32_t Valid, leaf_state* L)
+{
+  const tree_desc& T = *G.T;
+  L->Valid = Valid;
+  L->Ncp = H > 0 ? T.NChildren[H - 1] : 1;
+  int NL = max(0, min(LPT, NLeaves - Tid * LPT));
+  L->NG = (NL + L->Ncp - 1) / L->Ncp;
+  L->PBase = H > 0 ? T.NodeBase[H - 1] + (Tid * LPT) / L->Ncp : 0;
+  uint32_t Last = 0;
+  const uint32_t GM0 = (1u << L->Ncp) - 1u;
+  for (int Gi = 0; Gi < L->NG; ++Gi)
+  {
+    uint32_t Vm = Valid & (GM0 << (Gi * L->Ncp));
+    if (Vm)
+      Last |= 1u << (31 - __clz(Vm));
+  }
+  L->Last = Last;
+}
+
+/* Ownership: thread t owns the leaves [16 t, 16 t + 16) (whole sibling groups). Plane B stream:
+[internal segment (warp 0)][L1: per thread, signs of the leaves that became significant at B + 1, refinement
+bits, pass-1 bits][L2: per thread, candidate bits]; after plane 0, a last segment with the signs of the leaves
+that became significant at 0. Every per-thread count is known to the decoder before it reads the segment. */
 template <typename Real> __global__ void
 KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out)
 {
   extern __shared__ unsigned char SmemRaw[];
-  const int BS = blockDim.x, Tid = threadIdx.x;
+  const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
   const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
   unit_geo G;
   UnitGeo(Tb, La, Bk, Sub, &G);
   const tree_desc& T = *G.T;
   const int NLeaves = T.NLeaves, H = T.Height;
-  const int KH = (NLeaves + BS - 1) / BS;
   coder_smem Sm;
-  CoderSmem(SmemRaw, BS, NLeaves, T.NodeBase[H], &Sm);
+  CoderSmem(SmemRaw, BS, T.NodeBase[H], &Sm);
   __shared__ double WarpMax[32];
 
   /* gather, weight, max */
-  double V[MaxLPT];
-  uint16_t Valid = 0;
+  double V[LPT];
+  uint32_t Valid = 0;
   double MaxAbs = 0;
 #pragma unroll
-  for (int K = 0; K < MaxLPT; ++K)
+  for (int K = 0; K < LPT; ++K)
   {
     V[K] = 0;
-    int I = Tid * KH + K;
-    if (K < KH && I < NLeaves)
+    int I = Tid * LPT + K;
+    if (I < NLeaves)
     {
       uint32_t Pos = __ldg(&G.LeafPos[I]);
       if (G.Full || LeafValid(G, Pos))
@@ -446,19 +992,19 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
         double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
         V[K] = W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
         MaxAbs = fmax(MaxAbs, fabs(V[K]));
-        Valid |= uint16_t(1u << K);
+        Valid |= 1u << K;
       }
     }
   }
   for (int D = 16; D > 0; D >>= 1)
     MaxAbs = fmax(MaxAbs, __shfl_xor_sync(0xFFFFFFFFu, MaxAbs, D));
   if ((Tid & 31) == 0)
-    WarpMax[Tid >> 5] = MaxAbs;
+    WarpMax[Warp] = MaxAbs;
   __syncthreads();
   if (Tid == 0)
   {
     double M = 0;
-    for (int W = 0; W < (BS + 31) / 32; ++W)
+    for (int W = 0; W < BS / 32; ++W)
       M = fmax(M, WarpMax[W]);
     WarpMax[0] = M;
   }
@@ -476,8 +1022,8 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     if (Tid == 0)
     {
       Out.Exps[G.Unit] = 0;
-      for (int P = 0; P < MaxNP; ++P)
-        Out.Sizes[int64_t(G.Unit) * MaxNP + P] = 0;
+      for (int Pl = 0; Pl < MaxNP; ++Pl)
+        Out.Sizes[int64_t(G.Unit) * MaxNP + Pl] = 0;
     }
     return;
   }
@@ -494,71 +1040,70 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     }
     return;
   }
-  /* quantize (as the CPU: u64(i64(|v| * 2^-CutAbs + Rounding))) */
+  /* quantize (as the CPU: u64(i64(|v| * 2^-CutAbs + Rounding))), bit planes */
   const double Scale = ldexp(1.0, -CutAbs);
-  uint32_t M[MaxLPT];
-  uint16_t Neg = 0;
+  uint32_t M[LPT];
+  uint32_t Neg = 0;
 #pragma unroll
-  for (int K = 0; K < MaxLPT; ++K)
+  for (int K = 0; K < LPT; ++K)
   {
-    M[K] = 0;
-    if (K < KH)
+    M[K] = uint32_t(int64_t(fabs(V[K]) * Scale + Rounding));
+    if (V[K] < 0)
+      Neg |= 1u << K;
+  }
+  for (int B = 0; B <= P; ++B)
+  {
+    uint32_t W = 0;
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      W |= ((M[K] >> B) & 1u) << K;
+    Sm.PW[B * BS + Tid] = uint16_t(W);
+  }
+  leaf_state L;
+  LeafSetup(G, NLeaves, H, Tid, Valid, &L);
+  /* significance planes of the internal nodes: leaf parents from the bit planes, then max of the children */
+  if (H > 0)
+  {
+    uint32_t Done = 0;
+    const uint32_t GM0 = (1u << L.Ncp) - 1u;
+    for (int B = P; B >= 0; --B)
     {
-      M[K] = uint32_t(int64_t(fabs(V[K]) * Scale + Rounding));
-      if (V[K] < 0)
-        Neg |= uint16_t(1u << K);
-      Sm.Mags[K * BS + Tid] = M[K];
+      uint32_t W = Sm.PW[B * BS + Tid];
+      for (int Gi = 0; Gi < L.NG; ++Gi)
+        if (!((Done >> Gi) & 1) && (W & (GM0 << (Gi * L.Ncp))))
+        {
+          Sm.Sig[L.PBase + Gi] = int8_t(B);
+          Done |= 1u << Gi;
+        }
     }
+    for (int Gi = 0; Gi < L.NG; ++Gi)
+      if (!((Done >> Gi) & 1))
+        Sm.Sig[L.PBase + Gi] = -1;
   }
   __syncthreads();
-
-  /* significance planes of the internal nodes (max of the children) */
-  for (int Dp = H - 1; Dp >= 0; --Dp)
+  for (int Dp = H - 2; Dp >= 0; --Dp)
   {
     int Nd = NLeaves / T.NodeLeaves[Dp], Nc = T.NChildren[Dp];
     for (int J = Tid; J < Nd; J += BS)
     {
       int S = -1;
       for (int C = 0; C < Nc; ++C)
-      {
-        int Ch = J * Nc + C;
-        int Cs;
-        if (Dp + 1 == H)
-          Cs = Msb32(Sm.Mags[(Ch % KH) * BS + Ch / KH]);
-        else
-          Cs = Sm.Sig[T.NodeBase[Dp + 1] + Ch];
-        S = max(S, Cs);
-      }
+        S = max(S, int(Sm.Sig[T.NodeBase[Dp + 1] + J * Nc + C]));
       Sm.Sig[T.NodeBase[Dp] + J] = int8_t(S);
     }
     __syncthreads();
   }
-
-  /* per-thread flags that do not depend on the plane */
-  uint16_t LastLeaf = 0;
-  if (H > 0)
-  {
-#pragma unroll
-    for (int K = 0; K < MaxLPT; ++K)
-    {
-      int I = Tid * KH + K;
-      if (K < KH && I < NLeaves && ((Valid >> K) & 1) && IsLastChild(G, H, I))
-        LastLeaf |= uint16_t(1u << K);
-    }
-  }
-  const int NS = 2 * H + 2;
   const int NInternal = T.NodeBase[H];
 
-  /* one pass over the planes: reserve an upper bound of the unit's bits (word aligned, zeroed by this block),
-  emit, record the sizes; the payload is compacted later */
-  uint64_t UBase = 0;
+  /* reserve an upper bound of the unit's bits (word aligned, zeroed by this block) */
+  uint64_t UBase;
   {
     __shared__ uint64_t SBase;
     __shared__ int SValid;
     if (Tid == 0)
       SValid = 0;
     __syncthreads();
-    atomicAdd(&SValid, __popc(uint32_t(Valid)));
+    atomicAdd(&SValid, __popc(Valid));
     __syncthreads();
     const uint64_t Bound = uint64_t(P + 1) * uint64_t(SValid + NInternal) + uint64_t(SValid) + 64;
     const uint64_t Words = (Bound + 31) / 32;
@@ -576,106 +1121,54 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
       Out.Scratch[UBase / 32 + W] = 0;
     __syncthreads();
   }
-  for (int Pass = 1; Pass < 2; ++Pass)
+
+  uint64_t Cur = UBase;
+  uint32_t SigL = 0, SignPrev = 0;
+  int BufI = 0;
+  for (int B = P; B >= 0; --B)
   {
-    uint64_t PlaneOff = 0; // bit offset of the current plane stream in the unit's region
-    for (int B = P; B >= 0; --B)
+    int* Buf = Sm.Buf + BufI * 96;
+    BufI ^= 1;
+    if (Warp == 0)
     {
-      /* flags: a non-last child became significant at B -> its parent's pass-2 child needs a bit */
-      for (int J = Tid; J < NInternal; J += BS)
-        Sm.Flag[J] = 0;
-      __syncthreads();
-      for (int Dp = 1; Dp <= H; ++Dp)
-      {
-        int Nd = NLeaves / T.NodeLeaves[Dp], Ncp = T.NChildren[Dp - 1];
-        for (int J = Tid; J < Nd; J += BS)
-        {
-          int S = (Dp == H) ? Msb32(Sm.Mags[(J % KH) * BS + J / KH]) : Sm.Sig[T.NodeBase[Dp] + J];
-          if (S == B && NodeExists(G, Dp, J) && !IsLastChild(G, Dp, J))
-            Sm.Flag[T.NodeBase[Dp - 1] + J / Ncp] = 1;
-        }
-      }
-      __syncthreads();
-      int Cnt[MaxSeg];
-      uint32_t Run[MaxSeg];
-#pragma unroll
-      for (int S = 0; S < MaxSeg; ++S)
-      {
-        Cnt[S] = 0;
-        Run[S] = 0;
-      }
-      auto Add = [&](int S, uint32_t Bit) {
-        Run[S] |= Bit << Cnt[S];
-        ++Cnt[S];
-      };
-      /* internal depths 1 .. H - 1 */
-      for (int Dp = 1; Dp < H; ++Dp)
-      {
-        int Nd = NLeaves / T.NodeLeaves[Dp], Kd = (Nd + BS - 1) / BS, Ncp = T.NChildren[Dp - 1];
-        for (int J = Tid * Kd; J < min(Nd, (Tid + 1) * Kd); ++J)
-        {
-          if (!NodeExists(G, Dp, J))
-            continue;
-          int Pn = T.NodeBase[Dp - 1] + J / Ncp;
-          int Ps = Sm.Sig[Pn], S = Sm.Sig[T.NodeBase[Dp] + J];
-          if (Ps < B || S > B)
-            continue;
-          bool Cand = Ps == B && IsLastChild(G, Dp, J);
-          if (!Cand)
-            Add(1 + 2 * (Dp - 1), S == B);
-          else if (Sm.Flag[Pn])
-            Add(2 + 2 * (Dp - 1), S == B);
-        }
-      }
-      /* leaves */
-      if (H > 0)
-      {
-        int Ncp = T.NChildren[H - 1];
-#pragma unroll
-        for (int K = 0; K < MaxLPT; ++K)
-        {
-          int I = Tid * KH + K;
-          if (K >= KH || I >= NLeaves || !((Valid >> K) & 1))
-            continue;
-          int S = Msb32(M[K]);
-          if (S > B)
-          {
-            Add(0, (M[K] >> B) & 1);
-            continue;
-          }
-          int Pn = T.NodeBase[H - 1] + I / Ncp;
-          int Ps = Sm.Sig[Pn];
-          if (Ps < B)
-            continue;
-          bool Cand = Ps == B && ((LastLeaf >> K) & 1);
-          if (!Cand)
-            Add(1 + 2 * (H - 1), S == B);
-          else if (Sm.Flag[Pn])
-            Add(2 + 2 * (H - 1), S == B);
-          if (S == B)
-            Add(NS - 1, (Neg >> K) & 1);
-        }
-      }
-      else
-      { // a single coefficient: significant at P (implied), sign, then refinement
-        if (Tid == 0)
-        {
-          if (B < P)
-            Add(0, (M[0] >> B) & 1);
-          else
-            Add(NS - 1, Neg & 1);
-        }
-      }
-      int Off[MaxSeg];
-      int Total = BlockScanSegs(Cnt, NS, Off, Sm);
-      for (int S = 0; S < NS; ++S)
-        PutRun(Out.Scratch, UBase + PlaneOff + Off[S], Run[S], Cnt[S]);
+      int In = H >= 2 ? InternalSegment<true>(G, H, NLeaves, B, Sm.Sig, Out.Scratch, nullptr, Cur) : 0;
       if (Tid == 0)
-        Out.Sizes[int64_t(G.Unit) * MaxNP + (B + CutAbs - Cut)] = uint32_t(Total);
-      PlaneOff += uint64_t(Total);
+        Buf[64] = In;
     }
+    const uint32_t W = Sm.PW[B * BS + Tid];
+    uint32_t Open, Eq;
+    LeafMasks(L, H, P, B, Sm.Sig, &Open, &Eq);
+    const uint32_t Act = Open & L.Valid & ~SigL;
+    const uint32_t Cand = Act & L.Last & Eq;
+    const uint32_t P1 = Act & ~Cand;
+    const uint32_t New1 = W & P1;
+    const uint32_t Fl = GroupFlags(L, New1);
+    const uint32_t C2 = Cand & Fl;
+    const uint32_t New = New1 | (Cand & ~Fl) | (W & C2);
+    const int Ns = __popc(SignPrev), Nr = __popc(SigL), Np = __popc(P1), N2 = __popc(C2);
+    const uint32_t R1 = Pext(Neg, SignPrev) | (Ns < 32 ? Pext(W, SigL) << Ns : 0u) | (Ns + Nr < 32 ? Pext(W, P1) << (Ns + Nr) : 0u);
+    const uint32_t R2 = Pext(W, C2);
+    int O1, O2, T1, T2;
+    BlockScan2(Ns + Nr + Np, N2, Buf, &O1, &O2, &T1, &T2);
+    const int In = Buf[64];
+    PutRun(Out.Scratch, Cur + In + O1, R1, Ns + Nr + Np);
+    PutRun(Out.Scratch, Cur + In + T1 + O2, R2, N2);
+    const int Tot = In + T1 + T2;
+    if (Tid == 0)
+      Out.Sizes[int64_t(G.Unit) * MaxNP + (B + CutAbs - Cut)] = uint32_t(Tot);
+    Cur += uint64_t(Tot);
+    SigL |= New;
+    SignPrev = New;
+  }
+  { // signs of the leaves that became significant at plane 0
+    int* Buf = Sm.Buf + BufI * 96;
+    const int Ns = __popc(SignPrev);
+    int O1, O2, T1, T2;
+    BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
+    PutRun(Out.Scratch, Cur + O1, Pext(Neg, SignPrev), Ns);
     if (Tid == 0)
     {
+      Out.Sizes[int64_t(G.Unit) * MaxNP + (CutAbs - Cut)] += uint32_t(T1);
       Out.UnitBase[G.Unit] = UBase;
       Out.Exps[G.Unit] = uint8_t(TopAbs - Cut + 1);
       for (int Pl = P + 1; Pl < MaxNP; ++Pl)
@@ -688,251 +1181,133 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
 struct dec_in
 {
   const uint8_t* Exps;
-  const uint64_t* UnitOff;   // bit offset of each unit's streams in the payload (planes from the top, consecutive)
+  const uint64_t* UnitOff;   // bit offset of each unit's streams in the payload
   const uint32_t* Payload;
   double RecOffset;
-  int Stats, Level; // debug: bit statistics per (level, top plane, segment class)
+  int Stats, Level; // unused (statistics of the former layout)
 };
 
 constexpr int StatCls = 40;
-constexpr int StatRel = 8; // planes below the unit's top plane (bucket)
+constexpr int StatRel = 8;
 __device__ unsigned long long GStats[MaxLevels * StatRel * StatCls * 2];
-
-__device__ __forceinline__ void
-StatRun(const dec_in& In, int Top, int Cls, uint32_t R, int C)
-{
-  if (!In.Stats || C <= 0)
-    return;
-  uint32_t Mk = C >= 32 ? 0xFFFFFFFFu : ((1u << C) - 1u);
-  int I = ((In.Level * StatRel + min(Top, StatRel - 1)) * StatCls + Cls) * 2;
-  atomicAdd(&GStats[I], (unsigned long long)__popc(R & Mk));
-  atomicAdd(&GStats[I + 1], (unsigned long long)C);
-}
 
 template <typename Real> __global__ void
 KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In)
 {
   extern __shared__ unsigned char SmemRaw[];
-  const int BS = blockDim.x, Tid = threadIdx.x;
+  const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
   const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
   unit_geo G;
   UnitGeo(Tb, La, Bk, Sub, &G);
   const int E = In.Exps[G.Unit];
   if (E == 0)
-    return;
-  const tree_desc& T = *G.T;
-  const int NLeaves = T.NLeaves, H = T.Height;
-  const int KH = (NLeaves + BS - 1) / BS;
-  coder_smem Sm;
-  CoderSmem(SmemRaw, BS, NLeaves, T.NodeBase[H], &Sm);
-  const int TopAbs = Cut + E - 1, CutAbs = Cut, P = TopAbs - CutAbs;
-  const int NInternal = T.NodeBase[H];
-  for (int J = Tid; J < NInternal; J += BS)
-    Sm.Sig[J] = -1;
-  uint16_t Valid = 0, LastLeaf = 0;
-  uint32_t M[MaxLPT];
-#pragma unroll
-  for (int K = 0; K < MaxLPT; ++K)
-  {
-    M[K] = 0;
-    int I = Tid * KH + K;
-    if (K < KH && I < NLeaves)
+  { // empty unit: zeros (the level array is not cleared beforehand)
+    const int NL = G.T->NLeaves;
+    for (int I = Tid; I < NL; I += BS)
     {
       uint32_t Pos = __ldg(&G.LeafPos[I]);
       if (G.Full || LeafValid(G, Pos))
       {
-        Valid |= uint16_t(1u << K);
-        if (H > 0 && IsLastChild(G, H, I))
-          LastLeaf |= uint16_t(1u << K);
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz] = Real(0);
       }
     }
+    return;
   }
+  const tree_desc& T = *G.T;
+  const int NLeaves = T.NLeaves, H = T.Height;
+  coder_smem Sm;
+  CoderSmem(SmemRaw, BS, T.NodeBase[H], &Sm);
+  const int TopAbs = Cut + E - 1, CutAbs = Cut, P = TopAbs - CutAbs;
+  const int NInternal = T.NodeBase[H];
+  for (int J = Tid; J < NInternal; J += BS)
+    Sm.Sig[J] = J == 0 ? int8_t(P) : int8_t(-1);
+  uint32_t Valid = 0;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+  {
+    int I = Tid * LPT + K;
+    if (I < NLeaves && (G.Full || LeafValid(G, __ldg(&G.LeafPos[I]))))
+      Valid |= 1u << K;
+  }
+  leaf_state L;
+  LeafSetup(G, NLeaves, H, Tid, Valid, &L);
   __syncthreads();
-  if (H > 0 && Tid == 0)
-    Sm.Sig[0] = int8_t(P);
-  if (H == 0 && Tid == 0)
-    M[0] = 1u << P;
-  uint16_t Neg = 0;
-  const int NS = 2 * H + 2;
-  uint64_t Seg = In.UnitOff[G.Unit]; // start of the current segment (the planes of a unit are consecutive)
+  uint64_t Cur = In.UnitOff[G.Unit];
+  uint32_t SigL = 0, SignPrev = 0, Neg = 0;
+  int BufI = 0;
   for (int B = P; B >= 0; --B)
   {
-    for (int J = Tid; J < NInternal; J += BS)
-      Sm.Flag[J] = 0;
+    int* Buf = Sm.Buf + BufI * 96;
+    BufI ^= 1;
+    if (Warp == 0)
+    {
+      int Ib = H >= 2 ? InternalSegment<false>(G, H, NLeaves, B, Sm.Sig, nullptr, In.Payload, Cur) : 0;
+      if (Tid == 0)
+        Buf[64] = Ib;
+    }
     __syncthreads();
-    int Cnt[MaxSeg], Off[MaxSeg];
-    /* refinement */
-    {
-      int C = 0;
-#pragma unroll
-      for (int K = 0; K < MaxLPT; ++K)
-        if (K < KH && (M[K] >> (B + 1)))
-          ++C;
-      Cnt[0] = C;
-      int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
-      uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
-      StatRun(In, P - B, 0, R, C);
-      int N = 0;
-#pragma unroll
-      for (int K = 0; K < MaxLPT; ++K)
-        if (K < KH && (M[K] >> (B + 1)))
-        {
-          M[K] |= ((R >> N) & 1u) << B;
-          ++N;
-        }
-      Seg += uint64_t(Tot);
-    }
-    for (int Dp = 1; Dp <= H; ++Dp)
-    {
-      const int Nd = NLeaves / T.NodeLeaves[Dp], Kd = (Nd + BS - 1) / BS, Ncp = T.NChildren[Dp - 1];
-      const bool Leaf = Dp == H;
-      for (int Ps2 = 0; Ps2 < 2; ++Ps2)
-      {
-        /* pass 1: active non-candidates; pass 2: candidates of parents with an earlier significant child
-        (the others are implied) */
-        int C = 0;
-        if (Leaf)
-        {
-#pragma unroll
-          for (int K = 0; K < MaxLPT; ++K)
-          {
-            int I = Tid * KH + K;
-            if (K >= KH || I >= NLeaves || !((Valid >> K) & 1) || (M[K] >> (B + 1)))
-              continue;
-            if (Ps2 == 1 && M[K])
-              continue; // already decided in pass 1 (only candidates reach pass 2)
-            int Pn = T.NodeBase[H - 1] + I / Ncp;
-            int PsV = Sm.Sig[Pn];
-            if (PsV < B)
-              continue;
-            bool Cand = PsV == B && ((LastLeaf >> K) & 1);
-            if (Ps2 == 0 ? !Cand : (Cand && Sm.Flag[Pn]))
-              ++C;
-          }
-        }
-        else
-        {
-          for (int J = Tid * Kd; J < min(Nd, (Tid + 1) * Kd); ++J)
-          {
-            if (!NodeExists(G, Dp, J))
-              continue;
-            int Pn = T.NodeBase[Dp - 1] + J / Ncp;
-            int PsV = Sm.Sig[Pn], S = Sm.Sig[T.NodeBase[Dp] + J];
-            if (PsV < B || S > B || (Ps2 == 1 && S == B))
-              continue;
-            bool Cand = PsV == B && IsLastChild(G, Dp, J);
-            if (Ps2 == 0 ? !Cand : (Cand && Sm.Flag[Pn]))
-              ++C;
-          }
-        }
-        Cnt[0] = C;
-        int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
-        uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
-        StatRun(In, P - B, 2 + (H - Dp) * 2 + Ps2, R, C);
-        int N = 0;
-        if (Leaf)
-        {
-#pragma unroll
-          for (int K = 0; K < MaxLPT; ++K)
-          {
-            int I = Tid * KH + K;
-            if (K >= KH || I >= NLeaves || !((Valid >> K) & 1) || (M[K] >> (B + 1)))
-              continue;
-            if (Ps2 == 1 && M[K])
-              continue;
-            int Pn = T.NodeBase[H - 1] + I / Ncp;
-            int PsV = Sm.Sig[Pn];
-            if (PsV < B)
-              continue;
-            bool Cand = PsV == B && ((LastLeaf >> K) & 1);
-            bool Bit;
-            if (Ps2 == 0)
-            {
-              if (Cand)
-                continue;
-              Bit = (R >> N++) & 1u;
-              if (Bit)
-                Sm.Flag[Pn] = 1;
-            }
-            else
-            {
-              if (!Cand)
-                continue;
-              Bit = Sm.Flag[Pn] ? ((R >> N++) & 1u) : true;
-            }
-            if (Bit)
-              M[K] |= 1u << B;
-          }
-        }
-        else
-        {
-          for (int J = Tid * Kd; J < min(Nd, (Tid + 1) * Kd); ++J)
-          {
-            if (!NodeExists(G, Dp, J))
-              continue;
-            int Pn = T.NodeBase[Dp - 1] + J / Ncp;
-            int PsV = Sm.Sig[Pn], S = Sm.Sig[T.NodeBase[Dp] + J];
-            if (PsV < B || S > B || (Ps2 == 1 && S == B))
-              continue;
-            bool Cand = PsV == B && IsLastChild(G, Dp, J);
-            bool Bit;
-            if (Ps2 == 0)
-            {
-              if (Cand)
-                continue;
-              Bit = (R >> N++) & 1u;
-              if (Bit)
-                Sm.Flag[Pn] = 1;
-            }
-            else
-            {
-              if (!Cand)
-                continue;
-              Bit = Sm.Flag[Pn] ? ((R >> N++) & 1u) : true;
-            }
-            if (Bit)
-              Sm.Sig[T.NodeBase[Dp] + J] = int8_t(B);
-          }
-        }
-        __syncthreads();
-        Seg += uint64_t(Tot);
-      }
-    }
-    /* signs of the newly significant leaves */
-    {
-      int C = 0;
-#pragma unroll
-      for (int K = 0; K < MaxLPT; ++K)
-        if (K < KH && (M[K] >> B) == 1u)
-          ++C;
-      Cnt[0] = C;
-      int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
-      uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
-      StatRun(In, P - B, 1, R, C);
-      int N = 0;
-#pragma unroll
-      for (int K = 0; K < MaxLPT; ++K)
-        if (K < KH && (M[K] >> B) == 1u)
-        {
-          if ((R >> N) & 1u)
-            Neg |= uint16_t(1u << K);
-          ++N;
-        }
-      Seg += uint64_t(Tot);
-    }
-    (void)NS;
+    const int Ib = Buf[64];
+    uint32_t Open, Eq;
+    LeafMasks(L, H, P, B, Sm.Sig, &Open, &Eq);
+    const uint32_t Act = Open & L.Valid & ~SigL;
+    const uint32_t Cand = Act & L.Last & Eq;
+    const uint32_t P1 = Act & ~Cand;
+    const int Ns = __popc(SignPrev), Nr = __popc(SigL), Np = __popc(P1);
+    int O1, O2, T1, T2;
+    int* Buf2 = Sm.Buf + BufI * 96; // the other buffer for the second scan of this plane
+    BlockScan2(Ns + Nr + Np, 0, Buf2, &O1, &O2, &T1, &T2);
+    const uint32_t R1 = GetRun(In.Payload, Cur + Ib + O1, Ns + Nr + Np);
+    Neg |= Pdep(R1, SignPrev);
+    uint32_t W = Ns < 32 ? Pdep(R1 >> Ns, SigL) : 0u;
+    const uint32_t New1 = Ns + Nr < 32 ? Pdep(R1 >> (Ns + Nr), P1) : 0u;
+    const uint32_t Fl = GroupFlags(L, New1);
+    const uint32_t C2 = Cand & Fl;
+    const int N2 = __popc(C2);
+    int O3, O4, T3, T4;
+    BlockScan2(N2, 0, Buf, &O3, &O4, &T3, &T4);
+    const uint32_t R2 = GetRun(In.Payload, Cur + Ib + T1 + O3, N2);
+    const uint32_t New = New1 | (Cand & ~Fl) | Pdep(R2, C2);
+    W |= New;
+    Sm.PW[B * BS + Tid] = uint16_t(W);
+    Cur += uint64_t(Ib + T1 + T3);
+    SigL |= New;
+    SignPrev = New;
   }
-  /* dequantize and scatter (as DecodeSubbandTree + the scatter of DecodeSubbandV11, Low = 0) */
+  {
+    int* Buf = Sm.Buf + BufI * 96;
+    const int Ns = __popc(SignPrev);
+    int O1, O2, T1, T2;
+    BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
+    Neg |= Pdep(GetRun(In.Payload, Cur + O1, Ns), SignPrev);
+  }
+  /* magnitudes from the bit planes, dequantize and scatter (as DecodeSubbandTree + DecodeSubbandV11) */
+  uint32_t M[LPT];
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+    M[K] = 0;
+  for (int B = 0; B <= P; ++B)
+  {
+    uint32_t W = Sm.PW[B * BS + Tid];
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      M[K] |= ((W >> K) & 1u) << B;
+  }
   const double Scale = ldexp(1.0, CutAbs);
   const double Bias = In.RecOffset - Rounding;
 #pragma unroll
-  for (int K = 0; K < MaxLPT; ++K)
+  for (int K = 0; K < LPT; ++K)
   {
-    int I = Tid * KH + K;
-    if (K >= KH || I >= NLeaves || !((Valid >> K) & 1) || M[K] == 0)
+    int I = Tid * LPT + K;
+    if (!((Valid >> K) & 1))
       continue;
     uint32_t Pos = __ldg(&G.LeafPos[I]);
     int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+    if (M[K] == 0)
+    {
+      A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz] = Real(0);
+      continue;
+    }
     double Vv = (double(M[K]) + Bias) * Scale;
     if ((Neg >> K) & 1)
       Vv = -Vv;
@@ -1258,6 +1633,9 @@ struct codec_impl
   /* work */
   void* Levels[MaxLevels] = {};
   size_t LevelBytes[MaxLevels] = {};
+  void* Rec[MaxLevels] = {};  // fused inverse: reconstruction of each level >= 1
+  void* Tmp0 = nullptr;       // separable axes: level-0 working array
+  bool Fused = true;
   uint8_t* DExps = nullptr;
   uint32_t* DSizes = nullptr;
   uint64_t* DUnitBase = nullptr;
@@ -1308,11 +1686,13 @@ struct codec_impl
     {
       cudaFree(Levels[L]);
       Levels[L] = nullptr;
+      cudaFree(Rec[L]);
+      Rec[L] = nullptr;
       LevelBytes[L] = 0;
     }
     cudaFree(DExps); cudaFree(DSizes); cudaFree(DUnitBase); cudaFree(DScratch); cudaFree(DCursor); cudaFree(DError);
     cudaFree(DTot); cudaFree(DUnitOff); cudaFree(DSegLen); cudaFree(DSegOff); cudaFree(DTopTree); cudaFree(DTopBits); cudaFree(DMinMax);
-    cudaFree(DCubTmp); cudaFree(DOut);
+    cudaFree(DCubTmp); cudaFree(DOut); cudaFree(Tmp0); Tmp0 = nullptr;
     cudaFree(DRaw); cudaFree(DAnsPtrs); cudaFree(DAnsSz); cudaFree(DAnsOff); cudaFree(DAnsTemp); cudaFree(DAnsStatus);
     DRaw = nullptr; DAnsPtrs = nullptr; DAnsSz = nullptr; DAnsOff = nullptr; DAnsTemp = nullptr; DAnsStatus = nullptr; AnsOk = false;
     DExps = nullptr; DSizes = nullptr; DUnitBase = nullptr; DScratch = nullptr; DCursor = nullptr; DError = nullptr;
@@ -1358,6 +1738,8 @@ struct codec_impl
       const int* LD = D.Levels[L].D;
       LevelBytes[L] = size_t(LD[0]) * LD[1] * LD[2] * sizeof(double);
       CK(cudaMalloc(&Levels[L], LevelBytes[L]));
+      if (L > 0)
+        CK(cudaMalloc(&Rec[L], LevelBytes[L]));
     }
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     CK(cudaMalloc(&DExps, D.NUnits));
@@ -1367,6 +1749,9 @@ struct codec_impl
     CK(cudaMalloc(&DScratch, ScratchBits / 8 + 64));
     CK(cudaMalloc(&DCursor, 8));
     CK(cudaMalloc(&DError, 4));
+    if (D.SepAxes)
+      CK(cudaMalloc(&Tmp0, LevelBytes[0]));
+    Fused = !(getenv("IDX2GPU_FUSED") && atoi(getenv("IDX2GPU_FUSED")) == 0);
     const int NSeg = (D.NUnits + SegUnits - 1) / SegUnits;
     CK(cudaMalloc(&DTot, size_t(D.NUnits) * 4));
     CK(cudaMalloc(&DUnitOff, size_t(D.NUnits) * 8));
@@ -1557,17 +1942,219 @@ struct codec_impl
         MaxLeaves = std::max(MaxLeaves, T.NLeaves);
         MaxInternal = std::max(MaxInternal, T.NodeBase[T.Height]);
       }
-    int B = std::max(64, (MaxLeaves + MaxLPT - 1) / MaxLPT);
+    int B = std::max(32, (MaxLeaves + LPT - 1) / LPT);
     B = (B + 31) / 32 * 32;
     B = std::min(1024, B);
     *BS = B;
     *Smem = CoderSmemBytes(B, MaxInternal);
   }
 
+  /* fused forward lifting of one level: In (strided, type Ti) -> Out (dense, level dims) */
+  template <typename Ti, typename Real> bool Lift3F(const Ti* In, int64_t Isx, int64_t Isy, int64_t Isz, Real* Out,
+                                                    const int* LD, int Axes, cudaStream_t S)
+  {
+    constexpr int TX = 32, TY = 16;
+    lift3_args A{ LD[0], LD[1], LD[2], Axes, Isx, Isy, Isz, 0, 0, 0 };
+    const size_t Sm = Lift3SmemF<Real, TX, TY>();
+    CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
+    KLift3F<Ti, Real, TX, TY><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+    CK(cudaGetLastError());
+    return true;
+  }
+  /* fused inverse lifting of one level: Coef (detail) + Low (low pass, dims LL) -> Out (type To) */
+  template <typename To, typename Real> bool Lift3I(const Real* Coef, const Real* Low, const int* LL, To* Out, const int* LD,
+                                                    int Axes, cudaStream_t S)
+  {
+    constexpr int TX = 32, TY = sizeof(Real) == 4 ? 16 : 8;
+    lift3_args A{ LD[0], LD[1], LD[2], Axes, 0, 0, 0, LL[0], LL[1], LL[2] };
+    const size_t Sm = Lift3SmemI<Real, TX, TY>();
+    CK(cudaFuncSetAttribute(KLift3I<To, Real, TX, TY>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
+    KLift3I<To, Real, TX, TY><<<Gd, (TX + 8) * (TY + 8), Sm, S>>>(Coef, Low, Out, A);
+    CK(cudaGetLastError());
+    return true;
+  }
+
+  template <typename Real> bool EncodeFused(const void* DIn, cudaStream_t S)
+  {
+    const plan_desc& D = Plan.Desc;
+    const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
+    const void* Src = DIn;
+    int SrcKind = D.F64Input ? 2 : 1; // 1: float, 2: double, 3: Real working array
+    if (D.SepAxes)
+    {
+      Real* T0 = (Real*)Tmp0;
+      if (D.F64Input)
+        KConvert<Real, double><<<1024, 256, 0, S>>>(T0, (const double*)DIn, NVals);
+      else
+        KConvert<Real, float><<<1024, 256, 0, S>>>(T0, (const float*)DIn, NVals);
+      for (int Ax = 0; Ax < 3; ++Ax)
+        if (D.SepAxes & (1 << Ax))
+          if (!SeparableLift(T0, D.Levels[0].D, Ax, D.SepPasses, true, S))
+            return false;
+      Src = T0;
+      SrcKind = 3;
+    }
+    int64_t Isx = 1, Isy = D.Levels[0].D[0], Isz = int64_t(D.Levels[0].D[0]) * D.Levels[0].D[1];
+    for (int L = 0; L < D.NLevels; ++L)
+    {
+      const level_desc& Lv = D.Levels[L];
+      Real* A = (Real*)Levels[L];
+      if (L + 1 < D.NLevels)
+      {
+        bool Ok = SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S)
+                : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S)
+                               : Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S);
+        if (!Ok)
+          return false;
+      }
+      else
+      { // coarsest level: gather, then the per-axis kernels (in place)
+        if (L == 0)
+        {
+          if (SrcKind == 1)
+            KConvert<Real, float><<<1024, 256, 0, S>>>(A, (const float*)Src, NVals);
+          else if (SrcKind == 2)
+            KConvert<Real, double><<<1024, 256, 0, S>>>(A, (const double*)Src, NVals);
+          else
+            KConvert<Real, Real><<<1024, 256, 0, S>>>(A, (const Real*)Src, NVals);
+        }
+        else
+        {
+          const level_desc& Pv = D.Levels[L - 1];
+          int3 Sd = make_int3((D.Axes & 1) ? 2 : 1, (D.Axes & 2) ? 2 : 1, (D.Axes & 4) ? 2 : 1);
+          KExtractLowPass<Real><<<1024, 256, 0, S>>>((const Real*)Src, make_int3(Pv.D[0], Pv.D[1], Pv.D[2]), A,
+                                                      make_int3(Lv.D[0], Lv.D[1], Lv.D[2]), Sd);
+        }
+        if (!LiftLevel(A, Lv.D, Lv.Passes, D.Axes, true, S))
+          return false;
+      }
+      if (!EncodeLevel<Real>(L, S))
+        return false;
+      Src = A;
+      SrcKind = 3;
+      Isx = (D.Axes & 1) ? 2 : 1;
+      Isy = int64_t(Lv.D[0]) * ((D.Axes & 2) ? 2 : 1);
+      Isz = int64_t(Lv.D[0]) * Lv.D[1] * ((D.Axes & 4) ? 2 : 1);
+    }
+    return true;
+  }
+
+  template <typename Real> bool DecodeFused(void* DOutV, cudaStream_t S, const dec_in& In)
+  {
+    const plan_desc& D = Plan.Desc;
+    const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
+    const Real* Low = nullptr;
+    const int* LL = nullptr;
+    for (int L = D.NLevels - 1; L >= 0; --L)
+    {
+      const level_desc& Lv = D.Levels[L];
+      Real* A = (Real*)Levels[L];
+      if (!DecodeLevel<Real>(L, A, In, S))
+        return false;
+      if (L + 1 == D.NLevels)
+      { // coarsest level: in place with the per-axis kernels
+        if (!LiftLevel(A, Lv.D, Lv.Passes, D.Axes, false, S))
+          return false;
+        if (L == 0)
+        {
+          if (D.SepAxes)
+          {
+            for (int Ax = 2; Ax >= 0; --Ax)
+              if (D.SepAxes & (1 << Ax))
+                if (!SeparableLift(A, D.Levels[0].D, Ax, D.SepPasses, false, S))
+                  return false;
+          }
+          if (D.F64Input)
+            KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, A, NVals);
+          else
+            KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A, NVals);
+        }
+        Low = A;
+        LL = Lv.D;
+        continue;
+      }
+      if (L > 0)
+      {
+        if (!Lift3I<Real, Real>(A, Low, LL, (Real*)Rec[L], Lv.D, D.Axes, S))
+          return false;
+        Low = (const Real*)Rec[L];
+        LL = Lv.D;
+        continue;
+      }
+      if (D.SepAxes)
+      {
+        Real* T0 = (Real*)Tmp0;
+        if (!Lift3I<Real, Real>(A, Low, LL, T0, Lv.D, D.Axes, S))
+          return false;
+        for (int Ax = 2; Ax >= 0; --Ax)
+          if (D.SepAxes & (1 << Ax))
+            if (!SeparableLift(T0, D.Levels[0].D, Ax, D.SepPasses, false, S))
+              return false;
+        if (D.F64Input)
+          KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, T0, NVals);
+        else
+          KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, T0, NVals);
+      }
+      else if (D.F64Input)
+      {
+        if (!Lift3I<double, Real>(A, Low, LL, (double*)DOutV, Lv.D, D.Axes, S))
+          return false;
+      }
+      else if (!Lift3I<float, Real>(A, Low, LL, (float*)DOutV, Lv.D, D.Axes, S))
+        return false;
+    }
+    CK(cudaGetLastError());
+    return true;
+  }
+
+  template <typename Real> bool EncodeLevel(int L, cudaStream_t S)
+  {
+    level_args La = LevelArgs(L);
+    int BS;
+    size_t Smem;
+    CoderLaunch(L, &BS, &Smem);
+    CK(cudaFuncSetAttribute(KEncode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    int NBk = La.NB.x * La.NB.y * La.NB.z;
+    KEncode<Real><<<unsigned(NBk * La.NSub), BS, Smem, S>>>((const Real*)Levels[L], Tables(), La, Hdr.Cut,
+                                                            Plan.Desc.Rounding64 / 64.0, EncOut);
+    CK(cudaGetLastError());
+    return true;
+  }
+
+  template <typename Real> bool DecodeLevel(int L, Real* A, const dec_in& In, cudaStream_t S)
+  {
+    level_args La = LevelArgs(L);
+    int BS;
+    size_t Smem;
+    CoderLaunch(L, &BS, &Smem);
+    CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    int NBk = La.NB.x * La.NB.y * La.NB.z;
+    KDecode<Real><<<unsigned(NBk * La.NSub), BS, Smem, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In);
+    CK(cudaGetLastError());
+    return true;
+  }
+
+  enc_out EncOut;
+
   template <typename Real> bool EncodeT(const void* DIn, double Tol, cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
+    if (Fused)
+    {
+      CK(cudaMemsetAsync(DCursor, 0, 8, S));
+      CK(cudaMemsetAsync(DError, 0, 4, S));
+      EncOut.Exps = DExps;
+      EncOut.Sizes = DSizes;
+      EncOut.UnitBase = DUnitBase;
+      EncOut.Scratch = DScratch;
+      EncOut.Cursor = DCursor;
+      EncOut.ScratchBits = ScratchBits;
+      EncOut.Error = DError;
+      return EncodeFused<Real>(DIn, S);
+    }
     Real* A0 = (Real*)Levels[0];
     if (D.F64Input)
       KConvert<Real, double><<<1024, 256, 0, S>>>(A0, (const double*)DIn, NVals);
@@ -1588,6 +2175,7 @@ struct codec_impl
     Out.Cursor = DCursor;
     Out.ScratchBits = ScratchBits;
     Out.Error = DError;
+    EncOut = Out;
     const double Rounding = D.Rounding64 / 64.0;
     for (int L = 0; L < D.NLevels; ++L)
     {
@@ -1644,6 +2232,8 @@ struct codec_impl
     }
     In.RecOffset = Hdr.RecOffset;
     const double Rounding = Hdr.Rounding64 / 64.0;
+    if (Fused)
+      return DecodeFused<Real>(DOutV, S, In);
     for (int L = D.NLevels - 1; L >= 0; --L)
     {
       Real* A = (Real*)Levels[L];
