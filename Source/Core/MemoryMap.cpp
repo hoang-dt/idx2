@@ -1,6 +1,7 @@
 #include "MemoryMap.h"
 #include "Assert.h"
 #include "FileUtilities.h"
+#include <stdlib.h>
 
 
 namespace idx2
@@ -96,10 +97,17 @@ MapFile(mmap_file* MMap, i64 Bytes)
     if (posix_fallocate(MMap->File, 0, FileSize) == -1)
       return idx2_Error(mmap_err_code::AllocateFailed);
 #endif
+  int Flags = MAP_SHARED;
+#if defined(__linux__) && defined(MAP_POPULATE)
+  /* fault the whole file in at once (one batch in the kernel instead of a fault per 4 KB page) */
+  static const bool Populate = []() { const char* E = getenv("IDX2_POPULATE"); return E ? atoi(E) != 0 : true; }();
+  if (Populate)
+    Flags |= MAP_POPULATE;
+#endif
   void* MapAddress = mmap(0,
                           FileSize,
                           MMap->Mode == map_mode::Read ? PROT_READ : PROT_READ | PROT_WRITE,
-                          MAP_SHARED,
+                          Flags,
                           MMap->File,
                           0);
   if (MapAddress == MAP_FAILED)

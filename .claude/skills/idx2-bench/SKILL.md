@@ -50,6 +50,19 @@ Field sets live in `bench.py` (`SETS`: tiny, dev, miranda, hurricane, nyx, scale
 - Reference codecs (all built under `.../ext`): SZ3 `install-marie/bin/sz3`, SPERR `build-marie/bin/sperr3d`
   (built with USE_OMP=ON), MGARD `install-marie/bin/mgard-x` (deps in `ext/mgard-deps/install`; very slow).
 - Long job pools: `bench/run_jobs.py --cores A-B --jobs jobs.txt` (one bench.py per line, skips finished (field, tag));
-  final timing: `bench/run_speed.sh <idx2 binary>` run alone after everything else (it pins 1t to core 20, 16t to 16-31).
+  final timing: `bench/run_speed.sh <idx2 binary>` run alone after everything else. marie is shared (load ~10 from
+  other users): pick cores first with `read C1 C16 < <(bash bench/pick_cores.sh)` (idlest physical cores whose SMT
+  sibling N+32 is idle too) and pass `C1=$C1 C16=$C16`; `ONLY="idx2 sz3"` re-times a subset. A busy core inside the
+  16-thread set stalls idx2's lifting barriers (Hurricane 16t was 2-4x slower than 8t on the same core set).
 - `bench/export_csv.py <results dir> <out dir>` writes the `rd.csv`/`speed.csv` used by the report dashboard.
 - Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.
+- Speed knobs (env, all default on, all bit-identical; set to 0 to A/B): `IDX2_ROW_EO` (X lines lifted on even/odd
+  halves), `IDX2_FUSE_XY` (X+Y per plane), `IDX2_FUSE_SEP` (separable axis lift+deinterleave in one sweep),
+  `IDX2_ZCHUNK` (bytes of contiguous X rows per Z-lifting chunk, default 32768; 0 = old 256-wide tiles),
+  `IDX2_THP` (madvise huge pages on buffers >= 8 MB; THP is "madvise" on marie), `IDX2_POPULATE` (MAP_POPULATE).
+  Power-of-two planes (Nyx 512^2 f32 = 1 MiB) + huge pages made narrow Z tiles slow (same DRAM bank per row).
+- Stage profile: `IDX2_PROF=1` prints `prof: gather copy tform parent blocks meta flush` (encoder) and
+  `dprof: exp locate tree scatter lift parent brick out` (decoder; brick includes tree+scatter). Profile 1-thread
+  runs pinned to an idle core; at 1 thread the coder (blocks/tree) is the largest stage after E8.
+- Bit-identity check of a speed change: run `bench.py --set full --codecs idx2 --kmin 10 --kmax 18 --kstep 8` with the
+  old and new binary (different tags/outputs, any cores) and compare bytes/psnr/maxerr per (field, value).

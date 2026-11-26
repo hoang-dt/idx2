@@ -758,7 +758,7 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
       i64 Plane = i64(WD3.X) * WD3.Y;
       u8* Cz = (u8*)Cur.Vol.Buffer.Data;
       int NT = Max(1, P.NThreads);
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+#pragma omp parallel for num_threads(NT) schedule(dynamic) if (NT > 1)
       for (int Z = 0; Z < WD3.Z; ++Z)
         memset(Cz + Z * Plane * WBytes, 0, Plane * WBytes);
     }
@@ -771,7 +771,7 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
       v3i PD3 = Dims(Prev.Vol);
       int NT = Max(1, P.NThreads);
       auto Fill = [&](auto* C, const auto* Pv) {
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+#pragma omp parallel for num_threads(NT) schedule(dynamic) if (NT > 1)
         for (int Z = 0; Z < WD3.Z; Z += S3.Z)
         {
           int Pz = (WLo3.Z + Z) / S3.Z - PrevLo3.Z;

@@ -294,6 +294,226 @@ UseF32Transform(f64 Tolerance, f64 Range)
 }
 
 
+static int LanesX_ = []() { const char* E = getenv("IDX2_LANES"); return E ? atoi(E) : 32; }();
+static int TileYZ_ = []() { const char* E = getenv("IDX2_TILE"); return E ? atoi(E) : 256; }();
+
+
+/* ExtLeft/ExtRight on a half line that holds the samples of one parity at stride S: H[0] is the
+sample next to the boundary, H[-+S] the next one of the same parity, ... (same arithmetic) */
+template <typename Real> static idx2_Inline Real
+ExtLeftS(const Real* H, i64 S, int N, int Order)
+{
+  if (Order >= 3 && N >= 8)
+    return 4 * H[0] - 6 * H[S] + 4 * H[2 * S] - H[3 * S];
+  if (Order >= 2 && N >= 6)
+    return 3 * H[0] - 3 * H[S] + H[2 * S];
+  if (Order >= 1 && N >= 4)
+    return 2 * H[0] - H[S];
+  return H[0];
+}
+
+
+template <typename Real> static idx2_Inline Real
+ExtRightS(const Real* H, i64 S, int N, int Order)
+{
+  if (Order >= 3 && N >= 8)
+    return 4 * H[0] - 6 * H[-S] + 4 * H[-2 * S] - H[-3 * S];
+  if (Order >= 2 && N >= 6)
+    return 3 * H[0] - 3 * H[-S] + H[-2 * S];
+  if (Order >= 1 && N >= 4)
+    return 2 * H[0] - H[-S];
+  return H[0];
+}
+
+
+template <typename Real> static idx2_Inline Real
+ExtLeftH(const Real* H, int N, int Order)
+{
+  return ExtLeftS(H, 1, N, Order);
+}
+
+
+template <typename Real> static idx2_Inline Real
+ExtRightH(const Real* H, int J, int N, int Order)
+{
+  return ExtRightS(H + J, 1, N, Order);
+}
+
+
+/* One lifting step of a line of N samples split into its even (E, (N + 1) / 2) and odd (O, N / 2)
+samples: the targets of the given parity get Coef * (left + right neighbor). Same arithmetic and
+boundary extension as StepRow, but on contiguous arrays (vectorizes without shuffles). */
+template <typename Real> static idx2_Inline void
+StepEO(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, int Parity, f64 CoefD)
+{
+  const Real Coef = Real(CoefD);
+  const int NE = (N + 1) / 2, NO = N / 2;
+  const int Order = Parity ? ExtOrderPredict_ : ExtOrderUpdate_;
+  if (Parity)
+  { // odd target 2k+1: neighbors E[k], E[k+1]
+    const int NI = Min(NO, NE - 1);
+    for (int K = 0; K < NI; ++K)
+      O[K] += Coef * (E[K] + E[K + 1]);
+    if (NO == NE) // N even: the last odd sample has no right neighbor
+      O[NO - 1] += Coef * (E[NO - 1] + ExtRightH(E, NE - 1, N, Order));
+  }
+  else
+  { // even target 2k: neighbors O[k-1], O[k]
+    E[0] += Coef * (ExtLeftH(O, N, Order) + (NO > 0 ? O[0] : ExtRightH(O, NO - 1, N, Order)));
+    for (int K = 1; K < NO; ++K)
+      E[K] += Coef * (O[K - 1] + O[K]);
+    if (NE > NO && NE > 1) // N odd: the last even sample has no right neighbor
+      E[NE - 1] += Coef * (O[NE - 2] + ExtRightH(O, NO - 1, N, Order));
+  }
+}
+
+
+template <typename Real> static idx2_Inline void
+ScaleEO(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, f64 EvenScale, f64 OddScale)
+{
+  const Real Se = Real(EvenScale), So = Real(OddScale);
+  const int NE = (N + 1) / 2, NO = N / 2;
+  for (int K = 0; K < NE; ++K)
+    E[K] *= Se;
+  for (int K = 0; K < NO; ++K)
+    O[K] *= So;
+}
+
+
+/* All the CDF 9/7 lifting steps on the even (E) and odd (O) halves of a line of N samples */
+template <typename Real> static idx2_Inline void
+LiftEO(bool Forward, Real* idx2_Restrict E, Real* idx2_Restrict O, int N)
+{
+  if (Forward)
+  {
+    StepEO(E, O, N, 1, Alpha97_);
+    StepEO(E, O, N, 0, Beta97_);
+    StepEO(E, O, N, 1, Gamma97_);
+    StepEO(E, O, N, 0, Delta97_);
+    ScaleEO(E, O, N, 1.0 / K97_, K97_);
+  }
+  else
+  {
+    ScaleEO(E, O, N, K97_, 1.0 / K97_);
+    StepEO(E, O, N, 0, -Delta97_);
+    StepEO(E, O, N, 1, -Gamma97_);
+    StepEO(E, O, N, 0, -Beta97_);
+    StepEO(E, O, N, 1, -Alpha97_);
+  }
+}
+
+
+/* Lift one contiguous line of N (>= 2) samples (CDF 9/7): split it into even and odd samples, lift
+the halves, merge them back. Results are identical to LiftLines. */
+template <typename Real> static void
+LiftRowEO(bool Forward, Real* idx2_Restrict X, int N, Real* idx2_Restrict E, Real* idx2_Restrict O)
+{
+  const int NE = (N + 1) / 2, NO = N / 2;
+  for (int K = 0; K < NO; ++K)
+  {
+    E[K] = X[2 * K];
+    O[K] = X[2 * K + 1];
+  }
+  if (NE > NO)
+    E[NE - 1] = X[N - 1];
+  LiftEO(Forward, E, O, N);
+  for (int K = 0; K < NO; ++K)
+  {
+    X[2 * K] = E[K];
+    X[2 * K + 1] = O[K];
+  }
+  if (NE > NO)
+    X[N - 1] = E[NE - 1];
+}
+
+
+static bool RowEO_ = []() { const char* E = getenv("IDX2_ROW_EO"); return E ? atoi(E) != 0 : true; }();
+
+
+/* Lines along X of one Z plane of the lattice. Contiguous lines (CDF 9/7) are lifted one at a time
+on their even/odd halves; otherwise groups of lines are transposed into a small buffer so the
+lifting vectorizes. */
+template <typename Real> static void
+LiftPlaneX(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
+{
+  int N = n3.X;
+  if (RowEO_ && Sx == 1 && Kind == wavelet_kind::Cdf97 && N >= 2 && N >= MinLiftLen_)
+  {
+    static thread_local std::vector<Real> EOBuf;
+    if (i64(EOBuf.size()) < i64(N) + 2)
+      EOBuf.resize(i64(N) + 2);
+    Real* E = EOBuf.data();
+    Real* O = E + (N + 1) / 2;
+    for (int Y = 0; Y < n3.Y; ++Y)
+      LiftRowEO(Forward, Plane + Y * Sy, N, E, O);
+    return;
+  }
+  const int Lanes = LanesX_;
+  static thread_local std::vector<Real> TBufL;
+  if (i64(TBufL.size()) < i64(N) * Lanes)
+    TBufL.resize(i64(N) * Lanes);
+  Real* T = TBufL.data();
+  for (int Y0 = 0; Y0 < n3.Y; Y0 += Lanes)
+  {
+    int Nl = Min(Lanes, n3.Y - Y0);
+    Real* P = Plane + Y0 * Sy;
+    for (int L = 0; L < Nl; ++L)
+      for (int I = 0; I < N; ++I)
+        T[I * Lanes + L] = P[L * Sy + I * Sx];
+    for (int L = Nl; L < Lanes; ++L) // unused lanes: keep them finite (no NaN/denormal slowdowns)
+      for (int I = 0; I < N; ++I)
+        T[I * Lanes + L] = 0;
+    LiftLines(Forward, Kind, T, N, Lanes, Lanes, 1);
+    for (int L = 0; L < Nl; ++L)
+      for (int I = 0; I < N; ++I)
+        P[L * Sy + I * Sx] = T[I * Lanes + L];
+  }
+}
+
+
+static int ZChunkBytes_ = []() { const char* E = getenv("IDX2_ZCHUNK"); return E ? atoi(E) : 32768; }();
+
+
+/* Lines along Y of one Z plane of the lattice, vector over X (tiles of X keep the working set in
+cache) */
+template <typename Real> static void
+LiftPlaneY(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
+{
+  const int Tile = TileYZ_;
+  for (int X0 = 0; X0 < n3.X; X0 += Tile)
+    LiftLines(Forward, Kind, Plane + X0 * Sx, n3.Y, Sy, Min(Tile, n3.X - X0), Sx);
+}
+
+
+/* Lift along X and Y plane by plane (forward: X then Y; inverse: Y then X), so each plane is still in
+cache for its second axis: one sweep over memory and one parallel region instead of two (the
+result is the same as two LiftAxis calls) */
+template <typename Real> static void
+LiftAxesXY(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& Valid3, int S)
+{
+  v3i n3((Valid3.X + S - 1) / S, (Valid3.Y + S - 1) / S, (Valid3.Z + S - 1) / S);
+  i64 Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
+  for (int Z = 0; Z < n3.Z; ++Z)
+  {
+    Real* Plane = Base + Z * Sz;
+    if (Forward)
+    {
+      LiftPlaneX(true, Kind, Plane, n3, Sx, Sy);
+      LiftPlaneY(true, Kind, Plane, n3, Sx, Sy);
+    }
+    else
+    {
+      LiftPlaneY(false, Kind, Plane, n3, Sx, Sy);
+      LiftPlaneX(false, Kind, Plane, n3, Sx, Sy);
+    }
+  }
+}
+
+
+static bool FuseXY_ = []() { const char* E = getenv("IDX2_FUSE_XY"); return E ? atoi(E) != 0 : true; }();
+
+
 /* Lift along axis D, on the lattice with stride S, restricted to the valid region */
 template <typename Real> static void
 LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& Valid3, int S, int D)
@@ -301,45 +521,34 @@ LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& 
   v3i n3((Valid3.X + S - 1) / S, (Valid3.Y + S - 1) / S, (Valid3.Z + S - 1) / S);
   i64 Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
   if (D == 0)
-  { // lines along X: transpose groups of 8 lines into a small buffer so the lifting vectorizes
-    constexpr int Lanes = 8;
-    int N = n3.X;
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && n3.Z > 1)
+  {
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
     for (int Z = 0; Z < n3.Z; ++Z)
-    {
-      static thread_local std::vector<Real> TBufL;
-      if (i64(TBufL.size()) < i64(N) * Lanes)
-        TBufL.resize(i64(N) * Lanes);
-      Real* T = TBufL.data();
-      for (int Y0 = 0; Y0 < n3.Y; Y0 += Lanes)
-      {
-        int Nl = Min(Lanes, n3.Y - Y0);
-        Real* P = Base + Z * Sz + Y0 * Sy;
-        for (int L = 0; L < Nl; ++L)
-          for (int I = 0; I < N; ++I)
-            T[I * Lanes + L] = P[L * Sy + I * Sx];
-        for (int L = Nl; L < Lanes; ++L) // unused lanes: keep them finite (no NaN/denormal slowdowns)
-          for (int I = 0; I < N; ++I)
-            T[I * Lanes + L] = 0;
-        LiftLines(Forward, Kind, T, N, Lanes, Lanes, 1);
-        for (int L = 0; L < Nl; ++L)
-          for (int I = 0; I < N; ++I)
-            P[L * Sy + I * Sx] = T[I * Lanes + L];
-      }
-    }
+      LiftPlaneX(Forward, Kind, Base + Z * Sz, n3, Sx, Sy);
   }
   else if (D == 1)
-  { // lines along Y, vector over X (tiles of X keep the working set in cache for large volumes)
-    constexpr int Tile = 64;
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && n3.Z > 1)
+  {
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
     for (int Z = 0; Z < n3.Z; ++Z)
-      for (int X0 = 0; X0 < n3.X; X0 += Tile)
-        LiftLines(Forward, Kind, Base + Z * Sz + X0 * Sx, n3.Y, Sy, Min(Tile, n3.X - X0), Sx);
+      LiftPlaneY(Forward, Kind, Base + Z * Sz, n3, Sx, Sy);
+  }
+  else if (ZChunkBytes_ > 0 && Sx == 1 && n3.X == N3.X)
+  { // lines along Z, vector over whole X rows: a chunk of consecutive rows of a plane is contiguous,
+    // so every lifting step streams long runs of memory (short runs one plane apart thrash DRAM
+    // banks when planes are a power of two bytes apart)
+    const int Ky = Max(1, Min(n3.Y, int(ZChunkBytes_ / (i64(n3.X) * i64(sizeof(Real))))));
+    const int NC = (n3.Y + Ky - 1) / Ky;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && NC > 1)
+    for (int C = 0; C < NC; ++C)
+    {
+      int Y0 = C * Ky, Y1 = Min(n3.Y, Y0 + Ky);
+      LiftLines(Forward, Kind, Base + Y0 * Sy, n3.Z, Sz, (Y1 - Y0) * n3.X, 1);
+    }
   }
   else
   { // lines along Z, vector over X
-    constexpr int Tile = 64;
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && n3.Y > 1)
+    const int Tile = TileYZ_;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Y > 1)
     for (int Y = 0; Y < n3.Y; ++Y)
       for (int X0 = 0; X0 < n3.X; X0 += Tile)
         LiftLines(Forward, Kind, Base + Y * Sy + X0 * Sx, n3.Z, Sz, Min(Tile, n3.X - X0), Sx);
@@ -355,9 +564,18 @@ ForwardBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind
   for (int K = 0; K < NPasses; ++K)
   {
     int S = 1 << K;
-    for (int D = 0; D < 3; ++D)
-      if (N3[D] > 1 && (AxisMask & (1 << D)))
-        LiftAxis(true, Kind, Base, N3, Valid3, S, D);
+    bool DoX = N3.X > 1 && (AxisMask & 1), DoY = N3.Y > 1 && (AxisMask & 2);
+    if (DoX && DoY && FuseXY_)
+      LiftAxesXY(true, Kind, Base, N3, Valid3, S);
+    else
+    {
+      if (DoX)
+        LiftAxis(true, Kind, Base, N3, Valid3, S, 0);
+      if (DoY)
+        LiftAxis(true, Kind, Base, N3, Valid3, S, 1);
+    }
+    if (N3.Z > 1 && (AxisMask & 4))
+      LiftAxis(true, Kind, Base, N3, Valid3, S, 2);
   }
 }
 
@@ -381,9 +599,18 @@ InverseBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind
   for (int K = NPasses - 1; K >= 0; --K)
   {
     int S = 1 << K;
-    for (int D = 2; D >= 0; --D)
-      if (N3[D] > 1 && (AxisMask & (1 << D)))
-        LiftAxis(false, Kind, Base, N3, Valid3, S, D);
+    if (N3.Z > 1 && (AxisMask & 4))
+      LiftAxis(false, Kind, Base, N3, Valid3, S, 2);
+    bool DoX = N3.X > 1 && (AxisMask & 1), DoY = N3.Y > 1 && (AxisMask & 2);
+    if (DoX && DoY && FuseXY_)
+      LiftAxesXY(false, Kind, Base, N3, Valid3, S);
+    else
+    {
+      if (DoY)
+        LiftAxis(false, Kind, Base, N3, Valid3, S, 1);
+      if (DoX)
+        LiftAxis(false, Kind, Base, N3, Valid3, S, 0);
+    }
   }
 }
 
@@ -623,7 +850,7 @@ Deinterleave(Real* R, const v3i& D3, const v3i& E3, int A, bool Forward)
     static thread_local std::vector<Real> RowBuf;
     if (i64(RowBuf.size()) < i64(N) * RowLen)
       RowBuf.resize(i64(N) * RowLen);
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && NO > 1)
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && NO > 1)
     for (int O = 0; O < NO; ++O)
     {
       static thread_local std::vector<Real> RowBufT;
@@ -682,20 +909,20 @@ LiftBox(bool Forward, wavelet_kind Kind, Real* R, const v3i& D3, const v3i& E3, 
   constexpr int Tile = 64;
   if (A == 0)
   {
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && E3.Z > 1)
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Z > 1)
     for (int Z = 0; Z < E3.Z; ++Z)
       LiftLines(Forward, Kind, R + Z * Sz, E3.X, Sx, E3.Y, Sy);
   }
   else if (A == 1)
   {
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && E3.Z > 1)
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Z > 1)
     for (int Z = 0; Z < E3.Z; ++Z)
       for (int X0 = 0; X0 < E3.X; X0 += Tile)
         LiftLines(Forward, Kind, R + Z * Sz + X0, E3.Y, Sy, Min(Tile, E3.X - X0), Sx);
   }
   else
   {
-#pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && E3.Y > 1)
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Y > 1)
     for (int Y = 0; Y < E3.Y; ++Y)
       for (int X0 = 0; X0 < E3.X; X0 += Tile)
         LiftLines(Forward, Kind, R + Y * Sy + X0, E3.Z, Sz, Min(Tile, E3.X - X0), Sx);
@@ -797,6 +1024,168 @@ PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3
 }
 
 
+/* StepEO for Na lines at once: row K of the even (odd) half of the lines is at E + K * Rs
+(O + K * Rs), with the Na lines contiguous in a row (same arithmetic as StepRow) */
+template <typename Real> static idx2_Inline void
+StepEOLanes(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, int Parity, f64 CoefD, int Na, i64 Rs)
+{
+  const Real Coef = Real(CoefD);
+  const int NE = (N + 1) / 2, NO = N / 2;
+  const int Order = Parity ? ExtOrderPredict_ : ExtOrderUpdate_;
+  if (Parity)
+  {
+    const int NI = Min(NO, NE - 1);
+    for (int K = 0; K < NI; ++K)
+    {
+      Real* idx2_Restrict T = O + K * Rs;
+      const Real* L = E + K * Rs;
+      const Real* R = L + Rs;
+      for (int A = 0; A < Na; ++A)
+        T[A] += Coef * (L[A] + R[A]);
+    }
+    if (NO == NE)
+    {
+      Real* T = O + (NO - 1) * Rs;
+      const Real* L = E + (NO - 1) * Rs;
+      for (int A = 0; A < Na; ++A)
+        T[A] += Coef * (L[A] + ExtRightS(E + (NE - 1) * Rs + A, Rs, N, Order));
+    }
+  }
+  else
+  {
+    for (int A = 0; A < Na; ++A)
+      E[A] += Coef * (ExtLeftS(O + A, Rs, N, Order) + O[A]);
+    for (int K = 1; K < NO; ++K)
+    {
+      Real* idx2_Restrict T = E + K * Rs;
+      const Real* L = O + (K - 1) * Rs;
+      const Real* R = L + Rs;
+      for (int A = 0; A < Na; ++A)
+        T[A] += Coef * (L[A] + R[A]);
+    }
+    if (NE > NO && NE > 1)
+    {
+      Real* T = E + (NE - 1) * Rs;
+      const Real* L = O + (NE - 2) * Rs;
+      for (int A = 0; A < Na; ++A)
+        T[A] += Coef * (L[A] + ExtRightS(O + (NO - 1) * Rs + A, Rs, N, Order));
+    }
+  }
+}
+
+
+template <typename Real> static void
+LiftEOLanes(bool Forward, Real* E, Real* O, int N, int Na, i64 Rs)
+{
+  const int NE = (N + 1) / 2, NO = N / 2;
+  auto Scale = [&](f64 EvenScale, f64 OddScale) {
+    const Real Se = Real(EvenScale), So = Real(OddScale);
+    for (int K = 0; K < NE; ++K)
+      for (int A = 0; A < Na; ++A)
+        E[K * Rs + A] *= Se;
+    for (int K = 0; K < NO; ++K)
+      for (int A = 0; A < Na; ++A)
+        O[K * Rs + A] *= So;
+  };
+  if (Forward)
+  {
+    StepEOLanes(E, O, N, 1, Alpha97_, Na, Rs);
+    StepEOLanes(E, O, N, 0, Beta97_, Na, Rs);
+    StepEOLanes(E, O, N, 1, Gamma97_, Na, Rs);
+    StepEOLanes(E, O, N, 0, Delta97_, Na, Rs);
+    Scale(1.0 / K97_, K97_);
+  }
+  else
+  {
+    Scale(K97_, 1.0 / K97_);
+    StepEOLanes(E, O, N, 0, -Delta97_, Na, Rs);
+    StepEOLanes(E, O, N, 1, -Gamma97_, Na, Rs);
+    StepEOLanes(E, O, N, 0, -Beta97_, Na, Rs);
+    StepEOLanes(E, O, N, 1, -Alpha97_, Na, Rs);
+  }
+}
+
+
+/* One level of the separable transform along axis A in one sweep (CDF 9/7): forward = lift the lines
+then move the even samples to the front (Mallat order); inverse = the reverse. Tiles of lines are
+copied into a buffer in even/odd order, lifted there, and written back in the output order. Same
+results as LiftBox + Deinterleave. */
+template <typename Real> static void
+LiftDeinterleave(bool Forward, Real* R, const v3i& D3, const v3i& E3, int A)
+{
+  const int N = E3[A], NE = (N + 1) / 2;
+  if (A == 0)
+  { // contiguous lines
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Z > 1)
+    for (int Z = 0; Z < E3.Z; ++Z)
+    {
+      static thread_local std::vector<Real> Buf;
+      if (i64(Buf.size()) < i64(N))
+        Buf.resize(N);
+      Real* E = Buf.data();
+      Real* O = E + NE;
+      for (int Y = 0; Y < E3.Y; ++Y)
+      {
+        Real* X = R + (i64(Z) * D3.Y + Y) * D3.X;
+        if (Forward)
+        {
+          for (int I = 0; I < N; ++I)
+            ((I & 1) ? O : E)[I / 2] = X[I];
+          LiftEO(true, E, O, N);
+          memcpy(X, E, N * sizeof(Real));
+        }
+        else
+        {
+          memcpy(E, X, N * sizeof(Real));
+          LiftEO(false, E, O, N);
+          for (int I = 0; I < N; ++I)
+            X[I] = ((I & 1) ? O : E)[I / 2];
+        }
+      }
+    }
+    return;
+  }
+  const i64 St = A == 1 ? i64(D3.X) : i64(D3.X) * D3.Y;  // between samples of a line
+  const i64 So = A == 1 ? i64(D3.X) * D3.Y : i64(D3.X); // along the outer axis
+  const int NOut = A == 1 ? E3.Z : E3.Y;
+  int Tile = int(Min(i64(256), Max(i64(16), (i64(256) << 10) / (i64(N) * i64(sizeof(Real))))));
+  Tile &= ~7;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && NOut > 1)
+  for (int Ou = 0; Ou < NOut; ++Ou)
+  {
+    static thread_local std::vector<Real> Buf;
+    if (i64(Buf.size()) < i64(N) * Tile)
+      Buf.resize(i64(N) * Tile);
+    Real* E = Buf.data();
+    Real* O = E + i64(NE) * Tile;
+    for (int X0 = 0; X0 < E3.X; X0 += Tile)
+    {
+      const int Na = Min(Tile, E3.X - X0);
+      Real* L = R + Ou * So + X0;
+      if (Forward)
+      {
+        for (int I = 0; I < N; ++I)
+          memcpy(((I & 1) ? O : E) + i64(I / 2) * Tile, L + I * St, Na * sizeof(Real));
+        LiftEOLanes(true, E, O, N, Na, Tile);
+        for (int J = 0; J < N; ++J)
+          memcpy(L + J * St, E + i64(J) * Tile, Na * sizeof(Real));
+      }
+      else
+      {
+        for (int J = 0; J < N; ++J)
+          memcpy(E + i64(J) * Tile, L + J * St, Na * sizeof(Real));
+        LiftEOLanes(false, E, O, N, Na, Tile);
+        for (int I = 0; I < N; ++I)
+          memcpy(L + I * St, ((I & 1) ? O : E) + i64(I / 2) * Tile, Na * sizeof(Real));
+      }
+    }
+  }
+}
+
+
+static bool FuseSep_ = []() { const char* E = getenv("IDX2_FUSE_SEP"); return E ? atoi(E) != 0 : true; }();
+
+
 /* Multi-level 1D lifting along one axis of a whole volume, with the result in Mallat order along that
 axis (the low pass first, then the high-pass bands from coarse to fine), so that every scale is a
 contiguous range of positions */
@@ -812,14 +1201,22 @@ SeparableLiftT(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Ki
     Ext[K] = E3;
     E3[Axis] = (E3[Axis] + 1) / 2;
   }
+  auto Fused = [&](int K) {
+    return FuseSep_ && Kind == wavelet_kind::Cdf97 && Ext[K][Axis] >= MinLiftLen_;
+  };
   if (Forward)
   {
     for (int K = 0; K < NPasses; ++K)
     {
       if (Ext[K][Axis] < 2)
         break;
-      LiftBox(true, Kind, R, D3, Ext[K], Axis);
-      Deinterleave(R, D3, Ext[K], Axis, true);
+      if (Fused(K))
+        LiftDeinterleave(true, R, D3, Ext[K], Axis);
+      else
+      {
+        LiftBox(true, Kind, R, D3, Ext[K], Axis);
+        Deinterleave(R, D3, Ext[K], Axis, true);
+      }
     }
   }
   else
@@ -828,8 +1225,13 @@ SeparableLiftT(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Ki
     {
       if (Ext[K][Axis] < 2)
         continue;
-      Deinterleave(R, D3, Ext[K], Axis, false);
-      LiftBox(false, Kind, R, D3, Ext[K], Axis);
+      if (Fused(K))
+        LiftDeinterleave(false, R, D3, Ext[K], Axis);
+      else
+      {
+        Deinterleave(R, D3, Ext[K], Axis, false);
+        LiftBox(false, Kind, R, D3, Ext[K], Axis);
+      }
     }
   }
 }

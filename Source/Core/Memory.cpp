@@ -1,6 +1,10 @@
 #include "Memory.h"
 #include "Assert.h"
+#include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 // TODO: some of these functions can be made inline
 
@@ -73,6 +77,27 @@ AllocBuf(buffer* Buf, i64 Bytes, allocator* Alloc)
 }
 
 
+/* Ask for transparent huge pages on large buffers (Linux with THP in "madvise" mode): the volume
+sized arrays are swept along all three axes, and with 4 KB pages those sweeps are TLB bound */
+static void
+AdviseHugePages(void* Data, i64 Bytes)
+{
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  static const bool Enabled = []() { const char* E = getenv("IDX2_THP"); return E ? atoi(E) != 0 : true; }();
+  constexpr uintptr_t Huge = uintptr_t(2) << 20;
+  if (!Enabled || !Data || Bytes < (i64(8) << 20))
+    return;
+  uintptr_t B = (uintptr_t(Data) + Huge - 1) & ~(Huge - 1);
+  uintptr_t E = (uintptr_t(Data) + uintptr_t(Bytes)) & ~(Huge - 1);
+  if (E > B)
+    madvise((void*)B, size_t(E - B), MADV_HUGEPAGE);
+#else
+  (void)Data;
+  (void)Bytes;
+#endif
+}
+
+
 void
 CallocBuf(buffer* Buf, i64 Bytes, allocator* Alloc)
 {
@@ -80,6 +105,7 @@ CallocBuf(buffer* Buf, i64 Bytes, allocator* Alloc)
   if (Alloc == &Mallocator())
   {
     Buf->Data = (byte*)calloc(size_t(Bytes), 1);
+    AdviseHugePages(Buf->Data, Bytes);
   }
   else
   {
@@ -106,6 +132,7 @@ mallocator::Alloc(buffer* Buf, i64 Bytes)
   idx2_Assert(!Buf->Data || Buf->Bytes == 0, "Buffer not freed before allocating new memory");
   Buf->Data = (byte*)malloc(size_t(Bytes));
   idx2_AbortIf(!(Buf->Data), "Out of memory: cannot allocate %" PRIx64 " bytes\n", Bytes);
+  AdviseHugePages(Buf->Data, Bytes);
   Buf->Bytes = Bytes;
   Buf->Alloc = this;
   return true;

@@ -815,7 +815,7 @@ ExtractLowPassT(const idx2_file& Idx2, const volume& A, volume* B)
   const Real* Src = (const Real*)A.Buffer.Data;
   Real* Dst = (Real*)B->Buffer.Data;
   int NT = GetLiftThreads();
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+#pragma omp parallel for num_threads(NT) schedule(dynamic) if (NT > 1)
   for (int Z = 0; Z < N3.Z; ++Z)
     for (int Y = 0; Y < N3.Y; ++Y)
     {
@@ -892,7 +892,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       const f32* Src = (const f32*)A.Vol.Buffer.Data;
       f64* Dst = (f64*)W.Vol.Buffer.Data;
       i64 N = i64(D3.X) * D3.Y * D3.Z;
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 65536) if (NT > 1)
       for (i64 I = 0; I < N; ++I)
         Dst[I] = Src[I];
       Dealloc(&A.Vol);

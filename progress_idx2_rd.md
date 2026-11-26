@@ -102,6 +102,27 @@ Targets:
         dec 1.84 -> 1.40 s; sizes and PSNR unchanged (at 2^-16 the f32 noise cost 0.13 dB, hence 2^-15).
         A sparse sample of the input rules f32 out before the copy (no widening pass). Also fixed the
         metadata parser: (min-max) floats were read through the int member of a union.
+  - [x] E8. Memory-side speedups after the final timing run (all bit-identical: same bytes, same decoded data).
+        Per-stage profile (IDX2_PROF=1, 1 thread) showed the transform at 30-35% of encode time, the X axis
+        costing 2.4x Y or Z (8-line transpose), and the separable axis (1D multi-level, Mallat order) 0.5 s
+        on SCALE because lifting and deinterleave were separate passes (Deinterleave copies through a temp).
+    - [x] E8a. X lines lifted on their even/odd halves (split, 4 contiguous lifting steps, merge): X cost
+          ~= Y cost; transform -19..-33%.
+    - [x] E8b. X and Y lifted plane by plane in one parallel region (half the barriers, plane in cache).
+    - [x] E8c. Separable axis: lift + deinterleave fused per tile of lines through a buffer in even/odd
+          order (one sweep instead of ~3): transform -18..-27% on SCALE/Hurricane.
+    - [x] E8d. Transparent huge pages (madvise) on buffers >= 8 MB + MAP_POPULATE on mapped files: copy
+          stage 2-3x faster (first-touch faults), low-pass extraction 2.5x, decoder output -40%.
+    - [x] E8e. With huge pages, Nyx (1 MiB planes) Z lifting got slower: Z lines one plane apart land in the
+          same DRAM bank/cache sets. Z lifting now runs on chunks of whole X rows (32 KB contiguous per
+          plane) instead of 256-wide tiles: Nyx transform back below the 4 KB-page number.
+    - [ ] Buffering Y/Z tiles through a contiguous even/odd buffer: slower (step-by-step over an L2-sized
+          buffer loses to the fused in-place sweep). Rejected.
+    - [ ] Dynamic OpenMP schedule alone: no effect on the 16-thread Hurricane anomaly (that one is other
+          users' load on the timing cores: a preempted thread stalls every lifting barrier; 8 threads on
+          the same 16-core set ran 2-4x faster).
+    1 thread, vs the final timing binary: SCALE T enc -24% dec -19%, Nyx enc -18% dec -12%,
+    Miranda vx enc -27% dec -17%, Hurricane TC (loose) enc -31% dec -27%.
 
 ## Log
 - Baselines (dev set): tthresh/SZx/idx2-base. Gap analysis with rd_model.py.
