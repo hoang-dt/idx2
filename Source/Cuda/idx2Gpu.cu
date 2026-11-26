@@ -684,7 +684,8 @@ struct dec_in
 };
 
 constexpr int StatCls = 40;
-__device__ unsigned long long GStats[MaxLevels * 2 * StatCls * 2];
+constexpr int StatRel = 8; // planes below the unit's top plane (bucket)
+__device__ unsigned long long GStats[MaxLevels * StatRel * StatCls * 2];
 
 __device__ __forceinline__ void
 StatRun(const dec_in& In, int Top, int Cls, uint32_t R, int C)
@@ -692,7 +693,7 @@ StatRun(const dec_in& In, int Top, int Cls, uint32_t R, int C)
   if (!In.Stats || C <= 0)
     return;
   uint32_t Mk = C >= 32 ? 0xFFFFFFFFu : ((1u << C) - 1u);
-  int I = ((In.Level * 2 + Top) * StatCls + Cls) * 2;
+  int I = ((In.Level * StatRel + min(Top, StatRel - 1)) * StatCls + Cls) * 2;
   atomicAdd(&GStats[I], (unsigned long long)__popc(R & Mk));
   atomicAdd(&GStats[I + 1], (unsigned long long)C);
 }
@@ -759,7 +760,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
       Cnt[0] = C;
       int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
       uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
-      StatRun(In, B == P, 0, R, C);
+      StatRun(In, P - B, 0, R, C);
       int N = 0;
 #pragma unroll
       for (int K = 0; K < MaxLPT; ++K)
@@ -816,7 +817,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
         Cnt[0] = C;
         int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
         uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
-        StatRun(In, B == P, 2 + (H - Dp) * 2 + Ps2, R, C);
+        StatRun(In, P - B, 2 + (H - Dp) * 2 + Ps2, R, C);
         int N = 0;
         if (Leaf)
         {
@@ -896,7 +897,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
       Cnt[0] = C;
       int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
       uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
-      StatRun(In, B == P, 1, R, C);
+      StatRun(In, P - B, 1, R, C);
       int N = 0;
 #pragma unroll
       for (int K = 0; K < MaxLPT; ++K)
@@ -1260,7 +1261,10 @@ struct codec_impl
   uint32_t* DTopTree = nullptr;
   uint64_t* DTopBits = nullptr;
   /* lossless stage */
-  static constexpr uint32_t AnsCS = 65536;
+  uint32_t AnsCS = 1u << 20; // 1 MB chunks, 1 state per lane, 4 sub-chunks: within ~0.5% of the byte entropy
+#if IDX2_GPU_NVCOMP
+  nvcompBatchedANSCompressOpts_t AnsCo = nvcompBatchedANSCompressDefaultOpts;
+#endif
   uint8_t* DRaw = nullptr;   // raw payload (compression input / decompression output)
   void** DAnsPtrs = nullptr; // [3 * NCmax]: in, out, (spare)
   size_t* DAnsSz = nullptr;  // [3 * NCmax]: in sizes, out sizes, capacities
@@ -1369,6 +1373,15 @@ struct codec_impl
     CK(cudaMalloc(&DOut, OutCap));
 #if IDX2_GPU_NVCOMP
     {
+      if (const char* E = getenv("IDX2GPU_ANS_CS"))
+        AnsCS = uint32_t(atol(E));
+      AnsCo = nvcompBatchedANSCompressDefaultOpts;
+      AnsCo.states_per_lane = 1;
+      AnsCo.max_sub_chunk_count = 4;
+      if (const char* E = getenv("IDX2GPU_ANS_STATES"))
+        AnsCo.states_per_lane = uint8_t(atoi(E));
+      if (const char* E = getenv("IDX2GPU_ANS_SUB"))
+        AnsCo.max_sub_chunk_count = uint8_t(atoi(E));
       const uint64_t RawCap = ScratchBits / 8 + 64;
       AnsNCMax = int64_t((RawCap + AnsCS - 1) / AnsCS);
       CK(cudaMalloc(&DRaw, RawCap + 64));
@@ -1376,7 +1389,7 @@ struct codec_impl
       CK(cudaMalloc(&DAnsSz, size_t(AnsNCMax) * 3 * sizeof(size_t)));
       CK(cudaMalloc(&DAnsOff, size_t(AnsNCMax) * 8));
       CK(cudaMalloc(&DAnsStatus, size_t(AnsNCMax) * sizeof(nvcompStatus_t)));
-      nvcompBatchedANSCompressOpts_t Co = nvcompBatchedANSCompressDefaultOpts;
+      nvcompBatchedANSCompressOpts_t Co = AnsCo;
       nvcompBatchedANSDecompressOpts_t Do = nvcompBatchedANSDecompressDefaultOpts;
       size_t Tc = 0, Td = 0, Mo = 0;
       bool Ok = nvcompBatchedANSCompressGetTempSize(AnsNCMax, AnsCS, Co, &Tc, size_t(AnsNCMax) * AnsCS, 0) == nvcompSuccess &&
@@ -1614,7 +1627,7 @@ struct codec_impl
     In.Stats = getenv("IDX2GPU_STATS") ? 1 : 0;
     if (In.Stats)
     {
-      static unsigned long long Zero[MaxLevels * 2 * StatCls * 2] = {};
+      static unsigned long long Zero[MaxLevels * StatRel * StatCls * 2] = {};
       cudaMemcpyToSymbolAsync(GStats, Zero, sizeof(Zero), 0, cudaMemcpyHostToDevice, S);
     }
     In.RecOffset = Hdr.RecOffset;
@@ -1659,12 +1672,12 @@ struct codec_impl
     }
     if (In.Stats)
     { // print: level top class ones total (binary entropy gain is computed offline)
-      static unsigned long long H[MaxLevels * 2 * StatCls * 2];
+      static unsigned long long H[MaxLevels * StatRel * StatCls * 2];
       cudaMemcpyFromSymbolAsync(H, GStats, sizeof(H), 0, cudaMemcpyDeviceToHost, S);
       cudaStreamSynchronize(S);
-      for (int I = 0; I < MaxLevels * 2 * StatCls; ++I)
+      for (int I = 0; I < MaxLevels * StatRel * StatCls; ++I)
         if (H[2 * I + 1])
-          printf("stat %d %d %d %llu %llu\n", I / (2 * StatCls), (I / StatCls) % 2, I % StatCls, H[2 * I], H[2 * I + 1]);
+          printf("stat %d %d %d %llu %llu\n", I / (StatRel * StatCls), (I / StatCls) % StatRel, I % StatCls, H[2 * I], H[2 * I + 1]);
     }
     Real* A0 = (Real*)Levels[0];
     for (int Ax = 2; Ax >= 0; --Ax)
@@ -1815,7 +1828,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     size_t* OutSz = C.DAnsSz + C.AnsNCMax;
     KAnsChunks<<<(NC + 255) / 256, 256, 0, S>>>(C.DRaw, RawBytes, C.AnsCS, NC, (uint8_t*)C.DScratch, C.AnsSlotBytes, PIn, InSz, POut);
     nvcompStatus_t St = nvcompBatchedANSCompressAsync((const void* const*)PIn, InSz, C.AnsCS, NC, C.DAnsTemp, C.AnsTempBytes,
-                                                      POut, OutSz, nvcompBatchedANSCompressDefaultOpts, nullptr, S);
+                                                      POut, OutSz, C.AnsCo, nullptr, S);
     if (St != nvcompSuccess)
     {
       C.Err = "nvcomp ANS compression failed";
