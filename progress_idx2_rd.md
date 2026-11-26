@@ -63,10 +63,30 @@ Targets:
         a central crop. [~] estimator flips to dyadic at low rate; checking if that is right.
   - [-] C9. Minimum lifting length (skip short lines): no effect. Brick shapes 32x32x8..64x64x32 for
         separable data: no gain.
+  - [-] C10. Bigger coding units with the global transform: 64^3 bricks +20% on SCALE QV, -0.4% on T,
+        -0.7% on QMCPack (BD vs 32^3); 128^3 is refused for z = 98. Kept 32^3.
+  - [-] C11. QMCPack (SZ3 was 8% better, 5% after D4): B-spline orbitals stacked along z
+        (69x69x(115*288)). Fewer levels (4, 6): no change; CDF 5/3 +2.1%; separable z +1.6%. Left as is.
+  - [-] C13. Miranda vs tthresh (tthresh needs ~35-40% fewer bits on density at all rates; SPERR is
+        behind tthresh there too): the Tucker/HOSVD basis captures the smooth global structure better than
+        any wavelet here. Structural, not pursued.
+  - [-] C12. Sparse fields (Hurricane QCLOUD 95% exact zeros, CLOUD 88%): SZ3 needs 30-60% fewer bits
+        (its cost tracks the nonzero samples only; cloud edges ring through the wavelet). Experiment with
+        the binary as is (mask_exp.py): an exact-zero mask (zstd, 0.041 bpv on QCLOUD) re-applied after
+        decoding gives +4..+7 dB (~10-20% bits at mid/high rate, a loss at low rate); a push-pull smooth
+        fill of the masked samples is much worse (the fill spreads data over the empty 95%). Not enough
+        to reach SZ3 here; left as a known limitation (would need a sparse-aware coder).
 - [x] D. Side info: Bpc 2/4 only -1..-3%; metadata 1.7-4.6% of the stream; RecOffset 0.375-0.5 ~no effect.
   - [x] D2. Quantizer rounding offset theta=21/64 (from new-codec: theta~0.33): -1.4%.
   - [-] D3. Context-adaptive entropy coding: ideal gain 7-14%, but per-unit AC termination conflicts
         with idx2's small random-access units; SPERR has none either. Not pursued.
+  - [x] D4. zstd (level 1) on each whole bit plane chunk, kept only if it saves >= 2% (order-0 entropy
+        prefilter skips hopeless chunks); flagged by a leading zero byte, so old files still decode.
+        -3..-10% bits (SCALE QV -10.3%, Hurricane TC -2.3..-5.8%, Miranda vx -2.8..-5.5%), decoded
+        data unchanged. Flushed chunks are compressed in parallel; the parallel decoder decompresses
+        outside the file cache lock. xz/bzip2 gain only 0.1-0.3% more: byte-level redundancy exhausted.
+  - [x] D5. Size accounting: bench.py left out the .idx2 metadata file (~0.6 KB S-expression, plus a
+        statistics text the decoder ignores); export_csv.py now adds it (idx2_meta_bytes.json).
 - [x] E. Speed
   - [x] E0. Removed msync(MS_SYNC) on output unmap (decode 1.12 -> 0.44 s).
   - [x] E1. Row copies, X-lifting vectorized via 8-line transpose, table-driven leaf coding, fast int<->double.
@@ -76,7 +96,12 @@ Targets:
         level + OpenMP lifting/copies; multi-thread output byte-identical to single-thread.
   - [x] E5. Octree splits the longest axes first: non-cubic subbands get 2x2x2 leaf groups (2x faster coding).
   - [x] E6. Local brick copies for gather/scatter (small gain).
-  - [ ] E7. f32 working arrays for f32 inputs when the quantization step allows (halves memory traffic).
+  - [x] E7. f32 working arrays for float32 inputs when the tolerance is >= 2^-15 of the value range:
+        lifting kernels templated on the sample type, f32 level arrays (encoder) and windows (decoder).
+        1 thread: Hurricane TC enc 0.53 -> 0.40 s, dec 0.52 -> 0.40 s; Nyx temperature enc 1.66 -> 1.26 s,
+        dec 1.84 -> 1.40 s; sizes and PSNR unchanged (at 2^-16 the f32 noise cost 0.13 dB, hence 2^-15).
+        A sparse sample of the input rules f32 out before the copy (no widening pass). Also fixed the
+        metadata parser: (min-max) floats were read through the int member of a union.
 
 ## Log
 - Baselines (dev set): tthresh/SZx/idx2-base. Gap analysis with rd_model.py.

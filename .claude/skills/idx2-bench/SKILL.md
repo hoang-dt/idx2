@@ -1,6 +1,6 @@
 ---
 name: idx2-bench
-description: Build idx2 on the remote Linux workstation and run the rate-distortion / speed benchmark against tthresh and SZx on SDRBench data. Use when the user asks to "benchmark idx2", "compare with tthresh/SZx", "measure compression ratio / PSNR / bits per value", "run the RD sweep", "check encode/decode speed", or to test an idx2 change on real data.
+description: Build idx2 on the remote Linux workstation (marie) and run the rate-distortion / speed benchmark against SPERR, SZ3, SZx, MGARD and tthresh on SDRBench data. Use when the user asks to "benchmark idx2", "compare with SPERR/SZ3/tthresh/SZx/MGARD", "measure compression ratio / PSNR / bits per value", "run the RD sweep", "BD-rate", "check encode/decode speed", or to test an idx2 change on real data.
 ---
 
 # idx2 benchmark (marie workstation)
@@ -41,3 +41,15 @@ Field sets live in `bench.py` (`SETS`: tiny, dev, miranda, hurricane, nyx, scale
   `IDX2_CUT_OFFSET` (shift the quantization step), `IDX2_REC_OFFSET` (reconstruction point in the last bin, default 0.5).
 - perf is not usable (perf_event_paranoid=4); use the built-in timers.
 - Writing python patch scripts through a bash heredoc can mangle `\n` in C string literals; write the script with a file tool instead.
+- v1.1 chunks are zstd-compressed (level 1) when that saves >= 2%: `IDX2_CHUNK_ZSTD=0` turns it off (A/B the coder
+  itself), `IDX2_CHUNK_ZSTD_MIN` sets the threshold in percent. Decoded data do not depend on it. xz/bzip2 gain
+  only 0.1-0.3% more than zstd -1 on the raw chunks: byte-level redundancy is exhausted.
+- Size accounting: `bench.py` counts only the data files; the `.idx2` metadata (~0.6 KB of S-expression; the encoder
+  appends a statistics text that the decoder ignores) is added by `bench/export_csv.py` from
+  `results/idx2_meta_bytes.json` (made by a `meta_size.py` run). Always include it when comparing with other codecs.
+- Reference codecs (all built under `.../ext`): SZ3 `install-marie/bin/sz3`, SPERR `build-marie/bin/sperr3d`
+  (built with USE_OMP=ON), MGARD `install-marie/bin/mgard-x` (deps in `ext/mgard-deps/install`; very slow).
+- Long job pools: `bench/run_jobs.py --cores A-B --jobs jobs.txt` (one bench.py per line, skips finished (field, tag));
+  final timing: `bench/run_speed.sh <idx2 binary>` run alone after everything else (it pins 1t to core 20, 16t to 16-31).
+- `bench/export_csv.py <results dir> <out dir>` writes the `rd.csv`/`speed.csv` used by the report dashboard.
+- Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.

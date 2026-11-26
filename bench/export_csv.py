@@ -26,7 +26,7 @@ def with_meta(codec, r):
 
 # tag in the JSONL -> codec name in the report
 RD_SOURCES = [
-  ("final_idx2c.jsonl", {"idx2-v11": "idx2 v1.1"}),
+  ("final_idx2d.jsonl", {"idx2-v11": "idx2 v1.1"}),
   ("ref_idx2_*.jsonl", {"idx2-base": "idx2 (original)"}),
   ("full_base.jsonl", {"idx2-base": "idx2 (original)"}),
   ("ref_tthresh_*.jsonl", {"tthresh": "tthresh"}),
