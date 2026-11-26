@@ -1004,6 +1004,7 @@ struct coder_smem
   int8_t* Sig;   // significance plane of the internal nodes (NodeBase indexed, depths < Height), -1: not yet
   int* Buf;      // [2][3][32]: block scan buffers (two, alternating)
   uint8_t* Lut;  // [512] pext/pdep nibble tables
+  uint32_t* IBuf; // encoder: the unit's internal-node bits (all planes)
 };
 
 __device__ __forceinline__ void
@@ -1014,6 +1015,8 @@ CoderSmem(unsigned char* Raw, int BS, int MaxInternal, coder_smem* S)
   Off += 2 * 3 * 32 * 4;
   S->Lut = (uint8_t*)(Raw + Off);
   Off += 512;
+  S->IBuf = (uint32_t*)(Raw + Off);
+  Off += (size_t(MaxInternal) * MaxNP / 32 + 2) * 4;
   S->PW = (uint16_t*)(Raw + Off);
   Off += size_t(MaxNP) * BS * 2;
   S->Sig = (int8_t*)(Raw + Off);
@@ -1022,7 +1025,7 @@ CoderSmem(unsigned char* Raw, int BS, int MaxInternal, coder_smem* S)
 static size_t
 CoderSmemBytes(int BS, int MaxInternal)
 {
-  return 2 * 3 * 32 * 4 + 512 + size_t(MaxNP) * BS * 2 + size_t(MaxInternal + 1) + 16;
+  return 2 * 3 * 32 * 4 + 512 + (size_t(MaxInternal) * MaxNP / 32 + 2) * 4 + size_t(MaxNP) * BS * 2 + size_t(MaxInternal + 1) + 16;
 }
 
 /* gather the bits of X at the set bits of M (in order) / scatter them back */
@@ -1111,6 +1114,17 @@ PutRun(uint32_t* W, uint64_t Off, uint32_t Bits, int Len)
     atomicOr(&W[Wd + 1], Bits >> (32 - Sh));
 }
 
+__device__ __forceinline__ uint32_t GetRun(const uint32_t* W, uint64_t Off, int Len);
+
+/* stream bit i of a reversed region ending at End is at End - 1 - i: bits [Pos, Pos + Len) of the stream */
+__device__ __forceinline__ uint32_t
+GetRunRev(const uint32_t* W, uint64_t End, uint64_t Pos, int Len)
+{
+  if (Len <= 0)
+    return 0;
+  return __brev(GetRun(W, End - Pos - uint64_t(Len), Len)) >> (32 - Len);
+}
+
 __device__ __forceinline__ uint32_t
 GetRun(const uint32_t* W, uint64_t Off, int Len)
 {
@@ -1183,6 +1197,47 @@ BlockScan2(int A, int B, int* Buf, int* OffA, int* OffB, int* TotA, int* TotB)
   *TotB = Tb;
 }
 
+/* BlockScan2 among the first Nt threads (named barrier 1) */
+__device__ __forceinline__ void
+BlockScan2N(int A, int B, int* Buf, int Nt, int* OffA, int* OffB, int* TotA, int* TotB)
+{
+  const int Lane = threadIdx.x & 31, Warp = threadIdx.x >> 5, NW = Nt >> 5;
+  int Xa = A, Xb = B;
+#pragma unroll
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    int Ya = __shfl_up_sync(0xFFFFFFFFu, Xa, D);
+    int Yb = __shfl_up_sync(0xFFFFFFFFu, Xb, D);
+    if (Lane >= D)
+    {
+      Xa += Ya;
+      Xb += Yb;
+    }
+  }
+  if (Lane == 31)
+  {
+    Buf[Warp] = Xa;
+    Buf[32 + Warp] = Xb;
+  }
+  asm volatile("bar.sync 1, %0;" ::"r"(Nt) : "memory");
+  int Pa = 0, Pb = 0, Ta = 0, Tb = 0;
+  for (int W = 0; W < NW; ++W)
+  {
+    int Va = Buf[W], Vb = Buf[32 + W];
+    if (W < Warp)
+    {
+      Pa += Va;
+      Pb += Vb;
+    }
+    Ta += Va;
+    Tb += Vb;
+  }
+  *OffA = Pa + Xa - A;
+  *OffB = Pb + Xb - B;
+  *TotA = Ta;
+  *TotB = Tb;
+}
+
 struct enc_out
 {
   uint8_t* Exps;         // per unit: 0 = empty, else Top - Cut + 1
@@ -1234,7 +1289,8 @@ GroupMasks(const unit_geo& G, int Dp, int Gi, int Nc, const int8_t* SigC, int B,
 
 template <bool Enc>
 __device__ __forceinline__ int
-InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint32_t* Wr, const uint32_t* Rd, uint64_t C0)
+InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint32_t* Wr, const uint32_t* Rd, uint64_t C0,
+                uint64_t REnd = 0)
 {
   const tree_desc& T = *G.T;
   const int Lane = threadIdx.x & 31;
@@ -1259,7 +1315,8 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
     }
     int T1, O1 = WarpExcl(N1, &T1);
     uint64_t Pos = C + O1;
-    uint32_t LaneBits = (!Enc && N1 <= 32) ? GetRun(Rd, Pos, N1) : 0u;
+    auto Rb = [&](uint64_t Ps, int Ln) -> uint32_t { return REnd ? GetRunRev(Rd, REnd, Ps, Ln) : GetRun(Rd, Ps, Ln); };
+    uint32_t LaneBits = (!Enc && N1 <= 32) ? Rb(Pos, N1) : 0u;
     uint32_t FlagG = 0, CandG = 0; // groups (relative to G0): a child significant in pass 1 / parent new at B
     for (int Gi = G0; Gi < G1; ++Gi)
     {
@@ -1286,7 +1343,7 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
           LaneBits = N < 32 ? LaneBits >> N : 0u;
         }
         else
-          Bits = GetRun(Rd, Pos, N);
+          Bits = Rb(Pos, N);
         New = Pdep(Bits, P1);
         for (uint32_t M = New; M; M &= M - 1)
           SigC[Gi * Nc + __ffs(M) - 1] = int8_t(B);
@@ -1301,7 +1358,7 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
     const int N2 = __popc(FlagG & CandG);
     int T2, O2 = WarpExcl(N2, &T2);
     Pos = C + T1 + O2;
-    uint32_t CandBits = (!Enc && N2 <= 32) ? GetRun(Rd, Pos, N2) : 0u;
+    uint32_t CandBits = (!Enc && N2 <= 32) ? Rb(Pos, N2) : 0u;
     int CandN = 0;
     for (uint32_t M = CandG; M; M &= M - 1)
     {
@@ -1313,7 +1370,7 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
       {
         if (Enc)
           PutRun(Wr, Pos, uint32_t(SigC[J] == B), 1);
-        else if (N2 <= 32 ? ((CandBits >> CandN) & 1u) : GetRun(Rd, Pos, 1))
+        else if (N2 <= 32 ? ((CandBits >> CandN) & 1u) : Rb(Pos, 1))
           SigC[J] = int8_t(B);
         ++Pos;
         ++CandN;
@@ -1371,6 +1428,105 @@ EncDepth(const unit_geo& G, int Dp, int NLeaves, int B, const int8_t* Sig, uint3
     return T1 + T2;
   }
   return 0;
+}
+
+/* Decoder: the internal-node bits of plane B (one warp), read from the reversed region ending at REnd at stream
+position C0. SigM[parent] = mask of the parent's children already significant. Returns the number of bits. */
+__device__ __forceinline__ int
+DecInternal(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint8_t* SigM, const uint32_t* Rd, uint64_t REnd,
+            uint64_t C0)
+{
+  const tree_desc& T = *G.T;
+  const int Lane = threadIdx.x & 31;
+  uint64_t C = C0;
+  for (int Dp = 1; Dp < H; ++Dp)
+  {
+    const int Nc = T.NChildren[Dp - 1], Ngr = (NLeaves / T.NodeLeaves[Dp]) / Nc, Kg = (Ngr + 31) / 32;
+    const int G0 = Lane * Kg, G1 = min(Ngr, G0 + Kg);
+    const int PBase = T.NodeBase[Dp - 1];
+    int8_t* SigC = Sig + T.NodeBase[Dp];
+    const uint32_t Full = (1u << Nc) - 1u;
+    auto ExOf = [&](int Gi) -> uint32_t {
+      if (G.Full)
+        return Full;
+      uint32_t E = 0;
+      for (int Ch = 0; Ch < Nc; ++Ch)
+        if (NodeExists(G, Dp, Gi * Nc + Ch))
+          E |= 1u << Ch;
+      return E;
+    };
+    int N1 = 0, NC = 0;
+    for (int Gi = G0; Gi < G1; ++Gi)
+    {
+      const int Ps = Sig[PBase + Gi];
+      if (Ps < B)
+        continue;
+      const uint32_t Ex = ExOf(Gi);
+      const uint32_t Cand = Ps == B && Ex ? (1u << (31 - __clz(Ex))) : 0u;
+      N1 += __popc(Ex & ~uint32_t(SigM[PBase + Gi]) & ~Cand);
+    }
+    int T1, O1 = WarpExcl(N1, &T1);
+    uint64_t Pos = C + O1;
+    uint32_t LaneBits = N1 <= 32 ? GetRunRev(Rd, REnd, Pos, N1) : 0u;
+    uint32_t FlagG = 0, CandG = 0;
+    for (int Gi = G0; Gi < G1; ++Gi)
+    {
+      const int Ps = Sig[PBase + Gi];
+      if (Ps < B)
+        continue;
+      const uint32_t Ex = ExOf(Gi);
+      const uint32_t Ab = SigM[PBase + Gi];
+      const uint32_t Cand = Ps == B && Ex ? (1u << (31 - __clz(Ex))) : 0u;
+      const uint32_t P1 = Ex & ~Ab & ~Cand;
+      const int N = __popc(P1);
+      uint32_t Bits;
+      if (N1 <= 32)
+      {
+        Bits = LaneBits;
+        LaneBits = N < 32 ? LaneBits >> N : 0u;
+      }
+      else
+        Bits = GetRunRev(Rd, REnd, Pos, N);
+      Pos += N;
+      const uint32_t New = Pdep(Bits, P1);
+      if (New)
+      {
+        SigM[PBase + Gi] = uint8_t(Ab | New);
+        for (uint32_t M = New; M; M &= M - 1)
+          SigC[Gi * Nc + __ffs(M) - 1] = int8_t(B);
+        FlagG |= 1u << (Gi - G0);
+      }
+      if (Cand)
+      {
+        CandG |= 1u << (Gi - G0);
+        NC += (New != 0);
+      }
+    }
+    int T2, O2 = WarpExcl(NC, &T2);
+    Pos = C + T1 + O2;
+    uint32_t CandBits = NC <= 32 ? GetRunRev(Rd, REnd, Pos, NC) : 0u;
+    int CandN = 0;
+    for (uint32_t M = CandG; M; M &= M - 1)
+    {
+      const int Gi = G0 + __ffs(M) - 1;
+      const uint32_t Ex = ExOf(Gi);
+      const int Ch = 31 - __clz(Ex);
+      bool Bit = true; // implied unless an earlier child became significant at B
+      if ((FlagG >> (Gi - G0)) & 1)
+      {
+        Bit = NC <= 32 ? ((CandBits >> CandN) & 1u) : GetRunRev(Rd, REnd, Pos + CandN, 1);
+        ++CandN;
+      }
+      if (Bit)
+      {
+        SigC[Gi * Nc + Ch] = int8_t(B);
+        SigM[PBase + Gi] |= uint8_t(1u << Ch);
+      }
+    }
+    C += uint64_t(T1 + T2);
+    __syncwarp();
+  }
+  return int(C - C0);
 }
 
 /* Leaf state of a thread: 16 leaves [16 t, 16 t + 16), groups of Ncp siblings (Ncp | 16) */
@@ -1632,10 +1788,13 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
       return;
     for (uint64_t W = Tid; W < Words; W += BS)
       Out.Scratch[UBase / 32 + W] = 0;
+    for (int W = Tid; W < (NInternal * (P + 1) + 63) / 32; W += BS)
+      Sm.IBuf[W] = 0;
     __syncthreads();
   }
 
-  uint64_t Cur = UBase;
+  uint64_t Cur = UBase; // leaf stream (forward); the internal-node bits go to IBuf, appended reversed at the end
+  int IntCur = 0;
   uint32_t SigL = 0, SignPrev = 0;
   int BufI = 0;
   for (int B = P; B >= 0; --B)
@@ -1671,16 +1830,16 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     for (int Dp = 1; Dp < H; ++Dp)
     {
       if (((Dp - 1) % NW) == Warp && (Dp - 1) / NW < 2)
-        EncDepth(G, Dp, NLeaves, B, Sm.Sig, Out.Scratch, Cur + In, 1, &DO1[(Dp - 1) / NW], &DT1[(Dp - 1) / NW],
+        EncDepth(G, Dp, NLeaves, B, Sm.Sig, Sm.IBuf, uint64_t(IntCur + In), 1, &DO1[(Dp - 1) / NW], &DT1[(Dp - 1) / NW],
                  &DO2[(Dp - 1) / NW]);
       In += Buf[64 + Dp];
     }
-    PutRun(Out.Scratch, Cur + In + O1, R1, Ns + Nr + Np);
-    PutRun(Out.Scratch, Cur + In + T1 + O2, R2, N2);
-    const int Tot = In + T1 + T2;
+    PutRun(Out.Scratch, Cur + O1, R1, Ns + Nr + Np);
+    PutRun(Out.Scratch, Cur + T1 + O2, R2, N2);
     if (Tid == 0)
-      Out.Sizes[int64_t(G.Unit) * MaxNP + (B + CutAbs - Cut)] = uint32_t(Tot);
-    Cur += uint64_t(Tot);
+      Out.Sizes[int64_t(G.Unit) * MaxNP + (B + CutAbs - Cut)] = uint32_t(In + T1 + T2);
+    Cur += uint64_t(T1 + T2);
+    IntCur += In;
     SigL |= New;
     SignPrev = New;
   }
@@ -1690,6 +1849,15 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     int O1, O2, T1, T2;
     BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
     PutRun(Out.Scratch, Cur + O1, Pext16(Sm.Lut, Neg, SignPrev), Ns);
+    Cur += uint64_t(T1);
+    __syncthreads(); // IBuf complete
+    const uint64_t End = Cur + uint64_t(IntCur);
+    for (int J = Tid; J * 32 < IntCur; J += BS)
+    {
+      const int Len = min(32, IntCur - J * 32);
+      const uint32_t V = Len == 32 ? Sm.IBuf[J] : (Sm.IBuf[J] & ((1u << Len) - 1u));
+      PutRun(Out.Scratch, End - uint64_t(J) * 32 - Len, __brev(V) >> (32 - Len), Len);
+    }
     if (Tid == 0)
     {
       Out.Sizes[int64_t(G.Unit) * MaxNP + (CutAbs - Cut)] += uint32_t(T1);
@@ -1718,9 +1886,10 @@ __device__ unsigned long long GStats[MaxLevels * StatRel * StatCls * 2];
 
 template <typename Real> __global__ void
 KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In)
-{
+{ // blockDim.x = BS + 32: BS leaf threads (named barrier 1) and one warp for the internal nodes
   extern __shared__ unsigned char SmemRaw[];
-  const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
+  const int BS = blockDim.x - 32, Tid = threadIdx.x;
+  __shared__ int IntDone, LeafDone;
   const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
   unit_geo G;
   UnitGeo(Tb, La, Bk, Sub, &G);
@@ -1728,7 +1897,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
   if (E == 0)
   { // empty unit: zeros (the level array is not cleared beforehand)
     const int NL = G.T->NLeaves;
-    for (int I = Tid; I < NL; I += BS)
+    for (int I = Tid; I < NL; I += blockDim.x)
     {
       uint32_t Pos = __ldg(&G.LeafPos[I]);
       if (G.Full || LeafValid(G, Pos))
@@ -1746,41 +1915,69 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
   const int TopAbs = Cut + E - 1, CutAbs = Cut, P = TopAbs - CutAbs;
   const int NInternal = T.NodeBase[H];
   FillLut(Sm.Lut);
-  for (int J = Tid; J < NInternal; J += BS)
+  for (int J = Tid; J < NInternal; J += blockDim.x)
+  {
     Sm.Sig[J] = J == 0 ? int8_t(P) : int8_t(-1);
+    ((uint8_t*)Sm.IBuf)[J] = 0;
+  }
+  if (Tid == 0)
+  {
+    IntDone = P + 1;
+    LeafDone = P + 1;
+  }
   uint32_t Valid = 0;
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
   {
     int I = Tid * LPT + K;
-    if (I < NLeaves && (G.Full || LeafValid(G, __ldg(&G.LeafPos[I]))))
+    if (Tid < BS && I < NLeaves && (G.Full || LeafValid(G, __ldg(&G.LeafPos[I]))))
       Valid |= 1u << K;
   }
   leaf_state L;
   LeafSetup(G, NLeaves, H, Tid, Valid, &L);
-  __syncthreads();
   uint64_t Cur = In.UnitOff[G.Unit];
+  const uint64_t UEnd = Cur + In.UnitBits[G.Unit];
   { // pull the unit's bits into L1 (one load per 128-byte line, all threads in parallel)
-    const uint64_t W0 = Cur >> 5, W1 = (Cur + In.UnitBits[G.Unit] + 31) >> 5;
+    const uint64_t W0 = Cur >> 5, W1 = (UEnd + 31) >> 5;
     uint32_t Acc = 0;
-    for (uint64_t W = (W0 & ~uint64_t(31)) + uint64_t(Tid) * 32; W < W1; W += uint64_t(BS) * 32)
+    for (uint64_t W = (W0 & ~uint64_t(31)) + uint64_t(Tid) * 32; W < W1; W += uint64_t(blockDim.x) * 32)
       Acc ^= __ldg(&In.Payload[W]);
     asm volatile("" ::"r"(Acc));
+  }
+  __syncthreads();
+  if (Tid >= BS)
+  { // the internal-node warp: all planes, reading the reversed region at the end of the unit, ahead of the leaves
+    if (H >= 2)
+    {
+      uint64_t IPos = 0;
+      for (int B = P; B >= 0; --B)
+      {
+        if (In.Stats == 8) // debug: lock-step with the leaves
+          while (*(volatile int*)&LeafDone > B + 1)
+            __nanosleep(20);
+        if (In.Stats == 7) // debug: the previous internal decoder
+          IPos += uint64_t(InternalSegment<false>(G, H, NLeaves, B, Sm.Sig, nullptr, In.Payload, IPos, UEnd));
+        else
+          IPos += uint64_t(DecInternal(G, H, NLeaves, B, Sm.Sig, (uint8_t*)Sm.IBuf, In.Payload, UEnd, IPos));
+        __threadfence_block(); // every lane's Sig writes before the flag
+        __syncwarp();
+        if ((Tid & 31) == 0)
+          *(volatile int*)&IntDone = B;
+      }
+    }
+    return;
   }
   uint32_t SigL = 0, SignPrev = 0, Neg = 0;
   int BufI = 0;
   for (int B = P; B >= 0; --B)
   {
-    int* Buf = Sm.Buf + BufI * 96;
-    BufI ^= 1;
-    if (Warp == 0)
+    int* Buf = Sm.Buf + 96; // second scan of the plane (the first uses Sm.Buf): consecutive scans alternate
+    if (H >= 2)
     {
-      int Ib = H >= 2 ? InternalSegment<false>(G, H, NLeaves, B, Sm.Sig, nullptr, In.Payload, Cur) : 0;
-      if (Tid == 0)
-        Buf[64] = Ib;
+      while (*(volatile int*)&IntDone > B)
+        __nanosleep(20);
+      __threadfence_block();
     }
-    __syncthreads();
-    const int Ib = Buf[64];
     uint32_t Open, Eq;
     LeafMasks(L, H, P, B, Sm.Sig, &Open, &Eq);
     const uint32_t Act = Open & L.Valid & ~SigL;
@@ -1788,9 +1985,9 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     const uint32_t P1 = Act & ~Cand;
     const int Ns = __popc(SignPrev), Nr = __popc(SigL), Np = __popc(P1);
     int O1, O2, T1, T2;
-    int* Buf2 = Sm.Buf + BufI * 96; // the other buffer for the second scan of this plane
-    BlockScan2(Ns + Nr + Np, 0, Buf2, &O1, &O2, &T1, &T2);
-    const uint32_t R1 = GetRun(In.Payload, Cur + Ib + O1, Ns + Nr + Np);
+    int* Buf2 = Sm.Buf; // first scan of the plane
+    BlockScan2N(Ns + Nr + Np, 0, Buf2, BS, &O1, &O2, &T1, &T2);
+    const uint32_t R1 = GetRun(In.Payload, Cur + O1, Ns + Nr + Np);
     Neg |= Pdep16(Sm.Lut, R1, SignPrev);
     uint32_t W = Ns < 32 ? Pdep16(Sm.Lut, R1 >> Ns, SigL) : 0u;
     const uint32_t New1 = Ns + Nr < 32 ? Pdep16(Sm.Lut, R1 >> (Ns + Nr), P1) : 0u;
@@ -1798,20 +1995,22 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     const uint32_t C2 = Cand & Fl;
     const int N2 = __popc(C2);
     int O3, O4, T3, T4;
-    BlockScan2(N2, 0, Buf, &O3, &O4, &T3, &T4);
-    const uint32_t R2 = GetRun(In.Payload, Cur + Ib + T1 + O3, N2);
+    BlockScan2N(N2, 0, Buf, BS, &O3, &O4, &T3, &T4);
+    const uint32_t R2 = GetRun(In.Payload, Cur + T1 + O3, N2);
     const uint32_t New = New1 | (Cand & ~Fl) | Pdep16(Sm.Lut, R2, C2);
     W |= New;
     Sm.PW[B * BS + Tid] = uint16_t(W);
-    Cur += uint64_t(Ib + T1 + T3);
+    Cur += uint64_t(T1 + T3);
     SigL |= New;
     SignPrev = New;
+    if (Tid == 0)
+      *(volatile int*)&LeafDone = B;
   }
   {
-    int* Buf = Sm.Buf + BufI * 96;
+    int* Buf = Sm.Buf; // follows a second scan
     const int Ns = __popc(SignPrev);
     int O1, O2, T1, T2;
-    BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
+    BlockScan2N(Ns, 0, Buf, BS, &O1, &O2, &T1, &T2);
     Neg |= Pdep16(Sm.Lut, GetRun(In.Payload, Cur + O1, Ns), SignPrev);
   }
   /* magnitudes from the bit planes, dequantize and scatter (as DecodeSubbandTree + DecodeSubbandV11) */
@@ -2834,7 +3033,7 @@ struct codec_impl
     CoderLaunch(L, &BS, &Smem);
     CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     int NBk = La.NB.x * La.NB.y * La.NB.z;
-    KDecode<Real><<<unsigned(NBk * La.NSub), BS, Smem, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In);
+    KDecode<Real><<<unsigned(NBk * La.NSub), BS + 32, Smem, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In);
     CK(cudaGetLastError());
     return true;
   }
@@ -2928,7 +3127,7 @@ struct codec_impl
     In.UnitOff = DUnitOff;
     In.UnitBits = DTot;
     In.Payload = Hdr.Lossless ? (const uint32_t*)DRaw : (const uint32_t*)(DComp + Hdr.PayloadOffset);
-    In.Stats = getenv("IDX2GPU_STATS") ? 1 : 0;
+    In.Stats = getenv("IDX2GPU_STATS") ? atoi(getenv("IDX2GPU_STATS")) : 0;
     if (In.Stats)
     {
       static unsigned long long Zero[MaxLevels * StatRel * StatCls * 2] = {};
@@ -2958,7 +3157,7 @@ struct codec_impl
       CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
       int NBk = La.NB.x * La.NB.y * La.NB.z;
       In.Level = L;
-      KDecode<Real><<<unsigned(NBk * La.NSub), BS, Smem, S>>>(A, Tables(), La, Hdr.Cut, Rounding, In);
+      KDecode<Real><<<unsigned(NBk * La.NSub), BS + 32, Smem, S>>>(A, Tables(), La, Hdr.Cut, Rounding, In);
       CK(cudaGetLastError());
       if (const char* Dump = getenv("IDX2GPU_DUMP_DEC"))
       { // debug: the level array after decoding its units (before the inverse transform)
