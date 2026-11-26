@@ -67,7 +67,9 @@ decompress = process; best of 5 after a warm-up.
   - [-] separate internal-node decode kernel (one warp per unit, planes in global memory): -3..-10% at low rate
   - [-] ballot-based warp scans, shared-memory copy of the internal region: no measurable change
   - [-] no separable axis on the GPU: 2x faster but +15% (Hurricane) to +100% (SCALE) bits
-  - [ ] separable axis inside the fused level-0 kernel; fewer leaf barriers per plane
+  - [x] XY-only levels (separable z) by a 2D tile kernel parallel over z-slices: Hurricane +20-30%, SCALE +10-17%
+  - [x] 3D levels with < 256 XY tiles on the per-axis kernels: +3-8%
+  - [ ] fewer leaf barriers per plane; the double-precision path; KMinMax fused into the first pass
   - [ ] G4a. profile (nsys/ncu): transform vs coder vs container vs ANS; host syncs.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
@@ -88,6 +90,8 @@ decompress = process; best of 5 after a warm-up.
 
 - v6 (sweep gpu_idx2_v6): Nyx 51-99 / 61-96 GB/s, SCALE 23-73 / 25-68, Hurricane 19-50 / 21-51, Miranda
   52-112 / 60-147 (cuSZ hicr 52-78 / 49-94). BD vs cuSZ hicr -55..-71%; matched-tolerance vs CPU -20..+1%.
+
+- v7 (gpu_idx2_v7): Nyx 51-98 / 61-98, SCALE 27-78 / 33-79, Hurricane 24-58 / 27-66, Miranda 55-116 / 68-156 GB/s.
 
 ## Summary (kept up to date)
 GPU idx2 v1.1 (branch gpu-codec): same transform, quantizer and set of coded bits as the CPU version, a GPU stream
