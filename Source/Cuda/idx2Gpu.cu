@@ -3101,6 +3101,18 @@ struct codec_impl
     return true;
   }
 
+  /* a 3D-lifted level with too few XY tiles for the streaming kernel (each tile is one block that walks all z):
+  the per-axis kernels are faster */
+  bool SmallLevel(int L) const
+  {
+    static const int Thr = getenv("IDX2GPU_SMALL") ? atoi(getenv("IDX2GPU_SMALL")) : 256;
+    const plan_desc& D = Plan.Desc;
+    const int* LD = D.Levels[L].D;
+    if (L == 0 || !(D.Axes & 4) || LD[2] < 2)
+      return false;
+    return int64_t((LD[0] + 31) / 32) * ((LD[1] + 15) / 16) < Thr;
+  }
+
   template <typename Real> bool EncodeFused(const void* DIn, cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
@@ -3130,7 +3142,7 @@ struct codec_impl
     {
       const level_desc& Lv = D.Levels[L];
       Real* A = (Real*)Levels[L];
-      if (L + 1 < D.NLevels)
+      if (L + 1 < D.NLevels && !SmallLevel(L))
       {
         bool Ok = SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
                 : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
@@ -3139,7 +3151,7 @@ struct codec_impl
           return false;
       }
       else
-      { // coarsest level: gather, then the per-axis kernels (in place)
+      { // coarsest or small level: gather, then the per-axis kernels (in place)
         if (L == 0)
         {
           if (SrcKind == 1)
@@ -3201,6 +3213,16 @@ struct codec_impl
           else
             KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A, NVals, C0);
         }
+        Low = A;
+        LL = Lv.D;
+        continue;
+      }
+      if (L > 0 && SmallLevel(L))
+      { // few XY tiles: insert the low pass, then the per-axis kernels in place
+        int3 Sd = make_int3((D.Axes & 1) ? 2 : 1, (D.Axes & 2) ? 2 : 1, (D.Axes & 4) ? 2 : 1);
+        KInsertLowPass<Real><<<1024, 256, 0, S>>>(A, make_int3(Lv.D[0], Lv.D[1], Lv.D[2]), Low, make_int3(LL[0], LL[1], LL[2]), Sd);
+        if (!LiftLevel(A, Lv.D, Lv.Passes, D.Axes, false, S))
+          return false;
         Low = A;
         LL = Lv.D;
         continue;
