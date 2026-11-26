@@ -24,6 +24,7 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 #include <cstring>
 #include <string>
 #include <vector>
+#include <map>
 
 namespace idx2gpu
 {
@@ -301,20 +302,30 @@ ZInit(zstate& S, int N, const int* Q)
     S.Nx[K] = Q[K];
 }
 
-/* lifting of the rows (Dir 0) or columns (Dir 1) of a tile segment in shared memory: T[y * Ld + x];
-the segment covers global positions [G0, G0 + W) of a line of N samples (W: extent along the lifted
-direction, Nl lines, lines [L0, L0 + Nl) of the tile are processed). Positions whose neighbours are outside
-the segment (and not at the line ends) are left as they are (halo). */
-template <typename Real> __device__ __forceinline__ void
-TileStep(Real* T, int Ld, int Dir, int G0, int W, int N, int L0, int Nl, int Q, Real C)
+/* lifting of the rows (Dir 0) or columns (Dir 1) of a tile segment in shared memory: T[y * Ld + x], tile
+extent (TX + 8) x (TY + 8); the segment covers global positions [G0, G0 + W) of a line of N samples, lines
+[L0, L0 + Nl) are processed. Positions whose neighbours are outside the segment (and not at the line ends)
+are left as they are (halo). Items map to threads with compile-time divisors. */
+template <typename Real, int TX, int TY, int NB, int Dir> __device__ __forceinline__ void
+TileStep(Real* T, int G0, int W, int N, int L0, int Nl, int Q, Real C)
 {
-  const int First = ((G0 & 1) == Q) ? 0 : 1; // local index of the first position of parity Q
-  const int Cnt = W > First ? (W - First + 1) / 2 : 0;
-  for (int Idx = threadIdx.x; Idx < Cnt * Nl; Idx += blockDim.x)
+  constexpr int Ld = TX + 9, EX = TX + 8, EY = TY + 8, SS = EY * Ld;
+  constexpr int HalfP = Dir == 0 ? EX / 2 : EY / 2; // positions of one parity (max)
+  constexpr int NLines = Dir == 0 ? EY : EX;
+  const int First = ((G0 & 1) == Q) ? 0 : 1;
+  for (int Item = threadIdx.x; Item < HalfP * NLines * NB; Item += blockDim.x)
   {
-    const int Li = L0 + Idx / Cnt, I = First + 2 * (Idx % Cnt), G = G0 + I;
-    Real* X = Dir == 0 ? T + Li * Ld : T + Li;
-    const int S = Dir == 0 ? 1 : Ld;
+    int Line, I2;
+    if (Dir == 0) { Line = Item / HalfP; I2 = Item % HalfP; }
+    else { Line = Item % (NLines * NB); I2 = Item / (NLines * NB); }
+    const int Bs = Line / NLines;
+    Line -= Bs * NLines;
+    const int I = First + 2 * I2;
+    if (I >= W || Line >= Nl)
+      continue;
+    const int Li = L0 + Line, G = G0 + I;
+    Real* X = (Dir == 0 ? T + Li * Ld : T + Li) + Bs * SS;
+    constexpr int S = Dir == 0 ? 1 : Ld;
     Real L, R;
     if (I > 0)
       L = X[(I - 1) * S];
@@ -339,38 +350,123 @@ TileStep(Real* T, int Ld, int Dir, int G0, int W, int N, int L0, int Nl, int Q, 
   __syncthreads();
 }
 
-template <typename Real> __device__ __forceinline__ void
-TileScale(Real* T, int Ld, int Dir, int G0, int W, int L0, int Nl, Real Even, Real Odd)
+template <typename Real, int TX, int TY, int NB, int Dir> __device__ __forceinline__ void
+TileScale(Real* T, int G0, int W, int L0, int Nl, Real Even, Real Odd)
 {
-  for (int Idx = threadIdx.x; Idx < W * Nl; Idx += blockDim.x)
+  constexpr int Ld = TX + 9, EX = TX + 8, EY = TY + 8, SS = EY * Ld;
+  constexpr int NP = Dir == 0 ? EX : EY, NLines = Dir == 0 ? EY : EX;
+  for (int Item = threadIdx.x; Item < NP * NLines * NB; Item += blockDim.x)
   {
-    const int Li = L0 + Idx / W, I = Idx % W;
-    Real& V = Dir == 0 ? T[Li * Ld + I] : T[I * Ld + Li];
+    int Line, I;
+    if (Dir == 0) { Line = Item / NP; I = Item % NP; }
+    else { Line = Item % (NLines * NB); I = Item / (NLines * NB); }
+    const int Bs = Line / NLines;
+    Line -= Bs * NLines;
+    if (I >= W || Line >= Nl)
+      continue;
+    const int Li = L0 + Line;
+    Real& V = Dir == 0 ? T[Bs * SS + Li * Ld + I] : T[Bs * SS + I * Ld + Li];
     V *= ((G0 + I) & 1) ? Odd : Even;
   }
   __syncthreads();
 }
 
-template <typename Real> __device__ __forceinline__ void
-TileLift(Real* T, int Ld, int Dir, int G0, int W, int N, int L0, int Nl, bool Fwd)
+template <typename Real, int TX, int TY, int NB, int Dir> __device__ __forceinline__ void
+TileLift(Real* T, int G0, int W, int N, int L0, int Nl, bool Fwd)
 {
   if (N < 2)
     return;
   if (Fwd)
   {
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(Alpha97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(Beta97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(Gamma97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(Delta97));
-    TileScale(T, Ld, Dir, G0, W, L0, Nl, Real(1.0 / K97), Real(K97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 1, Real(Alpha97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 0, Real(Beta97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 1, Real(Gamma97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 0, Real(Delta97));
+    TileScale<Real, TX, TY, NB, Dir>(T, G0, W, L0, Nl, Real(1.0 / K97), Real(K97));
   }
   else
   {
-    TileScale(T, Ld, Dir, G0, W, L0, Nl, Real(K97), Real(1.0 / K97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(-Delta97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(-Gamma97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 0, Real(-Beta97));
-    TileStep(T, Ld, Dir, G0, W, N, L0, Nl, 1, Real(-Alpha97));
+    TileScale<Real, TX, TY, NB, Dir>(T, G0, W, L0, Nl, Real(K97), Real(1.0 / K97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 0, Real(-Delta97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 1, Real(-Gamma97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 0, Real(-Beta97));
+    TileStep<Real, TX, TY, NB, Dir>(T, G0, W, N, L0, Nl, 1, Real(-Alpha97));
+  }
+}
+
+/* whole-line lifting in registers of a segment that touches neither line end (the halo positions without both
+neighbours are left as they are, as in TileStep); local parity = global parity (the segment starts at an even
+position) */
+template <typename Real, int W> __device__ __forceinline__ void
+RegLift(Real (&X)[W], bool Fwd)
+{
+  if (Fwd)
+  {
+#pragma unroll
+    for (int I = 1; I + 1 < W; I += 2) X[I] += Real(Alpha97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 2; I + 1 < W; I += 2) X[I] += Real(Beta97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 1; I + 1 < W; I += 2) X[I] += Real(Gamma97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 2; I + 1 < W; I += 2) X[I] += Real(Delta97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 0; I < W; ++I) X[I] *= (I & 1) ? Real(K97) : Real(1.0 / K97);
+  }
+  else
+  {
+#pragma unroll
+    for (int I = 0; I < W; ++I) X[I] *= (I & 1) ? Real(1.0 / K97) : Real(K97);
+#pragma unroll
+    for (int I = 2; I + 1 < W; I += 2) X[I] += Real(-Delta97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 1; I + 1 < W; I += 2) X[I] += Real(-Gamma97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 2; I + 1 < W; I += 2) X[I] += Real(-Beta97) * (X[I - 1] + X[I + 1]);
+#pragma unroll
+    for (int I = 1; I + 1 < W; I += 2) X[I] += Real(-Alpha97) * (X[I - 1] + X[I + 1]);
+  }
+}
+
+/* interior tiles: rows (Dir 0) or columns (Dir 1) [L0, L0 + Nl) of NB slices, one line per thread */
+template <typename Real, int TX, int TY, int NB, int Dir> __device__ __forceinline__ void
+RegLiftTile(Real* T, int L0, int Nl, bool Fwd)
+{
+  constexpr int Ld = TX + 9, SS = (TY + 8) * Ld, W = Dir == 0 ? TX + 8 : TY + 8;
+  for (int Item = threadIdx.x; Item < Nl * NB; Item += blockDim.x)
+  {
+    const int Bs = Item / Nl, Li = L0 + Item % Nl;
+    Real* P = T + Bs * SS + (Dir == 0 ? Li * Ld : Li);
+    constexpr int S = Dir == 0 ? 1 : Ld;
+    Real X[W];
+#pragma unroll
+    for (int I = 0; I < W; ++I) X[I] = P[I * S];
+    RegLift<Real, W>(X, Fwd);
+#pragma unroll
+    for (int I = 0; I < W; ++I) P[I * S] = X[I];
+  }
+  __syncthreads();
+}
+
+/* table-driven Z lifting: ops of group K (after sample K entered the ring; group N: the tail). Op: (kind << 16)
+| position, kind 0..3: lifting step, 4: emit. Built on the host (BuildZSched) with the same lazy schedule. */
+template <typename Real, typename EmitF> __device__ __forceinline__ void
+ZRun(const int* ZStart, const int* ZOps, int K, int N, const Real* C, Real* Rg, int NT, EmitF&& Emit)
+{
+  const int B = __ldg(&ZStart[K]), E = __ldg(&ZStart[K + 1]);
+  for (int O = B; O < E; ++O)
+  {
+    const int Op = __ldg(&ZOps[O]);
+    const int Kind = Op >> 16, P = Op & 0xFFFF;
+    if (Kind == 4)
+    {
+      Emit(P);
+      continue;
+    }
+    Real L = P > 0 ? ZAt(Rg, NT, P - 1) : ZExtL(Rg, NT, N);
+    Real R = P + 1 < N ? ZAt(Rg, NT, P + 1) : ZExtR(Rg, NT, N);
+    const Real Cf = Kind == 0 ? C[0] : Kind == 1 ? C[1] : Kind == 2 ? C[2] : C[3];
+    Rg[(P & (ZRing - 1)) * NT] += Cf * (L + R);
   }
 }
 
@@ -380,10 +476,12 @@ struct lift3_args
   int Axes;       // lifted axes (bit a: axis a)
   int64_t Isx, Isy, Isz; // forward: input element strides (low pass of the finer level: 2 on lifted axes)
   int Lx, Ly, Lz; // inverse: low-pass array dims
+  const int* ZStart; // Z schedule (BuildZSched) for Nz
+  const int* ZOps;
 };
 
-/* Forward: In (type Ti, strided) -> Out (dense Real, level dims) */
-template <typename Ti, typename Real, int TX, int TY> __global__ void __launch_bounds__(TX * TY)
+/* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting */
+template <typename Ti, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__(TX * TY)
 KLift3F(const Ti* In, Real* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
@@ -396,49 +494,99 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
-  constexpr int Ld = TX + 8 + 1;
-  Real* T = (Real*)SmemRaw;                       // [(TY + 8) * Ld]
-  Real* Ring = T + (TY + 8) * Ld;                 // [ZRing * NT]
+  // interior tile: full halo on both lifted axes, the segments touch neither line end (register path)
+  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
+                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
+  const Real Cz[4] = { Real(Alpha97), Real(Beta97), Real(Gamma97), Real(Delta97) };
+  Real* T = (Real*)SmemRaw;   // [NB][(TY + 8) * Ld]
+  Real* Ring = T + NB * SS;   // [ZRing * NT]
   const int Tid = threadIdx.x, Tx = Tid % TX, Ty = Tid / TX;
   const int X = X0 + Tx, Y = Y0 + Ty;
   const bool Mine = X < A.Nx && Y < A.Ny;
   Real* Rg = Ring + Tid;
-  zsteps<Real> St = { { 1, 0, 1, 0 }, { Real(Alpha97), Real(Beta97), Real(Gamma97), Real(Delta97) } };
-  zstate S;
-  ZInit(S, A.Nz, St.Q);
   const int64_t Plane = int64_t(A.Nx) * A.Ny;
   auto Emit = [&](int O) {
     if (Mine)
       Out[O * Plane + int64_t(Y) * A.Nx + X] = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
   };
-  for (int K = 0; K < A.Nz; ++K)
+  constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
+  int64_t Off[PF];
+  int SmI[PF];
+  Real Pf[NB][PF];
+  auto Prefetch = [&](int K0) {
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+#pragma unroll
+      for (int J = 0; J < PF; ++J)
+        if (SmI[J] >= 0 && K0 + Bs < A.Nz)
+          Pf[Bs][J] = Real(In[Off[J] + int64_t(K0 + Bs) * A.Isz]);
+  };
+#pragma unroll
+  for (int J = 0; J < PF; ++J)
   {
-    for (int Idx = Tid; Idx < Wx * Wy; Idx += NT)
+    int Idx = Tid + J * NT;
+    SmI[J] = -1;
+    Off[J] = 0;
+    if (Idx < Wx * Wy)
     {
       int Iy = Idx / Wx, Ix = Idx % Wx;
-      T[Iy * Ld + Ix] = Real(In[int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy + int64_t(K) * A.Isz]);
+      SmI[J] = Iy * Ld + Ix;
+      Off[J] = int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy;
     }
-    __syncthreads();
-    if (Hx)
-      TileLift(T, Ld, 0, Gx0, Wx, A.Nx, 0, Wy, true);
-    if (Hy)
-      TileLift(T, Ld, 1, Gy0, Wy, A.Ny, X0 - Gx0, min(TX, A.Nx - X0), true);
-    Real V = Mine ? T[(Y - Gy0) * Ld + (X - Gx0)] : Real(0);
-    __syncthreads();
-    if (LiftZ)
-    {
-      Rg[(K & (ZRing - 1)) * NT] = V;
-      S.R = K + 1;
-      ZAdvance(S, St, Rg, NT, Emit);
-    }
-    else if (Mine)
-      Out[K * Plane + int64_t(Y) * A.Nx + X] = V;
   }
+  Prefetch(0);
+  for (int K0 = 0; K0 < A.Nz; K0 += NB)
+  {
+    const int Nb = min(NB, A.Nz - K0);
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+#pragma unroll
+      for (int J = 0; J < PF; ++J)
+        if (SmI[J] >= 0 && Bs < Nb)
+          T[Bs * SS + SmI[J]] = Pf[Bs][J];
+    if (K0 + NB < A.Nz)
+      Prefetch(K0 + NB);
+    __syncthreads();
+    if (Inner)
+    {
+      RegLiftTile<Real, TX, TY, NB, 0>(T, 0, TY + 8, true);
+      RegLiftTile<Real, TX, TY, NB, 1>(T, 4, TX, true);
+    }
+    else
+    {
+      if (Hx)
+        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
+      if (Hy)
+        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, X0 - Gx0, min(TX, A.Nx - X0), true);
+    }
+    Real V[NB];
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+      V[Bs] = Mine ? T[Bs * SS + (Y - Gy0) * Ld + (X - Gx0)] : Real(0);
+    __syncthreads();
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+    {
+      if (Bs >= Nb)
+        break;
+      const int K = K0 + Bs;
+      if (LiftZ)
+      {
+        Rg[(K & (ZRing - 1)) * NT] = V[Bs];
+        ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
+      }
+      else if (Mine)
+        Out[K * Plane + int64_t(Y) * A.Nx + X] = V[Bs];
+    }
+  }
+  if (LiftZ)
+    ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, NT, Emit);
 }
 
 /* Inverse: coefficients Coef (dense Real, level dims) with the low pass taken from Low (dims Lx, Ly, Lz) at
-the even positions of the lifted axes -> Out (type To, dense) */
-template <typename To, typename Real, int TX, int TY> __global__ void __launch_bounds__((TX + 8) * (TY + 8))
+the even positions of the lifted axes -> Out (type To, dense); output slices are lifted in batches of NB */
+template <typename To, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__((TX + 8) * (TY + 8))
 KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
@@ -446,73 +594,95 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   const int Hx = (A.Axes & 1) && A.Nx >= 2 ? 4 : 0, Hy = (A.Axes & 2) && A.Ny >= 2 ? 4 : 0;
   const bool LiftZ = (A.Axes & 4) && A.Nz >= 2;
   const int X0 = blockIdx.x * TX, Y0 = blockIdx.y * TY;
-  // segments: 4-sample halo; a tile at the far end starts at <= N - 12 so that the right extension (N - 2, N - 4,
-  // N - 6) sees samples that are still exact after the 4 steps
   const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
-  constexpr int Ld = TX + 8 + 1;
+  // interior tile: full halo on both lifted axes, the segments touch neither line end (register path)
+  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
+                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
+  const Real Cz[4] = { Real(-Delta97), Real(-Gamma97), Real(-Beta97), Real(-Alpha97) };
   Real* T = (Real*)SmemRaw;
-  Real* Ring = T + (TY + 8) * Ld;
+  Real* Ring = T + NB * SS;
   const int Tid = threadIdx.x, Ix = Tid % (TX + 8), Iy = Tid / (TX + 8);
   const bool Col = Ix < Wx && Iy < Wy;
   const int X = Gx0 + Ix, Y = Gy0 + Iy;
   Real* Rg = Ring + Tid;
-  zsteps<Real> St = { { 0, 1, 0, 1 }, { Real(-Delta97), Real(-Gamma97), Real(-Beta97), Real(-Alpha97) } };
-  zstate S;
-  ZInit(S, A.Nz, St.Q);
   const int64_t Plane = int64_t(A.Nx) * A.Ny, LPlane = int64_t(A.Lx) * A.Ly;
   const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0, Sz = (A.Axes & 4) ? 1 : 0;
   const int Ox = X0 - Gx0, Nox = min(TX, A.Nx - X0), Oy = Y0 - Gy0, Noy = min(TY, A.Ny - Y0);
+  int Pend = 0, PendO = 0; // slices waiting in T (block-uniform): PendO .. PendO + Pend - 1
+  auto Flush = [&]() {
+    if (!Pend)
+      return;
+    __syncthreads();
+    if (Inner)
+    {
+      RegLiftTile<Real, TX, TY, NB, 1>(T, 0, TX + 8, false);
+      RegLiftTile<Real, TX, TY, NB, 0>(T, 4, TY, false);
+    }
+    else
+    {
+      if (Hy)
+        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
+      if (Hx)
+        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
+    }
+    for (int Idx = Tid; Idx < Nox * Noy * Pend; Idx += NT)
+    {
+      int Bs = Idx / (Nox * Noy), R = Idx - Bs * (Nox * Noy);
+      int Jy = R / Nox, Jx = R % Nox;
+      Out[(PendO + Bs) * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = To(T[Bs * SS + (Oy + Jy) * Ld + Ox + Jx]);
+    }
+    __syncthreads();
+    PendO += Pend;
+    Pend = 0;
+  };
   auto Slice = [&](int O, Real V) { // V: this column's sample at z = O after the Z inverse
     if (Col)
-      T[Iy * Ld + Ix] = V;
-    __syncthreads();
-    if (Hy)
-      TileLift(T, Ld, 1, Gy0, Wy, A.Ny, 0, Wx, false);
-    if (Hx)
-      TileLift(T, Ld, 0, Gx0, Wx, A.Nx, Oy, Noy, false);
-    for (int Idx = Tid; Idx < Nox * Noy; Idx += NT)
-    {
-      int Jy = Idx / Nox, Jx = Idx % Nox;
-      Out[O * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = To(T[(Oy + Jy) * Ld + Ox + Jx]);
-    }
-    __syncthreads();
+      T[Pend * SS + Iy * Ld + Ix] = V;
+    ++Pend;
+    if (Pend == NB)
+      Flush();
   };
   auto Emit = [&](int O) { Slice(O, ZAt(Rg, NT, O)); };
+  auto Fetch = [&](int K) -> Real {
+    if (!Col)
+      return Real(0);
+    const bool IsLow = (!Sx || !(X & 1)) && (!Sy || !(Y & 1)) && (!Sz || !(K & 1));
+    return IsLow ? Low[int64_t(K >> Sz) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)] : Coef[K * Plane + int64_t(Y) * A.Nx + X];
+  };
+  Real Next = Fetch(0);
   for (int K = 0; K < A.Nz; ++K)
   {
-    Real V = 0;
-    if (Col)
-    {
-      const bool IsLow = (!Sx || !(X & 1)) && (!Sy || !(Y & 1)) && (!Sz || !(K & 1));
-      if (IsLow)
-        V = Low[int64_t(K >> Sz) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)];
-      else
-        V = Coef[K * Plane + int64_t(Y) * A.Nx + X];
-    }
+    Real V = Next;
+    if (K + 1 < A.Nz)
+      Next = Fetch(K + 1);
     if (LiftZ)
     {
       Rg[(K & (ZRing - 1)) * NT] = V * ((K & 1) ? Real(1.0 / K97) : Real(K97));
-      S.R = K + 1;
-      ZAdvance(S, St, Rg, NT, Emit);
+      ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
     }
     else
       Slice(K, V);
   }
+  if (LiftZ)
+    ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, NT, Emit);
+  Flush();
 }
 
-template <typename Real, int TX, int TY> static size_t
+template <typename Real, int TX, int TY, int NB> static size_t
 Lift3SmemF()
 {
-  return sizeof(Real) * (size_t(TY + 8) * (TX + 9) + size_t(ZRing) * TX * TY);
+  return sizeof(Real) * (size_t(NB) * (TY + 8) * (TX + 9) + size_t(ZRing) * TX * TY);
 }
 
-template <typename Real, int TX, int TY> static size_t
+template <typename Real, int TX, int TY, int NB> static size_t
 Lift3SmemI()
 {
-  return sizeof(Real) * (size_t(TY + 8) * (TX + 9) + size_t(ZRing) * (TX + 8) * (TY + 8));
+  return sizeof(Real) * (size_t(NB) * (TY + 8) * (TX + 9) + size_t(ZRing) * (TX + 8) * (TY + 8));
 }
+
 
 
 /* ------------------------------------------------------------------------------------------------
@@ -1617,6 +1787,61 @@ KMinMax(const T* X, int64_t N, double* Out)
 Host side
 ------------------------------------------------------------------------------------------------ */
 
+
+/* Z streaming schedule (lazy evaluation of the 4 lifting steps, same rules as the validated reference): for
+each received sample K (and a final group N), the steps to run and the samples to emit */
+static void
+BuildZSched(int N, bool Fwd, std::vector<int>* Start, std::vector<int>* Ops)
+{
+  const int Q[4] = { Fwd ? 1 : 0, Fwd ? 0 : 1, Fwd ? 1 : 0, Fwd ? 0 : 1 };
+  int Nx[4] = { Q[0], Q[1], Q[2], Q[3] };
+  int R = 0, O = 0;
+  auto Avail = [&](int Upto) {
+    int A = R;
+    for (int K = 0; K < Upto; ++K)
+      if (Nx[K] < N)
+        A = std::min(A, Nx[K]);
+    return A;
+  };
+  auto Advance = [&]() {
+    bool Prog = true;
+    while (Prog)
+    {
+      Prog = false;
+      for (int K = 0; K < 4; ++K)
+      {
+        int P = Nx[K];
+        if (P >= N)
+          continue;
+        int Need = (P + 1 >= N) ? N : P + 2;
+        if (P == 0)
+          Need = std::max(Need, std::min(N, 6));
+        if (Avail(K) < Need)
+          continue;
+        if (K > 0 && P >= N - 7 && Nx[K - 1] < N)
+          continue;
+        Ops->push_back((K << 16) | P);
+        Nx[K] = P + 2;
+        Prog = true;
+      }
+    }
+    int A = Avail(4);
+    while (O < A)
+      Ops->push_back((4 << 16) | O++);
+  };
+  Start->clear();
+  Ops->clear();
+  for (int K = 0; K < N; ++K)
+  {
+    Start->push_back(int(Ops->size()));
+    R = K + 1;
+    Advance();
+  }
+  Start->push_back(int(Ops->size()));
+  Advance();
+  Start->push_back(int(Ops->size()));
+}
+
 struct codec_impl
 {
   host_plan Plan;
@@ -1635,6 +1860,8 @@ struct codec_impl
   size_t LevelBytes[MaxLevels] = {};
   void* Rec[MaxLevels] = {};  // fused inverse: reconstruction of each level >= 1
   void* Tmp0 = nullptr;       // separable axes: level-0 working array
+  int* DZ = nullptr;          // Z schedules: per (N, direction): [start (N + 2)][ops]
+  std::map<std::pair<int, int>, std::pair<int64_t, int64_t>> ZOff;
   bool Fused = true;
   uint8_t* DExps = nullptr;
   uint32_t* DSizes = nullptr;
@@ -1692,7 +1919,7 @@ struct codec_impl
     }
     cudaFree(DExps); cudaFree(DSizes); cudaFree(DUnitBase); cudaFree(DScratch); cudaFree(DCursor); cudaFree(DError);
     cudaFree(DTot); cudaFree(DUnitOff); cudaFree(DSegLen); cudaFree(DSegOff); cudaFree(DTopTree); cudaFree(DTopBits); cudaFree(DMinMax);
-    cudaFree(DCubTmp); cudaFree(DOut); cudaFree(Tmp0); Tmp0 = nullptr;
+    cudaFree(DCubTmp); cudaFree(DOut); cudaFree(Tmp0); Tmp0 = nullptr; cudaFree(DZ); DZ = nullptr; ZOff.clear();
     cudaFree(DRaw); cudaFree(DAnsPtrs); cudaFree(DAnsSz); cudaFree(DAnsOff); cudaFree(DAnsTemp); cudaFree(DAnsStatus);
     DRaw = nullptr; DAnsPtrs = nullptr; DAnsSz = nullptr; DAnsOff = nullptr; DAnsTemp = nullptr; DAnsStatus = nullptr; AnsOk = false;
     DExps = nullptr; DSizes = nullptr; DUnitBase = nullptr; DScratch = nullptr; DCursor = nullptr; DError = nullptr;
@@ -1751,6 +1978,24 @@ struct codec_impl
     CK(cudaMalloc(&DError, 4));
     if (D.SepAxes)
       CK(cudaMalloc(&Tmp0, LevelBytes[0]));
+    { // Z schedules of the fused levels
+      std::vector<int> All, St, Op;
+      for (int L = 0; L < D.NLevels; ++L)
+        for (int F = 0; F < 2; ++F)
+        {
+          int N = D.Levels[L].D[2];
+          if (N < 2 || ZOff.count({ N, F }))
+            continue;
+          BuildZSched(N, F == 1, &St, &Op);
+          int64_t S0 = int64_t(All.size());
+          All.insert(All.end(), St.begin(), St.end());
+          int64_t O0 = int64_t(All.size());
+          All.insert(All.end(), Op.begin(), Op.end());
+          ZOff[{ N, F }] = { S0, O0 };
+        }
+      if (!All.empty() && !Upload(&DZ, All))
+        return false;
+    }
     Fused = !(getenv("IDX2GPU_FUSED") && atoi(getenv("IDX2GPU_FUSED")) == 0);
     const int NSeg = (D.NUnits + SegUnits - 1) / SegUnits;
     CK(cudaMalloc(&DTot, size_t(D.NUnits) * 4));
@@ -1953,12 +2198,19 @@ struct codec_impl
   template <typename Ti, typename Real> bool Lift3F(const Ti* In, int64_t Isx, int64_t Isy, int64_t Isz, Real* Out,
                                                     const int* LD, int Axes, cudaStream_t S)
   {
-    constexpr int TX = 32, TY = 16;
-    lift3_args A{ LD[0], LD[1], LD[2], Axes, Isx, Isy, Isz, 0, 0, 0 };
-    const size_t Sm = Lift3SmemF<Real, TX, TY>();
-    CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
+    static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
+    lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, Isx, Isy, Isz, 0, 0, 0, nullptr, nullptr };
+    if (LD[2] >= 2)
+    {
+      auto Z = ZOff.at({ LD[2], 1 });
+      A.ZStart = DZ + Z.first;
+      A.ZOps = DZ + Z.second;
+    }
+    const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
+    CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
-    KLift3F<Ti, Real, TX, TY><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+    KLift3F<Ti, Real, TX, TY, NB><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
     CK(cudaGetLastError());
     return true;
   }
@@ -1966,12 +2218,19 @@ struct codec_impl
   template <typename To, typename Real> bool Lift3I(const Real* Coef, const Real* Low, const int* LL, To* Out, const int* LD,
                                                     int Axes, cudaStream_t S)
   {
-    constexpr int TX = 32, TY = sizeof(Real) == 4 ? 16 : 8;
-    lift3_args A{ LD[0], LD[1], LD[2], Axes, 0, 0, 0, LL[0], LL[1], LL[2] };
-    const size_t Sm = Lift3SmemI<Real, TX, TY>();
-    CK(cudaFuncSetAttribute(KLift3I<To, Real, TX, TY>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    constexpr int TX = 32, TY = sizeof(Real) == 4 ? 16 : 8, NB = sizeof(Real) == 4 ? 4 : 1;
+    static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
+    lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr };
+    if (LD[2] >= 2)
+    {
+      auto Z = ZOff.at({ LD[2], 0 });
+      A.ZStart = DZ + Z.first;
+      A.ZOps = DZ + Z.second;
+    }
+    const size_t Sm = Lift3SmemI<Real, TX, TY, NB>();
+    CK(cudaFuncSetAttribute(KLift3I<To, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
-    KLift3I<To, Real, TX, TY><<<Gd, (TX + 8) * (TY + 8), Sm, S>>>(Coef, Low, Out, A);
+    KLift3I<To, Real, TX, TY, NB><<<Gd, (TX + 8) * (TY + 8), Sm, S>>>(Coef, Low, Out, A);
     CK(cudaGetLastError());
     return true;
   }
