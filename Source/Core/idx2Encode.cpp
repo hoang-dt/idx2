@@ -445,7 +445,8 @@ WriteBrickSubbandExponentV11(idx2_file* Idx2, encode_data* E, u64 Brick, u16 Val
 level array (used for the boundary-aware weights). */
 static void
 EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const volume& BVol,
-                 const v3i& Valid3, const v3i& Origin3 = v3i(0), const v3i* LevelDims3 = nullptr)
+                 const v3i& Valid3, const v3i& Origin3 = v3i(0), const v3i* LevelDims3 = nullptr,
+                 const v3i* GlobalOrigin3 = nullptr)
 {
   brick_coder_ws* Ws = &EncWs_.Ws;
   const u64 Brick = E->Brick[E->Level];
@@ -457,7 +458,8 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
   f64 Wbuf[3][256];
   f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
   if (LevelDims3)
-    SubbandAxisWeightsGlobal(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3, Origin3, *LevelDims3, W3,
+    SubbandAxisWeightsGlobal(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3,
+                             GlobalOrigin3 ? *GlobalOrigin3 : Origin3, *LevelDims3, W3,
                              Idx2->SeparableAxes, Idx2->SeparablePasses);
   else
     SubbandAxisWeights(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3, Valid3, W3);
@@ -893,12 +895,27 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       Ed->Brick[L] = GetLinearBrick(*Idx2, L, B3);
       v3i Origin3 = B3 * Idx2->BrickDims3;
       v3i Valid3 = Min(Idx2->BrickDims3, D3 - Origin3);
+      /* copy the brick out of the level array once (contiguous rows), then gather from the copy */
+      static thread_local brick_volume Local;
+      if (!Local.Vol.Buffer)
+        Resize(&Local.Vol, Idx2->BrickDims3, dtype::float64, &Mallocator());
+      {
+        prof_scope Ps(&ProfGather_);
+        v3i BD3 = Idx2->BrickDims3;
+        f64* Dst = (f64*)Local.Vol.Buffer.Data;
+        const f64* Src = (const f64*)A.Vol.Buffer.Data;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+            memcpy(Dst + (i64(Z) * BD3.Y + Y) * BD3.X,
+                   Src + (i64(Origin3.Z + Z) * D3.Y + Origin3.Y + Y) * D3.X + Origin3.X,
+                   Valid3.X * sizeof(f64));
+      }
       idx2_For (i8, Sb, 0, (i8)Size(Sbs))
       {
         if (Sb == 0 && !Coarsest)
           continue;
         Ed->Subband = Sb;
-        EncodeSubbandV11(Idx2, Ed, Sbs[Sb], Sb, A.Vol, Valid3, Origin3, &D3);
+        EncodeSubbandV11(Idx2, Ed, Sbs[Sb], Sb, Local.Vol, Valid3, v3i(0), &D3, &Origin3);
       }
     };
     if (!Pool)

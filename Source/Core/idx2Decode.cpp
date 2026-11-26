@@ -749,7 +749,14 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     v3i WLo3 = Win[L].Lo3, WD3 = Win[L].Hi3 - Win[L].Lo3 + 1;
     brick_volume Cur;
     Resize(&Cur.Vol, WD3, dtype::float64, &Mallocator());
-    memset(Cur.Vol.Buffer.Data, 0, Size(Cur.Vol.Buffer));
+    {
+      i64 Plane = i64(WD3.X) * WD3.Y;
+      f64* Cz = (f64*)Cur.Vol.Buffer.Data;
+      int NT = Max(1, P.NThreads);
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (int Z = 0; Z < WD3.Z; ++Z)
+        memset(Cz + Z * Plane, 0, Plane * sizeof(f64));
+    }
     f64* C = (f64*)Cur.Vol.Buffer.Data;
 
     /* low pass positions from the coarser level */
@@ -793,16 +800,32 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     auto DecodeOne = [&](decode_state Ds, bool Par) {
       v3i Origin3 = Ds.Brick3 * BD3;
       v3i Valid3 = Min(BD3, LD[L] - Origin3);
+      /* decode into a local copy of the brick (contiguous), then copy it back to the window */
+      static thread_local brick_volume Local;
+      if (!Local.Vol.Buffer || !(Dims(Local.Vol) == BD3))
+      {
+        if (Local.Vol.Buffer)
+          Dealloc(&Local.Vol);
+        Resize(&Local.Vol, BD3, dtype::float64, &Mallocator());
+      }
+      f64* Lb = (f64*)Local.Vol.Buffer.Data;
+      f64* Wb = C + (i64(Origin3.Z - WLo3.Z) * WD3.Y + (Origin3.Y - WLo3.Y)) * WD3.X + (Origin3.X - WLo3.X);
+      for (int Z = 0; Z < Valid3.Z; ++Z)
+        for (int Y = 0; Y < Valid3.Y; ++Y)
+          memcpy(Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Valid3.X * sizeof(f64));
       for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
       {
         if (Sb == 0 && !Coarsest)
           continue;
         Ds.Subband = Sb;
-        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Cur.Vol, Valid3, Par,
-                                       Origin3 - WLo3, &LD[L], Origin3);
+        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Local.Vol, Valid3, Par,
+                                       v3i(0), &LD[L], Origin3);
         if (!Result)
           ++Failed;
       }
+      for (int Z = 0; Z < Valid3.Z; ++Z)
+        for (int Y = 0; Y < Valid3.Y; ++Y)
+          memcpy(Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Valid3.X * sizeof(f64));
     };
     {
       dprof_scope Ps(&DProfBrick_);
