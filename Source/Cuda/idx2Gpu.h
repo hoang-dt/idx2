@@ -19,7 +19,7 @@ namespace idx2gpu
 struct stream_header
 {
   uint32_t Magic = 0x32584449; // "IDX2"
-  uint32_t Version = 3;
+  uint32_t Version = 4;
   int32_t Dims[3] = { 0, 0, 0 };
   int32_t F64Input = 0;
   int32_t F32Transform = 1;
@@ -39,6 +39,7 @@ struct stream_header
   int32_t Lossless = 0;
   uint32_t AnsChunkBytes = 0;
   uint64_t AnsChunks = 0;
+  double Center = 0; // subtracted before the transform (the mean), added back after the inverse
 };
 
 struct codec_impl;

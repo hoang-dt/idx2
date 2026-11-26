@@ -50,6 +50,16 @@ constexpr double Gamma97 = 0.882911075530934;
 constexpr double Delta97 = 0.443506852043971;
 constexpr double K97 = 1.230174104914001;
 
+/* v + Off in the wider of the two types, converted to To */
+template <typename To, typename Ti> __device__ __forceinline__ To
+AddOff(Ti V, double Off)
+{
+  if (sizeof(To) > sizeof(Ti))
+    return To(V) + To(Off);
+  return To(V + Ti(Off));
+}
+
+
 
 /* ------------------------------------------------------------------------------------------------
 Lifting: a block holds NL lines of n samples in shared memory (position-major: sh[p * NLp + line]); the
@@ -163,7 +173,7 @@ memory; forward: lift the prefix, store it in Mallat order; inverse: the reverse
 the input (forward) or output (inverse). Lines: line l = (i, j) starts at i * Si + j * Sj, samples Sa apart. */
 template <typename Ti, typename To, typename Real> __global__ void
 KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int NPasses,
-        int Forward, int XMajor)
+        int Forward, int XMajor, double OffIn, double OffOut)
 {
   extern __shared__ unsigned char SmemRaw[];
   const int NLp = NL + 1;
@@ -177,7 +187,7 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
     if (XMajor) { Li = Idx / N; P = Idx % N; }
     else { Li = Idx % Nl; P = Idx / Nl; }
     int64_t L = L0 + Li;
-    A[P * NLp + Li] = Real(In[(L % Ni) * Si + (L / Ni) * Sj + P * Sa]);
+    A[P * NLp + Li] = AddOff<Real, Ti>(In[(L % Ni) * Si + (L / Ni) * Sj + P * Sa], -OffIn);
   }
   __syncthreads();
   int Ext[32];
@@ -242,7 +252,7 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
     if (XMajor) { Li = Idx / N; P = Idx % N; }
     else { Li = Idx % Nl; P = Idx / Nl; }
     int64_t L = L0 + Li;
-    Out[(L % Ni) * Si + (L / Ni) * Sj + P * Sa] = To(A[P * NLp + Li]);
+    Out[(L % Ni) * Si + (L / Ni) * Sj + P * Sa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
   }
 }
 
@@ -273,10 +283,10 @@ KInsertLowPass(Real* A, const int3 D, const Real* B, const int3 N, const int3 S)
 }
 
 template <typename To, typename Ti> __global__ void
-KConvert(To* Dst, const Ti* Src, int64_t N)
+KConvert(To* Dst, const Ti* Src, int64_t N, double Off = 0)
 {
   for (int64_t I = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; I < N; I += int64_t(gridDim.x) * blockDim.x)
-    Dst[I] = To(Src[I]);
+    Dst[I] = AddOff<To, Ti>(Src[I], Off);
 }
 
 
@@ -566,6 +576,7 @@ struct lift3_args
   int Lx, Ly, Lz; // inverse: low-pass array dims
   const int* ZStart; // Z schedule (BuildZSched) for Nz
   const int* ZOps;
+  double Off;        // forward: subtracted from the input; inverse: added to the output
 };
 
 /* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting */
@@ -608,7 +619,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
         if (SmI[J] >= 0 && K0 + Bs < A.Nz)
-          Pf[Bs][J] = Real(In[Off[J] + int64_t(K0 + Bs) * A.Isz]);
+          Pf[Bs][J] = AddOff<Real, Ti>(In[Off[J] + int64_t(K0 + Bs) * A.Isz], -A.Off);
   };
 #pragma unroll
   for (int J = 0; J < PF; ++J)
@@ -720,7 +731,7 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
     {
       int Bs = Idx / (Nox * Noy), R = Idx - Bs * (Nox * Noy);
       int Jy = R / Nox, Jx = R % Nox;
-      Out[(PendO + Bs) * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = To(T[Bs * SS + (Oy + Jy) * Ld + Ox + Jx]);
+      Out[(PendO + Bs) * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = AddOff<To, Real>(T[Bs * SS + (Oy + Jy) * Ld + Ox + Jx], A.Off);
     }
     __syncthreads();
     PendO += Pend;
@@ -787,7 +798,7 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0, Sz = (A.Axes & 4) ? 1 : 0;
   auto Emit = [&](int O) {
     if (Mine)
-      Out[O * Plane + int64_t(Y) * A.Nx + X] = To(ZAt(Rg, NT, O));
+      Out[O * Plane + int64_t(Y) * A.Nx + X] = AddOff<To, Real>(ZAt(Rg, NT, O), A.Off);
   };
   constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
   int SmI[PF], Gx[PF], Gy[PF];
@@ -862,7 +873,7 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
         ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
       }
       else if (Mine)
-        Out[K * Plane + int64_t(Y) * A.Nx + X] = To(V[Bs]);
+        Out[K * Plane + int64_t(Y) * A.Nx + X] = AddOff<To, Real>(V[Bs], A.Off);
     }
   }
   if (LiftZ)
@@ -2409,24 +2420,34 @@ KMoveUnits(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* To
   }
 }
 
+/* per block: min, max, sum (in the input type per thread; the sum only centres the data) */
 template <typename T> __global__ void
 KMinMax(const T* X, int64_t N, double* Out)
 {
-  double Lo = 1e308, Hi = -1e308;
+  T Lo = X[0], Hi = X[0];
+  T Sm = 0, Sq = 0;
+  const T X0 = X[0]; // sums of (x - x0): no cancellation for offset data
   for (int64_t I = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; I < N; I += int64_t(gridDim.x) * blockDim.x)
   {
-    double V = double(X[I]);
-    Lo = fmin(Lo, V);
-    Hi = fmax(Hi, V);
+    const T V = X[I];
+    Lo = V < Lo ? V : Lo;
+    Hi = V > Hi ? V : Hi;
+    const T Dv = V - X0;
+    Sm += Dv;
+    Sq += Dv * Dv;
   }
   typedef cub::BlockReduce<double, 256> reduce_t;
-  __shared__ typename reduce_t::TempStorage T1, T2;
-  double L = reduce_t(T1).Reduce(Lo, cuda::minimum<>{});
-  double H = reduce_t(T2).Reduce(Hi, cuda::maximum<>{});
+  __shared__ typename reduce_t::TempStorage T1, T2, T3, T4;
+  double L = reduce_t(T1).Reduce(double(Lo), cuda::minimum<>{});
+  double H = reduce_t(T2).Reduce(double(Hi), cuda::maximum<>{});
+  double U = reduce_t(T3).Sum(double(Sm));
+  double Q = reduce_t(T4).Sum(double(Sq));
   if (threadIdx.x == 0)
   {
-    Out[2 * blockIdx.x] = L;
-    Out[2 * blockIdx.x + 1] = H;
+    Out[4 * blockIdx.x] = L;
+    Out[4 * blockIdx.x + 1] = H;
+    Out[4 * blockIdx.x + 2] = U;
+    Out[4 * blockIdx.x + 3] = Q;
   }
 }
 
@@ -2547,6 +2568,7 @@ struct codec_impl
   uint8_t* DOut = nullptr;
   size_t OutCap = 0;
   stream_header Hdr;
+  double Std = 0; // standard deviation of the input (last Compress)
   std::string Err;
   char StatsBuf[512] = {};
 
@@ -2658,7 +2680,7 @@ struct codec_impl
     CK(cudaMalloc(&DSegOff, size_t(NSeg) * 8));
     CK(cudaMalloc(&DTopTree, size_t(2 * NSeg) * 4));
     CK(cudaMalloc(&DTopBits, 8));
-    CK(cudaMalloc(&DMinMax, 2 * 1024 * 8));
+    CK(cudaMalloc(&DMinMax, 4 * 1024 * 8));
     size_t T1 = 0, T2 = 0;
     cub::DeviceScan::ExclusiveScan(nullptr, T1, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), int(D.NUnits));
     cub::DeviceScan::ExclusiveScan(nullptr, T2, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), NSeg);
@@ -2852,11 +2874,11 @@ struct codec_impl
 
   /* fused forward lifting of one level: In (strided, type Ti) -> Out (dense, level dims) */
   template <typename Ti, typename Real> bool Lift3F(const Ti* In, int64_t Isx, int64_t Isy, int64_t Isz, Real* Out,
-                                                    const int* LD, int Axes, cudaStream_t S)
+                                                    const int* LD, int Axes, cudaStream_t S, double Off = 0)
   {
     constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
     static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
-    lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, Isx, Isy, Isz, 0, 0, 0, nullptr, nullptr };
+    lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, Isx, Isy, Isz, 0, 0, 0, nullptr, nullptr, Off };
     if (LD[2] >= 2)
     {
       auto Z = ZOff.at({ LD[2], 1 });
@@ -2872,14 +2894,14 @@ struct codec_impl
   }
   /* fused inverse lifting of one level: Coef (detail) + Low (low pass, dims LL) -> Out (type To) */
   template <typename To, typename Real> bool Lift3I(const Real* Coef, const Real* Low, const int* LL, To* Out, const int* LD,
-                                                    int Axes, cudaStream_t S)
+                                                    int Axes, cudaStream_t S, double Off = 0)
   {
     static const bool Exact = getenv("IDX2GPU_EXACT_INV") && atoi(getenv("IDX2GPU_EXACT_INV"));
     if (!Exact)
     { // same structure as the forward kernel (XY then Z)
       constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
       static const int AxMask2 = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7;
-      lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask2, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr };
+      lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask2, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr, Off };
       if (LD[2] >= 2)
       {
         auto Z = ZOff.at({ LD[2], 0 });
@@ -2895,7 +2917,7 @@ struct codec_impl
     }
     constexpr int TX = 32, TY = sizeof(Real) == 4 ? 16 : 8, NB = sizeof(Real) == 4 ? 4 : 1;
     static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
-    lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr };
+    lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr, Off };
     if (LD[2] >= 2)
     {
       auto Z = ZOff.at({ LD[2], 0 });
@@ -2912,13 +2934,13 @@ struct codec_impl
 
   /* all passes of the separable transform along Axis in one launch (In -> Out, may alias) */
   template <typename Ti, typename To, typename Real> bool SepAll(const Ti* In, To* Out, const int* D, int Axis, int NPasses,
-                                                                 bool Forward, cudaStream_t S)
+                                                                 bool Forward, cudaStream_t S, double OffIn = 0, double OffOut = 0)
   {
     const int N = D[Axis];
     if (N < 2)
     {
       if ((const void*)In != (const void*)Out)
-        KConvert<To, Ti><<<1024, 256, 0, S>>>(Out, In, int64_t(D[0]) * D[1] * D[2]);
+        KConvert<To, Ti><<<1024, 256, 0, S>>>(Out, In, int64_t(D[0]) * D[1] * D[2], OffOut - OffIn);
       return true;
     }
     int64_t St[3] = { 1, int64_t(D[0]), int64_t(D[0]) * D[1] };
@@ -2939,7 +2961,8 @@ struct codec_impl
     CK(cudaFuncSetAttribute(KSepAll<Ti, To, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
     const int64_t NLines = int64_t(D[O1]) * D[O2];
     KSepAll<Ti, To, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, S>>>(In, Out, N, St[Axis], D[O1], St[O1], St[O2],
-                                                                                NLines, NL, NPasses, Forward ? 1 : 0, XMajor ? 1 : 0);
+                                                                                NLines, NL, NPasses, Forward ? 1 : 0, XMajor ? 1 : 0,
+                                                                                OffIn, OffOut);
     CK(cudaGetLastError());
     return true;
   }
@@ -2947,6 +2970,7 @@ struct codec_impl
   template <typename Real> bool EncodeFused(const void* DIn, cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
+    const double C0 = Hdr.Center; // the data are centred before the transform
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     const void* Src = DIn;
     int SrcKind = D.F64Input ? 2 : 1; // 1: float, 2: double, 3: Real working array
@@ -2958,8 +2982,8 @@ struct codec_impl
         if (D.SepAxes & (1 << Ax))
         {
           bool Ok = !First ? SepAll<Real, Real, Real>(T0, T0, D.Levels[0].D, Ax, D.SepPasses, true, S)
-                  : D.F64Input ? SepAll<double, Real, Real>((const double*)DIn, T0, D.Levels[0].D, Ax, D.SepPasses, true, S)
-                               : SepAll<float, Real, Real>((const float*)DIn, T0, D.Levels[0].D, Ax, D.SepPasses, true, S);
+                  : D.F64Input ? SepAll<double, Real, Real>((const double*)DIn, T0, D.Levels[0].D, Ax, D.SepPasses, true, S, C0)
+                               : SepAll<float, Real, Real>((const float*)DIn, T0, D.Levels[0].D, Ax, D.SepPasses, true, S, C0);
           if (!Ok)
             return false;
           First = false;
@@ -2974,8 +2998,8 @@ struct codec_impl
       Real* A = (Real*)Levels[L];
       if (L + 1 < D.NLevels)
       {
-        bool Ok = SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S)
-                : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S)
+        bool Ok = SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
+                : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
                                : Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S);
         if (!Ok)
           return false;
@@ -2985,9 +3009,9 @@ struct codec_impl
         if (L == 0)
         {
           if (SrcKind == 1)
-            KConvert<Real, float><<<1024, 256, 0, S>>>(A, (const float*)Src, NVals);
+            KConvert<Real, float><<<1024, 256, 0, S>>>(A, (const float*)Src, NVals, -C0);
           else if (SrcKind == 2)
-            KConvert<Real, double><<<1024, 256, 0, S>>>(A, (const double*)Src, NVals);
+            KConvert<Real, double><<<1024, 256, 0, S>>>(A, (const double*)Src, NVals, -C0);
           else
             KConvert<Real, Real><<<1024, 256, 0, S>>>(A, (const Real*)Src, NVals);
         }
@@ -3015,6 +3039,7 @@ struct codec_impl
   template <typename Real> bool DecodeFused(void* DOutV, cudaStream_t S, const dec_in& In)
   {
     const plan_desc& D = Plan.Desc;
+    const double C0 = Hdr.Center;
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     const Real* Low = nullptr;
     const int* LL = nullptr;
@@ -3038,9 +3063,9 @@ struct codec_impl
                   return false;
           }
           if (D.F64Input)
-            KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, A, NVals);
+            KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, A, NVals, C0);
           else
-            KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A, NVals);
+            KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A, NVals, C0);
         }
         Low = A;
         LL = Lv.D;
@@ -3071,8 +3096,8 @@ struct codec_impl
           if (D.SepAxes & (1 << Ax))
           {
             bool Ok = Ax != FirstAx ? SepAll<Real, Real, Real>(T0, T0, D.Levels[0].D, Ax, D.SepPasses, false, S)
-                    : D.F64Input ? SepAll<Real, double, Real>(T0, (double*)DOutV, D.Levels[0].D, Ax, D.SepPasses, false, S)
-                                 : SepAll<Real, float, Real>(T0, (float*)DOutV, D.Levels[0].D, Ax, D.SepPasses, false, S);
+                    : D.F64Input ? SepAll<Real, double, Real>(T0, (double*)DOutV, D.Levels[0].D, Ax, D.SepPasses, false, S, 0, C0)
+                                 : SepAll<Real, float, Real>(T0, (float*)DOutV, D.Levels[0].D, Ax, D.SepPasses, false, S, 0, C0);
             if (!Ok)
               return false;
           }
@@ -3080,10 +3105,10 @@ struct codec_impl
       }
       else if (D.F64Input)
       {
-        if (!Lift3I<double, Real>(A, Low, LL, (double*)DOutV, Lv.D, D.Axes, S))
+        if (!Lift3I<double, Real>(A, Low, LL, (double*)DOutV, Lv.D, D.Axes, S, C0))
           return false;
       }
-      else if (!Lift3I<float, Real>(A, Low, LL, (float*)DOutV, Lv.D, D.Axes, S))
+      else if (!Lift3I<float, Real>(A, Low, LL, (float*)DOutV, Lv.D, D.Axes, S, C0))
         return false;
     }
     CK(cudaGetLastError());
@@ -3138,9 +3163,9 @@ struct codec_impl
     }
     Real* A0 = (Real*)Levels[0];
     if (D.F64Input)
-      KConvert<Real, double><<<1024, 256, 0, S>>>(A0, (const double*)DIn, NVals);
+      KConvert<Real, double><<<1024, 256, 0, S>>>(A0, (const double*)DIn, NVals, -Hdr.Center);
     else
-      KConvert<Real, float><<<1024, 256, 0, S>>>(A0, (const float*)DIn, NVals);
+      KConvert<Real, float><<<1024, 256, 0, S>>>(A0, (const float*)DIn, NVals, -Hdr.Center);
     CK(cudaGetLastError());
     for (int Ax = 0; Ax < 3; ++Ax)
       if (D.SepAxes & (1 << Ax))
@@ -3269,9 +3294,9 @@ struct codec_impl
         if (!SeparableLift(A0, D.Levels[0].D, Ax, D.SepPasses, false, S))
           return false;
     if (D.F64Input)
-      KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, A0, NVals);
+      KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, A0, NVals, Hdr.Center);
     else
-      KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A0, NVals);
+      KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A0, NVals, Hdr.Center);
     CK(cudaGetLastError());
     return true;
   }
@@ -3306,24 +3331,44 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       KMinMax<double><<<NB, 256, 0, S>>>((const double*)DIn, NVals, C.DMinMax);
     else
       KMinMax<float><<<NB, 256, 0, S>>>((const float*)DIn, NVals, C.DMinMax);
-    std::vector<double> H(2 * NB);
-    cudaMemcpyAsync(H.data(), C.DMinMax, 2 * NB * 8, cudaMemcpyDeviceToHost, S);
-    cudaStreamSynchronize(S);
-    double Lo = H[0], Hi = H[1];
-    for (int B = 1; B < NB; ++B)
+    std::vector<double> H(4 * NB);
+    double X0 = 0;
+    cudaMemcpyAsync(H.data(), C.DMinMax, 4 * NB * 8, cudaMemcpyDeviceToHost, S);
+    if (D.F64Input)
+      cudaMemcpyAsync(&X0, DIn, 8, cudaMemcpyDeviceToHost, S);
+    else
     {
-      Lo = std::min(Lo, H[2 * B]);
-      Hi = std::max(Hi, H[2 * B + 1]);
+      static float X0f;
+      cudaMemcpyAsync(&X0f, DIn, 4, cudaMemcpyDeviceToHost, S);
+      cudaStreamSynchronize(S);
+      X0 = X0f;
     }
+    cudaStreamSynchronize(S);
+    double Lo = H[0], Hi = H[1], Sum = 0, Sq = 0;
+    for (int B = 0; B < NB; ++B)
+    {
+      Lo = std::min(Lo, H[4 * B]);
+      Hi = std::max(Hi, H[4 * B + 1]);
+      Sum += H[4 * B + 2];
+      Sq += H[4 * B + 3];
+    }
+    const double Md = Sum / double(NVals); // mean of x - x0
     C.Hdr = stream_header();
     C.Hdr.Min = Lo;
     C.Hdr.Max = Hi;
+    C.Hdr.Center = std::min(Hi, std::max(Lo, X0 + Md));
+    C.Std = std::sqrt(std::max(0.0, Sq / double(NVals) - Md * Md));
   }
   stream_header& Hd = C.Hdr;
   for (int A = 0; A < 3; ++A)
     Hd.Dims[A] = D.Dims[A];
   Hd.F64Input = D.F64Input;
-  Hd.F32Transform = (!D.F64Input && UseF32(Tolerance, Hd.Max - Hd.Min)) ? 1 : 0;
+  { // float transform (of the centred data) unless the tolerance is small relative to the standard deviation
+    // (measured: float costs <= 0.03 dB at tol >= std 2^-15 for float data; float64 inputs lose sooner: 2^-12)
+    static const int ShiftEnv = getenv("IDX2GPU_F32_SHIFT") ? atoi(getenv("IDX2GPU_F32_SHIFT")) : 0;
+    const int Shift = ShiftEnv ? ShiftEnv : (D.F64Input ? 12 : 15);
+    Hd.F32Transform = (Tolerance >= std::ldexp(C.Std, -Shift)) ? 1 : 0;
+  }
   Hd.SepAxes = C.PlanSep;
   Hd.NLevels = C.PlanLevels;
   Hd.Cut = CutFromTolerance(Tolerance);
@@ -3453,8 +3498,9 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     C.Err = cudaGetErrorString(E);
     return 0;
   }
-  snprintf(C.StatsBuf, sizeof(C.StatsBuf), "units %d chunks %d f32tform %d header %llu tables %llu payload %llu bytes (stored %llu, ans %d)",
-           D.NUnits, D.NChunks, Hd.F32Transform, (unsigned long long)Hd.TableOffset,
+  snprintf(C.StatsBuf, sizeof(C.StatsBuf), "units %d chunks %d f32tform %d std %.6g center %.6g tol/std 2^%.2f sep %d/%d levels %d header %llu tables %llu payload %llu bytes (stored %llu, ans %d)",
+           D.NUnits, D.NChunks, Hd.F32Transform, C.Std, Hd.Center, std::log2(Hd.Tolerance / std::max(C.Std, 1e-300)),
+           D.SepAxes, D.SepPasses, D.NLevels, (unsigned long long)Hd.TableOffset,
            (unsigned long long)((Hd.TableBits + 7) / 8), (unsigned long long)((Hd.PayloadBits + 7) / 8),
            (unsigned long long)(Hd.TotalBytes - Hd.PayloadOffset), Hd.Lossless);
   *DOut = C.DOut;
