@@ -187,5 +187,11 @@ Targets:
   results/speed_orig.jsonl on marie): at equal PSNR v1.1 compresses 1.8-3.7x faster and decompresses 1.4-3.1x
   faster (median 2.4x both, 12 points); bits at equal PSNR -59% on average (-34..-90%, 31/31 fields). The
   dashboard section "How idx2 v1.1 differs from the original idx2" lists the method and implementation changes.
+- Region decoding with the global transform (bench/roi_study.py, final binary, 1 thread, tol = range*2^-16):
+  region output == crop of the full decode bit for bit on Miranda vx, Nyx T, Hurricane TC, SCALE T at 32^3,
+  64^3, 128^3 (separable z included); feature_tests.sh all pass. Cost: 32^3 region 0.07-0.19 s vs original
+  0.02-0.03 s (margins: 3x3x3 bricks at the finest level, whole coarsest level, whole separable columns);
+  128^3 0.15-0.28 s vs 0.08-0.11 s. Bytes read are ~the same as a full decode in both versions with the
+  default 4096 bricks per chunk (one chunk per level/subband/plane on these sizes).
 - Not closed: separable-layout trial on a smaller crop (64x64) would save ~0.03 s on Hurricane but its cost
   margins move a lot with the crop size (TC 14% -> 1.5%): not safe, kept at 128.

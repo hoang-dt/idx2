@@ -30,6 +30,17 @@ python3 -I bench/analyze.py "results/*.jsonl" --ref idx2-base [--tags a,b] [--sp
 ```
 Field sets live in `bench.py` (`SETS`: tiny, dev, miranda, hurricane, nyx, scale, full).
 
+Feature checks (region, downsampled, progressive-precision, parallel and v1.0 decodes) after any decoder or
+transform change: `bash bench/feature_tests.sh <idx2App> [<idx2App-master>]` (region output must equal the
+full-decode crop, maxdiff 0). Region cost vs the original: `python3 -I bench/roi_study.py <core>` (bytes read
+via strace on the chunk files, region time, exactness; writes results/roi_study.json).
+- Region reads are only I/O-selective if chunks are smaller than a level: the default `--bricks_per_chunk 4096`
+  puts every brick of a level of these datasets in one chunk, so a 32^3 region reads ~95-99% of the files in
+  both versions. With the global transform the decoder also decodes a 12-sample lifting margin per level
+  (3x3x3 bricks at the finest level for a 32^3 region), the whole coarsest level, and whole columns along a
+  separable axis: 32^3 region at 1 thread 0.07-0.19 s (original 0.02-0.03 s), still 8-27x below a full decode.
+- `--brick_map` output is not supported with the global transform (`--transform brick` still is).
+
 ## Gotchas
 - Do NOT stage data in `/dev/shm`: systemd RemoveIPC wipes the user's /dev/shm files when the last ssh session ends
   (even under nohup). bench.py stages into `/tmp/idx2bench` (local ext4, page-cached).

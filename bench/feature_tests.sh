@@ -44,7 +44,7 @@ print('ds size', b.size, 'expected', o.size)
 if b.size==o.size:
   d=o.ravel()-b; r=o.max()-o.min(); print('psnr vs subsampled original %.2f' % (20*np.log10(r/np.sqrt(np.mean(d*d)))))"
 taskset -c 26-31 $X --decode $T/a/miranda/velocityx.idx2 --in_dir $T/a --out_dir $T --out_file ds2.raw --downsampling 2 2 2 > /dev/null
-ls -la $T/ds2.raw | awk '{print "ds2 bytes", $5, "expected", 48*48*32*8}'
+ls -la $T/ds2.raw | awk '{print "ds2 bytes", $5, "expected", 96*96*64*8}'
 
 echo "== 5. parallel decode with region + coarser tolerance"
 taskset -c 26-31 $X --decode $T/a/miranda/velocityx.idx2 --in_dir $T/a --out_dir $T --out_file roi_p.raw --first 50 100 30 --last 149 179 99 --threads 6 > /dev/null
