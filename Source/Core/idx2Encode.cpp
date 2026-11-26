@@ -538,6 +538,44 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
 }
 
 
+/* Copy the (valid) low pass subband of a brick on the given level to its parent brick, creating the
+parent if needed. Src points to the first coefficient, (Sx, Sy, Sz) are the strides in elements.
+Returns whether this was the last child of the parent (the parent is then ready to be encoded). */
+static bool
+PushToParentV11(idx2_file* Idx2, encode_data* E, i8 Level, const v3i& Brick3, const v3i& SbDims3,
+                const v3i& SbValid3, const f64* Src, i64 Sx, i64 Sy, i64 Sz)
+{
+  prof_scope Ps(&ProfParent_);
+  i8 NextLevel = Level + 1;
+  v3i PBrick3 = (E->Bricks3[NextLevel] = Brick3 / Idx2->GroupBrick3);
+  u64 PBrick = (E->Brick[NextLevel] = GetLinearBrick(*Idx2, NextLevel, PBrick3));
+  u64 PKey = GetBrickKey(NextLevel, PBrick);
+  auto PbIt = Lookup(E->BrickPool, PKey);
+  if (!PbIt)
+  {
+    brick_volume PBrickVol;
+    Resize(&PBrickVol.Vol, Idx2->BrickDims3, dtype::float64, E->Alloc);
+    Fill(idx2_Range(f64, PBrickVol.Vol), 0.0);
+    v3i From3 = (Brick3 / Idx2->GroupBrick3) * Idx2->GroupBrick3;
+    v3i NChildren3 = Dims(Crop(extent(From3, Idx2->GroupBrick3), extent(Idx2->NBricks3[Level])));
+    PBrickVol.NChildrenMax = (i8)Prod(NChildren3);
+    Insert(&PbIt, PKey, PBrickVol);
+  }
+  v3i Off3 = (Brick3 % Idx2->GroupBrick3) * SbDims3;
+  f64* Dst = (f64*)PbIt.Val->Vol.Buffer.Data;
+  v3i M3 = Dims(PbIt.Val->Vol);
+  for (int Z = 0; Z < SbValid3.Z; ++Z)
+    for (int Y = 0; Y < SbValid3.Y; ++Y)
+    {
+      const f64* SrcRow = Src + Z * Sz + Y * Sy;
+      f64* DstRow = Dst + (Off3.Z + Z) * i64(M3.X) * M3.Y + (Off3.Y + Y) * i64(M3.X) + Off3.X;
+      for (int X = 0; X < SbValid3.X; ++X)
+        DstRow[X] = SrcRow[X * Sx];
+    }
+  return ++PbIt.Val->NChildrenDecoded == PbIt.Val->NChildrenMax;
+}
+
+
 static void
 EncodeBrickV11(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementLevel = false)
 {
@@ -557,47 +595,29 @@ EncodeBrickV11(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementL
     ForwardBrickLift(&BVol, Valid3, LevelPasses(*Idx2, Level), wavelet_kind(Idx2->WaveletKind));
   }
 
+  bool ParentReady = false;
   const array<subband>& Sbs = LevelSubbands(*Idx2, Level);
   idx2_For (i8, Sb, 0, (i8)Size(Sbs))
   {
     const subband& S = Sbs[Sb];
     if (Sb == 0 && !Coarsest)
-    { // the low pass subband goes to the parent brick
-      i8 NextLevel = Level + 1;
-      v3i PBrick3 = (E->Bricks3[NextLevel] = Brick3 / Idx2->GroupBrick3);
-      u64 PBrick = (E->Brick[NextLevel] = GetLinearBrick(*Idx2, NextLevel, PBrick3));
-      u64 PKey = GetBrickKey(NextLevel, PBrick);
-      auto PbIt = Lookup(E->BrickPool, PKey);
-      if (!PbIt)
+    { // the low pass subband goes to the parent brick (or is saved, on the stop level)
+      v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
+      v3i F3 = From(S.Grid), S3 = Strd(S.Grid), N3 = Dims(BVol);
+      const f64* Src = (const f64*)BVol.Buffer.Data + (F3.Z * i64(N3.Y) + F3.Y) * N3.X + F3.X;
+      i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
+      if (Level == E->StopLevel)
       {
-        brick_volume PBrickVol;
-        Resize(&PBrickVol.Vol, Idx2->BrickDims3, dtype::float64, E->Alloc);
-        Fill(idx2_Range(f64, PBrickVol.Vol), 0.0);
-        v3i From3 = (Brick3 / Idx2->GroupBrick3) * Idx2->GroupBrick3;
-        v3i NChildren3 = Dims(Crop(extent(From3, Idx2->GroupBrick3), extent(Idx2->NBricks3[Level])));
-        PBrickVol.NChildrenMax = (i8)Prod(NChildren3);
-        Insert(&PbIt, PKey, PBrickVol);
-      }
-      {
-        prof_scope Ps(&ProfParent_);
-        v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
-        v3i Off3 = (Brick3 % Idx2->GroupBrick3) * Dims(S.Grid);
-        v3i F3 = From(S.Grid), S3 = Strd(S.Grid), N3 = Dims(BVol);
-        const f64* Src = (const f64*)BVol.Buffer.Data;
-        f64* Dst = (f64*)PbIt.Val->Vol.Buffer.Data;
-        v3i M3 = Dims(PbIt.Val->Vol);
+        Resize(E->TopLLL, Prod<i64>(SbValid3));
+        f64* Dst = Begin(*E->TopLLL);
         for (int Z = 0; Z < SbValid3.Z; ++Z)
           for (int Y = 0; Y < SbValid3.Y; ++Y)
-          {
-            const f64* SrcRow = Src + (F3.Z + Z * S3.Z) * i64(N3.X) * N3.Y + (F3.Y + Y * S3.Y) * i64(N3.X) + F3.X;
-            f64* DstRow = Dst + (Off3.Z + Z) * i64(M3.X) * M3.Y + (Off3.Y + Y) * i64(M3.X) + Off3.X;
             for (int X = 0; X < SbValid3.X; ++X)
-              DstRow[X] = SrcRow[X * S3.X];
-          }
+              *Dst++ = Src[Z * Sz + Y * Sy + X * Sx];
+        E->TopLLLDims = SbValid3;
+        continue;
       }
-      bool LastChild = ++PbIt.Val->NChildrenDecoded == PbIt.Val->NChildrenMax;
-      if (LastChild)
-        EncodeBrickV11(Idx2, P, E, true);
+      ParentReady = PushToParentV11(Idx2, E, Level, Brick3, Dims(S.Grid), SbValid3, Src, Sx, Sy, Sz);
       continue;
     }
     E->Subband = Sb;
@@ -605,6 +625,8 @@ EncodeBrickV11(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementL
   }
   Dealloc(&BVol);
   Delete(&E->BrickPool, GetBrickKey(Level, Brick));
+  if (ParentReady) // the parent is encoded after all the subbands of its last child
+    EncodeBrickV11(Idx2, P, E, true);
   E->Level -= IncrementLevel;
 }
 
@@ -641,29 +663,43 @@ ReplayV11(idx2_file* Idx2, encode_data* E, const array<u8>& R)
 }
 
 
-/* v1.1 parallel encoder: each subtree of a coarsest-level brick is encoded by one task (which runs
-the serial algorithm on the level-0 bricks of the subtree and records its output); the main thread
-replays the recordings in the serial order, so the output is identical to the serial encoder's. */
+/* v1.1 parallel encoder: the bricks of a task level K are distributed to tasks; each task encodes
+the subtree under its level-K brick (running the serial algorithm on its level-0 bricks) and records
+its output, plus the low pass subband of its level-K brick. The main thread replays the recordings
+in the serial order and encodes the levels above K itself, so that the output is identical to the
+serial encoder's. */
 static error<idx2_err_code>
 EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_data* E)
 {
   const i8 Lc = Idx2->NLevels - 1;
-  const v3i Span3 = Pow(Idx2->GroupBrick3, Lc); // level-0 bricks per coarsest brick (per axis)
-  /* the subtrees, in the order the serial encoder visits them */
-  array<v3i> Subtrees;
-  idx2_RAII(array<v3i>, SubtreesRaii, (void)0, Dealloc(&Subtrees));
+  /* the coarsest level that still has enough bricks to keep the threads busy */
+  i8 K = 0;
+  for (i8 L = Lc; L >= 0; --L)
+  {
+    if (Prod<i64>(Idx2->NBricks3[L]) >= 4 * i64(P.NThreads) || L == 0)
+    {
+      K = L;
+      break;
+    }
+  }
+  const v3i Span3 = Pow(Idx2->GroupBrick3, K); // level-0 bricks per level-K brick (per axis)
+  /* the level-K bricks, in the order the serial encoder finishes them */
+  array<v3i> Tasks;
+  idx2_RAII(array<v3i>, TasksRaii, (void)0, Dealloc(&Tasks));
+  bool Contiguous = true; // each level-K subtree must be visited contiguously by the serial order
   {
     v3i Last3(-1);
+    v3i NK3 = Idx2->NBricks3[K];
+    std::vector<char> Seen(Prod<i64>(NK3), 0);
     idx2_BrickTraverse(
       v3i S3 = Top.BrickFrom3 / Span3;
       if (!(S3 == Last3))
       {
-        bool Seen = false;
-        idx2_For (i64, I, 0, Size(Subtrees))
-          if (Subtrees[I] == S3)
-            Seen = true;
-        if (!Seen)
-          PushBack(&Subtrees, S3);
+        i64 Id = S3.X + i64(S3.Y) * NK3.X + i64(S3.Z) * NK3.X * NK3.Y;
+        if (Seen[Id])
+          Contiguous = false;
+        Seen[Id] = 1;
+        PushBack(&Tasks, S3);
         Last3 = S3;
       }
       ,
@@ -674,8 +710,12 @@ EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode
       extent(Idx2->NBricks3[0]),
       extent(Idx2->NBricks3[0]));
   }
-  const i64 NTasks = Size(Subtrees);
+  if (!Contiguous)
+    return idx2_Error(idx2_err_code::NotSupportedInVersion, "brick order not hierarchical; use --threads 1\n");
+  const i64 NTasks = Size(Tasks);
   std::vector<array<u8>> Records(NTasks);
+  std::vector<array<f64>> LLLs(NTasks);
+  std::vector<v3i> LLLDims(NTasks, v3i(0));
   std::vector<v2d> Ranges(NTasks, v2d(traits<f64>::Max, traits<f64>::Min));
   std::vector<std::future<void>> Futures(NTasks);
   BS::thread_pool Pool(P.NThreads);
@@ -685,7 +725,9 @@ EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode
       encode_data Et;
       Init(&Et, &Mallocator());
       Et.Recorder = &Records[T];
-      extent Sub(Subtrees[T] * Span3, Span3);
+      Et.StopLevel = K;
+      Et.TopLLL = &LLLs[T];
+      extent Sub(Tasks[T] * Span3, Span3);
       Sub = Crop(Sub, extent(Idx2->NBricks3[0]));
       v2d Range = Ranges[T];
       idx2_BrickTraverse(
@@ -711,9 +753,11 @@ EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode
         Sub,
         extent(Idx2->NBricks3[0]));
       Ranges[T] = Range;
+      LLLDims[T] = Et.TopLLLDims;
       Dealloc(&Et);
     });
   }
+  const v3i SbDims3 = Dims(Idx2->Subbands[0].Grid);
   for (i64 T = 0; T < NTasks; ++T)
   {
     Futures[T].get();
@@ -721,6 +765,17 @@ EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode
     Dealloc(&Records[T]);
     Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, Ranges[T].Min);
     Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, Ranges[T].Max);
+    if (K < Lc)
+    { // hand the low pass subband of the task's brick to its parent; encode the parent when ready
+      v3i D3 = LLLDims[T];
+      bool Ready = PushToParentV11(Idx2, E, K, Tasks[T], SbDims3, D3, Begin(LLLs[T]), 1, D3.X, i64(D3.X) * D3.Y);
+      if (Ready)
+      {
+        E->Level = K + 1;
+        EncodeBrickV11(Idx2, P, E, false);
+      }
+    }
+    Dealloc(&LLLs[T]);
   }
   return idx2_Error(idx2_err_code::NoError);
 }
