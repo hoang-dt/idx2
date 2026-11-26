@@ -994,6 +994,7 @@ struct coder_smem
   uint16_t* PW;  // bit plane words: PW[b * BS + t] = bit b of the 16 magnitudes of thread t
   int8_t* Sig;   // significance plane of the internal nodes (NodeBase indexed, depths < Height), -1: not yet
   int* Buf;      // [2][3][32]: block scan buffers (two, alternating)
+  uint8_t* Lut;  // [512] pext/pdep nibble tables
 };
 
 __device__ __forceinline__ void
@@ -1002,6 +1003,8 @@ CoderSmem(unsigned char* Raw, int BS, int MaxInternal, coder_smem* S)
   size_t Off = 0;
   S->Buf = (int*)(Raw + Off);
   Off += 2 * 3 * 32 * 4;
+  S->Lut = (uint8_t*)(Raw + Off);
+  Off += 512;
   S->PW = (uint16_t*)(Raw + Off);
   Off += size_t(MaxNP) * BS * 2;
   S->Sig = (int8_t*)(Raw + Off);
@@ -1010,7 +1013,7 @@ CoderSmem(unsigned char* Raw, int BS, int MaxInternal, coder_smem* S)
 static size_t
 CoderSmemBytes(int BS, int MaxInternal)
 {
-  return 2 * 3 * 32 * 4 + size_t(MaxNP) * BS * 2 + size_t(MaxInternal + 1) + 16;
+  return 2 * 3 * 32 * 4 + 512 + size_t(MaxNP) * BS * 2 + size_t(MaxInternal + 1) + 16;
 }
 
 /* gather the bits of X at the set bits of M (in order) / scatter them back */
@@ -1040,6 +1043,48 @@ Pdep(uint32_t X, uint32_t M)
     R |= ((X >> N) & 1u) << I;
     ++N;
     M &= M - 1;
+  }
+  return R;
+}
+
+/* branch-free pext/pdep of 16-bit masks with 4-bit tables (shared memory: Lut[0..255] pext, Lut[256..511] pdep,
+index mask * 16 + bits) */
+__device__ __forceinline__ void
+FillLut(uint8_t* Lut)
+{
+  for (int I = threadIdx.x; I < 256; I += blockDim.x)
+  {
+    const uint32_t M = I >> 4, X = I & 15;
+    Lut[I] = uint8_t(Pext(X, M));
+    Lut[256 + I] = uint8_t(Pdep(X, M));
+  }
+}
+
+__device__ __forceinline__ uint32_t
+Pext16(const uint8_t* Lut, uint32_t X, uint32_t M)
+{
+  uint32_t R = 0;
+  int N = 0;
+#pragma unroll
+  for (int K = 0; K < 4; ++K)
+  {
+    const uint32_t Mk = (M >> (4 * K)) & 15u, Xk = (X >> (4 * K)) & 15u;
+    R |= uint32_t(Lut[Mk * 16 + Xk]) << N;
+    N += __popc(Mk);
+  }
+  return R;
+}
+
+__device__ __forceinline__ uint32_t
+Pdep16(const uint8_t* Lut, uint32_t V, uint32_t M)
+{
+  uint32_t R = 0;
+#pragma unroll
+  for (int K = 0; K < 4; ++K)
+  {
+    const uint32_t Mk = (M >> (4 * K)) & 15u;
+    R |= uint32_t(Lut[256 + Mk * 16 + (V & 15u)]) << (4 * K);
+    V >>= __popc(Mk);
   }
   return R;
 }
@@ -1157,6 +1202,27 @@ Pass 1: the active children of significant parents that are not candidates (cand
 of a parent that became significant at B). Candidate bits: only for parents where an earlier child became
 significant at B (otherwise the candidate is implied significant). Enc: Sig holds the final planes.
 Returns the number of bits (warp-uniform). */
+/* masks of the children of group Gi (depth Dp): existing, significant above B, significant at B (encoder) */
+__device__ __forceinline__ void
+GroupMasks(const unit_geo& G, int Dp, int Gi, int Nc, const int8_t* SigC, int B, uint32_t* Ex, uint32_t* Above,
+           uint32_t* At)
+{
+  uint32_t E = 0, Ab = 0, A = 0;
+  for (int Ch = 0; Ch < Nc; ++Ch)
+  {
+    const int J = Gi * Nc + Ch;
+    const int Sv = SigC[J];
+    if (!G.Full && !NodeExists(G, Dp, J))
+      continue;
+    E |= 1u << Ch;
+    Ab |= uint32_t(Sv > B) << Ch;
+    A |= uint32_t(Sv == B) << Ch;
+  }
+  *Ex = E;
+  *Above = Ab;
+  *At = A;
+}
+
 template <bool Enc>
 __device__ __forceinline__ int
 InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint32_t* Wr, const uint32_t* Rd, uint64_t C0)
@@ -1168,101 +1234,122 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
   {
     const int Nc = T.NChildren[Dp - 1], Ngr = (NLeaves / T.NodeLeaves[Dp]) / Nc, Kg = (Ngr + 31) / 32;
     const int G0 = Lane * Kg, G1 = min(Ngr, G0 + Kg);
-    const int PBase = T.NodeBase[Dp - 1], CBase = T.NodeBase[Dp];
+    const int PBase = T.NodeBase[Dp - 1];
+    int8_t* SigC = Sig + T.NodeBase[Dp];
     /* pass 1 counts */
     int N1 = 0;
     for (int Gi = G0; Gi < G1; ++Gi)
     {
-      int Ps = Sig[PBase + Gi];
+      const int Ps = Sig[PBase + Gi];
       if (Ps < B)
         continue;
-      int Lc = (Ps == B) ? LastChildOf(G, Dp, Gi, Nc) : -1;
-      for (int Ch = 0; Ch < Nc; ++Ch)
-      {
-        int J = Gi * Nc + Ch;
-        if (Ch == Lc || Sig[CBase + J] > B || !NodeExists(G, Dp, J))
-          continue;
-        ++N1;
-      }
+      uint32_t Ex, Ab, At;
+      GroupMasks(G, Dp, Gi, Nc, SigC, B, &Ex, &Ab, &At);
+      const uint32_t Cand = Ps == B && Ex ? (1u << (31 - __clz(Ex))) : 0u;
+      N1 += __popc(Ex & ~Ab & ~Cand);
     }
     int T1, O1 = WarpExcl(N1, &T1);
     uint64_t Pos = C + O1;
-    uint32_t FlagG = 0; // groups (relative to G0) with a child significant in pass 1
+    uint32_t FlagG = 0, CandG = 0; // groups (relative to G0): a child significant in pass 1 / parent new at B
     for (int Gi = G0; Gi < G1; ++Gi)
     {
-      int Ps = Sig[PBase + Gi];
+      const int Ps = Sig[PBase + Gi];
       if (Ps < B)
         continue;
-      int Lc = (Ps == B) ? LastChildOf(G, Dp, Gi, Nc) : -1;
-      uint32_t Bits = 0;
-      int N = 0;
-      if (!Enc)
-      { // count this group's bits, then read them at once
-        for (int Ch = 0; Ch < Nc; ++Ch)
-        {
-          int J = Gi * Nc + Ch;
-          if (Ch == Lc || Sig[CBase + J] > B || !NodeExists(G, Dp, J))
-            continue;
-          ++N;
-        }
-        Bits = GetRun(Rd, Pos, N);
-        N = 0;
-      }
-      for (int Ch = 0; Ch < Nc; ++Ch)
-      {
-        int J = Gi * Nc + Ch;
-        if (Ch == Lc || Sig[CBase + J] > B || !NodeExists(G, Dp, J))
-          continue;
-        bool Bit;
-        if (Enc)
-        {
-          Bit = Sig[CBase + J] == B;
-          Bits |= uint32_t(Bit) << N;
-        }
-        else
-        {
-          Bit = (Bits >> N) & 1u;
-          if (Bit)
-            Sig[CBase + J] = int8_t(B);
-        }
-        ++N;
-        if (Bit)
-          FlagG |= 1u << (Gi - G0);
-      }
+      uint32_t Ex, Ab, At;
+      GroupMasks(G, Dp, Gi, Nc, SigC, B, &Ex, &Ab, &At);
+      const uint32_t Cand = Ps == B && Ex ? (1u << (31 - __clz(Ex))) : 0u;
+      const uint32_t P1 = Ex & ~Ab & ~Cand;
+      const int N = __popc(P1);
+      uint32_t New;
       if (Enc)
-        PutRun(Wr, Pos, Bits, N);
+      {
+        New = At & P1;
+        PutRun(Wr, Pos, Pext(At, P1), N);
+      }
+      else
+      {
+        New = Pdep(GetRun(Rd, Pos, N), P1);
+        for (uint32_t M = New; M; M &= M - 1)
+          SigC[Gi * Nc + __ffs(M) - 1] = int8_t(B);
+      }
       Pos += N;
+      if (New)
+        FlagG |= 1u << (Gi - G0);
+      if (Cand)
+        CandG |= 1u << (Gi - G0);
     }
     /* candidates */
-    int N2 = 0;
-    for (int Gi = G0; Gi < G1; ++Gi)
-      if (Sig[PBase + Gi] == B && ((FlagG >> (Gi - G0)) & 1) && LastChildOf(G, Dp, Gi, Nc) >= 0)
-        ++N2;
+    const int N2 = __popc(FlagG & CandG);
     int T2, O2 = WarpExcl(N2, &T2);
     Pos = C + T1 + O2;
-    for (int Gi = G0; Gi < G1; ++Gi)
+    for (uint32_t M = CandG; M; M &= M - 1)
     {
-      if (Sig[PBase + Gi] != B)
-        continue;
-      int Lc = LastChildOf(G, Dp, Gi, Nc);
-      if (Lc < 0)
-        continue;
-      int J = CBase + Gi * Nc + Lc;
+      const int Gi = G0 + __ffs(M) - 1;
+      uint32_t Ex, Ab, At;
+      GroupMasks(G, Dp, Gi, Nc, SigC, B, &Ex, &Ab, &At);
+      const int J = Gi * Nc + (31 - __clz(Ex));
       if ((FlagG >> (Gi - G0)) & 1)
       {
         if (Enc)
-          PutRun(Wr, Pos, uint32_t(Sig[J] == B), 1);
+          PutRun(Wr, Pos, uint32_t(SigC[J] == B), 1);
         else if (GetRun(Rd, Pos, 1))
-          Sig[J] = int8_t(B);
+          SigC[J] = int8_t(B);
         ++Pos;
       }
       else if (!Enc)
-        Sig[J] = int8_t(B); // implied
+        SigC[J] = int8_t(B); // implied
     }
     C += uint64_t(T1 + T2);
     __syncwarp();
   }
   return int(C - C0);
+}
+
+/* Encoder: the bits of one internal depth Dp of plane B (warp-level), Phase 0: count (returns the depth's total
+and keeps the lane offsets); Phase 1: write at C (the start of this depth's bits). Sig holds the final planes. */
+__device__ __forceinline__ int
+EncDepth(const unit_geo& G, int Dp, int NLeaves, int B, const int8_t* Sig, uint32_t* Wr, uint64_t C, int Phase,
+         int* O1s, int* T1s, int* O2s)
+{
+  const tree_desc& T = *G.T;
+  const int Lane = threadIdx.x & 31;
+  const int Nc = T.NChildren[Dp - 1], Ngr = (NLeaves / T.NodeLeaves[Dp]) / Nc, Kg = (Ngr + 31) / 32;
+  const int G0 = Lane * Kg, G1 = min(Ngr, G0 + Kg);
+  const int PBase = T.NodeBase[Dp - 1];
+  const int8_t* SigC = Sig + T.NodeBase[Dp];
+  int N1 = 0, N2 = 0;
+  uint64_t Pos = C + *O1s, Pos2 = C + *T1s + *O2s;
+  for (int Gi = G0; Gi < G1; ++Gi)
+  {
+    const int Ps = Sig[PBase + Gi];
+    if (Ps < B)
+      continue;
+    uint32_t Ex, Ab, At;
+    GroupMasks(G, Dp, Gi, Nc, SigC, B, &Ex, &Ab, &At);
+    const uint32_t Cand = Ps == B && Ex ? (1u << (31 - __clz(Ex))) : 0u;
+    const uint32_t P1 = Ex & ~Ab & ~Cand;
+    const int N = __popc(P1);
+    const bool Flag = (At & P1) != 0;
+    if (Phase == 1)
+    {
+      PutRun(Wr, Pos, Pext(At, P1), N);
+      Pos += N;
+      if (Cand && Flag)
+        PutRun(Wr, Pos2++, uint32_t((At & Cand) != 0), 1);
+    }
+    N1 += N;
+    N2 += (Cand && Flag) ? 1 : 0;
+  }
+  if (Phase == 0)
+  {
+    int T1, T2;
+    *O1s = WarpExcl(N1, &T1);
+    *O2s = WarpExcl(N2, &T2);
+    *T1s = T1;
+    return T1 + T2;
+  }
+  return 0;
 }
 
 /* Leaf state of a thread: 16 leaves [16 t, 16 t + 16), groups of Ncp siblings (Ncp | 16) */
@@ -1340,6 +1427,7 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
   const int NLeaves = T.NLeaves, H = T.Height;
   coder_smem Sm;
   CoderSmem(SmemRaw, BS, T.NodeBase[H], &Sm);
+  FillLut(Sm.Lut);
   __shared__ double WarpMax[32];
 
   /* gather, weight, max */
@@ -1497,11 +1585,14 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
   {
     int* Buf = Sm.Buf + BufI * 96;
     BufI ^= 1;
-    if (Warp == 0)
+    /* internal depths 1 .. H - 1: depth Dp counted by warp (Dp - 1) % NW; totals go through Buf[64 + Dp] */
+    const int NW = BS >> 5;
+    int DO1[2] = { 0, 0 }, DT1[2] = { 0, 0 }, DO2[2] = { 0, 0 }; // up to 2 depths per warp
+    for (int Dp = 1 + Warp, J = 0; Dp < H && J < 2; Dp += NW, ++J)
     {
-      int In = H >= 2 ? InternalSegment<true>(G, H, NLeaves, B, Sm.Sig, Out.Scratch, nullptr, Cur) : 0;
-      if (Tid == 0)
-        Buf[64] = In;
+      int Tot = EncDepth(G, Dp, NLeaves, B, Sm.Sig, nullptr, 0, 0, &DO1[J], &DT1[J], &DO2[J]);
+      if ((Tid & 31) == 0)
+        Buf[64 + Dp] = Tot;
     }
     const uint32_t W = Sm.PW[B * BS + Tid];
     uint32_t Open, Eq;
@@ -1514,11 +1605,19 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     const uint32_t C2 = Cand & Fl;
     const uint32_t New = New1 | (Cand & ~Fl) | (W & C2);
     const int Ns = __popc(SignPrev), Nr = __popc(SigL), Np = __popc(P1), N2 = __popc(C2);
-    const uint32_t R1 = Pext(Neg, SignPrev) | (Ns < 32 ? Pext(W, SigL) << Ns : 0u) | (Ns + Nr < 32 ? Pext(W, P1) << (Ns + Nr) : 0u);
-    const uint32_t R2 = Pext(W, C2);
+    const uint32_t R1 = Pext16(Sm.Lut, Neg, SignPrev) | (Ns < 32 ? Pext16(Sm.Lut, W, SigL) << Ns : 0u) |
+                        (Ns + Nr < 32 ? Pext16(Sm.Lut, W, P1) << (Ns + Nr) : 0u);
+    const uint32_t R2 = Pext16(Sm.Lut, W, C2);
     int O1, O2, T1, T2;
     BlockScan2(Ns + Nr + Np, N2, Buf, &O1, &O2, &T1, &T2);
-    const int In = Buf[64];
+    int In = 0;
+    for (int Dp = 1; Dp < H; ++Dp)
+    {
+      if (((Dp - 1) % NW) == Warp && (Dp - 1) / NW < 2)
+        EncDepth(G, Dp, NLeaves, B, Sm.Sig, Out.Scratch, Cur + In, 1, &DO1[(Dp - 1) / NW], &DT1[(Dp - 1) / NW],
+                 &DO2[(Dp - 1) / NW]);
+      In += Buf[64 + Dp];
+    }
     PutRun(Out.Scratch, Cur + In + O1, R1, Ns + Nr + Np);
     PutRun(Out.Scratch, Cur + In + T1 + O2, R2, N2);
     const int Tot = In + T1 + T2;
@@ -1533,7 +1632,7 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     const int Ns = __popc(SignPrev);
     int O1, O2, T1, T2;
     BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
-    PutRun(Out.Scratch, Cur + O1, Pext(Neg, SignPrev), Ns);
+    PutRun(Out.Scratch, Cur + O1, Pext16(Sm.Lut, Neg, SignPrev), Ns);
     if (Tid == 0)
     {
       Out.Sizes[int64_t(G.Unit) * MaxNP + (CutAbs - Cut)] += uint32_t(T1);
@@ -1550,6 +1649,7 @@ struct dec_in
 {
   const uint8_t* Exps;
   const uint64_t* UnitOff;   // bit offset of each unit's streams in the payload
+  const uint32_t* UnitBits;  // bits of each unit
   const uint32_t* Payload;
   double RecOffset;
   int Stats, Level; // unused (statistics of the former layout)
@@ -1588,6 +1688,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
   CoderSmem(SmemRaw, BS, T.NodeBase[H], &Sm);
   const int TopAbs = Cut + E - 1, CutAbs = Cut, P = TopAbs - CutAbs;
   const int NInternal = T.NodeBase[H];
+  FillLut(Sm.Lut);
   for (int J = Tid; J < NInternal; J += BS)
     Sm.Sig[J] = J == 0 ? int8_t(P) : int8_t(-1);
   uint32_t Valid = 0;
@@ -1602,6 +1703,13 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
   LeafSetup(G, NLeaves, H, Tid, Valid, &L);
   __syncthreads();
   uint64_t Cur = In.UnitOff[G.Unit];
+  { // pull the unit's bits into L1 (one load per 128-byte line, all threads in parallel)
+    const uint64_t W0 = Cur >> 5, W1 = (Cur + In.UnitBits[G.Unit] + 31) >> 5;
+    uint32_t Acc = 0;
+    for (uint64_t W = (W0 & ~uint64_t(31)) + uint64_t(Tid) * 32; W < W1; W += uint64_t(BS) * 32)
+      Acc ^= __ldg(&In.Payload[W]);
+    asm volatile("" ::"r"(Acc));
+  }
   uint32_t SigL = 0, SignPrev = 0, Neg = 0;
   int BufI = 0;
   for (int B = P; B >= 0; --B)
@@ -1626,16 +1734,16 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     int* Buf2 = Sm.Buf + BufI * 96; // the other buffer for the second scan of this plane
     BlockScan2(Ns + Nr + Np, 0, Buf2, &O1, &O2, &T1, &T2);
     const uint32_t R1 = GetRun(In.Payload, Cur + Ib + O1, Ns + Nr + Np);
-    Neg |= Pdep(R1, SignPrev);
-    uint32_t W = Ns < 32 ? Pdep(R1 >> Ns, SigL) : 0u;
-    const uint32_t New1 = Ns + Nr < 32 ? Pdep(R1 >> (Ns + Nr), P1) : 0u;
+    Neg |= Pdep16(Sm.Lut, R1, SignPrev);
+    uint32_t W = Ns < 32 ? Pdep16(Sm.Lut, R1 >> Ns, SigL) : 0u;
+    const uint32_t New1 = Ns + Nr < 32 ? Pdep16(Sm.Lut, R1 >> (Ns + Nr), P1) : 0u;
     const uint32_t Fl = GroupFlags(L, New1);
     const uint32_t C2 = Cand & Fl;
     const int N2 = __popc(C2);
     int O3, O4, T3, T4;
     BlockScan2(N2, 0, Buf, &O3, &O4, &T3, &T4);
     const uint32_t R2 = GetRun(In.Payload, Cur + Ib + T1 + O3, N2);
-    const uint32_t New = New1 | (Cand & ~Fl) | Pdep(R2, C2);
+    const uint32_t New = New1 | (Cand & ~Fl) | Pdep16(Sm.Lut, R2, C2);
     W |= New;
     Sm.PW[B * BS + Tid] = uint16_t(W);
     Cur += uint64_t(Ib + T1 + T3);
@@ -1647,7 +1755,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     const int Ns = __popc(SignPrev);
     int O1, O2, T1, T2;
     BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
-    Neg |= Pdep(GetRun(In.Payload, Cur + O1, Ns), SignPrev);
+    Neg |= Pdep16(Sm.Lut, GetRun(In.Payload, Cur + O1, Ns), SignPrev);
   }
   /* magnitudes from the bit planes, dequantize and scatter (as DecodeSubbandTree + DecodeSubbandV11) */
   uint32_t M[LPT];
@@ -2745,6 +2853,7 @@ struct codec_impl
     dec_in In;
     In.Exps = DExps;
     In.UnitOff = DUnitOff;
+    In.UnitBits = DTot;
     In.Payload = Hdr.Lossless ? (const uint32_t*)DRaw : (const uint32_t*)(DComp + Hdr.PayloadOffset);
     In.Stats = getenv("IDX2GPU_STATS") ? 1 : 0;
     if (In.Stats)
