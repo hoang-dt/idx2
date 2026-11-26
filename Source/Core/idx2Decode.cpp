@@ -687,6 +687,11 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   const i8 Lc = Idx2.NLevels - 1;
   const int Margin = 12; // lifting support of the inverse 9/7 (with boundary extension), with slack
   const v3i BD3 = Idx2.BrickDims3;
+  /* float32 data at moderate precision: windows and lifting in single precision */
+  const bool F32 = Idx2.DType == dtype::float32 &&
+                   UseF32Transform(Tolerance, Idx2.ValueRange.Max - Idx2.ValueRange.Min);
+  const dtype WT = F32 ? dtype::float32 : dtype::float64;
+  const i64 WBytes = F32 ? 4 : 8;
 
   /* level dims */
   stack_array<v3i, idx2_file::MaxLevels + 1> LD;
@@ -748,16 +753,15 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     const bool Coarsest = L == Lc;
     v3i WLo3 = Win[L].Lo3, WD3 = Win[L].Hi3 - Win[L].Lo3 + 1;
     brick_volume Cur;
-    Resize(&Cur.Vol, WD3, dtype::float64, &Mallocator());
+    Resize(&Cur.Vol, WD3, WT, &Mallocator());
     {
       i64 Plane = i64(WD3.X) * WD3.Y;
-      f64* Cz = (f64*)Cur.Vol.Buffer.Data;
+      u8* Cz = (u8*)Cur.Vol.Buffer.Data;
       int NT = Max(1, P.NThreads);
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
       for (int Z = 0; Z < WD3.Z; ++Z)
-        memset(Cz + Z * Plane, 0, Plane * sizeof(f64));
+        memset(Cz + Z * Plane * WBytes, 0, Plane * WBytes);
     }
-    f64* C = (f64*)Cur.Vol.Buffer.Data;
 
     /* low pass positions from the coarser level */
     if (!Coarsest)
@@ -765,29 +769,34 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
       dprof_scope Ps(&DProfParent_);
       v3i S3(Shift(0, 1) ? 2 : 1, Shift(1, 1) ? 2 : 1, Shift(2, 1) ? 2 : 1);
       v3i PD3 = Dims(Prev.Vol);
-      const f64* Pv = (const f64*)Prev.Vol.Buffer.Data;
       int NT = Max(1, P.NThreads);
+      auto Fill = [&](auto* C, const auto* Pv) {
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
-      for (int Z = 0; Z < WD3.Z; Z += S3.Z)
-      {
-        int Pz = (WLo3.Z + Z) / S3.Z - PrevLo3.Z;
-        if (Pz < 0 || Pz >= PD3.Z)
-          continue;
-        for (int Y = 0; Y < WD3.Y; Y += S3.Y)
+        for (int Z = 0; Z < WD3.Z; Z += S3.Z)
         {
-          int Py = (WLo3.Y + Y) / S3.Y - PrevLo3.Y;
-          if (Py < 0 || Py >= PD3.Y)
+          int Pz = (WLo3.Z + Z) / S3.Z - PrevLo3.Z;
+          if (Pz < 0 || Pz >= PD3.Z)
             continue;
-          f64* Row = C + (i64(Z) * WD3.Y + Y) * WD3.X;
-          const f64* PRow = Pv + (i64(Pz) * PD3.Y + Py) * PD3.X;
-          for (int X = 0; X < WD3.X; X += S3.X)
+          for (int Y = 0; Y < WD3.Y; Y += S3.Y)
           {
-            int Px = (WLo3.X + X) / S3.X - PrevLo3.X;
-            if (Px >= 0 && Px < PD3.X)
-              Row[X] = PRow[Px];
+            int Py = (WLo3.Y + Y) / S3.Y - PrevLo3.Y;
+            if (Py < 0 || Py >= PD3.Y)
+              continue;
+            auto* Row = C + (i64(Z) * WD3.Y + Y) * WD3.X;
+            const auto* PRow = Pv + (i64(Pz) * PD3.Y + Py) * PD3.X;
+            for (int X = 0; X < WD3.X; X += S3.X)
+            {
+              int Px = (WLo3.X + X) / S3.X - PrevLo3.X;
+              if (Px >= 0 && Px < PD3.X)
+                Row[X] = PRow[Px];
+            }
           }
         }
-      }
+      };
+      if (F32)
+        Fill((f32*)Cur.Vol.Buffer.Data, (const f32*)Prev.Vol.Buffer.Data);
+      else
+        Fill((f64*)Cur.Vol.Buffer.Data, (const f64*)Prev.Vol.Buffer.Data);
       Dealloc(&Prev.Vol);
     }
 
@@ -809,10 +818,26 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
         Resize(&Local.Vol, BD3, dtype::float64, &Mallocator());
       }
       f64* Lb = (f64*)Local.Vol.Buffer.Data;
-      f64* Wb = C + (i64(Origin3.Z - WLo3.Z) * WD3.Y + (Origin3.Y - WLo3.Y)) * WD3.X + (Origin3.X - WLo3.X);
-      for (int Z = 0; Z < Valid3.Z; ++Z)
-        for (int Y = 0; Y < Valid3.Y; ++Y)
-          memcpy(Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Valid3.X * sizeof(f64));
+      const i64 WOff = (i64(Origin3.Z - WLo3.Z) * WD3.Y + (Origin3.Y - WLo3.Y)) * WD3.X + (Origin3.X - WLo3.X);
+      if (F32)
+      {
+        const f32* Wb = (const f32*)Cur.Vol.Buffer.Data + WOff;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+          {
+            f64* D = Lb + (i64(Z) * BD3.Y + Y) * BD3.X;
+            const f32* S = Wb + (i64(Z) * WD3.Y + Y) * WD3.X;
+            for (int X = 0; X < Valid3.X; ++X)
+              D[X] = S[X];
+          }
+      }
+      else
+      {
+        const f64* Wb = (const f64*)Cur.Vol.Buffer.Data + WOff;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+            memcpy(Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Valid3.X * sizeof(f64));
+      }
       for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
       {
         if (Sb == 0 && !Coarsest)
@@ -823,9 +848,25 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
         if (!Result)
           ++Failed;
       }
-      for (int Z = 0; Z < Valid3.Z; ++Z)
-        for (int Y = 0; Y < Valid3.Y; ++Y)
-          memcpy(Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Valid3.X * sizeof(f64));
+      if (F32)
+      {
+        f32* Wb = (f32*)Cur.Vol.Buffer.Data + WOff;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+          {
+            f32* D = Wb + (i64(Z) * WD3.Y + Y) * WD3.X;
+            const f64* S = Lb + (i64(Z) * BD3.Y + Y) * BD3.X;
+            for (int X = 0; X < Valid3.X; ++X)
+              D[X] = f32(S[X]);
+          }
+      }
+      else
+      {
+        f64* Wb = (f64*)Cur.Vol.Buffer.Data + WOff;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+            memcpy(Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Valid3.X * sizeof(f64));
+      }
     };
     {
       dprof_scope Ps(&DProfBrick_);
@@ -890,7 +931,11 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
         continue;
       grid Src(SF3 + v3i(0, 0, Z0 * SS3.Z), v3i(N3.X, N3.Y, Z1 - Z0), SS3);
       grid Dst(v3i(0, 0, Z0), v3i(N3.X, N3.Y, Z1 - Z0), v3i(1));
-      if (OutputVol->Type == dtype::float32)
+      if (F32 && OutputVol->Type == dtype::float32)
+        CopyGridGridRows<f32, f32>(Src, Prev.Vol, Dst, OutputVol);
+      else if (F32)
+        CopyGridGridRows<f32, f64>(Src, Prev.Vol, Dst, OutputVol);
+      else if (OutputVol->Type == dtype::float32)
         CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol);
       else
         CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol);

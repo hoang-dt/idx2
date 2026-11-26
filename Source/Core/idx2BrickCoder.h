@@ -72,6 +72,13 @@ SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v
 void
 SetLiftThreads(int N);
 
+/* (v1.1) Whether the transform of float32 data can run in single precision: the rounding noise of
+f32 lifting (~2^-22 of the value range) must stay far below the quantization step. IDX2_F32=0 turns
+it off; IDX2_F32_SHIFT (default 15) is the smallest tolerance kept in f32, as a power of 2 of the
+value range. */
+bool
+UseF32Transform(f64 Tolerance, f64 Range);
+
 int
 GetLiftThreads();
 

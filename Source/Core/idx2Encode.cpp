@@ -806,24 +806,34 @@ NextLevelDims(const idx2_file& Idx2, const v3i& D3)
 
 
 /* Keep the samples at even positions (along the transformed axes) of A, as the next level array */
-static void
-ExtractLowPass(const idx2_file& Idx2, const volume& A, volume* B)
+template <typename Real> static void
+ExtractLowPassT(const idx2_file& Idx2, const volume& A, volume* B)
 {
   v3i D3 = Dims(A), N3 = Dims(*B);
   int Ax = TransformAxes(Idx2);
   v3i S3((Ax & 1) ? 2 : 1, (Ax & 2) ? 2 : 1, (Ax & 4) ? 2 : 1);
-  const f64* Src = (const f64*)A.Buffer.Data;
-  f64* Dst = (f64*)B->Buffer.Data;
+  const Real* Src = (const Real*)A.Buffer.Data;
+  Real* Dst = (Real*)B->Buffer.Data;
   int NT = GetLiftThreads();
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
   for (int Z = 0; Z < N3.Z; ++Z)
     for (int Y = 0; Y < N3.Y; ++Y)
     {
-      const f64* SrcRow = Src + (i64(Z) * S3.Z * D3.Y + i64(Y) * S3.Y) * D3.X;
-      f64* DstRow = Dst + (i64(Z) * N3.Y + Y) * N3.X;
+      const Real* SrcRow = Src + (i64(Z) * S3.Z * D3.Y + i64(Y) * S3.Y) * D3.X;
+      Real* DstRow = Dst + (i64(Z) * N3.Y + Y) * N3.X;
       for (int X = 0; X < N3.X; ++X)
         DstRow[X] = SrcRow[X * S3.X];
     }
+}
+
+
+static void
+ExtractLowPass(const idx2_file& Idx2, const volume& A, volume* B)
+{
+  if (A.Type == dtype::float32)
+    ExtractLowPassT<f32>(Idx2, A, B);
+  else
+    ExtractLowPassT<f64>(Idx2, A, B);
 }
 
 
@@ -838,7 +848,23 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
   SetLiftThreads(P.NThreads);
   v3i D3 = Idx2->Dims3;
   brick_volume A;
-  Resize(&A.Vol, D3, dtype::float64, &Mallocator());
+  /* float32 data at moderate precision: the level arrays are kept in f32. The choice needs the value
+  range: a sparse sample of the input rules out f32 cheaply, the exact range (from the copy) confirms it
+  (in the rare case it does not, the array is widened to f64) */
+  bool TryF32 = false;
+  if (Idx2->DType == dtype::float32 && Copier.Volume->Type == dtype::float32)
+  {
+    const f32* In = (const f32*)Copier.Volume->Buffer.Data;
+    i64 N = Size(Copier.Volume->Buffer) / i64(sizeof(f32));
+    f32 Lo = In[0], Hi = In[0];
+    for (i64 I = 0; I < N; I += 1021)
+    {
+      Lo = In[I] < Lo ? In[I] : Lo;
+      Hi = In[I] > Hi ? In[I] : Hi;
+    }
+    TryF32 = UseF32Transform(Idx2->Tolerance, f64(Hi) - f64(Lo));
+  }
+  Resize(&A.Vol, D3, TryF32 ? dtype::float32 : dtype::float64, &Mallocator());
   {
     prof_scope Ps(&ProfCopy_);
     int NT = GetLiftThreads();
@@ -858,7 +884,22 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, MinMax.Min);
       Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, MinMax.Max);
     }
+    if (A.Vol.Type == dtype::float32 &&
+        !UseF32Transform(Idx2->Tolerance, Idx2->ValueRange.Max - Idx2->ValueRange.Min))
+    { // widen to f64
+      brick_volume W;
+      Resize(&W.Vol, D3, dtype::float64, &Mallocator());
+      const f32* Src = (const f32*)A.Vol.Buffer.Data;
+      f64* Dst = (f64*)W.Vol.Buffer.Data;
+      i64 N = i64(D3.X) * D3.Y * D3.Z;
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (i64 I = 0; I < N; ++I)
+        Dst[I] = Src[I];
+      Dealloc(&A.Vol);
+      A = W;
+    }
   }
+  const bool F32 = A.Vol.Type == dtype::float32;
   /* separable axes: decomposed on their own first */
   for (int Ax = 0; Ax < 3; ++Ax)
     if (Idx2->SeparableAxes & (1 << Ax))
@@ -903,12 +944,27 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
         prof_scope Ps(&ProfGather_);
         v3i BD3 = Idx2->BrickDims3;
         f64* Dst = (f64*)Local.Vol.Buffer.Data;
-        const f64* Src = (const f64*)A.Vol.Buffer.Data;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-            memcpy(Dst + (i64(Z) * BD3.Y + Y) * BD3.X,
-                   Src + (i64(Origin3.Z + Z) * D3.Y + Origin3.Y + Y) * D3.X + Origin3.X,
-                   Valid3.X * sizeof(f64));
+        if (F32)
+        {
+          const f32* Src = (const f32*)A.Vol.Buffer.Data;
+          for (int Z = 0; Z < Valid3.Z; ++Z)
+            for (int Y = 0; Y < Valid3.Y; ++Y)
+            {
+              f64* D = Dst + (i64(Z) * BD3.Y + Y) * BD3.X;
+              const f32* S = Src + (i64(Origin3.Z + Z) * D3.Y + Origin3.Y + Y) * D3.X + Origin3.X;
+              for (int X = 0; X < Valid3.X; ++X)
+                D[X] = S[X];
+            }
+        }
+        else
+        {
+          const f64* Src = (const f64*)A.Vol.Buffer.Data;
+          for (int Z = 0; Z < Valid3.Z; ++Z)
+            for (int Y = 0; Y < Valid3.Y; ++Y)
+              memcpy(Dst + (i64(Z) * BD3.Y + Y) * BD3.X,
+                     Src + (i64(Origin3.Z + Z) * D3.Y + Origin3.Y + Y) * D3.X + Origin3.X,
+                     Valid3.X * sizeof(f64));
+        }
       }
       idx2_For (i8, Sb, 0, (i8)Size(Sbs))
       {
@@ -953,7 +1009,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       prof_scope Ps(&ProfParent_);
       v3i N3 = NextLevelDims(*Idx2, D3);
       brick_volume B;
-      Resize(&B.Vol, N3, dtype::float64, &Mallocator());
+      Resize(&B.Vol, N3, A.Vol.Type, &Mallocator());
       ExtractLowPass(*Idx2, A.Vol, &B.Vol);
       Dealloc(&A.Vol);
       A = B;
@@ -1142,7 +1198,9 @@ v2d
 brick_copier::Copy(const extent& ExtentGlobal, const extent& ExtentLocal, brick_volume* Brick)
 {
   v2d MinMax;
-  if (Volume->Type == dtype::float32)
+  if (Volume->Type == dtype::float32 && Brick->Vol.Type == dtype::float32)
+    MinMax = (CopyExtentExtentMinMaxRows<f32, f32>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
+  else if (Volume->Type == dtype::float32)
     MinMax = (CopyExtentExtentMinMaxRows<f32, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
   else if (Volume->Type == dtype::float64)
     MinMax = (CopyExtentExtentMinMaxRows<f64, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));

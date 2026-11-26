@@ -275,11 +275,11 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "min-max"))
         {
           idx2_Assert(Expr->type == SE_FLOAT || Expr->type == SE_INT);
-          Idx2->ValueRange.Min = Expr->i;
+          Idx2->ValueRange.Min = Expr->type == SE_FLOAT ? f64(Expr->f) : f64(Expr->i);
           idx2_Assert(Expr->next);
           Expr = Expr->next;
           idx2_Assert(Expr->type == SE_FLOAT || Expr->type == SE_INT);
-          Idx2->ValueRange.Max = Expr->i;
+          Idx2->ValueRange.Max = Expr->type == SE_FLOAT ? f64(Expr->f) : f64(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "brick-size"))
         {

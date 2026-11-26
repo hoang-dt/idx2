@@ -42,8 +42,8 @@ static int ExtOrderUpdate_ = []() { const char* E = getenv("IDX2_EXT_U"); return
 
 
 /* Extrapolate the value at position -1 from positions 1, 3, 5, 7 (X1 points to position 1) */
-static idx2_Inline f64
-ExtLeft(const f64* X1, i64 St, int N, int Order)
+template <typename Real> static idx2_Inline Real
+ExtLeft(const Real* X1, i64 St, int N, int Order)
 {
   if (Order >= 3 && N >= 8)
     return 4 * X1[0] - 6 * X1[2 * St] + 4 * X1[4 * St] - X1[6 * St];
@@ -56,8 +56,8 @@ ExtLeft(const f64* X1, i64 St, int N, int Order)
 
 
 /* Extrapolate the value at position N from positions N-2, N-4, N-6, N-8 (Xm points to N-2) */
-static idx2_Inline f64
-ExtRight(const f64* Xm, i64 St, int N, int Order)
+template <typename Real> static idx2_Inline Real
+ExtRight(const Real* Xm, i64 St, int N, int Order)
 {
   if (Order >= 3 && N >= 8)
     return 4 * Xm[0] - 6 * Xm[-2 * St] + 4 * Xm[-4 * St] - Xm[-6 * St];
@@ -74,16 +74,17 @@ are enumerated by an inner (vector) index A in [0, Na) with stride Sa. For each 
 I = Start, Start + 2, ... < N: X[I] += Coef * (X[I - 1] + X[I + 1]), where the neighbors outside
 [0, N) are extended (see ExtLeft/ExtRight). */
 /* One lifting step on row I: X[I] += Coef * (X[I - 1] + X[I + 1]) (extended at the boundaries) */
-static idx2_Inline void
-StepRow(f64* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int I, f64 Coef)
+template <typename Real> static idx2_Inline void
+StepRow(Real* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int I, f64 CoefD)
 {
+  const Real Coef = Real(CoefD);
   const int Order = (I & 1) ? ExtOrderPredict_ : ExtOrderUpdate_;
   {
-    f64* X = P + I * St;
+    Real* X = P + I * St;
     if (I > 0 && I + 1 < N)
     { // interior
-      const f64* L = X - St;
-      const f64* R = X + St;
+      const Real* L = X - St;
+      const Real* R = X + St;
       if (Sa == 1)
       {
         for (int A = 0; A < Na; ++A)
@@ -99,9 +100,9 @@ StepRow(f64* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int I, f64 Coef)
     { // boundary
       for (int A = 0; A < Na; ++A)
       {
-        f64* Xa = X + A * Sa;
-        f64 L = I > 0 ? Xa[-St] : ExtLeft(P + St + A * Sa, St, N, Order);
-        f64 R = I + 1 < N ? Xa[St] : ExtRight(P + (N - 2) * St + A * Sa, St, N, Order);
+        Real* Xa = X + A * Sa;
+        Real L = I > 0 ? Xa[-St] : ExtLeft(P + St + A * Sa, St, N, Order);
+        Real R = I + 1 < N ? Xa[St] : ExtRight(P + (N - 2) * St + A * Sa, St, N, Order);
         Xa[0] += Coef * (L + R);
       }
     }
@@ -109,18 +110,19 @@ StepRow(f64* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int I, f64 Coef)
 }
 
 
-static idx2_Inline void
-LiftStep(f64* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int Start, f64 Coef)
+template <typename Real> static idx2_Inline void
+LiftStep(Real* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int Start, f64 Coef)
 {
   for (int I = Start; I < N; I += 2)
     StepRow(P, N, St, Na, Sa, I, Coef);
 }
 
 
-static idx2_Inline void
-ScaleRow(f64* idx2_Restrict P, i64 St, int Na, i64 Sa, int I, f64 S)
+template <typename Real> static idx2_Inline void
+ScaleRow(Real* idx2_Restrict P, i64 St, int Na, i64 Sa, int I, f64 SD)
 {
-  f64* X = P + I * St;
+  const Real S = Real(SD);
+  Real* X = P + I * St;
   if (Sa == 1)
   {
     for (int A = 0; A < Na; ++A)
@@ -137,8 +139,8 @@ ScaleRow(f64* idx2_Restrict P, i64 St, int Na, i64 Sa, int I, f64 S)
 /* All lifting steps in one sweep over the rows: step k runs Lag * k rows behind step 0, so every row
 is still in cache when all steps touch it. The lag covers the boundary extension, which reads up to
 row 5 (and N - 6) of the previous step. Results are identical to the step-by-step version. */
-static void
-FusedLift(bool Forward, wavelet_kind Kind, f64* P, int N, i64 St, int Na, i64 Sa)
+template <typename Real> static void
+FusedLift(bool Forward, wavelet_kind Kind, Real* P, int N, i64 St, int Na, i64 Sa)
 {
   constexpr int Lag = 6;
   if (Kind == wavelet_kind::Cdf53)
@@ -196,13 +198,13 @@ FusedLift(bool Forward, wavelet_kind Kind, f64* P, int N, i64 St, int Na, i64 Sa
 }
 
 
-static idx2_Inline void
-ScaleStep(f64* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, f64 EvenScale, f64 OddScale)
+template <typename Real> static idx2_Inline void
+ScaleStep(Real* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, f64 EvenScale, f64 OddScale)
 {
   for (int I = 0; I < N; ++I)
   {
-    f64* X = P + I * St;
-    f64 S = (I & 1) ? OddScale : EvenScale;
+    Real* X = P + I * St;
+    Real S = Real((I & 1) ? OddScale : EvenScale);
     if (Sa == 1)
     {
       for (int A = 0; A < Na; ++A)
@@ -222,8 +224,8 @@ static bool FusedLift_ = []() { const char* E = getenv("IDX2_FUSED"); return E ?
 /* Lines shorter than this are not transformed (short lines are dominated by the boundaries) */
 static int MinLiftLen_ = []() { const char* E = getenv("IDX2_MINLEN"); return E ? atoi(E) : 2; }();
 
-static void
-LiftLines(bool Forward, wavelet_kind Kind, f64* P, int N, i64 St, int Na, i64 Sa)
+template <typename Real> static void
+LiftLines(bool Forward, wavelet_kind Kind, Real* P, int N, i64 St, int Na, i64 Sa)
 {
   if (N < 2 || N < MinLiftLen_ || Na <= 0)
     return;
@@ -283,9 +285,18 @@ GetLiftThreads()
 }
 
 
+bool
+UseF32Transform(f64 Tolerance, f64 Range)
+{
+  static int Enabled = [] { const char* E = getenv("IDX2_F32"); return E ? atoi(E) : 1; }();
+  static int Shift = [] { const char* E = getenv("IDX2_F32_SHIFT"); return E ? atoi(E) : 15; }();
+  return Enabled && Range > 0 && Tolerance >= ldexp(Range, -Shift);
+}
+
+
 /* Lift along axis D, on the lattice with stride S, restricted to the valid region */
-static void
-LiftAxis(bool Forward, wavelet_kind Kind, f64* Base, const v3i& N3, const v3i& Valid3, int S, int D)
+template <typename Real> static void
+LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& Valid3, int S, int D)
 {
   v3i n3((Valid3.X + S - 1) / S, (Valid3.Y + S - 1) / S, (Valid3.Z + S - 1) / S);
   i64 Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
@@ -293,21 +304,17 @@ LiftAxis(bool Forward, wavelet_kind Kind, f64* Base, const v3i& N3, const v3i& V
   { // lines along X: transpose groups of 8 lines into a small buffer so the lifting vectorizes
     constexpr int Lanes = 8;
     int N = n3.X;
-    static thread_local std::vector<f64> TBuf;
-    if (i64(TBuf.size()) < i64(N) * Lanes)
-      TBuf.resize(i64(N) * Lanes);
-    f64* T = TBuf.data();
 #pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && n3.Z > 1)
     for (int Z = 0; Z < n3.Z; ++Z)
     {
-      static thread_local std::vector<f64> TBufL;
+      static thread_local std::vector<Real> TBufL;
       if (i64(TBufL.size()) < i64(N) * Lanes)
         TBufL.resize(i64(N) * Lanes);
-      f64* T = TBufL.data();
+      Real* T = TBufL.data();
       for (int Y0 = 0; Y0 < n3.Y; Y0 += Lanes)
       {
         int Nl = Min(Lanes, n3.Y - Y0);
-        f64* P = Base + Z * Sz + Y0 * Sy;
+        Real* P = Base + Z * Sz + Y0 * Sy;
         for (int L = 0; L < Nl; ++L)
           for (int I = 0; I < N; ++I)
             T[I * Lanes + L] = P[L * Sy + I * Sx];
@@ -340,12 +347,11 @@ LiftAxis(bool Forward, wavelet_kind Kind, f64* Base, const v3i& N3, const v3i& V
 }
 
 
-void
-ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+template <typename Real> static void
+ForwardBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
 {
-  idx2_Assert(Vol->Type == dtype::float64);
   v3i N3 = Dims(*Vol);
-  f64* Base = (f64*)Vol->Buffer.Data;
+  Real* Base = (Real*)Vol->Buffer.Data;
   for (int K = 0; K < NPasses; ++K)
   {
     int S = 1 << K;
@@ -357,11 +363,21 @@ ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind,
 
 
 void
-InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
 {
-  idx2_Assert(Vol->Type == dtype::float64);
+  idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
+  if (Vol->Type == dtype::float32)
+    ForwardBrickLiftT<f32>(Vol, Valid3, NPasses, Kind, AxisMask);
+  else
+    ForwardBrickLiftT<f64>(Vol, Valid3, NPasses, Kind, AxisMask);
+}
+
+
+template <typename Real> static void
+InverseBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+{
   v3i N3 = Dims(*Vol);
-  f64* Base = (f64*)Vol->Buffer.Data;
+  Real* Base = (Real*)Vol->Buffer.Data;
   for (int K = NPasses - 1; K >= 0; --K)
   {
     int S = 1 << K;
@@ -369,6 +385,17 @@ InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind,
       if (N3[D] > 1 && (AxisMask & (1 << D)))
         LiftAxis(false, Kind, Base, N3, Valid3, S, D);
   }
+}
+
+
+void
+InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+{
+  idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
+  if (Vol->Type == dtype::float32)
+    InverseBrickLiftT<f32>(Vol, Valid3, NPasses, Kind, AxisMask);
+  else
+    InverseBrickLiftT<f64>(Vol, Valid3, NPasses, Kind, AxisMask);
 }
 
 
@@ -582,8 +609,8 @@ PacketAxes(const subband& S, const v3i& D3)
 
 
 /* Move the even samples of each line along axis A (within [0, E3[A])) to the front */
-static void
-Deinterleave(f64* R, const v3i& D3, const v3i& E3, int A, bool Forward)
+template <typename Real> static void
+Deinterleave(Real* R, const v3i& D3, const v3i& E3, int A, bool Forward)
 {
   if (A > 0)
   { /* permute whole X rows (contiguous) */
@@ -593,34 +620,34 @@ Deinterleave(f64* R, const v3i& D3, const v3i& E3, int A, bool Forward)
     i64 St = A == 1 ? D3.X : i64(D3.X) * D3.Y;            // stride between rows along A
     i64 So = A == 1 ? i64(D3.X) * D3.Y : D3.X;            // stride along the other axis
     int NO = A == 1 ? E3.Z : E3.Y;
-    static thread_local std::vector<f64> RowBuf;
+    static thread_local std::vector<Real> RowBuf;
     if (i64(RowBuf.size()) < i64(N) * RowLen)
       RowBuf.resize(i64(N) * RowLen);
 #pragma omp parallel for num_threads(LiftThreads_) schedule(static) if (LiftThreads_ > 1 && NO > 1)
     for (int O = 0; O < NO; ++O)
     {
-      static thread_local std::vector<f64> RowBufT;
+      static thread_local std::vector<Real> RowBufT;
       if (i64(RowBufT.size()) < i64(N) * RowLen)
         RowBufT.resize(i64(N) * RowLen);
-      f64* Tmp = RowBufT.data();
-      f64* L = R + O * So;
+      Real* Tmp = RowBufT.data();
+      Real* L = R + O * So;
       for (int I = 0; I < N; ++I)
-        memcpy(Tmp + I * RowLen, L + I * St, RowLen * sizeof(f64));
+        memcpy(Tmp + I * RowLen, L + I * St, RowLen * sizeof(Real));
       for (int I = 0; I < N; ++I)
       {
         int J = (I & 1) ? H + I / 2 : I / 2;
         if (Forward)
-          memcpy(L + J * St, Tmp + I * RowLen, RowLen * sizeof(f64));
+          memcpy(L + J * St, Tmp + I * RowLen, RowLen * sizeof(Real));
         else
-          memcpy(L + I * St, Tmp + J * RowLen, RowLen * sizeof(f64));
+          memcpy(L + I * St, Tmp + J * RowLen, RowLen * sizeof(Real));
       }
     }
     return;
   }
-  static thread_local std::vector<f64> TmpBuf;
+  static thread_local std::vector<Real> TmpBuf;
   if (i64(TmpBuf.size()) < E3[A])
     TmpBuf.resize(E3[A]);
-  f64* Tmp = TmpBuf.data();
+  Real* Tmp = TmpBuf.data();
   int N = E3[A];
   int H = (N + 1) / 2;
   i64 St = A == 0 ? 1 : A == 1 ? D3.X : i64(D3.X) * D3.Y;
@@ -630,7 +657,7 @@ Deinterleave(f64* R, const v3i& D3, const v3i& E3, int A, bool Forward)
   for (int K = 0; K < E3[C]; ++K)
     for (int J = 0; J < E3[B]; ++J)
     {
-      f64* L = R + J * Sb + K * Sc;
+      Real* L = R + J * Sb + K * Sc;
       for (int I = 0; I < N; ++I)
         Tmp[I] = L[I * St];
       if (Forward)
@@ -648,8 +675,8 @@ Deinterleave(f64* R, const v3i& D3, const v3i& E3, int A, bool Forward)
 
 
 /* Lift the lines along axis A within the box [0, E3) of a raster array of dims D3 */
-static void
-LiftBox(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3i& E3, int A)
+template <typename Real> static void
+LiftBox(bool Forward, wavelet_kind Kind, Real* R, const v3i& D3, const v3i& E3, int A)
 {
   i64 Sx = 1, Sy = D3.X, Sz = i64(D3.X) * D3.Y;
   constexpr int Tile = 64;
@@ -773,11 +800,11 @@ PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3
 /* Multi-level 1D lifting along one axis of a whole volume, with the result in Mallat order along that
 axis (the low pass first, then the high-pass bands from coarse to fine), so that every scale is a
 contiguous range of positions */
-void
-SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind)
+template <typename Real> static void
+SeparableLiftT(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind)
 {
   v3i D3 = Dims(*Vol);
-  f64* R = (f64*)Vol->Buffer.Data;
+  Real* R = (Real*)Vol->Buffer.Data;
   v3i Ext[32];
   v3i E3 = D3;
   for (int K = 0; K < NPasses; ++K)
@@ -805,6 +832,17 @@ SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kin
       LiftBox(false, Kind, R, D3, Ext[K], Axis);
     }
   }
+}
+
+
+void
+SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind)
+{
+  idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
+  if (Vol->Type == dtype::float32)
+    SeparableLiftT<f32>(Forward, Vol, Axis, NPasses, Kind);
+  else
+    SeparableLiftT<f64>(Forward, Vol, Axis, NPasses, Kind);
 }
 
 
