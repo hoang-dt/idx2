@@ -171,79 +171,111 @@ KLift(Real* Base, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLi
 /* Separable axis: every pass of the 1D multi-level transform of NL lines in one launch (lines in shared
 memory; forward: lift the prefix, store it in Mallat order; inverse: the reverse), with the type conversion of
 the input (forward) or output (inverse). Lines: line l = (i, j) starts at i * Si + j * Sj, samples Sa apart. */
+/* lifting step / scaling on the lattice of stride St (positions I * St, I < N) of NL lines in shared memory */
+template <typename Real> __device__ __forceinline__ void
+LiftStepShS(Real* Sh, int N, int NL, int NLp, int St, int Parity, Real Coef)
+{
+  const int Half = Parity ? N / 2 : (N + 1) / 2;
+  const int S = St * NLp;
+  for (int Idx = threadIdx.x; Idx < Half * NL; Idx += blockDim.x)
+  {
+    int Li = Idx % NL, K = Idx / NL, I = 2 * K + Parity;
+    Real* X = Sh + Li;
+    Real L, R;
+    if (I > 0)
+      L = X[(I - 1) * S];
+    else
+    {
+      Real A = X[1 * S];
+      L = N >= 6 ? Real(3) * A - Real(3) * X[3 * S] + X[5 * S] : (N >= 4 ? Real(2) * A - X[3 * S] : A);
+    }
+    if (I + 1 < N)
+      R = X[(I + 1) * S];
+    else
+    {
+      Real A = X[(N - 2) * S];
+      R = N >= 6 ? Real(3) * A - Real(3) * X[(N - 4) * S] + X[(N - 6) * S] : (N >= 4 ? Real(2) * A - X[(N - 4) * S] : A);
+    }
+    X[I * S] += Coef * (L + R);
+  }
+  __syncthreads();
+}
+
+template <typename Real> __device__ __forceinline__ void
+ScaleShS(Real* Sh, int N, int NL, int NLp, int St, Real Even, Real Odd)
+{
+  for (int Idx = threadIdx.x; Idx < N * NL; Idx += blockDim.x)
+  {
+    int Li = Idx % NL, I = Idx / NL;
+    Sh[I * St * NLp + Li] *= (I & 1) ? Odd : Even;
+  }
+  __syncthreads();
+}
+
+/* Separable axis: every pass of the 1D multi-level transform of NL lines in one launch. The passes work in place on
+the lattices of stride 2^k (as the coarsest level does); the Mallat order is applied when storing (forward) or
+loading (inverse): position p of pass j = ctz(p) (q = p >> j odd) goes to ceil(Ext[j] / 2) + q / 2, the final
+low pass p >> Kp to p >> Kp. Type conversion and centring of the input (forward) or output (inverse). */
 template <typename Ti, typename To, typename Real> __global__ void
 KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int NPasses,
-        int Forward, int XMajor, double OffIn, double OffOut)
+        int Forward, int XMajor, double OffInD, double OffOutD)
 {
   extern __shared__ unsigned char SmemRaw[];
+  const double OffIn = -OffInD, OffOut = OffOutD;
   const int NLp = NL + 1;
   Real* A = (Real*)SmemRaw;
-  Real* B = A + size_t(N) * NLp;
   const int64_t L0 = int64_t(blockIdx.x) * NL;
   const int Nl = int(min(int64_t(NL), NLines - L0));
+  int Ext[32];
+  int E = N, Kp = 0;
+  for (int K = 0; K < NPasses; ++K)
+  {
+    Ext[K] = E;
+    if (E >= 2)
+      Kp = K + 1;
+    E = (E + 1) / 2;
+  }
+  auto Mallat = [&](int P) -> int {
+    if (P == 0)
+      return 0;
+    const int J = min(Kp, __ffs(P) - 1);
+    if (J >= Kp)
+      return P >> Kp;
+    const int Q = P >> J;
+    return ((Ext[J] + 1) >> 1) + (Q >> 1);
+  };
   for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
   {
     int Li, P;
     if (XMajor) { Li = Idx / N; P = Idx % N; }
     else { Li = Idx % Nl; P = Idx / Nl; }
     int64_t L = L0 + Li;
-    A[P * NLp + Li] = AddOff<Real, Ti>(In[(L % Ni) * Si + (L / Ni) * Sj + P * Sa], -OffIn);
+    const int Q = Forward ? P : Mallat(P);
+    A[P * NLp + Li] = AddOff<Real, Ti>(In[(L % Ni) * Si + (L / Ni) * Sj + int64_t(Q) * Sa], OffIn);
   }
   __syncthreads();
-  int Ext[32];
-  int E = N;
-  for (int K = 0; K < NPasses; ++K)
-  {
-    Ext[K] = E;
-    E = (E + 1) / 2;
-  }
-  auto Perm = [&](int Nk, bool ToMallat) { // A[0, Nk) <-> Mallat order, through B
-    const int H = (Nk + 1) / 2;
-    for (int Idx = threadIdx.x; Idx < Nk * Nl; Idx += blockDim.x)
-    {
-      int Li = Idx % Nl, P = Idx / Nl;
-      int Q = (P & 1) ? H + (P >> 1) : (P >> 1);
-      if (ToMallat)
-        B[Q * NLp + Li] = A[P * NLp + Li];
-      else
-        B[P * NLp + Li] = A[Q * NLp + Li];
-    }
-    __syncthreads();
-    for (int Idx = threadIdx.x; Idx < Nk * Nl; Idx += blockDim.x)
-    {
-      int Li = Idx % Nl, P = Idx / Nl;
-      A[P * NLp + Li] = B[P * NLp + Li];
-    }
-    __syncthreads();
-  };
   if (Forward)
   {
-    for (int K = 0; K < NPasses; ++K)
+    for (int K = 0; K < Kp; ++K)
     {
-      const int Nk = Ext[K];
-      if (Nk < 2)
-        break;
-      LiftStepSh(A, Nk, Nl, NLp, 1, Real(Alpha97));
-      LiftStepSh(A, Nk, Nl, NLp, 0, Real(Beta97));
-      LiftStepSh(A, Nk, Nl, NLp, 1, Real(Gamma97));
-      LiftStepSh(A, Nk, Nl, NLp, 0, Real(Delta97));
-      ScaleSh(A, Nk, Nl, NLp, Real(1.0 / K97), Real(K97));
-      Perm(Nk, true);
+      const int Nk = Ext[K], St = 1 << K;
+      LiftStepShS(A, Nk, Nl, NLp, St, 1, Real(Alpha97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 0, Real(Beta97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 1, Real(Gamma97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 0, Real(Delta97));
+      ScaleShS(A, Nk, Nl, NLp, St, Real(1.0 / K97), Real(K97));
     }
   }
   else
   {
-    for (int K = NPasses - 1; K >= 0; --K)
+    for (int K = Kp - 1; K >= 0; --K)
     {
-      const int Nk = Ext[K];
-      if (Nk < 2)
-        continue;
-      Perm(Nk, false);
-      ScaleSh(A, Nk, Nl, NLp, Real(K97), Real(1.0 / K97));
-      LiftStepSh(A, Nk, Nl, NLp, 0, Real(-Delta97));
-      LiftStepSh(A, Nk, Nl, NLp, 1, Real(-Gamma97));
-      LiftStepSh(A, Nk, Nl, NLp, 0, Real(-Beta97));
-      LiftStepSh(A, Nk, Nl, NLp, 1, Real(-Alpha97));
+      const int Nk = Ext[K], St = 1 << K;
+      ScaleShS(A, Nk, Nl, NLp, St, Real(K97), Real(1.0 / K97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 0, Real(-Delta97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 1, Real(-Gamma97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 0, Real(-Beta97));
+      LiftStepShS(A, Nk, Nl, NLp, St, 1, Real(-Alpha97));
     }
   }
   for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
@@ -252,7 +284,8 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
     if (XMajor) { Li = Idx / N; P = Idx % N; }
     else { Li = Idx % Nl; P = Idx / Nl; }
     int64_t L = L0 + Li;
-    Out[(L % Ni) * Si + (L / Ni) * Sj + P * Sa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
+    const int Q = Forward ? Mallat(P) : P;
+    Out[(L % Ni) * Si + (L / Ni) * Sj + int64_t(Q) * Sa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
   }
 }
 
@@ -2948,11 +2981,11 @@ struct codec_impl
     const bool XMajor = Axis == 0;
     const size_t MaxSmem = 96 * 1024;
     int NL = XMajor ? std::max(1, std::min(32, 2048 / N)) : 32; // z/y lines: 32 consecutive x (128-byte rows)
-    while (NL > 8 && 2 * size_t(N) * (NL + 1) * sizeof(Real) > 48 * 1024)
+    while (NL > 8 && size_t(N) * (NL + 1) * sizeof(Real) > 24 * 1024)
       NL /= 2;
-    while (NL > 1 && 2 * size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
+    while (NL > 1 && size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
       NL /= 2;
-    size_t Smem = 2 * size_t(N) * (NL + 1) * sizeof(Real);
+    size_t Smem = size_t(N) * (NL + 1) * sizeof(Real);
     if (Smem > MaxSmem)
     {
       Err = "separable axis too long for the shared-memory transform";
