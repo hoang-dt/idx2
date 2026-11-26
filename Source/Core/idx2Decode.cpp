@@ -8,11 +8,14 @@
 #include "Timer.h"
 #include "VarInt.h"
 #include "Zfp.h"
+#include "idx2BrickCoder.h"
 #include "idx2Lookup.h"
 #include "idx2Read.h"
 #include "idx2SparseBricks.h"
 #include "sexpr.h"
 #include "zstd/zstd.h"
+#include <chrono>
+#include <stdlib.h>
 
 
 namespace idx2
@@ -321,6 +324,249 @@ DecodeBrick(const idx2_file& Idx2, const params& P, decode_data* D, decode_state
 }
 
 
+/* ------------------------------------------------------------------------------------------------
+Format v1.1 (see idx2BrickCoder.h)
+------------------------------------------------------------------------------------------------ */
+
+struct brick_coder_ws_holder
+{
+  brick_coder_ws Ws;
+  ~brick_coder_ws_holder() { Dealloc(&Ws); }
+};
+static thread_local brick_coder_ws_holder DecWs_;
+
+/* lightweight profiling (printed when the IDX2_PROF environment variable is set) */
+struct dprof_scope
+{
+  f64* Acc;
+  std::chrono::steady_clock::time_point T0;
+  dprof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
+  ~dprof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
+};
+static f64 DProfExp_ = 0, DProfLocate_ = 0, DProfTree_ = 0, DProfScatter_ = 0, DProfLift_ = 0,
+           DProfParent_ = 0, DProfBrick_ = 0, DProfOut_ = 0, DProfAll_ = 0;
+
+
+/* The lowest absolute bit plane to decode for a given decode tolerance */
+int
+DecodeCutV11(const idx2_file& Idx2, f64 Tolerance)
+{
+  if (!(Tolerance > Idx2.Tolerance))
+    return Idx2.MinBitPlane;
+  int Offset = Idx2.MinBitPlane - (Exponent(Idx2.Tolerance) - 1);
+  return Max(Idx2.MinBitPlane, Exponent(Tolerance) - 1 + Offset);
+}
+
+
+/* Decode one subband of a brick into the brick volume. Returns whether anything was decoded. */
+expected<bool, idx2_err_code>
+DecodeSubbandV11(const idx2_file& Idx2,
+                 decode_data* D,
+                 const decode_state& Ds,
+                 int CutDec,
+                 const subband& S,
+                 volume* BVol,
+                 const v3i& Valid3,
+                 bool Parallel)
+{
+  brick_coder_ws* Ws = &DecWs_.Ws;
+  const u64 Brick = Ds.Brick;
+
+  /* read the exponent (top bit plane) of the brick subband */
+  int V = 0;
+  dprof_scope* ExpScope = new dprof_scope(&DProfExp_);
+  if (Parallel)
+  {
+    auto ReadChunkExpResult = ParallelReadChunkExponents(Idx2, D, Brick, Ds.Level, Ds.Subband);
+    if (!ReadChunkExpResult)
+      return Error(ReadChunkExpResult);
+    chunk_exp_cache Cec = Value(ReadChunkExpResult);
+    bitstream Es = Cec.ChunkExpStream;
+    SeekToByte(&Es, i64(Ds.BrickInChunk) * 2);
+    V = int(Read(&Es, 16));
+  }
+  else
+  {
+    auto ReadChunkExpResult = ReadChunkExponents(Idx2, D, Brick, Ds.Level, Ds.Subband);
+    if (!ReadChunkExpResult)
+      return Error(ReadChunkExpResult);
+    bitstream Es = Value(ReadChunkExpResult)->ChunkExpStream;
+    SeekToByte(&Es, i64(Ds.BrickInChunk) * 2);
+    V = int(Read(&Es, 16));
+  }
+  delete ExpScope;
+  if (V == 0)
+    return false;
+
+  const int TopAbs = Idx2.MinBitPlane - 1 + V;
+  const int CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
+  const int Bpc = Idx2.BitPlanesPerChunk;
+  const int LowKey = PlaneKey(Max(CutDec, CutAbs), Bpc);
+  const int LowAbs = Max(CutAbs, LowKey * Bpc - 1024);
+  if (LowAbs > TopAbs)
+    return false;
+  const int TopKey = PlaneKey(TopAbs, Bpc);
+  const int NGroups = TopKey - LowKey + 1;
+  idx2_Assert(NGroups <= 64);
+
+  /* locate the brick in the chunk of each plane group */
+  dprof_scope* LocScope = new dprof_scope(&DProfLocate_);
+  chunk_cache LocalCaches[64]; // used only in the parallel path (copies)
+  for (int Gr = 0; Gr < NGroups; ++Gr)
+  {
+    const chunk_cache* Cc = nullptr;
+    if (Parallel)
+    {
+      auto ReadChunkResult = ParallelReadChunk(Idx2, D, Brick, Ds.Level, Ds.Subband, i16(TopKey - Gr));
+      if (!ReadChunkResult)
+        return Error(ReadChunkResult);
+      LocalCaches[Gr] = Value(ReadChunkResult);
+      Cc = &LocalCaches[Gr];
+    }
+    else
+    {
+      auto ReadChunkResult = ReadChunk(Idx2, D, Brick, Ds.Level, Ds.Subband, i16(TopKey - Gr));
+      if (!ReadChunkResult)
+        return Error(ReadChunkResult);
+      Cc = Value(ReadChunkResult);
+    }
+    auto BrickIt = BinarySearch(idx2_Range(Cc->Bricks), Brick);
+    if (BrickIt == End(Cc->Bricks) || *BrickIt != Brick)
+      return idx2_Error(idx2_err_code::BrickNotFound);
+    i64 I = BrickIt - Begin(Cc->Bricks);
+    i64 Beg = Cc->BrickOffsets[I];
+    i64 EndOff = I + 1 < Size(Cc->BrickOffsets) ? i64(Cc->BrickOffsets[I + 1]) : Size(Cc->ChunkStream.Stream);
+    const u8* Base = Cc->ChunkStream.Stream.Data;
+    InitRead(&Ws->Readers[Gr], Base + Beg, Base + EndOff);
+    D->BytesDecoded_ += (EndOff - Beg) * 8;
+  }
+
+  delete LocScope;
+  /* decode */
+  const grid& G = S.Grid;
+  v3i D3 = Dims(G);
+  const subband_tree* T = GetSubbandTree(D3);
+  v3i SbValid3 = SubbandValidDims(G, Valid3);
+  {
+    dprof_scope Ps(&DProfTree_);
+    DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset);
+  }
+  dprof_scope ScatterScope(&DProfScatter_);
+
+  /* scatter to the brick */
+  f64 Wbuf[3][256];
+  f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
+  SubbandAxisWeights(wavelet_kind(Idx2.WaveletKind), Ds.Level, S, Idx2.BrickDims3, Valid3, W3);
+  const f64* Vals = Begin(Ws->Vals);
+  f64* Dst = (f64*)BVol->Buffer.Data;
+  v3i N3 = Dims(*BVol);
+  v3i F3 = From(G), S3 = Strd(G);
+  i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
+  i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
+  bool Full = SbValid3 == D3;
+  for (int I = 0; I < T->NLeaves; ++I)
+  {
+    u32 Pos = T->LeafPos[I];
+    int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+    if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+      Dst[Base + X * Sx + Y * Sy + Z * Sz] = Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
+  }
+  ++D->NSignificantBlocks;
+  return true;
+}
+
+
+/* Copy the low pass subband of a brick from its parent (v1.1) */
+void
+CopyFromParentV11(const idx2_file& Idx2, const subband& S, const v3i& Brick3, const v3i& Valid3,
+                  const volume& PVol, volume* BVol)
+{
+  v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
+  v3i Off3 = (Brick3 % Idx2.GroupBrick3) * Dims(S.Grid);
+  v3i F3 = From(S.Grid), S3 = Strd(S.Grid), N3 = Dims(*BVol);
+  const f64* Src = (const f64*)PVol.Buffer.Data;
+  f64* Dst = (f64*)BVol->Buffer.Data;
+  v3i M3 = Dims(PVol);
+  for (int Z = 0; Z < SbValid3.Z; ++Z)
+    for (int Y = 0; Y < SbValid3.Y; ++Y)
+    {
+      f64* DstRow = Dst + (F3.Z + Z * S3.Z) * i64(N3.X) * N3.Y + (F3.Y + Y * S3.Y) * i64(N3.X) + F3.X;
+      const f64* SrcRow = Src + (Off3.Z + Z) * i64(M3.X) * M3.Y + (Off3.Y + Y) * i64(M3.X) + Off3.X;
+      for (int X = 0; X < SbValid3.X; ++X)
+        DstRow[X * S3.X] = SrcRow[X];
+    }
+}
+
+
+static error<idx2_err_code>
+DecodeBrickV11(const idx2_file& Idx2, const params& P, decode_data* D, decode_state Ds, f64 Tolerance)
+{
+  i8 Level = Ds.Level;
+  u64 Brick = Ds.Brick;
+  auto BrickIt = Lookup(D->BrickPool.BrickTable, GetBrickKey(Level, Brick));
+  idx2_Assert(BrickIt);
+  volume BVol = BrickIt.Val->Vol;
+  v3i Valid3 = BrickValidDims(Idx2, Level, Ds.Brick3);
+  bool Coarsest = Level + 1 == Idx2.NLevels;
+  const array<subband>& Sbs = LevelSubbands(Idx2, Level);
+  int CutDec = DecodeCutV11(Idx2, Tolerance);
+  bool Significant = false;
+
+  idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+  {
+    if (Coarsest ? Idx2.DecodeSubbandMasks[Level] == 0 : !BitSet(Idx2.DecodeSubbandMasks[Level], Sb))
+      continue;
+    const subband& S = Sbs[Sb];
+    if (Sb == 0 && !Coarsest)
+    { // copy the low pass subband from the parent
+      i8 NextLevel = Level + 1;
+      v3i Brick3 = Ds.Brick3;
+      v3i PBrick3 = Brick3 / Idx2.GroupBrick3;
+      u64 PBrick = GetLinearBrick(Idx2, NextLevel, PBrick3);
+      u64 PKey = GetBrickKey(NextLevel, PBrick);
+      auto PbIt = Lookup(D->BrickPool.BrickTable, PKey);
+      idx2_Assert(PbIt);
+      {
+        dprof_scope Ps(&DProfParent_);
+        CopyFromParentV11(Idx2, S, Brick3, Valid3, PbIt.Val->Vol, &BVol);
+      }
+      v3i First3 = (Brick3 / Idx2.GroupBrick3) * Idx2.GroupBrick3;
+      extent E = Crop(extent(First3, Idx2.GroupBrick3), extent(Idx2.NBricks3[Level]));
+      if (Last(E) == Brick3)
+      { // last child
+        bool DeleteBrick = true;
+        if (P.OutMode == params::out_mode::HashMap)
+          DeleteBrick = !PbIt.Val->Significant;
+        if (DeleteBrick)
+        {
+          Dealloc(PbIt.Val);
+          Delete(&D->BrickPool.BrickTable, PKey);
+        }
+      }
+      continue;
+    }
+    Ds.Subband = Sb;
+    auto Result = DecodeSubbandV11(Idx2, D, Ds, CutDec, S, &BVol, Valid3, false);
+    if (!Result)
+      return Error(Result);
+    Significant = Significant || Value(Result);
+  }
+
+  if (Significant)
+  {
+    auto It = Lookup(D->BrickPool.BrickTable, GetBrickKey(Level, Brick));
+    if (It)
+      It.Val->Significant = true;
+  }
+  {
+    dprof_scope Ps(&DProfLift_);
+    InverseBrickLift(&BVol, Valid3, LevelPasses(Idx2, Level), wavelet_kind(Idx2.WaveletKind));
+  }
+  return idx2_Error(idx2_err_code::NoError);
+}
+
+
+
 /* TODO: dealloc chunks after we are done with them */
 error<idx2_err_code>
 Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
@@ -412,6 +658,7 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
           //          u64 BrickAddr = (ChunkAddr * Idx2.BricksPerChunks[Level]) + Top.Address;
           //          idx2_Assert(BrickAddr == GetLinearBrick(Idx2, Level, Top.BrickFrom3));
           brick_volume BVol;
+          dprof_scope AllScope(&DProfAll_);
           Resize(&BVol.Vol, Idx2.BrickDimsExt3, dtype::float64, D.Alloc);
           // TODO: for progressive decompression, copy the data from BrickTable to BrickVol
           Fill(idx2_Range(f64, BVol.Vol), 0.0); // TODO: use memset
@@ -423,7 +670,15 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
           auto BrickIt = Insert(&D.BrickPool.BrickTable, BrickKey, BVol);
           // TODO: pass the brick iterator into the DecodeBrick function to avoid one extra lookup
           /* --------------- Decode the brick --------------- */
-          idx2_PropagateIfError(DecodeBrick(Idx2, P, &D, Ds, Tolerance));
+          if (IsV11(Idx2))
+          {
+            dprof_scope Ps(&DProfBrick_);
+            idx2_PropagateIfError(DecodeBrickV11(Idx2, P, &D, Ds, Tolerance));
+          }
+          else
+          {
+            idx2_PropagateIfError(DecodeBrick(Idx2, P, &D, Ds, Tolerance));
+          }
           // Copy the samples out to the output buffer (or file)
           // The Idx2.DecodeSubbandMasks[Level - 1] == 0 means that no subbands on the next level
           // will be decoded, so we can now just copy the result out
@@ -439,6 +694,7 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
               auto OutputVol = P.OutMode == params::out_mode::RegularGridFile ? &OutVol.Vol : &OutVolMem;
               auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGrid<f64, f32>)
                                                                 : (CopyGridGrid<f64, f64>);
+              dprof_scope Ps(&DProfOut_);
               CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol);
               Dealloc(&BVol);
               Delete(&D.BrickPool.BrickTable, BrickKey);
@@ -477,6 +733,9 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     WriteBricks(&D.BrickPool, "bricks");
   }
 
+  if (getenv("IDX2_PROF"))
+    printf("dprof: exp %.3f locate %.3f tree %.3f scatter %.3f lift %.3f parent %.3f brick %.3f out %.3f all %.3f\n",
+           DProfExp_, DProfLocate_, DProfTree_, DProfScatter_, DProfLift_, DProfParent_, DProfBrick_, DProfOut_, DProfAll_);
   printf("total decode time   = %f\n", Seconds(ElapsedTime(&DecodeTimer)));
   printf("io time             = %f\n", Seconds(D.DecodeIOTime_.load()));
   printf("data movement time  = %f\n", Seconds(D.DataMovementTime_.load()));

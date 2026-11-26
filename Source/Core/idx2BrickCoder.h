@@ -1,0 +1,177 @@
+#pragma once
+
+/*
+Format v1.1 brick coding:
+- Transform: separable CDF 5/3 or 9/7 lifting on the *valid* region of a dense brick, with
+  whole-sample symmetric extension at the boundary (no extrapolation, no extended 2^n+1 bricks).
+  The layout is interleaved and in place: after pass k (lattice stride 2^k), the low-pass
+  coefficients sit on the even lattice points and the high-pass ones on the odd lattice points,
+  so the subband grids are exactly those produced by BuildSubbands(BrickDims3, ...).
+- Coder: each (brick, subband) is coded by an octree set-partitioning bit-plane coder (similar to
+  SPECK): one exponent (the top bit plane) per brick-subband, then for every bit plane, significance
+  tests of octree nodes, signs and refinement bits. Bits of bit plane B go to the stream of plane
+  group B / BitPlanesPerChunk, so each group can be stored in its own chunk and decoding can stop
+  at any group (precision progressive). The encoder and the decoder each do a single depth-first
+  traversal; within a group stream the bits appear in depth-first order.
+*/
+
+#include "Common.h"
+#include "Array.h"
+#include "Volume.h"
+#include "Wavelet.h"
+
+
+namespace idx2
+{
+
+
+enum class wavelet_kind : i8
+{
+  Cdf53 = 0,
+  Cdf97 = 1
+};
+
+
+/* Forward/inverse lifting of the valid region (Valid3) of a dense brick volume (f64).
+NPasses dyadic passes are performed; pass k works on the lattice with stride 2^k. */
+void
+ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind);
+
+void
+InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind);
+
+
+/* L2 norm of the 1D synthesis basis function at a given depth (1 = finest), low or high pass */
+f64
+BasisNorm(wavelet_kind Kind, int Depth, bool High);
+
+
+/* Weight that a coefficient of subband S (Level = level of the brick) is multiplied by before
+quantization so that a uniform quantization step gives a uniform contribution to the MSE */
+f64
+SubbandWeight(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3);
+
+
+/* Per-axis weights of the coefficients of subband S of a brick on the given level. The weight of
+the coefficient at (I, J, K) in the subband grid is W[0][I] * W[1][J] * W[2][K]. It is the L2 norm
+of its synthesis basis function, including the boundary effects within the brick (computed
+exactly in 1D for the valid length of the brick along each axis). Each W[D] has Dims(S.Grid)[D]
+entries. */
+void
+SubbandAxisWeights(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
+                   const v3i& Valid3, f64* W[3]);
+
+
+/* Number of valid coefficients of a subband (grid) given the valid extent of the brick */
+idx2_Inline v3i
+SubbandValidDims(const grid& SbGrid, const v3i& Valid3)
+{
+  v3i F3 = From(SbGrid), S3 = Strd(SbGrid), D3 = Dims(SbGrid);
+  v3i R3;
+  for (int D = 0; D < 3; ++D)
+    R3[D] = Valid3[D] <= F3[D] ? 0 : Min(D3[D], (Valid3[D] - F3[D] + S3[D] - 1) / S3[D]);
+  return R3;
+}
+
+
+/* Octree over a subband of dims D3 (each a power of two). Leaves are enumerated depth-first. */
+struct subband_tree
+{
+  v3i Dims3;
+  int NLeaves = 0;
+  int Height = 0;                        // depth of the leaves
+  stack_array<int, 10> NodeLeaves;       // number of leaves under one node at each depth
+  stack_array<int, 10> NChildren;        // number of children of a node at each depth
+  array<u32> LeafPos;                    // packed (x | y << 10 | z << 20) of each leaf
+  array<i32> LeafOffset;                 // x + y * Dims.X + z * Dims.X * Dims.Y
+};
+
+/* Thread-safe; trees are built once per distinct shape and never freed */
+const subband_tree*
+GetSubbandTree(const v3i& Dims3);
+
+
+struct bit_writer
+{
+  u64* Data = nullptr; // storage (u64 words)
+  i64 Cap = 0;         // capacity in words
+  i64 NWords = 0;
+  u64 Buf = 0;
+  int NBits = 0;
+};
+
+
+struct bit_reader
+{
+  const u8* Ptr = nullptr;
+  const u8* End = nullptr;
+  u64 Buf = 0;
+  int NBits = 0;
+};
+
+
+void
+InitRead(bit_reader* Br, const u8* Begin, const u8* End);
+
+
+/* Per-thread scratch space for the coder */
+struct brick_coder_ws
+{
+  array<f64> Vals;     // coefficient values in tree order
+  array<u64> Mags;     // quantized magnitudes in tree order
+  array<u8> Signs;     // signs in tree order
+  array<u64> Ors[10];  // OR of the magnitudes of each node, per depth
+  array<i8> LowPlane;  // lowest decoded plane of each leaf (decoder)
+  bit_writer Writers[64];
+  bit_reader Readers[64];
+};
+
+void
+Dealloc(brick_coder_ws* Ws);
+
+
+/* Result of encoding one subband */
+struct subband_code
+{
+  i16 TopAbs = 0;   // absolute top bit plane
+  i16 CutAbs = 0;   // absolute lowest coded bit plane
+  bool Empty = true;
+  int NGroups = 0;  // number of plane groups (writers 0..NGroups-1, group 0 is the top group)
+  i16 TopKey = 0;   // bit plane key of group 0
+};
+
+
+/* Encode the values in Ws->Vals (tree order, already weighted; invalid leaves must be 0).
+Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group. */
+subband_code
+EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc);
+
+/* Bytes of the stream of group G after EncodeSubbandTree */
+idx2_Inline i64
+WriterBytes(const bit_writer& W)
+{
+  return W.NWords * 8 + (W.NBits + 7) / 8;
+}
+
+/* Copy the bytes of a writer (flushes the pending bits into the last word) */
+const u8*
+WriterData(bit_writer* W);
+
+
+/* Decode one subband. Ws->Readers[0..NGroups-1] must be set up (group 0 = top group).
+LowAbs is the absolute lowest plane to decode (>= the encoded cut, at a group boundary).
+Writes the reconstructed (still weighted) values into Ws->Vals (tree order). */
+void
+DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
+                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset);
+
+
+/* plane-key helpers (same convention as v1.0: BpKey = (plane + bias) / Bpc) */
+idx2_Inline i16
+PlaneKey(int PlaneAbs, int Bpc)
+{
+  return i16((PlaneAbs + 1024) / Bpc);
+}
+
+
+} // namespace idx2

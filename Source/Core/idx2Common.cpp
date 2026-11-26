@@ -1,6 +1,7 @@
 #include "idx2Common.h"
 #include "InputOutput.h"
 #include "Math.h"
+#include <stdlib.h>
 
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -173,6 +174,11 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
   fprintf(Fp, "    (chunks-per-file %d)\n", Idx2.ChunksPerFileIn);
   fprintf(Fp, "    (files-per-directory %d)\n", Idx2.FilesPerDir);
   fprintf(Fp, "    (bit-planes-per-chunk %d)\n", Idx2.BitPlanesPerChunk);
+  if (IsV11(Idx2))
+  {
+    fprintf(Fp, "    (wavelet %d)\n", int(Idx2.WaveletKind));
+    fprintf(Fp, "    (min-bit-plane %d)\n", Idx2.MinBitPlane);
+  }
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
   fclose(Fp);
@@ -325,6 +331,16 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
           idx2_Assert(Expr->type == SE_INT);
           Idx2->BitPlanesPerChunk = Expr->i;
         }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "wavelet"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->WaveletKind = i8(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "min-bit-plane"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->MinBitPlane = int(Expr->i);
+        }
       }
       if (Expr->type == SE_ID)
       {
@@ -402,7 +418,20 @@ print_byte(uint8_t byte)
 static void
 BuildSubbands(idx2_file* Idx2, const params& P)
 {
-  Idx2->BrickDimsExt3 = idx2_ExtDims(Idx2->BrickDims3);
+  if (IsV11(*Idx2))
+  { // no extended (2^n+1) bricks; the coarsest level is fully decomposed inside each brick
+    Idx2->BrickDimsExt3 = Idx2->BrickDims3;
+    int MinDim = traits<int>::Max;
+    idx2_For (int, D, 0, 3)
+      if (Idx2->BrickDims3[D] > 1)
+        MinDim = Min(MinDim, Idx2->BrickDims3[D]);
+    Idx2->NPassesCoarse = MinDim == traits<int>::Max ? 1 : Max(1, int(Log2Floor(MinDim)));
+    BuildSubbands(Idx2->BrickDims3, Idx2->NPassesCoarse, Idx2->TransformOrder, &Idx2->SubbandsCoarse);
+  }
+  else
+  {
+    Idx2->BrickDimsExt3 = idx2_ExtDims(Idx2->BrickDims3);
+  }
   BuildSubbands(Idx2->BrickDimsExt3, Idx2->NTformPasses, Idx2->TransformOrder, &Idx2->Subbands);
   BuildSubbands(Idx2->BrickDims3, Idx2->NTformPasses, Idx2->TransformOrder, &Idx2->SubbandsNonExt);
 
@@ -750,7 +779,29 @@ Finalize(idx2_file* Idx2, params* P)
 
   ComputeWaveletTransformDetails(Idx2);
 
+  if (IsV11(*Idx2) && Idx2->MinBitPlane == idx2_file::UnsetBitPlane)
+  { // quantization step = largest power of two <= tolerance (shifted by IDX2_CUT_OFFSET if set)
+    int Offset = 0;
+    if (cstr Env = getenv("IDX2_CUT_OFFSET"))
+      Offset = atoi(Env);
+    Idx2->MinBitPlane = Exponent(Idx2->Tolerance) - 1 + Offset;
+  }
+  if (cstr Env = getenv("IDX2_REC_OFFSET"))
+    Idx2->RecOffset = atof(Env);
+
   return idx2_Error(idx2_err_code::NoError);
+}
+
+
+v3i
+BrickValidDims(const idx2_file& Idx2, int Level, const v3i& Brick3)
+{
+  v3i D3 = Idx2.Dims3;
+  for (int L = 0; L < Level; ++L)
+    idx2_For (int, D, 0, 3)
+      if (Idx2.BrickDims3[D] > 1)
+        D3[D] = (D3[D] + 1) / 2;
+  return Min(Idx2.BrickDims3, D3 - Brick3 * Idx2.BrickDims3);
 }
 
 
@@ -762,6 +813,7 @@ Dealloc(idx2_file* Idx2)
   Dealloc(&Idx2->FilesOrderStr);
   Dealloc(&Idx2->Subbands);
   Dealloc(&Idx2->SubbandsNonExt);
+  Dealloc(&Idx2->SubbandsCoarse);
   idx2_ForEach (Elem ,Idx2->DecodeSubbandSpacings)
     Dealloc(Elem);
 }

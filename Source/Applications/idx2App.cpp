@@ -162,6 +162,17 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
 
   // Parse the optional version (--version)
   OptVal(Argc, Argv, "--version", &P->Version);
+  // Parse the wavelet (--wavelet cdf53|cdf97), only used by format version 1.1
+  char Wavelet[16] = {};
+  if (OptVal(Argc, Argv, "--wavelet", Wavelet))
+  {
+    if (strcmp(Wavelet, "cdf97") == 0 || strcmp(Wavelet, "97") == 0)
+      P->WaveletKind = 1;
+    else if (strcmp(Wavelet, "cdf53") == 0 || strcmp(Wavelet, "53") == 0)
+      P->WaveletKind = 0;
+    else
+      idx2_ExitIf(true, "Unsupported wavelet (use cdf53 or cdf97)\n");
+  }
   // Parse the optional output directory (--out_dir)
   OptVal(Argc, Argv, "--out_dir", &P->OutDir);
 
@@ -219,6 +230,7 @@ SetParams(idx2_file* Idx2, params* P)
   SetName(Idx2, P->Meta.Name);
   SetField(Idx2, P->Meta.Field);
   SetVersion(Idx2, P->Version);
+  Idx2->WaveletKind = i8(P->WaveletKind);
   SetDimensions(Idx2, P->Meta.Dims3);
   SetDataType(Idx2, P->Meta.DType);
   SetBrickSize(Idx2, P->BrickDims3);
@@ -289,7 +301,7 @@ Idx2App(int Argc, const char* Argv[])
       //      error Result = ReadVolume(P.Meta.File, P.Meta.Dims3, P.Meta.DType, &Vol.Vol);
       idx2_ExitIfError(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, &Vol, map_mode::Read));
       brick_copier Copier(&Vol.Vol);
-      if (P.Version == v2i(1, 0))
+      if (P.Version[0] == 1)
       {
         idx2_ExitIfError(Encode(&Idx2, P, Copier));
       }

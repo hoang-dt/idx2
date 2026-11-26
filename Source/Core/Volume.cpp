@@ -15,9 +15,10 @@ Unmap(mmap_volume* Vol)
 {
   if (Vol->MMap.Buf)
   {
+    // Schedule the write-back of dirty pages but do not wait for it (MS_SYNC/FlushFileBuffers made
+    // decoding much slower; the page cache is coherent so other readers see the data anyway)
     if (Vol->MMap.Mode == map_mode::Write)
       FlushFile(&Vol->MMap);
-    SyncFile(&Vol->MMap);
     UnmapFile(&Vol->MMap);
     CloseFile(&Vol->MMap);
   }

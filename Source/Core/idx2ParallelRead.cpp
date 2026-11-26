@@ -277,7 +277,7 @@ ParallelReadFileExponents(const idx2_file& Idx2,
       idx2_err_code::SizeMismatched, "number of chunks is either %d or %d\n", NChunks, NChunks2);
 
   // NOTE: this should no longer be true if a file stores more than one level
-  if (NChunks % Size(Idx2.Subbands) != 0)
+  if (!IsV11(Idx2) && NChunks % Size(Idx2.Subbands) != 0)
     return idx2_Error(idx2_err_code::SizeMismatched,
                       "number of chunks = %d is not divisible by number of subbands which is %d\n",
                       NChunks,

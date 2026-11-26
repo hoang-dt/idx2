@@ -6,6 +6,7 @@
 #include "Timer.h"
 #include "VarInt.h"
 #include "Zfp.h"
+#include "idx2BrickCoder.h"
 #include "idx2Common.h"
 #include "idx2Lookup.h"
 #include "idx2SparseBricks.h"
@@ -13,10 +14,23 @@
 #include "sexpr.h"
 #include "zstd/zstd.h"
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 
 
 namespace idx2
 {
+
+
+/* lightweight profiling (printed when the IDX2_PROF environment variable is set) */
+struct prof_scope
+{
+  f64* Acc;
+  std::chrono::steady_clock::time_point T0;
+  prof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
+  ~prof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
+};
+static f64 ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
 
 
 void
@@ -265,9 +279,9 @@ EncodeSubband(idx2_file* Idx2, encode_data* E, const grid& SbGrid, volume* Brick
   const v3i NBlocks3 = (SbDims3 + Idx2->BlockDims3 - 1) / Idx2->BlockDims3;
   const u32 LastBlock = EncodeMorton3(v3<u32>(NBlocks3 - 1));
 
-  EncodeSubbandBlocks(Idx2, E, SbGrid, SbDims3, NBlocks3, Brick, LastBlock, BrickVol);
-  EncodeBrickSubbandExponents(Idx2, E, NBlocks3, Brick);
-  EncodeBrickSubbandMetadata(Idx2, E, NBlocks3, SbDims3, Brick, LastBlock);
+  { prof_scope Ps(&ProfBlocks_); EncodeSubbandBlocks(Idx2, E, SbGrid, SbDims3, NBlocks3, Brick, LastBlock, BrickVol); }
+  { prof_scope Ps(&ProfExps_); EncodeBrickSubbandExponents(Idx2, E, NBlocks3, Brick); }
+  { prof_scope Ps(&ProfMeta_); EncodeBrickSubbandMetadata(Idx2, E, NBlocks3, SbDims3, Brick, LastBlock); }
 
 }
 
@@ -288,11 +302,11 @@ EncodeBrick(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementLeve
   idx2_Assert(BVol.Buffer);
 
   // TODO: we do not need to pre-extrapolate, instead just compute and store the extrapolated values
-  ExtrapolateCdf53(Dims(BIt.Val->ExtentLocal), Idx2->TransformOrder, &BVol);
+  { prof_scope Ps(&ProfExtrap_); ExtrapolateCdf53(Dims(BIt.Val->ExtentLocal), Idx2->TransformOrder, &BVol); }
 
   /* do wavelet transform */
   bool CoarsestLevel = Level + 1 == Idx2->NLevels; // only normalize
-  ForwardCdf53(Idx2->BrickDimsExt3, E->Level, Idx2->Subbands, Idx2->TransformDetails, &BVol, CoarsestLevel);
+  { prof_scope Ps(&ProfTform_); ForwardCdf53(Idx2->BrickDimsExt3, E->Level, Idx2->Subbands, Idx2->TransformDetails, &BVol, CoarsestLevel); }
 
   /* recursively encode the brick, one subband at a time */
   idx2_For (i8, Sb, 0, Size(Idx2->Subbands))
@@ -325,7 +339,7 @@ EncodeBrick(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementLeve
       grid SbGridNonExt = S.Grid;
       SetDims(&SbGridNonExt, SbDimsNonExt3);
       extent ToGrid(LocalBrickPos3 * SbDimsNonExt3, SbDimsNonExt3);
-      CopyGridExtent<f64, f64>(SbGridNonExt, BVol, ToGrid, &PbIt.Val->Vol);
+      { prof_scope Ps(&ProfParent_); CopyGridExtent<f64, f64>(SbGridNonExt, BVol, ToGrid, &PbIt.Val->Vol); }
       //      Copy(SbGridNonExt, BVol, ToGrid, &PbIt.Val->Vol);
       bool LastChild = ++PbIt.Val->NChildrenDecoded == PbIt.Val->NChildrenMax;
       if (LastChild)
@@ -334,6 +348,218 @@ EncodeBrick(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementLeve
     E->Subband = Sb;
     EncodeSubband(Idx2, E, S.Grid, &BVol);
   } // end subband loop
+  Dealloc(&BVol);
+  Delete(&E->BrickPool, GetBrickKey(Level, Brick));
+  E->Level -= IncrementLevel;
+}
+
+
+/* ------------------------------------------------------------------------------------------------
+Format v1.1 (see idx2BrickCoder.h)
+------------------------------------------------------------------------------------------------ */
+
+struct brick_coder_ws_holder
+{
+  brick_coder_ws Ws;
+  ~brick_coder_ws_holder() { Dealloc(&Ws); }
+};
+static thread_local brick_coder_ws_holder EncWs_;
+
+
+/* Append the data of one brick to a channel (level, subband, bit plane key), writing the previous
+chunk of the channel out if the brick starts a new chunk */
+static void
+WriteBrickToChannel(idx2_file* Idx2, encode_data* E, i8 Level, i8 Subband, i16 BpKey, u64 Brick,
+                    const u8* Data, i64 Bytes)
+{
+  u32 ChannelKey = GetChannelKey(BpKey, Level, Subband);
+  auto ChannelIt = Lookup(E->Channels, ChannelKey);
+  if (!ChannelIt)
+  {
+    channel Channel;
+    Init(&Channel);
+    Insert(&ChannelIt, ChannelKey, Channel);
+  }
+  channel* C = ChannelIt.Val;
+  bool NewChunk = Brick >= (C->LastChunk + 1) * Idx2->BricksPerChunk[Level];
+  if (NewChunk)
+  {
+    if (Size(C->BrickStream) > 0)
+      WriteChunk(*Idx2, E, C, Level, Subband, BpKey);
+    C->NBricks = 0;
+    C->LastChunk = Brick >> Log2Ceil(Idx2->BricksPerChunk[Level]);
+  }
+  /* brick delta */
+  if (C->NBricks == 0)
+  {
+    GrowToAccomodate(&C->BrickDeltasStream, 16);
+    WriteVarByte(&C->BrickDeltasStream, Brick);
+  }
+  else
+  {
+    GrowToAccomodate(&C->BrickDeltasStream, (Brick - C->LastBrick - 1 + 8) / 8 + 8);
+    WriteUnary(&C->BrickDeltasStream, u32(Brick - C->LastBrick - 1));
+  }
+  /* brick size */
+  GrowToAccomodate(&C->BrickSizeStream, 16);
+  WriteVarByte(&C->BrickSizeStream, u64(Bytes));
+  /* brick data */
+  GrowToAccomodate(&C->BrickStream, Bytes + 8);
+  WriteBuffer(&C->BrickStream, buffer((byte*)Data, Bytes));
+  ++C->NBricks;
+  C->LastBrick = Brick;
+}
+
+
+/* Write the (single) exponent of a brick subband to the exponent sub channel */
+static void
+WriteBrickSubbandExponentV11(idx2_file* Idx2, encode_data* E, u64 Brick, u16 Val)
+{
+  const u64 SubChanKey = GetAddress(0, 0, E->Level, E->Subband, ExponentBitPlane_);
+  auto ScIt = Lookup(E->SubChannels, SubChanKey);
+  if (!ScIt)
+  {
+    sub_channel SubChan;
+    Init(&SubChan);
+    Insert(&ScIt, SubChanKey, SubChan);
+  }
+  sub_channel* Sc = ScIt.Val;
+  bool NewChunk = Brick >= (Sc->LastChunk + 1) * Idx2->BricksPerChunk[E->Level];
+  if (NewChunk)
+  {
+    WriteChunkExponents(*Idx2, E, Sc, E->Level, E->Subband);
+    Sc->LastChunk = Brick >> Log2Ceil(Idx2->BricksPerChunk[E->Level]);
+  }
+  GrowToAccomodate(&Sc->BrickExpStream, 8);
+  Write(&Sc->BrickExpStream, Val, 16);
+  Sc->LastBrick = Brick;
+}
+
+
+static void
+EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const volume& BVol,
+                 const v3i& Valid3)
+{
+  brick_coder_ws* Ws = &EncWs_.Ws;
+  const u64 Brick = E->Brick[E->Level];
+  const grid& G = S.Grid;
+  v3i D3 = Dims(G);
+  v3i SbValid3 = SubbandValidDims(G, Valid3);
+  const subband_tree* T = GetSubbandTree(D3);
+  f64 Wbuf[3][256];
+  f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
+  SubbandAxisWeights(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3, Valid3, W3);
+
+  /* gather the coefficients in tree order */
+  {
+    prof_scope Ps(&ProfCopy_);
+    Resize(&Ws->Vals, T->NLeaves);
+    f64* Vals = Begin(Ws->Vals);
+    const f64* Src = (const f64*)BVol.Buffer.Data;
+    v3i N3 = Dims(BVol);
+    v3i F3 = From(G), S3 = Strd(G);
+    i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
+    i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
+    bool Full = SbValid3 == D3;
+    for (int I = 0; I < T->NLeaves; ++I)
+    {
+      u32 Pos = T->LeafPos[I];
+      int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+      if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+        Vals[I] = (W3[0][X] * W3[1][Y] * W3[2][Z]) * Src[Base + X * Sx + Y * Sy + Z * Sz];
+      else
+        Vals[I] = 0;
+    }
+  }
+
+  subband_code Code;
+  {
+    prof_scope Ps(&ProfBlocks_);
+    Code = EncodeSubbandTree(Ws, *T, SbValid3, Idx2->MinBitPlane, Idx2->BitPlanesPerChunk);
+  }
+  {
+    prof_scope Ps(&ProfMeta_);
+    int V = Code.Empty ? 0 : Code.TopAbs - Idx2->MinBitPlane + 1;
+    idx2_Assert(V >= 0 && V < 65536);
+    WriteBrickSubbandExponentV11(Idx2, E, Brick, u16(V));
+    if (!Code.Empty)
+    {
+      for (int Gr = 0; Gr < Code.NGroups; ++Gr)
+      {
+        bit_writer* Wr = &Ws->Writers[Gr];
+        const u8* Data = WriterData(Wr);
+        WriteBrickToChannel(Idx2, E, E->Level, Sb, i16(Code.TopKey - Gr), Brick, Data, WriterBytes(*Wr));
+      }
+    }
+  }
+}
+
+
+static void
+EncodeBrickV11(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementLevel = false)
+{
+  idx2_Assert(Idx2->NLevels <= idx2_file::MaxLevels);
+  i8 Level = E->Level += IncrementLevel;
+  u64 Brick = E->Brick[Level];
+  v3i Brick3 = E->Bricks3[Level];
+  auto BIt = Lookup(E->BrickPool, GetBrickKey(Level, Brick));
+  idx2_Assert(BIt);
+  volume BVol = BIt.Val->Vol; // copy: the table may be rehashed when the parent is inserted
+  idx2_Assert(BVol.Buffer);
+
+  v3i Valid3 = BrickValidDims(*Idx2, Level, Brick3);
+  bool Coarsest = Level + 1 == Idx2->NLevels;
+  {
+    prof_scope Ps(&ProfTform_);
+    ForwardBrickLift(&BVol, Valid3, LevelPasses(*Idx2, Level), wavelet_kind(Idx2->WaveletKind));
+  }
+
+  const array<subband>& Sbs = LevelSubbands(*Idx2, Level);
+  idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+  {
+    const subband& S = Sbs[Sb];
+    if (Sb == 0 && !Coarsest)
+    { // the low pass subband goes to the parent brick
+      i8 NextLevel = Level + 1;
+      v3i PBrick3 = (E->Bricks3[NextLevel] = Brick3 / Idx2->GroupBrick3);
+      u64 PBrick = (E->Brick[NextLevel] = GetLinearBrick(*Idx2, NextLevel, PBrick3));
+      u64 PKey = GetBrickKey(NextLevel, PBrick);
+      auto PbIt = Lookup(E->BrickPool, PKey);
+      if (!PbIt)
+      {
+        brick_volume PBrickVol;
+        Resize(&PBrickVol.Vol, Idx2->BrickDims3, dtype::float64, E->Alloc);
+        Fill(idx2_Range(f64, PBrickVol.Vol), 0.0);
+        v3i From3 = (Brick3 / Idx2->GroupBrick3) * Idx2->GroupBrick3;
+        v3i NChildren3 = Dims(Crop(extent(From3, Idx2->GroupBrick3), extent(Idx2->NBricks3[Level])));
+        PBrickVol.NChildrenMax = (i8)Prod(NChildren3);
+        Insert(&PbIt, PKey, PBrickVol);
+      }
+      {
+        prof_scope Ps(&ProfParent_);
+        v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
+        v3i Off3 = (Brick3 % Idx2->GroupBrick3) * Dims(S.Grid);
+        v3i F3 = From(S.Grid), S3 = Strd(S.Grid), N3 = Dims(BVol);
+        const f64* Src = (const f64*)BVol.Buffer.Data;
+        f64* Dst = (f64*)PbIt.Val->Vol.Buffer.Data;
+        v3i M3 = Dims(PbIt.Val->Vol);
+        for (int Z = 0; Z < SbValid3.Z; ++Z)
+          for (int Y = 0; Y < SbValid3.Y; ++Y)
+          {
+            const f64* SrcRow = Src + (F3.Z + Z * S3.Z) * i64(N3.X) * N3.Y + (F3.Y + Y * S3.Y) * i64(N3.X) + F3.X;
+            f64* DstRow = Dst + (Off3.Z + Z) * i64(M3.X) * M3.Y + (Off3.Y + Y) * i64(M3.X) + Off3.X;
+            for (int X = 0; X < SbValid3.X; ++X)
+              DstRow[X] = SrcRow[X * S3.X];
+          }
+      }
+      bool LastChild = ++PbIt.Val->NChildrenDecoded == PbIt.Val->NChildrenMax;
+      if (LastChild)
+        EncodeBrickV11(Idx2, P, E, true);
+      continue;
+    }
+    E->Subband = Sb;
+    EncodeSubbandV11(Idx2, E, S, Sb, BVol, Valid3);
+  }
   Dealloc(&BVol);
   Delete(&E->BrickPool, GetBrickKey(Level, Brick));
   E->Level -= IncrementLevel;
@@ -404,7 +630,8 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
     // BrickExtentCrop = the true extent of the brick (boundary bricks are cropped)
     extent BrickExtentCrop = Crop(BrickExtent, extent(Idx2->Dims3));
     BVol.ExtentLocal = Relative(BrickExtentCrop, BrickExtent);
-    v2d MinMax = Copier.Copy(BrickExtentCrop, BVol.ExtentLocal, &BVol);
+    v2d MinMax;
+    { prof_scope Ps(&ProfCopy_); MinMax = Copier.Copy(BrickExtentCrop, BVol.ExtentLocal, &BVol); }
     Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, MinMax.Min);
     Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, MinMax.Max);
     //    Copy(BrickExtentCrop, Vol, BVol.ExtentLocal, &BVol.Vol);
@@ -414,7 +641,10 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
     idx2_Assert(E.Brick[E.Level] == Top.Address);
     u64 BrickKey = GetBrickKey(E.Level, E.Brick[E.Level]);
     Insert(&E.BrickPool, BrickKey, BVol);
-    EncodeBrick(Idx2, P, &E);
+    if (IsV11(*Idx2))
+      EncodeBrickV11(Idx2, P, &E);
+    else
+      EncodeBrick(Idx2, P, &E);
     TotalTime_ += Seconds(ElapsedTime(&Timer));
     ,
     128,
@@ -428,9 +658,15 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   /* dump the bit streams to files */
   timer Timer;
   StartTimer(&Timer);
-  idx2_PropagateIfError(FlushChunks(*Idx2, &E));
-  idx2_PropagateIfError(FlushChunkExponents(*Idx2, &E));
+  {
+    prof_scope Ps(&ProfFlush_);
+    idx2_PropagateIfError(FlushChunks(*Idx2, &E));
+    idx2_PropagateIfError(FlushChunkExponents(*Idx2, &E));
+  }
   TotalTime_ += Seconds(ElapsedTime(&Timer));
+  if (getenv("IDX2_PROF"))
+    printf("prof: copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f\n",
+           ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_);
 
   cstr MetaFileName = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
   WriteMetaFile(*Idx2, P, MetaFileName);

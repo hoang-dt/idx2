@@ -76,7 +76,8 @@ struct params
   volume NasaMask;
   action Action = action::__Invalid__;
   metadata Meta;
-  v2i Version = v2i(1, 0);
+  v2i Version = v2i(1, 1); // 1.1 = new brick coder (idx2BrickCoder.h); 1.0 = original format
+  int WaveletKind = 0;      // (v1.1) 0 = CDF 5/3, 1 = CDF 9/7
   // v3i Dims3 = v3i(256);
   v3i BrickDims3 = v3i(32);
   array<stack_array<char, 256>> InputFiles;
@@ -172,6 +173,13 @@ struct idx2_file
   transform_info TransformDetailsExtrapolate; // used only for extrapolation
   stref Dir; // the directory containing the idx2 dataset
   v2d ValueRange = v2d(traits<f64>::Max, traits<f64>::Min);
+  /* format v1.1 (see idx2BrickCoder.h) */
+  array<subband> SubbandsCoarse; // subbands of the coarsest level (full in-brick decomposition)
+  int NPassesCoarse = 1;         // number of transform passes done on the coarsest level
+  i8 WaveletKind = 0;            // 0 = CDF 5/3, 1 = CDF 9/7
+  static constexpr int UnsetBitPlane = -32768;
+  int MinBitPlane = UnsetBitPlane; // lowest coded (absolute) bit plane
+  f64 RecOffset = 0.5;           // reconstruction point inside the last decoded quantization bin
 
 #if VISUS_IDX2
 
@@ -189,6 +197,31 @@ extern free_list_allocator BrickAlloc_;
 
 
 /* ---------------------- FUNCTIONS ----------------------*/
+
+/* Whether the file uses the v1.1 brick coder (see idx2BrickCoder.h) */
+idx2_Inline bool
+IsV11(const idx2_file& Idx2)
+{
+  return Idx2.Version[0] > 1 || (Idx2.Version[0] == 1 && Idx2.Version[1] >= 1);
+}
+
+/* The subbands of a given level (the coarsest level has a full in-brick decomposition in v1.1) */
+idx2_Inline const array<subband>&
+LevelSubbands(const idx2_file& Idx2, int Level)
+{
+  return (IsV11(Idx2) && Level + 1 == Idx2.NLevels) ? Idx2.SubbandsCoarse : Idx2.Subbands;
+}
+
+/* Number of transform passes done on the bricks of a given level */
+idx2_Inline int
+LevelPasses(const idx2_file& Idx2, int Level)
+{
+  return (IsV11(Idx2) && Level + 1 == Idx2.NLevels) ? Idx2.NPassesCoarse : 1;
+}
+
+/* Valid (non padded) dims of a brick on a given level (v1.1): each level halves the dims (ceil) */
+v3i
+BrickValidDims(const idx2_file& Idx2, int Level, const v3i& Brick3);
 
 void // TODO: should also return an error?
 WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName);
