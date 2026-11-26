@@ -15,6 +15,9 @@
 #include "zstd/zstd.h"
 #include <algorithm>
 #include <chrono>
+#include <future>
+#include <vector>
+#include "thread-pool/BS_thread_pool.hpp"
 #include <cstdlib>
 
 
@@ -30,7 +33,7 @@ struct prof_scope
   prof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
   ~prof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
 };
-static f64 ProfGather_ = 0, ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
+static thread_local f64 ProfGather_ = 0, ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
 
 
 void
@@ -499,6 +502,28 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
     prof_scope Ps(&ProfMeta_);
     int V = Code.Empty ? 0 : Code.TopAbs - Idx2->MinBitPlane + 1;
     idx2_Assert(V >= 0 && V < 65536);
+    if (E->Recorder)
+    { // serialize: level, subband, brick, exponent, groups, top key, then (size, bytes) per group
+      array<u8>* R = E->Recorder;
+      u8 Lv = u8(E->Level), SbU = u8(Sb), Ng = u8(Code.Empty ? 0 : Code.NGroups);
+      u16 Vu = u16(V);
+      i16 Tk = Code.TopKey;
+      PushBack(R, &Lv, 1);
+      PushBack(R, &SbU, 1);
+      PushBack(R, (const u8*)&Brick, 8);
+      PushBack(R, (const u8*)&Vu, 2);
+      PushBack(R, &Ng, 1);
+      PushBack(R, (const u8*)&Tk, 2);
+      for (int Gr = 0; Gr < Ng; ++Gr)
+      {
+        bit_writer* Wr = &Ws->Writers[Gr];
+        const u8* Data = WriterData(Wr);
+        u32 Sz = u32(WriterBytes(*Wr));
+        PushBack(R, (const u8*)&Sz, 4);
+        PushBack(R, Data, Sz);
+      }
+      return;
+    }
     WriteBrickSubbandExponentV11(Idx2, E, Brick, u16(V));
     if (!Code.Empty)
     {
@@ -584,6 +609,123 @@ EncodeBrickV11(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementL
 }
 
 
+/* Replay the recorded brick subbands of one subtree (in the order they were encoded) */
+static void
+ReplayV11(idx2_file* Idx2, encode_data* E, const array<u8>& R)
+{
+  i64 Pos = 0, N = Size(R);
+  const u8* B = Begin(R);
+  while (Pos < N)
+  {
+    u8 Lv = B[Pos], Sb = B[Pos + 1];
+    u64 Brick;
+    memcpy(&Brick, B + Pos + 2, 8);
+    u16 V;
+    memcpy(&V, B + Pos + 10, 2);
+    u8 Ng = B[Pos + 12];
+    i16 Tk;
+    memcpy(&Tk, B + Pos + 13, 2);
+    Pos += 15;
+    E->Level = i8(Lv);
+    E->Subband = i8(Sb);
+    WriteBrickSubbandExponentV11(Idx2, E, Brick, V);
+    for (int Gr = 0; Gr < Ng; ++Gr)
+    {
+      u32 Sz;
+      memcpy(&Sz, B + Pos, 4);
+      Pos += 4;
+      WriteBrickToChannel(Idx2, E, i8(Lv), i8(Sb), i16(Tk - Gr), Brick, B + Pos, Sz);
+      Pos += Sz;
+    }
+  }
+}
+
+
+/* v1.1 parallel encoder: each subtree of a coarsest-level brick is encoded by one task (which runs
+the serial algorithm on the level-0 bricks of the subtree and records its output); the main thread
+replays the recordings in the serial order, so the output is identical to the serial encoder's. */
+static error<idx2_err_code>
+EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_data* E)
+{
+  const i8 Lc = Idx2->NLevels - 1;
+  const v3i Span3 = Pow(Idx2->GroupBrick3, Lc); // level-0 bricks per coarsest brick (per axis)
+  /* the subtrees, in the order the serial encoder visits them */
+  array<v3i> Subtrees;
+  idx2_RAII(array<v3i>, SubtreesRaii, (void)0, Dealloc(&Subtrees));
+  {
+    v3i Last3(-1);
+    idx2_BrickTraverse(
+      v3i S3 = Top.BrickFrom3 / Span3;
+      if (!(S3 == Last3))
+      {
+        bool Seen = false;
+        idx2_For (i64, I, 0, Size(Subtrees))
+          if (Subtrees[I] == S3)
+            Seen = true;
+        if (!Seen)
+          PushBack(&Subtrees, S3);
+        Last3 = S3;
+      }
+      ,
+      128,
+      Idx2->BricksOrder[0],
+      v3i(0),
+      Idx2->NBricks3[0],
+      extent(Idx2->NBricks3[0]),
+      extent(Idx2->NBricks3[0]));
+  }
+  const i64 NTasks = Size(Subtrees);
+  std::vector<array<u8>> Records(NTasks);
+  std::vector<v2d> Ranges(NTasks, v2d(traits<f64>::Max, traits<f64>::Min));
+  std::vector<std::future<void>> Futures(NTasks);
+  BS::thread_pool Pool(P.NThreads);
+  for (i64 T = 0; T < NTasks; ++T)
+  {
+    Futures[T] = Pool.submit([&, T]() {
+      encode_data Et;
+      Init(&Et, &Mallocator());
+      Et.Recorder = &Records[T];
+      extent Sub(Subtrees[T] * Span3, Span3);
+      Sub = Crop(Sub, extent(Idx2->NBricks3[0]));
+      v2d Range = Ranges[T];
+      idx2_BrickTraverse(
+        brick_volume BVol;
+        Resize(&BVol.Vol, Idx2->BrickDims3, dtype::float64, Et.Alloc);
+        memset(BVol.Vol.Buffer.Data, 0, Size(BVol.Vol.Buffer));
+        extent BrickExtent(Top.BrickFrom3 * Idx2->BrickDims3, Idx2->BrickDims3);
+        extent BrickExtentCrop = Crop(BrickExtent, extent(Idx2->Dims3));
+        BVol.ExtentLocal = Relative(BrickExtentCrop, BrickExtent);
+        v2d MinMax = Copier.Copy(BrickExtentCrop, BVol.ExtentLocal, &BVol);
+        Range.Min = Min(Range.Min, MinMax.Min);
+        Range.Max = Max(Range.Max, MinMax.Max);
+        Et.Level = 0;
+        Et.Bricks3[0] = Top.BrickFrom3;
+        Et.Brick[0] = GetLinearBrick(*Idx2, 0, Top.BrickFrom3);
+        Insert(&Et.BrickPool, GetBrickKey(0, Et.Brick[0]), BVol);
+        EncodeBrickV11(Idx2, P, &Et);
+        ,
+        128,
+        Idx2->BricksOrder[0],
+        v3i(0),
+        Idx2->NBricks3[0],
+        Sub,
+        extent(Idx2->NBricks3[0]));
+      Ranges[T] = Range;
+      Dealloc(&Et);
+    });
+  }
+  for (i64 T = 0; T < NTasks; ++T)
+  {
+    Futures[T].get();
+    ReplayV11(Idx2, E, Records[T]);
+    Dealloc(&Records[T]);
+    Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, Ranges[T].Min);
+    Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, Ranges[T].Max);
+  }
+  return idx2_Error(idx2_err_code::NoError);
+}
+
+
 // TODO: return true error code
 struct channel_ptr
 {
@@ -636,6 +778,11 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   const int BrickBytes = Prod(Idx2->BrickDimsExt3) * sizeof(f64);
   BrickAlloc_ = free_list_allocator(BrickBytes);
   idx2_RAII(encode_data, E, Init(&E));
+  if (IsV11(*Idx2) && P.NThreads > 1)
+  {
+    idx2_PropagateIfError(EncodeV11Parallel(Idx2, P, Copier, &E));
+  }
+  else
   idx2_BrickTraverse(
     timer Timer; StartTimer(&Timer);
     //    idx2_Assert(GetLinearBrick(*Idx2, 0, Top.BrickFrom3) == Top.Address);

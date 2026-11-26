@@ -77,7 +77,7 @@ struct params
   action Action = action::__Invalid__;
   metadata Meta;
   v2i Version = v2i(1, 1); // 1.1 = new brick coder (idx2BrickCoder.h); 1.0 = original format
-  int WaveletKind = 0;      // (v1.1) 0 = CDF 5/3, 1 = CDF 9/7
+  int WaveletKind = 1;      // (v1.1) 0 = CDF 5/3, 1 = CDF 9/7 (default)
   // v3i Dims3 = v3i(256);
   v3i BrickDims3 = v3i(32);
   array<stack_array<char, 256>> InputFiles;
@@ -106,6 +106,7 @@ struct params
   };
   out_mode OutMode = out_mode::RegularGridMem;
   bool ParallelDecode = false;
+  int NThreads = 1; // (v1.1) number of threads for encoding / parallel decoding
 };
 
 

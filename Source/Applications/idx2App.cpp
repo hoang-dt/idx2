@@ -54,6 +54,9 @@ ParseDecodeOptions(int Argc, cstr* Argv, params* P)
   }
 
   P->ParallelDecode = OptExists(Argc, Argv, "--parallel");
+  OptVal(Argc, Argv, "--threads", &P->NThreads);
+  if (P->NThreads > 1)
+    P->ParallelDecode = true;
 }
 
 
@@ -176,6 +179,8 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
   // Parse the optional output directory (--out_dir)
   OptVal(Argc, Argv, "--out_dir", &P->OutDir);
 
+  // Parse the number of threads (--threads), v1.1 only
+  OptVal(Argc, Argv, "--threads", &P->NThreads);
 }
 
 

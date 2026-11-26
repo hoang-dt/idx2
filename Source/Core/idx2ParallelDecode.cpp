@@ -7,6 +7,7 @@
 #include "Timer.h"
 #include "VarInt.h"
 #include "Zfp.h"
+#include "idx2BrickCoder.h"
 #include "idx2Decode.h"
 #include "idx2Lookup.h"
 #include "idx2Read.h"
@@ -179,6 +180,57 @@ ParallelDecodeSubband(const idx2_file& Idx2,
 
 
 
+/* v1.1 (see idx2BrickCoder.h) */
+static expected<brick_volume, idx2_err_code>
+ParallelDecodeBrickV11(const idx2_file& Idx2,
+                       const params& P,
+                       decode_data* D,
+                       decode_state Ds,
+                       f64 Tolerance)
+{
+  i8 Level = Ds.Level;
+  brick_volume BrickVol;
+  volume& Vol = BrickVol.Vol;
+  Resize(&Vol, Idx2.BrickDims3, dtype::float64, D->Alloc);
+  memset(Vol.Buffer.Data, 0, Size(Vol.Buffer));
+  v3i Valid3 = BrickValidDims(Idx2, Level, Ds.Brick3);
+  bool Coarsest = Level + 1 == Idx2.NLevels;
+  const array<subband>& Sbs = LevelSubbands(Idx2, Level);
+  int CutDec = DecodeCutV11(Idx2, Tolerance);
+  bool Significant = false;
+  idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+  {
+    if (Coarsest ? Idx2.DecodeSubbandMasks[Level] == 0 : !BitSet(Idx2.DecodeSubbandMasks[Level], Sb))
+      continue;
+    const subband& S = Sbs[Sb];
+    if (Sb == 0 && !Coarsest)
+    { // copy the low pass subband from the parent (decoded earlier by the same task)
+      brick_volume& Pb = Ds.ParentBrick;
+      CopyFromParentV11(Idx2, S, Ds.Brick3, Valid3, Pb.Vol, &Vol);
+      // children are processed in reverse order by the task's stack: the first child is the last
+      if (Ds.Brick3 % Idx2.GroupBrick3 == v3i(0))
+      {
+        bool DeleteBrick = true;
+        if (P.OutMode == params::out_mode::HashMap)
+          DeleteBrick = !Pb.Significant;
+        if (DeleteBrick)
+          Dealloc(&Pb.Vol);
+      }
+      continue;
+    }
+    Ds.Subband = Sb;
+    auto Result = DecodeSubbandV11(Idx2, D, Ds, CutDec, S, &Vol, Valid3, true);
+    if (!Result)
+      return Error(Result);
+    Significant = Significant || Value(Result);
+  }
+  InverseBrickLift(&Vol, Valid3, LevelPasses(Idx2, Level), wavelet_kind(Idx2.WaveletKind));
+  BrickVol.DoneDecoding = true;
+  BrickVol.Significant = Significant;
+  return BrickVol;
+}
+
+
 static expected<brick_volume, idx2_err_code>
 ParallelDecodeBrick(const idx2_file& Idx2,
                     const params& P,
@@ -186,6 +238,8 @@ ParallelDecodeBrick(const idx2_file& Idx2,
                     decode_state Ds,
                     f64 Tolerance)
 {
+  if (IsV11(Idx2))
+    return ParallelDecodeBrickV11(Idx2, P, D, Ds, Tolerance);
   i8 Level = Ds.Level;
   brick_volume BrickVol;
   volume& Vol = BrickVol.Vol;
@@ -282,8 +336,8 @@ DecodeTask(const idx2_file& Idx2,
     {
       auto OutputVol =
         P.OutMode == params::out_mode::RegularGridFile ? &OutVol->Vol : OutVolMem;
-      auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGrid<f64, f32>)
-                                                        : (CopyGridGrid<f64, f64>);
+      auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGridRows<f64, f32>)
+                                                        : (CopyGridGridRows<f64, f64>);
       CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol);
       Dealloc(&BVol); // TODO: dealloc here or outside?
     }
@@ -518,6 +572,8 @@ ParallelDecode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   const int BrickBytes = Prod(Idx2.BrickDimsExt3) * sizeof(f64);
   // for now the allocator seems not a bottleneck
   idx2_RAII(decode_data, D, Init(&D, &Idx2, &Mallocator()));
+  if (P.NThreads > 1)
+    D.ThreadPool.reset(P.NThreads);
 
   TraverseFirstLevel(Idx2, P, &D, OutGrid, &OutVolFile, &OutVolMem);
 
