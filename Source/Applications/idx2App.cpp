@@ -375,7 +375,39 @@ Idx2App(int Argc, const char* Argv[])
 }
 
 #if !VISUS_IDX2 // visus will have a different entry point
+#if defined(__linux__)
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* With more than one thread, run with OMP_WAIT_POLICY=passive unless the user chose a policy. The
+encoder and decoder alternate many short OpenMP regions with work on their own thread pool; with the
+default (spinning) policy the idle OpenMP threads keep every core busy, so any other process on one
+of the cores (or the pool threads) preempts a thread that the next barrier waits for: 16-thread runs
+on a shared machine were 1.2-3x slower. libgomp reads the policy when it is loaded, before main, so
+the process re-executes itself once with the variable set. */
+static void
+SetPassiveWaitPolicy(int Argc, const char* Argv[])
+{
+  if (getenv("OMP_WAIT_POLICY") || getenv("IDX2_NO_REEXEC"))
+    return;
+  int Threads = 1;
+  for (int I = 1; I + 1 < Argc; ++I)
+    if (strcmp(Argv[I], "--threads") == 0)
+      Threads = atoi(Argv[I + 1]);
+  if (Threads <= 1)
+    return;
+  setenv("OMP_WAIT_POLICY", "passive", 1);
+  setenv("IDX2_NO_REEXEC", "1", 1);
+  execv("/proc/self/exe", (char* const*)Argv);
+  /* exec failed: carry on with the default policy */
+}
+#endif
+
 int main(int Argc, const char* Argv[]) {
+#if defined(__linux__)
+  SetPassiveWaitPolicy(Argc, Argv);
+#endif
   return Idx2App(Argc, Argv);
 }
 #endif

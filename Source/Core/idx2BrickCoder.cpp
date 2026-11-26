@@ -1602,6 +1602,23 @@ GetLeafTables()
 }
 
 
+/* Transpose the 8x8 bit matrix held in X (bit j of byte i <-> bit i of byte j) */
+static idx2_Inline u64
+Transpose8x8(u64 X)
+{
+  u64 T = (X ^ (X >> 7)) & 0x00AA00AA00AA00AAull;
+  X = X ^ T ^ (T << 7);
+  T = (X ^ (X >> 14)) & 0x0000CCCC0000CCCCull;
+  X = X ^ T ^ (T << 14);
+  T = (X ^ (X >> 28)) & 0x00000000F0F0F0F0ull;
+  X = X ^ T ^ (T << 28);
+  return X;
+}
+
+
+static bool RefineT_ = []() { const char* E = getenv("IDX2_REFINE_T"); return E ? atoi(E) != 0 : true; }();
+
+
 static void
 EncLeafGroup(tree_ctx& C, int Depth, int Node, int Ps)
 {
@@ -1965,6 +1982,25 @@ DecLeafGroup(tree_ctx& C, int Depth, int Node, int Ps)
   const leaf_tables& Tabs = GetLeafTables();
   for (int B = Ps; B >= C.Low; --B)
   {
+    if (Sig == All && RefineT_)
+    { // every leaf is significant: Ne refinement bits per plane, 8 planes at a time
+      while (B >= C.Low)
+      {
+        int Lo = Max(C.Low, B - 7);
+        u64 X = 0;
+        for (int Pl = B; Pl >= Lo; --Pl)
+        {
+          bit_reader* Rp = &C.R[C.Group[Pl]];
+          X |= Peek(Rp, Ne) << (8 * (Pl - Lo));
+          Consume(Rp, Ne);
+        }
+        X = Transpose8x8(X); // byte K: the bits of leaf K for planes Lo.. Lo + 7
+        for (int K = 0; K < Ne; ++K)
+          M[K] |= ((X >> (8 * K)) & 0xFF) << Lo;
+        B = Lo - 1;
+      }
+      break;
+    }
     bit_reader* R = &C.R[C.Group[B]];
     if (B < Ps)
     {

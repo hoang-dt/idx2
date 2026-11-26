@@ -34,7 +34,7 @@ struct prof_scope
   prof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
   ~prof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
 };
-static thread_local f64 ProfGather_ = 0, ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
+static thread_local f64 ProfChoose_ = 0, ProfGather_ = 0, ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
 
 
 void
@@ -1021,8 +1021,25 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
 }
 
 
+/* log2(V) for V >= 1, absolute error < 2e-7: exponent + 2 atanh((m - 1) / (m + 1)) / ln 2 */
+static idx2_Inline f64
+FastLog2(f64 V)
+{
+  u64 B;
+  memcpy(&B, &V, 8);
+  int E = int((B >> 52) & 0x7FF) - 1023;
+  B = (B & 0x000FFFFFFFFFFFFFull) | 0x3FF0000000000000ull;
+  f64 M;
+  memcpy(&M, &B, 8);
+  f64 T = (M - 1) / (M + 1), T2 = T * T;
+  f64 S = T * (1 + T2 * (1.0 / 3 + T2 * (1.0 / 5 + T2 * (1.0 / 7 + T2 * (1.0 / 9 + T2 * (1.0 / 11))))));
+  return E + S * 2.8853900817779268;
+}
+
+
 /* Estimated number of bits to code the coefficients of a volume with the layout of T (global
-transform): sum over the significant (weighted, quantized) coefficients of log2(|q|) + 2 */
+transform): sum over the significant (weighted, quantized) coefficients of log2(|q|) + 2. Bricks are
+costed in parallel and summed in a fixed order (same result for any number of threads). */
 static f64
 ProxyCostV11(const idx2_file& T, const volume& Crop)
 {
@@ -1037,9 +1054,9 @@ ProxyCostV11(const idx2_file& T, const volume& Crop)
     if (T.SeparableAxes & (1 << Ax))
       SeparableLift(true, &A.Vol, Ax, T.SeparablePasses, Kind);
   const f64 InvDelta = ldexp(1.0, -T.MinBitPlane);
+  const int NT = GetLiftThreads();
   f64 Cost = 0;
-  f64 Wbuf[3][256];
-  f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
+  std::vector<f64> BrickCost;
   for (i8 L = 0; L <= Lc; ++L)
   {
     ForwardBrickLift(&A.Vol, D3, LevelPasses(T, L), Kind, Axes);
@@ -1047,36 +1064,44 @@ ProxyCostV11(const idx2_file& T, const volume& Crop)
     const array<subband>& Sbs = LevelSubbands(T, L);
     v3i NB3 = T.NBricks3[L];
     const f64* Src = (const f64*)A.Vol.Buffer.Data;
-    for (int Bz = 0; Bz < NB3.Z; ++Bz)
-      for (int By = 0; By < NB3.Y; ++By)
-        for (int Bx = 0; Bx < NB3.X; ++Bx)
-        {
-          v3i Origin3 = v3i(Bx, By, Bz) * T.BrickDims3;
-          v3i Valid3 = Min(T.BrickDims3, D3 - Origin3);
-          if (!(Valid3.X > 0 && Valid3.Y > 0 && Valid3.Z > 0))
-            continue;
-          idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+    const int NB = NB3.X * NB3.Y * NB3.Z;
+    BrickCost.assign(NB, 0.0);
+#pragma omp parallel for num_threads(NT) schedule(dynamic) if (NT > 1 && NB > 1)
+    for (int Bi = 0; Bi < NB; ++Bi)
+    {
+      int Bx = Bi % NB3.X, By = (Bi / NB3.X) % NB3.Y, Bz = Bi / (NB3.X * NB3.Y);
+      v3i Origin3 = v3i(Bx, By, Bz) * T.BrickDims3;
+      v3i Valid3 = Min(T.BrickDims3, D3 - Origin3);
+      if (!(Valid3.X > 0 && Valid3.Y > 0 && Valid3.Z > 0))
+        continue;
+      f64 Wbuf[3][256];
+      f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
+      f64 C = 0;
+      idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+      {
+        if (Sb == 0 && !Coarsest)
+          continue;
+        const subband& S = Sbs[Sb];
+        SubbandAxisWeightsGlobal(Kind, L, S, T.BrickDims3, Origin3, D3, W3, T.SeparableAxes, T.SeparablePasses);
+        v3i V3 = SubbandValidDims(S.Grid, Valid3);
+        v3i F3 = From(S.Grid) + Origin3, St3 = Strd(S.Grid);
+        for (int Z = 0; Z < V3.Z; ++Z)
+          for (int Y = 0; Y < V3.Y; ++Y)
           {
-            if (Sb == 0 && !Coarsest)
-              continue;
-            const subband& S = Sbs[Sb];
-            SubbandAxisWeightsGlobal(Kind, L, S, T.BrickDims3, Origin3, D3, W3, T.SeparableAxes, T.SeparablePasses);
-            v3i V3 = SubbandValidDims(S.Grid, Valid3);
-            v3i F3 = From(S.Grid) + Origin3, St3 = Strd(S.Grid);
-            for (int Z = 0; Z < V3.Z; ++Z)
-              for (int Y = 0; Y < V3.Y; ++Y)
-              {
-                const f64* Row = Src + (i64(F3.Z + Z * St3.Z) * D3.Y + (F3.Y + Y * St3.Y)) * D3.X + F3.X;
-                f64 Wzy = W3[2][Z] * W3[1][Y] * InvDelta;
-                for (int X = 0; X < V3.X; ++X)
-                {
-                  f64 V = fabs(Row[X * St3.X]) * W3[0][X] * Wzy;
-                  if (V >= 1)
-                    Cost += log2(V) + 2;
-                }
-              }
+            const f64* Row = Src + (i64(F3.Z + Z * St3.Z) * D3.Y + (F3.Y + Y * St3.Y)) * D3.X + F3.X;
+            f64 Wzy = W3[2][Z] * W3[1][Y] * InvDelta;
+            for (int X = 0; X < V3.X; ++X)
+            {
+              f64 V = fabs(Row[X * St3.X]) * W3[0][X] * Wzy;
+              if (V >= 1)
+                C += FastLog2(V) + 2;
+            }
           }
-        }
+      }
+      BrickCost[Bi] = C;
+    }
+    for (int Bi = 0; Bi < NB; ++Bi)
+      Cost += BrickCost[Bi];
     if (!Coarsest)
     {
       v3i N3 = NextLevelDims(T, D3);
@@ -1218,7 +1243,10 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   if (IsV11(*Idx2) && Idx2->GlobalTransform)
   {
     SetLiftThreads(P.NThreads);
-    idx2_PropagateIfError(ChooseSeparableAxesV11(Idx2, P, Copier));
+    {
+      prof_scope Ps(&ProfChoose_);
+      idx2_PropagateIfError(ChooseSeparableAxesV11(Idx2, P, Copier));
+    }
     idx2_PropagateIfError(EncodeV11Global(Idx2, P, Copier, &E));
   }
   else if (IsV11(*Idx2) && P.NThreads > 1)
@@ -1274,8 +1302,8 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   TotalTime_ += Seconds(ElapsedTime(&Timer));
   PrintCoderStats();
   if (getenv("IDX2_PROF"))
-    printf("prof: gather %.3f copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f\n",
-           ProfGather_, ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_);
+    printf("prof: choose %.3f gather %.3f copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f\n",
+           ProfChoose_, ProfGather_, ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_);
 
   cstr MetaFileName = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
   WriteMetaFile(*Idx2, P, MetaFileName);

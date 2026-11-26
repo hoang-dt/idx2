@@ -123,6 +123,23 @@ Targets:
           the same 16-core set ran 2-4x faster).
     1 thread, vs the final timing binary: SCALE T enc -24% dec -19%, Nyx enc -18% dec -12%,
     Miranda vx enc -27% dec -17%, Hurricane TC (loose) enc -31% dec -27%.
+    Re-timed on idle cores (bench/pick_cores.sh): 1-thread encode +45..58% MB/s, decode +18..47% vs the
+    final run. At matched PSNR (speedcmp.py), idx2 1t now beats SZx encode on Miranda, Nyx/SCALE up to
+    ~90 dB, and SZ3 encode almost everywhere; still slower than SZx at >= ~105 dB and on Hurricane (small
+    field: fixed costs) and than SZ3 decode at >= ~108 dB.
+  - [x] E9. Remaining gaps (high precision = coder bound; Hurricane = fixed costs; 16 threads).
+    - [ ] E9a. Encoder: weight + gather + quantize + max in one loop. f32 -2..-3% but f64 +3% (the separate
+          quantize/max loops vectorized, the fused one does not): net neutral, reverted.
+    - [x] E9b. Refinement bits of leaf groups whose leaves are all significant, 8 planes at a time through an
+          8x8 bit transpose: decoder -1.5..-3% at high precision (kept, IDX2_REFINE_T); encoder no gain (dropped).
+    - [x] E9c. Separable layout trial: 0.05 s at 1 thread (17% of a loose Hurricane encode) but 0.2 s at 16
+          threads. Cost proxy now uses a fast log2 (err < 2e-7) and per-brick partial sums costed in parallel,
+          summed in a fixed order (thread-count independent). Same decisions on all 31 fields.
+    - [x] E9d. The 16-thread slowness was libgomp's spinning wait policy: idle OpenMP threads keep all 16 cores
+          busy, so any other process (or idx2's own brick thread pool) on one core preempts a thread the next
+          barrier waits for. OMP_WAIT_POLICY=passive: 16 threads enc -14..-68%, dec -13..-54% (Hurricane
+          0.31 -> 0.10 s). libgomp reads the policy before main, so idx2App re-executes itself once with it set
+          when --threads > 1 and the user has not set a policy. SPERR gains nothing from passive (coarse tasks).
 
 ## Log
 - Baselines (dev set): tthresh/SZx/idx2-base. Gap analysis with rd_model.py.

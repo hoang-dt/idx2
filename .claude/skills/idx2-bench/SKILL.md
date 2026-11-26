@@ -66,3 +66,7 @@ Field sets live in `bench.py` (`SETS`: tiny, dev, miranda, hurricane, nyx, scale
   runs pinned to an idle core; at 1 thread the coder (blocks/tree) is the largest stage after E8.
 - Bit-identity check of a speed change: run `bench.py --set full --codecs idx2 --kmin 10 --kmax 18 --kstep 8` with the
   old and new binary (different tags/outputs, any cores) and compare bytes/psnr/maxerr per (field, value).
+- 16 threads: idx2App re-execs itself with `OMP_WAIT_POLICY=passive` when `--threads > 1` and no policy is set
+  (`IDX2_NO_REEXEC=1` skips it). The default spinning policy made 16-thread runs 1.2-3x slower on shared marie.
+  When timing other OpenMP programs, try both policies before blaming the code.
+- `prof:` also prints `choose` (separable layout trial, before the transform).
