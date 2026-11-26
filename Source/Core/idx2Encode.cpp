@@ -536,6 +536,24 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
       }
       return;
     }
+    if (static FILE* DumpUnits = getenv("IDX2_DUMP_UNITS") ? fopen(getenv("IDX2_DUMP_UNITS"), "w") : nullptr; DumpUnits)
+    { // debug: level, subband, brick coordinates, exponent, exact coded bits
+      i64 Bits = 0;
+      for (int Gr = 0; !Code.Empty && Gr < Code.NGroups; ++Gr)
+        Bits += Ws->Writers[Gr].NWords * 64 + Ws->Writers[Gr].NBits;
+      v3i B3 = E->Bricks3[E->Level];
+      f64 MaxAbs = 0;
+      for (int I = 0; I < T->NLeaves; ++I)
+        MaxAbs = Max(MaxAbs, fabs(Ws->Vals[I]));
+      fprintf(DumpUnits, "%d %d %d %d %d %d %lld %.9g %.9g\n", int(E->Level), int(Sb), B3.X, B3.Y, B3.Z, V, (long long)Bits,
+              W3[0][0] * W3[1][0] * W3[2][0], MaxAbs);
+      if (E->Level + 1 == Idx2->NLevels && B3 == v3i(0))
+        fprintf(DumpUnits, "  sb %d lr %d %d %d lh %d %d %d w %.9g %.9g %.9g npc %d sep %d sp %d LD %d %d %d\n", int(Sb),
+                int(S.Level3Rev.X), int(S.Level3Rev.Y), int(S.Level3Rev.Z), int(S.LowHigh3.X), int(S.LowHigh3.Y),
+                int(S.LowHigh3.Z), W3[0][0], W3[1][0], W3[2][0], Idx2->NPassesCoarse, int(Idx2->SeparableAxes),
+                Idx2->SeparablePasses, LevelDims3 ? LevelDims3->X : -1, LevelDims3 ? LevelDims3->Y : -1,
+                LevelDims3 ? LevelDims3->Z : -1);
+    }
     WriteBrickSubbandExponentV11(Idx2, E, Brick, u16(V));
     if (!Code.Empty)
     {

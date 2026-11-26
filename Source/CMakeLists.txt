@@ -4,6 +4,7 @@ project(idx2 CXX)
 option(BUILD_IDX2PY "Build the Python interface for idx2" OFF)
 option(VISUS_IDX2 "Enable support for OpenViSUS" OFF)
 option(VERSION_2 "Build idx2_v2" OFF)
+option(IDX2_CUDA "Build the GPU codec (CUDA)" OFF)
 
 add_subdirectory(Core)
 set(IDX2_LIB_SOURCE_FILES idx2.h idx2_v2.h idx2.cpp)
@@ -17,6 +18,11 @@ set_target_properties(idx2 PROPERTIES
 target_link_libraries(idx2 PUBLIC idx2Core)
 
 add_subdirectory(Applications)
+
+if(IDX2_CUDA)
+  enable_language(CUDA)
+  add_subdirectory(Cuda)
+endif()
 
 if(BUILD_IDX2PY)
   add_subdirectory(Python)
