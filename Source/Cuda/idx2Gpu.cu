@@ -913,6 +913,85 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
     ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, NT, Emit);
 }
 
+/* Levels lifted in X and Y only (a separable or flat Z): large XY tiles (TX x TY interior, 4-sample halo), NB
+z-slices per round, cooperative loads and stores (no Z ring). Forward: In (Ti, strided) -> Out (Real); inverse:
+Coef + Low (low pass at the even XY positions) -> Out (To); the offset is subtracted (forward) / added (inverse). */
+template <typename Ti, typename To, typename Real, int TX, int TY, int NB, bool Fwd> __global__ void __launch_bounds__(512)
+KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
+{
+  extern __shared__ unsigned char SmemRaw[];
+  const int Hx = (A.Axes & 1) && A.Nx >= 2 ? 4 : 0, Hy = (A.Axes & 2) && A.Ny >= 2 ? 4 : 0;
+  const int X0 = blockIdx.x * TX, Y0 = blockIdx.y * TY;
+  const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
+  const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
+  const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
+  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
+                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
+  Real* T = (Real*)SmemRaw; // [NB][(TY + 8) * Ld]
+  const int Tid = threadIdx.x, NT = blockDim.x;
+  const int64_t Plane = int64_t(A.Nx) * A.Ny, LPlane = int64_t(A.Lx) * A.Ly;
+  const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0;
+  const int Ox = X0 - Gx0, Nox = min(TX, A.Nx - X0), Oy = Y0 - Gy0, Noy = min(TY, A.Ny - Y0);
+  for (int K0 = blockIdx.z * NB; K0 < A.Nz; K0 += gridDim.z * NB) // z-slices are independent here
+  {
+    const int Nb = min(NB, A.Nz - K0);
+    for (int Idx = Tid; Idx < Wx * Wy * Nb; Idx += NT)
+    {
+      const int Bs = Idx / (Wx * Wy), R = Idx - Bs * (Wx * Wy), Iy = R / Wx, Ix = R - Iy * Wx;
+      const int X = Gx0 + Ix, Y = Gy0 + Iy, K = K0 + Bs;
+      Real V;
+      if (Fwd)
+        V = AddOff<Real, Ti>(In[int64_t(X) * A.Isx + int64_t(Y) * A.Isy + int64_t(K) * A.Isz], -A.Off);
+      else
+      {
+        const bool IsLow = (!Sx || !(X & 1)) && (!Sy || !(Y & 1));
+        V = IsLow ? Low[int64_t(K) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)]
+                  : Real(In[K * Plane + int64_t(Y) * A.Nx + X]);
+      }
+      T[Bs * SS + Iy * Ld + Ix] = V;
+    }
+    __syncthreads();
+    if (Fwd)
+    {
+      if (Inner)
+      {
+        RegLiftTile<Real, TX, TY, NB, 0>(T, 0, TY + 8, true);
+        RegLiftTile<Real, TX, TY, NB, 1>(T, 4, TX, true);
+      }
+      else
+      {
+        if (Hx)
+          TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
+        if (Hy)
+          TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, Ox, Nox, true);
+      }
+    }
+    else
+    {
+      if (Inner)
+      {
+        RegLiftTile<Real, TX, TY, NB, 1>(T, 0, TX + 8, false);
+        RegLiftTile<Real, TX, TY, NB, 0>(T, 4, TY, false);
+      }
+      else
+      {
+        if (Hy)
+          TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
+        if (Hx)
+          TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
+      }
+    }
+    for (int Idx = Tid; Idx < Nox * Noy * Nb; Idx += NT)
+    {
+      const int Bs = Idx / (Nox * Noy), R = Idx - Bs * (Nox * Noy), Jy = R / Nox, Jx = R - Jy * Nox;
+      const Real V = T[Bs * SS + (Oy + Jy) * Ld + Ox + Jx];
+      Out[(K0 + Bs) * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
+    }
+    __syncthreads();
+  }
+}
+
 template <typename Real, int TX, int TY, int NB> static size_t
 Lift3SmemF()
 {
@@ -2918,6 +2997,16 @@ struct codec_impl
       A.ZStart = DZ + Z.first;
       A.ZOps = DZ + Z.second;
     }
+    if (!(A.Axes & 4) || LD[2] < 2)
+    { // XY levels: large tiles, no Z ring
+      constexpr int TX2 = 32, TY2 = 32, NB2 = sizeof(Real) == 4 ? 4 : 2;
+      const size_t Sm2 = sizeof(Real) * size_t(NB2) * (TY2 + 8) * (TX2 + 9);
+      CK(cudaFuncSetAttribute(KLift2D<Ti, Real, Real, TX2, TY2, NB2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm2)));
+      dim3 G2((LD[0] + TX2 - 1) / TX2, (LD[1] + TY2 - 1) / TY2, (LD[2] + NB2 - 1) / NB2);
+      KLift2D<Ti, Real, Real, TX2, TY2, NB2, true><<<G2, 512, Sm2, S>>>(In, nullptr, Out, A);
+      CK(cudaGetLastError());
+      return true;
+    }
     const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
     CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
@@ -2930,6 +3019,18 @@ struct codec_impl
                                                     int Axes, cudaStream_t S, double Off = 0)
   {
     static const bool Exact = getenv("IDX2GPU_EXACT_INV") && atoi(getenv("IDX2GPU_EXACT_INV"));
+    if (!Exact && (!(Axes & 4) || LD[2] < 2))
+    { // XY levels: large tiles, no Z ring
+      constexpr int TX2 = 32, TY2 = 32, NB2 = sizeof(Real) == 4 ? 4 : 2;
+      static const int AxMask3 = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7;
+      lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask3, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr, Off };
+      const size_t Sm2 = sizeof(Real) * size_t(NB2) * (TY2 + 8) * (TX2 + 9);
+      CK(cudaFuncSetAttribute(KLift2D<Real, To, Real, TX2, TY2, NB2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm2)));
+      dim3 G2((LD[0] + TX2 - 1) / TX2, (LD[1] + TY2 - 1) / TY2, (LD[2] + NB2 - 1) / NB2);
+      KLift2D<Real, To, Real, TX2, TY2, NB2, false><<<G2, 512, Sm2, S>>>(Coef, Low, Out, A);
+      CK(cudaGetLastError());
+      return true;
+    }
     if (!Exact)
     { // same structure as the forward kernel (XY then Z)
       constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
