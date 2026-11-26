@@ -158,6 +158,94 @@ KLift(Real* Base, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLi
 }
 
 
+/* Separable axis: every pass of the 1D multi-level transform of NL lines in one launch (lines in shared
+memory; forward: lift the prefix, store it in Mallat order; inverse: the reverse), with the type conversion of
+the input (forward) or output (inverse). Lines: line l = (i, j) starts at i * Si + j * Sj, samples Sa apart. */
+template <typename Ti, typename To, typename Real> __global__ void
+KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int NPasses,
+        int Forward, int XMajor)
+{
+  extern __shared__ unsigned char SmemRaw[];
+  const int NLp = NL + 1;
+  Real* A = (Real*)SmemRaw;
+  Real* B = A + size_t(N) * NLp;
+  const int64_t L0 = int64_t(blockIdx.x) * NL;
+  const int Nl = int(min(int64_t(NL), NLines - L0));
+  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
+  {
+    int Li, P;
+    if (XMajor) { Li = Idx / N; P = Idx % N; }
+    else { Li = Idx % Nl; P = Idx / Nl; }
+    int64_t L = L0 + Li;
+    A[P * NLp + Li] = Real(In[(L % Ni) * Si + (L / Ni) * Sj + P * Sa]);
+  }
+  __syncthreads();
+  int Ext[32];
+  int E = N;
+  for (int K = 0; K < NPasses; ++K)
+  {
+    Ext[K] = E;
+    E = (E + 1) / 2;
+  }
+  auto Perm = [&](int Nk, bool ToMallat) { // A[0, Nk) <-> Mallat order, through B
+    const int H = (Nk + 1) / 2;
+    for (int Idx = threadIdx.x; Idx < Nk * Nl; Idx += blockDim.x)
+    {
+      int Li = Idx % Nl, P = Idx / Nl;
+      int Q = (P & 1) ? H + (P >> 1) : (P >> 1);
+      if (ToMallat)
+        B[Q * NLp + Li] = A[P * NLp + Li];
+      else
+        B[P * NLp + Li] = A[Q * NLp + Li];
+    }
+    __syncthreads();
+    for (int Idx = threadIdx.x; Idx < Nk * Nl; Idx += blockDim.x)
+    {
+      int Li = Idx % Nl, P = Idx / Nl;
+      A[P * NLp + Li] = B[P * NLp + Li];
+    }
+    __syncthreads();
+  };
+  if (Forward)
+  {
+    for (int K = 0; K < NPasses; ++K)
+    {
+      const int Nk = Ext[K];
+      if (Nk < 2)
+        break;
+      LiftStepSh(A, Nk, Nl, NLp, 1, Real(Alpha97));
+      LiftStepSh(A, Nk, Nl, NLp, 0, Real(Beta97));
+      LiftStepSh(A, Nk, Nl, NLp, 1, Real(Gamma97));
+      LiftStepSh(A, Nk, Nl, NLp, 0, Real(Delta97));
+      ScaleSh(A, Nk, Nl, NLp, Real(1.0 / K97), Real(K97));
+      Perm(Nk, true);
+    }
+  }
+  else
+  {
+    for (int K = NPasses - 1; K >= 0; --K)
+    {
+      const int Nk = Ext[K];
+      if (Nk < 2)
+        continue;
+      Perm(Nk, false);
+      ScaleSh(A, Nk, Nl, NLp, Real(K97), Real(1.0 / K97));
+      LiftStepSh(A, Nk, Nl, NLp, 0, Real(-Delta97));
+      LiftStepSh(A, Nk, Nl, NLp, 1, Real(-Gamma97));
+      LiftStepSh(A, Nk, Nl, NLp, 0, Real(-Beta97));
+      LiftStepSh(A, Nk, Nl, NLp, 1, Real(-Alpha97));
+    }
+  }
+  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
+  {
+    int Li, P;
+    if (XMajor) { Li = Idx / N; P = Idx % N; }
+    else { Li = Idx % Nl; P = Idx / Nl; }
+    int64_t L = L0 + Li;
+    Out[(L % Ni) * Si + (L / Ni) * Sj + P * Sa] = To(A[P * NLp + Li]);
+  }
+}
+
 template <typename Real> __global__ void
 KExtractLowPass(const Real* A, const int3 D, Real* B, const int3 N, const int3 S)
 {
@@ -1987,7 +2075,8 @@ struct codec_impl
   uint32_t* DTopTree = nullptr;
   uint64_t* DTopBits = nullptr;
   /* lossless stage */
-  uint32_t AnsCS = 1u << 20; // 1 MB chunks, 1 state per lane, 4 sub-chunks: within ~0.5% of the byte entropy
+  uint32_t AnsCS = 1u << 20;      // largest chunk (1 state per lane, 16 sub-chunks)
+  uint32_t AnsCSMin = 1u << 18;   // smallest chunk (small payloads: more chunks for the decoder's parallelism)
 #if IDX2_GPU_NVCOMP
   nvcompBatchedANSCompressOpts_t AnsCo = nvcompBatchedANSCompressDefaultOpts;
 #endif
@@ -2128,13 +2217,13 @@ struct codec_impl
         AnsCS = uint32_t(atol(E));
       AnsCo = nvcompBatchedANSCompressDefaultOpts;
       AnsCo.states_per_lane = 1;
-      AnsCo.max_sub_chunk_count = 4;
+      AnsCo.max_sub_chunk_count = 16;
       if (const char* E = getenv("IDX2GPU_ANS_STATES"))
         AnsCo.states_per_lane = uint8_t(atoi(E));
       if (const char* E = getenv("IDX2GPU_ANS_SUB"))
         AnsCo.max_sub_chunk_count = uint8_t(atoi(E));
       const uint64_t RawCap = ScratchBits / 8 + 64;
-      AnsNCMax = int64_t((RawCap + AnsCS - 1) / AnsCS);
+      AnsNCMax = int64_t((RawCap + AnsCSMin - 1) / AnsCSMin);
       CK(cudaMalloc(&DRaw, RawCap + 64));
       CK(cudaMalloc(&DAnsPtrs, size_t(AnsNCMax) * 3 * sizeof(void*)));
       CK(cudaMalloc(&DAnsSz, size_t(AnsNCMax) * 3 * sizeof(size_t)));
@@ -2143,8 +2232,8 @@ struct codec_impl
       nvcompBatchedANSCompressOpts_t Co = AnsCo;
       nvcompBatchedANSDecompressOpts_t Do = nvcompBatchedANSDecompressDefaultOpts;
       size_t Tc = 0, Td = 0, Mo = 0;
-      bool Ok = nvcompBatchedANSCompressGetTempSize(AnsNCMax, AnsCS, Co, &Tc, size_t(AnsNCMax) * AnsCS, 0) == nvcompSuccess &&
-                nvcompBatchedANSDecompressGetTempSize(AnsNCMax, AnsCS, Do, &Td, size_t(AnsNCMax) * AnsCS, 0) == nvcompSuccess &&
+      bool Ok = nvcompBatchedANSCompressGetTempSize(AnsNCMax, AnsCS, Co, &Tc, RawCap, 0) == nvcompSuccess &&
+                nvcompBatchedANSDecompressGetTempSize(AnsNCMax, AnsCS, Do, &Td, RawCap, 0) == nvcompSuccess &&
                 nvcompBatchedANSCompressGetMaxOutputChunkSize(AnsCS, Co, &Mo) == nvcompSuccess;
       AnsSlotBytes = (Mo + 255) / 256 * 256;
       AnsTempBytes = std::max<size_t>(std::max(Tc, Td), 256);
@@ -2364,6 +2453,38 @@ struct codec_impl
     return true;
   }
 
+  /* all passes of the separable transform along Axis in one launch (In -> Out, may alias) */
+  template <typename Ti, typename To, typename Real> bool SepAll(const Ti* In, To* Out, const int* D, int Axis, int NPasses,
+                                                                 bool Forward, cudaStream_t S)
+  {
+    const int N = D[Axis];
+    if (N < 2)
+    {
+      if ((const void*)In != (const void*)Out)
+        KConvert<To, Ti><<<1024, 256, 0, S>>>(Out, In, int64_t(D[0]) * D[1] * D[2]);
+      return true;
+    }
+    int64_t St[3] = { 1, int64_t(D[0]), int64_t(D[0]) * D[1] };
+    int O1 = Axis == 0 ? 1 : 0, O2 = Axis == 2 ? 1 : 2;
+    const bool XMajor = Axis == 0;
+    const size_t MaxSmem = 96 * 1024;
+    int NL = XMajor ? std::max(1, std::min(32, 2048 / N)) : 8;
+    while (NL > 1 && 2 * size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
+      NL /= 2;
+    size_t Smem = 2 * size_t(N) * (NL + 1) * sizeof(Real);
+    if (Smem > MaxSmem)
+    {
+      Err = "separable axis too long for the shared-memory transform";
+      return false;
+    }
+    CK(cudaFuncSetAttribute(KSepAll<Ti, To, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
+    const int64_t NLines = int64_t(D[O1]) * D[O2];
+    KSepAll<Ti, To, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, S>>>(In, Out, N, St[Axis], D[O1], St[O1], St[O2],
+                                                                                NLines, NL, NPasses, Forward ? 1 : 0, XMajor ? 1 : 0);
+    CK(cudaGetLastError());
+    return true;
+  }
+
   template <typename Real> bool EncodeFused(const void* DIn, cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
@@ -2373,14 +2494,17 @@ struct codec_impl
     if (D.SepAxes)
     {
       Real* T0 = (Real*)Tmp0;
-      if (D.F64Input)
-        KConvert<Real, double><<<1024, 256, 0, S>>>(T0, (const double*)DIn, NVals);
-      else
-        KConvert<Real, float><<<1024, 256, 0, S>>>(T0, (const float*)DIn, NVals);
+      bool First = true;
       for (int Ax = 0; Ax < 3; ++Ax)
         if (D.SepAxes & (1 << Ax))
-          if (!SeparableLift(T0, D.Levels[0].D, Ax, D.SepPasses, true, S))
+        {
+          bool Ok = !First ? SepAll<Real, Real, Real>(T0, T0, D.Levels[0].D, Ax, D.SepPasses, true, S)
+                  : D.F64Input ? SepAll<double, Real, Real>((const double*)DIn, T0, D.Levels[0].D, Ax, D.SepPasses, true, S)
+                               : SepAll<float, Real, Real>((const float*)DIn, T0, D.Levels[0].D, Ax, D.SepPasses, true, S);
+          if (!Ok)
             return false;
+          First = false;
+        }
       Src = T0;
       SrcKind = 3;
     }
@@ -2476,14 +2600,24 @@ struct codec_impl
         Real* T0 = (Real*)Tmp0;
         if (!Lift3I<Real, Real>(A, Low, LL, T0, Lv.D, D.Axes, S))
           return false;
+        int LastAx = -1;
+        for (int Ax = 0; Ax < 3; ++Ax)
+          if (D.SepAxes & (1 << Ax))
+            LastAx = Ax; // the first axis of the forward transform is the last of the inverse
+        int FirstAx = -1;
         for (int Ax = 2; Ax >= 0; --Ax)
           if (D.SepAxes & (1 << Ax))
-            if (!SeparableLift(T0, D.Levels[0].D, Ax, D.SepPasses, false, S))
+            FirstAx = Ax;
+        for (int Ax = 2; Ax >= 0; --Ax)
+          if (D.SepAxes & (1 << Ax))
+          {
+            bool Ok = Ax != FirstAx ? SepAll<Real, Real, Real>(T0, T0, D.Levels[0].D, Ax, D.SepPasses, false, S)
+                    : D.F64Input ? SepAll<Real, double, Real>(T0, (double*)DOutV, D.Levels[0].D, Ax, D.SepPasses, false, S)
+                                 : SepAll<Real, float, Real>(T0, (float*)DOutV, D.Levels[0].D, Ax, D.SepPasses, false, S);
+            if (!Ok)
               return false;
-        if (D.F64Input)
-          KConvert<double, Real><<<1024, 256, 0, S>>>((double*)DOutV, T0, NVals);
-        else
-          KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, T0, NVals);
+          }
+        (void)LastAx;
       }
       else if (D.F64Input)
       {
@@ -2806,7 +2940,12 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
 #if IDX2_GPU_NVCOMP
   if (Hd.Lossless)
   {
-    const int NC = int((RawBytes + C.AnsCS - 1) / C.AnsCS);
+    uint32_t CS = C.AnsCSMin;
+    while (CS < C.AnsCS && RawBytes / CS > 256)
+      CS *= 2;
+    if (getenv("IDX2GPU_ANS_CS"))
+      CS = C.AnsCS;
+    const int NC = int((RawBytes + CS - 1) / CS);
     if (NC > C.AnsNCMax || uint64_t(NC) * C.AnsSlotBytes > C.ScratchBits / 8)
     {
       C.Err = "ANS buffers too small";
@@ -2816,8 +2955,8 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     void** POut = C.DAnsPtrs + C.AnsNCMax;
     size_t* InSz = C.DAnsSz;
     size_t* OutSz = C.DAnsSz + C.AnsNCMax;
-    KAnsChunks<<<(NC + 255) / 256, 256, 0, S>>>(C.DRaw, RawBytes, C.AnsCS, NC, (uint8_t*)C.DScratch, C.AnsSlotBytes, PIn, InSz, POut);
-    nvcompStatus_t St = nvcompBatchedANSCompressAsync((const void* const*)PIn, InSz, C.AnsCS, NC, C.DAnsTemp, C.AnsTempBytes,
+    KAnsChunks<<<(NC + 255) / 256, 256, 0, S>>>(C.DRaw, RawBytes, CS, NC, (uint8_t*)C.DScratch, C.AnsSlotBytes, PIn, InSz, POut);
+    nvcompStatus_t St = nvcompBatchedANSCompressAsync((const void* const*)PIn, InSz, CS, NC, C.DAnsTemp, C.AnsTempBytes,
                                                       POut, OutSz, C.AnsCo, nullptr, S);
     if (St != nvcompSuccess)
     {
@@ -2835,7 +2974,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       Off += (Hc[I] + 15) / 16 * 16;
     }
     Hd.AnsChunks = uint64_t(NC);
-    Hd.AnsChunkBytes = C.AnsCS;
+    Hd.AnsChunkBytes = CS;
     Hd.TotalBytes = (Hd.PayloadOffset + Off + 7) / 8 * 8;
     if (Hd.TotalBytes > C.OutCap)
     {
@@ -2891,7 +3030,7 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
 #if IDX2_GPU_NVCOMP
     const int NC = int(Hd.AnsChunks);
     const uint64_t RawBytes = (Hd.PayloadBits + 7) / 8;
-    if (!C.AnsOk || NC > C.AnsNCMax || Hd.AnsChunkBytes != C.AnsCS)
+    if (!C.AnsOk || NC > C.AnsNCMax || Hd.AnsChunkBytes > C.AnsCS || Hd.AnsChunkBytes < C.AnsCSMin)
     {
       C.Err = "ANS stream not supported by this build";
       return false;
@@ -2901,7 +3040,7 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     size_t* InSz = C.DAnsSz;
     size_t* Cap = C.DAnsSz + C.AnsNCMax;
     size_t* Act = C.DAnsSz + 2 * C.AnsNCMax;
-    KAnsDecChunks<<<1, 1, 0, S>>>(DComp + Hd.PayloadOffset, NC, RawBytes, C.AnsCS, C.DRaw, PIn, InSz, Cap, POut);
+    KAnsDecChunks<<<1, 1, 0, S>>>(DComp + Hd.PayloadOffset, NC, RawBytes, Hd.AnsChunkBytes, C.DRaw, PIn, InSz, Cap, POut);
     nvcompBatchedANSDecompressOpts_t Do = nvcompBatchedANSDecompressDefaultOpts;
     if (nvcompBatchedANSDecompressAsync(PIn, InSz, Cap, Act, NC, C.DAnsTemp, C.AnsTempBytes, POut, Do, (nvcompStatus_t*)C.DAnsStatus, S) !=
         nvcompSuccess)
