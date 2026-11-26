@@ -12,4 +12,5 @@ bin
 build
 build-linux
 cmake-build-*
-CMakeFiles__pycache__
+CMakeFiles
+__pycache__
