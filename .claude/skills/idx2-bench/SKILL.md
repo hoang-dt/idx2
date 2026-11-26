@@ -55,6 +55,8 @@ Field sets live in `bench.py` (`SETS`: tiny, dev, miranda, hurricane, nyx, scale
   sibling N+32 is idle too) and pass `C1=$C1 C16=$C16`; `ONLY="idx2 sz3"` re-times a subset. A busy core inside the
   16-thread set stalls idx2's lifting barriers (Hurricane 16t was 2-4x slower than 8t on the same core set).
 - `bench/export_csv.py <results dir> <out dir>` writes the `rd.csv`/`speed.csv` used by the report dashboard.
+  `python bench/speedcmp.py speed.csv` compares throughput at equal PSNR (idx2's timed points vs each codec,
+  log-linear interpolation, no extrapolation) and counts the points idx2 wins: use it, not medians, for speed claims.
 - Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.
 - Speed knobs (env, all default on, all bit-identical; set to 0 to A/B): `IDX2_ROW_EO` (X lines lifted on even/odd
   halves), `IDX2_FUSE_XY` (X+Y per plane), `IDX2_FUSE_SEP` (separable axis lift+deinterleave in one sweep),
