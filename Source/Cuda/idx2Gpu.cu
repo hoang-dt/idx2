@@ -671,6 +671,116 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   Flush();
 }
 
+/* Inverse with the forward kernel's structure: per input z-slice the Y then X inverse in the tile (halo), then
+the Z inverse streaming on the interior columns only. The axis order differs from the CPU's (Z, Y, X), so the
+result differs from it by float rounding only. Input: detail Coef + low pass Low (even lifted positions). */
+template <typename To, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__(TX * TY)
+KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
+{
+  extern __shared__ unsigned char SmemRaw[];
+  constexpr int NT = TX * TY;
+  const int Hx = (A.Axes & 1) && A.Nx >= 2 ? 4 : 0, Hy = (A.Axes & 2) && A.Ny >= 2 ? 4 : 0;
+  const bool LiftZ = (A.Axes & 4) && A.Nz >= 2;
+  const int X0 = blockIdx.x * TX, Y0 = blockIdx.y * TY;
+  const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
+  const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
+  const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
+  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
+                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
+  const Real Cz[4] = { Real(-Delta97), Real(-Gamma97), Real(-Beta97), Real(-Alpha97) };
+  Real* T = (Real*)SmemRaw;
+  Real* Ring = T + NB * SS;
+  const int Tid = threadIdx.x, Tx = Tid % TX, Ty = Tid / TX;
+  const int X = X0 + Tx, Y = Y0 + Ty;
+  const bool Mine = X < A.Nx && Y < A.Ny;
+  Real* Rg = Ring + Tid;
+  const int64_t Plane = int64_t(A.Nx) * A.Ny, LPlane = int64_t(A.Lx) * A.Ly;
+  const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0, Sz = (A.Axes & 4) ? 1 : 0;
+  auto Emit = [&](int O) {
+    if (Mine)
+      Out[O * Plane + int64_t(Y) * A.Nx + X] = To(ZAt(Rg, NT, O));
+  };
+  constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
+  int SmI[PF], Gx[PF], Gy[PF];
+  Real Pf[NB][PF];
+  auto Fetch = [&](int J, int K) -> Real {
+    const int Xg = Gx[J], Yg = Gy[J];
+    const bool IsLow = (!Sx || !(Xg & 1)) && (!Sy || !(Yg & 1)) && (!Sz || !(K & 1));
+    return IsLow ? Low[int64_t(K >> Sz) * LPlane + int64_t(Yg >> Sy) * A.Lx + (Xg >> Sx)]
+                 : Coef[K * Plane + int64_t(Yg) * A.Nx + Xg];
+  };
+  auto Prefetch = [&](int K0) {
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+#pragma unroll
+      for (int J = 0; J < PF; ++J)
+        if (SmI[J] >= 0 && K0 + Bs < A.Nz)
+          Pf[Bs][J] = Fetch(J, K0 + Bs);
+  };
+#pragma unroll
+  for (int J = 0; J < PF; ++J)
+  {
+    int Idx = Tid + J * NT;
+    SmI[J] = -1;
+    Gx[J] = Gy[J] = 0;
+    if (Idx < Wx * Wy)
+    {
+      int Iy = Idx / Wx, Ix = Idx % Wx;
+      SmI[J] = Iy * Ld + Ix;
+      Gx[J] = Gx0 + Ix;
+      Gy[J] = Gy0 + Iy;
+    }
+  }
+  Prefetch(0);
+  for (int K0 = 0; K0 < A.Nz; K0 += NB)
+  {
+    const int Nb = min(NB, A.Nz - K0);
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+#pragma unroll
+      for (int J = 0; J < PF; ++J)
+        if (SmI[J] >= 0 && Bs < Nb)
+          T[Bs * SS + SmI[J]] = Pf[Bs][J];
+    if (K0 + NB < A.Nz)
+      Prefetch(K0 + NB);
+    __syncthreads();
+    if (Inner)
+    {
+      RegLiftTile<Real, TX, TY, NB, 1>(T, 0, TX + 8, false);
+      RegLiftTile<Real, TX, TY, NB, 0>(T, 4, TY, false);
+    }
+    else
+    {
+      if (Hy)
+        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
+      if (Hx)
+        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Y0 - Gy0, min(TY, A.Ny - Y0), false);
+    }
+    Real V[NB];
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+      V[Bs] = Mine ? T[Bs * SS + (Y - Gy0) * Ld + (X - Gx0)] : Real(0);
+    __syncthreads();
+#pragma unroll
+    for (int Bs = 0; Bs < NB; ++Bs)
+    {
+      if (Bs >= Nb)
+        break;
+      const int K = K0 + Bs;
+      if (LiftZ)
+      {
+        Rg[(K & (ZRing - 1)) * NT] = V[Bs] * ((K & 1) ? Real(1.0 / K97) : Real(K97));
+        ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
+      }
+      else if (Mine)
+        Out[K * Plane + int64_t(Y) * A.Nx + X] = To(V[Bs]);
+    }
+  }
+  if (LiftZ)
+    ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, NT, Emit);
+}
+
 template <typename Real, int TX, int TY, int NB> static size_t
 Lift3SmemF()
 {
@@ -2218,6 +2328,25 @@ struct codec_impl
   template <typename To, typename Real> bool Lift3I(const Real* Coef, const Real* Low, const int* LL, To* Out, const int* LD,
                                                     int Axes, cudaStream_t S)
   {
+    static const bool Exact = getenv("IDX2GPU_EXACT_INV") && atoi(getenv("IDX2GPU_EXACT_INV"));
+    if (!Exact)
+    { // same structure as the forward kernel (XY then Z)
+      constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
+      static const int AxMask2 = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7;
+      lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask2, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr };
+      if (LD[2] >= 2)
+      {
+        auto Z = ZOff.at({ LD[2], 0 });
+        A.ZStart = DZ + Z.first;
+        A.ZOps = DZ + Z.second;
+      }
+      const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
+      CK(cudaFuncSetAttribute(KLift3J<To, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+      dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
+      KLift3J<To, Real, TX, TY, NB><<<Gd, TX * TY, Sm, S>>>(Coef, Low, Out, A);
+      CK(cudaGetLastError());
+      return true;
+    }
     constexpr int TX = 32, TY = sizeof(Real) == 4 ? 16 : 8, NB = sizeof(Real) == 4 ? 4 : 1;
     static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
     lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr };
