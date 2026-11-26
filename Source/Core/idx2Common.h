@@ -185,6 +185,7 @@ struct idx2_file
   f64 RecOffset = 0.5;           // reconstruction point inside the last decoded quantization bin
   i8 GlobalTransform = 0;        // 1: each level is transformed as a whole (bricks are only coding units)
   u8 SeparableAxes = 0;          // axes fully decomposed (1D, before the level hierarchy) instead of by levels
+  int Rounding64 = 0;            // quantizer rounding offset, in 1/64 of the step (0 = truncation)
   int SeparablePasses = 0;       // number of 1D transform passes along the separable axes
 
 #if VISUS_IDX2

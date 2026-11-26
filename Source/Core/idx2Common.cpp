@@ -181,6 +181,7 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
     fprintf(Fp, "    (transform-domain %d)\n", int(Idx2.GlobalTransform));
     fprintf(Fp, "    (separable-axes %d)\n", int(Idx2.SeparableAxes));
     fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
+    fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
   }
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
@@ -338,6 +339,11 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         {
           idx2_Assert(Expr->type == SE_INT);
           Idx2->WaveletKind = i8(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "rounding-64ths"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->Rounding64 = int(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "separable-axes"))
         {
@@ -859,6 +865,12 @@ Finalize(idx2_file* Idx2, params* P)
     if (cstr Env = getenv("IDX2_CUT_OFFSET"))
       Offset = atoi(Env);
     Idx2->MinBitPlane = Exponent(Idx2->Tolerance) - 1 + Offset;
+  }
+  if (IsV11(*Idx2) && P->Action == action::Encode)
+  { // quantizer rounding offset (21/64 ~ 1/3 of the step: about -1.4% bits at equal PSNR)
+    Idx2->Rounding64 = 21;
+    if (cstr Env = getenv("IDX2_ROUND64"))
+      Idx2->Rounding64 = atoi(Env);
   }
   if (cstr Env = getenv("IDX2_REC_OFFSET"))
     Idx2->RecOffset = atof(Env);

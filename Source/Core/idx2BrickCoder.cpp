@@ -1238,7 +1238,8 @@ PrintCoderStats()
 
 
 subband_code
-EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc)
+EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
+                  f64 Rounding)
 {
   subband_code Res;
   const int N = T.NLeaves;
@@ -1249,7 +1250,7 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   if (!(MaxAbs > 0))
     return Res;
   int E;
-  frexp(MaxAbs, &E);
+  frexp(MaxAbs + Rounding * ldexp(1.0, Cut), &E); // the quantizer rounds |v| / step + Rounding down
   int TopAbs = E - 1;
   if (TopAbs < Cut)
     return Res;
@@ -1265,7 +1266,7 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   for (int I = 0; I < N; ++I)
   { // magnitudes are < 2^62: the signed conversion is exact and much faster than the unsigned one
     f64 V = Vals[I];
-    Mags[I] = u64(i64(fabs(V) * Scale));
+    Mags[I] = u64(i64(fabs(V) * Scale + Rounding));
     Signs[I] = V < 0;
   }
 
@@ -1485,7 +1486,7 @@ PrintDecCycles()
 
 void
 DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
-                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset)
+                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding)
 {
   u64 Cy0 = __rdtsc();
   const int N = T.NLeaves;
@@ -1535,7 +1536,7 @@ DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   DecCyc_[1] += Cy2 - Cy1;
   /* dequantize */
   f64 Scale = ldexp(1.0, CutAbs);
-  f64 Bias = RecOffset * f64(u64(1) << Low);
+  f64 Bias = RecOffset * f64(u64(1) << Low) - Rounding;
   const u8* Signs = C.Signs;
   if (P < 52)
   { // magnitudes < 2^52: convert with the 2^52 magic number (vectorizable, no int64->double op)

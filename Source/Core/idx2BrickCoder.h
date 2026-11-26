@@ -166,7 +166,8 @@ struct subband_code
 /* Encode the values in Ws->Vals (tree order, already weighted; invalid leaves must be 0).
 Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group. */
 subband_code
-EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc);
+EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
+                  f64 Rounding = 0);
 
 /* Bytes of the stream of group G after EncodeSubbandTree */
 idx2_Inline i64
@@ -185,7 +186,7 @@ LowAbs is the absolute lowest plane to decode (>= the encoded cut, at a group bo
 Writes the reconstructed (still weighted) values into Ws->Vals (tree order). */
 void
 DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
-                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset);
+                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding = 0);
 
 
 /* Print bit statistics (only when compiled with IDX2_CODER_STATS) */

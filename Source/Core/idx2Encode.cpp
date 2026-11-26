@@ -505,7 +505,8 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
   subband_code Code;
   {
     prof_scope Ps(&ProfBlocks_);
-    Code = EncodeSubbandTree(Ws, *T, SbValid3, Idx2->MinBitPlane, Idx2->BitPlanesPerChunk);
+    Code = EncodeSubbandTree(Ws, *T, SbValid3, Idx2->MinBitPlane, Idx2->BitPlanesPerChunk,
+                             Idx2->Rounding64 / 64.0);
   }
   {
     prof_scope Ps(&ProfMeta_);

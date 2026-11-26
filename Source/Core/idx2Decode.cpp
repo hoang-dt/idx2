@@ -455,7 +455,7 @@ DecodeSubbandV11(const idx2_file& Idx2,
   v3i SbValid3 = SubbandValidDims(G, Valid3);
   {
     dprof_scope Ps(&DProfTree_);
-    DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset);
+    DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset, Idx2.Rounding64 / 64.0);
   }
   dprof_scope ScatterScope(&DProfScatter_);
 
