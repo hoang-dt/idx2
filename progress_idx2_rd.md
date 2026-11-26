@@ -183,5 +183,9 @@ Targets:
   1 thread, idx2 still slower than SZx on Hurricane TC (all 3 points; small field) and at ~108 dB on Nyx and
   SCALE (coder bound), and than SZ3 decode at ~108-111 dB. 16 threads: idx2 1-2.5 GB/s compress, 0.5-1.1 GB/s
   decompress; SZx's CLI does not scale with threads, SPERR does (0.14-0.48 GB/s).
+- vs the original idx2 (master 0ce4423), timed back to back on one idle core (best of 3, 4 fields x 4 settings,
+  results/speed_orig.jsonl on marie): at equal PSNR v1.1 compresses 1.8-3.7x faster and decompresses 1.4-3.1x
+  faster (median 2.4x both, 12 points); bits at equal PSNR -59% on average (-34..-90%, 31/31 fields). The
+  dashboard section "How idx2 v1.1 differs from the original idx2" lists the method and implementation changes.
 - Not closed: separable-layout trial on a smaller crop (64x64) would save ~0.03 s on Hurricane but its cost
   margins move a lot with the crop size (TC 14% -> 1.5%): not safe, kept at 128.
