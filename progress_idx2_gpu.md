@@ -49,7 +49,18 @@ decompress = process; best of 5 after a warm-up.
   - [-] split streams by class/plane depth: order-0 bit entropy models (class, plane depth below top) gain
     only +1-2 points over byte-ANS; not worth extra tables now.
   - [ ] context modeling inside the coder (would be the next RD step; costs speed).
-- [ ] G4. Speed (now 6-45 GB/s vs cuSZ hicr 52-94, lrz 113-350):
+- [~] G4. Speed (was 6-45 GB/s; v4: Nyx 28-96 / 34-108, Hurricane 15-41 / 15-45 vs cuSZ hicr 52-94):
+  - [x] single-pass encoder with bounded per-unit reservations (no 670 MB scratch memset)
+  - [x] bit-sliced leaves (16 per thread, masks), internal nodes on warp 0, 2 leaf segments per plane
+  - [x] fused single-pass 3D level lifting: XY tile + halo in smem, Z streamed through a 16-slot ring with a
+        host-built lazy schedule (validated vs whole-line lifting for N = 2..699), register lifting for interior
+        tiles, 4-slice batches; inverse with the same XY-then-Z structure (not bit-exact with the CPU order)
+  - [x] one-launch separable-axis transform; adaptive ANS chunk (256 KB-1 MB, 16 sub-chunks)
+  - [x] float coder math when P <= 22 (FP64 is 1/64 rate on Ada)
+  - [x] decoder: internal nodes on a dedicated warp reading a reversed region at the unit end (runs ahead of the
+        leaves; named barrier for the leaves); refinement bits emitted once at significance
+  - [x] encoder: all internal-node bits in one parallel pre-pass (one block scan)
+  - [ ] fewer leaf barriers per plane; occupancy (registers 61-98); double-transform path; KMinMax fusion
   - [ ] G4a. profile (nsys/ncu): transform vs coder vs container vs ANS; host syncs.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
@@ -63,6 +74,10 @@ decompress = process; best of 5 after a warm-up.
 - v1 (b38d83e): BIC tables + ANS (64 KB defaults): BD vs cuSZ hicr -54..-72%, vs CPU +4-5% (BD interpolation).
 - v2: ANS tuned. Matched-tolerance sizes vs CPU v1.1: Hurricane -6.4..0.0%, Nyx -21..-0.2%, SCALE -2.1..-0.3%,
   Miranda -12..-2.1%. BD vs cuSZ: lrz -83..-94%, spl -83..-89%, hicr -55..-72%, hitp -75..-85%.
+
+- v3-v5: speed work (see G4). Bugs found: right-edge tiles need the segment to start at <= N - 12 (the
+  polynomial extension reads N - 6); consecutive block scans must not share a buffer once the per-plane
+  __syncthreads is gone (nondeterministic decode); the memory fence before the progress flag must be on every lane.
 
 ## Summary (kept up to date)
 GPU idx2 v1.1 codes the same bits as the CPU (verified bit-exact) and stores them in a GPU container

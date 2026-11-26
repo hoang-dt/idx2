@@ -1529,6 +1529,81 @@ DecInternal(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint8_t* 
   return int(C - C0);
 }
 
+/* Encoder: every internal-node bit of the unit at once (the final significance planes are known). Stream order:
+plane P .. 0, depth 1 .. H - 1, [pass 1 of the groups in order][candidate bits of the groups in order]. Each thread
+counts a contiguous range of (plane, depth, pass, group) entries, one block scan gives the offsets, then the bits go
+to IBuf. PlaneBits[b] = internal bits of plane b. Returns the total (block-uniform). */
+__device__ int
+EncInternalAll(const unit_geo& G, int H, int NLeaves, int P, const int8_t* Sig, uint32_t* IBuf, int* Buf, int* PlaneBits)
+{
+  const tree_desc& T = *G.T;
+  const int Tid = threadIdx.x, BS = blockDim.x;
+  int GB[MaxDepth + 1]; // first group of each depth (groups: parents at depth Dp - 1)
+  int Gt = 0;
+  for (int Dp = 1; Dp < H; ++Dp)
+  {
+    GB[Dp] = Gt;
+    Gt += (NLeaves / T.NodeLeaves[Dp]) / T.NChildren[Dp - 1];
+  }
+  GB[H] = Gt;
+  const int NE = (P + 1) * 2 * Gt;
+  const int Ce = (NE + BS - 1) / BS, E0 = min(NE, Tid * Ce), E1 = min(NE, E0 + Ce);
+  auto Entry = [&](int I, uint32_t* Bits, int* Ent) -> int { // number of bits of entry I (and the bits)
+    const int Pl = I / (2 * Gt), R = I - Pl * 2 * Gt;
+    const int B = P - Pl;
+    int Dp = 1;
+    while (R >= 2 * GB[Dp + 1])
+      ++Dp;
+    const int Ngr = GB[Dp + 1] - GB[Dp], Rr = R - 2 * GB[Dp];
+    const int Pass = Rr / Ngr, Gi = Rr - Pass * Ngr;
+    *Ent = B;
+    const int Ps = Sig[T.NodeBase[Dp - 1] + Gi];
+    if (Ps < B)
+      return 0;
+    const int Nc = T.NChildren[Dp - 1];
+    uint32_t Ex, Ab, At;
+    GroupMasks(G, Dp, Gi, Nc, Sig + T.NodeBase[Dp], B, &Ex, &Ab, &At);
+    const uint32_t Cand = Ps == B && Ex ? (1u << (31 - __clz(Ex))) : 0u;
+    const uint32_t P1 = Ex & ~Ab & ~Cand;
+    if (Pass == 0)
+    {
+      *Bits = Pext(At, P1);
+      return __popc(P1);
+    }
+    if (Cand && (At & P1))
+    {
+      *Bits = (At & Cand) ? 1u : 0u;
+      return 1;
+    }
+    return 0;
+  };
+  int Cnt = 0;
+  for (int I = E0; I < E1; ++I)
+  {
+    uint32_t Bits;
+    int B;
+    const int N = Entry(I, &Bits, &B);
+    if (N)
+      atomicAdd(&PlaneBits[B], N);
+    Cnt += N;
+  }
+  int Off, Dummy, Tot, Td;
+  BlockScan2(Cnt, 0, Buf, &Off, &Dummy, &Tot, &Td);
+  uint64_t Pos = uint64_t(Off);
+  for (int I = E0; I < E1; ++I)
+  {
+    uint32_t Bits = 0;
+    int B;
+    const int N = Entry(I, &Bits, &B);
+    if (N)
+    {
+      PutRun(IBuf, Pos, Bits, N);
+      Pos += N;
+    }
+  }
+  return Tot;
+}
+
 /* Leaf state of a thread: 16 leaves [16 t, 16 t + 16), groups of Ncp siblings (Ncp | 16) */
 struct leaf_state
 {
@@ -1794,22 +1869,18 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
   }
 
   uint64_t Cur = UBase; // leaf stream (forward); the internal-node bits go to IBuf, appended reversed at the end
-  int IntCur = 0;
+  __shared__ int PlaneInt[MaxNP];
+  if (Tid < MaxNP)
+    PlaneInt[Tid] = 0;
+  __syncthreads();
+  int IntCur = H >= 2 ? EncInternalAll(G, H, NLeaves, P, Sm.Sig, Sm.IBuf, Sm.Buf + 96, PlaneInt) : 0;
+  __syncthreads(); // PlaneInt complete
   uint32_t SigL = 0, SignPrev = 0;
   int BufI = 0;
   for (int B = P; B >= 0; --B)
   {
     int* Buf = Sm.Buf + BufI * 96;
     BufI ^= 1;
-    /* internal depths 1 .. H - 1: depth Dp counted by warp (Dp - 1) % NW; totals go through Buf[64 + Dp] */
-    const int NW = BS >> 5;
-    int DO1[2] = { 0, 0 }, DT1[2] = { 0, 0 }, DO2[2] = { 0, 0 }; // up to 2 depths per warp
-    for (int Dp = 1 + Warp, J = 0; Dp < H && J < 2; Dp += NW, ++J)
-    {
-      int Tot = EncDepth(G, Dp, NLeaves, B, Sm.Sig, nullptr, 0, 0, &DO1[J], &DT1[J], &DO2[J]);
-      if ((Tid & 31) == 0)
-        Buf[64 + Dp] = Tot;
-    }
     const uint32_t W = Sm.PW[B * BS + Tid];
     uint32_t Open, Eq;
     LeafMasks(L, H, P, B, Sm.Sig, &Open, &Eq);
@@ -1820,26 +1891,29 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     const uint32_t Fl = GroupFlags(L, New1);
     const uint32_t C2 = Cand & Fl;
     const uint32_t New = New1 | (Cand & ~Fl) | (W & C2);
-    const int Ns = __popc(SignPrev), Nr = __popc(SigL), Np = __popc(P1), N2 = __popc(C2);
-    const uint32_t R1 = Pext16(Sm.Lut, Neg, SignPrev) | (Ns < 32 ? Pext16(Sm.Lut, W, SigL) << Ns : 0u) |
-                        (Ns + Nr < 32 ? Pext16(Sm.Lut, W, P1) << (Ns + Nr) : 0u);
+    const int Ns = __popc(SignPrev), Np = __popc(P1), N2 = __popc(C2);
+    const int Lw = B + 2; // per leaf significant at B + 1: its sign and its B + 1 refinement bits
     const uint32_t R2 = Pext16(Sm.Lut, W, C2);
     int O1, O2, T1, T2;
-    BlockScan2(Ns + Nr + Np, N2, Buf, &O1, &O2, &T1, &T2);
-    int In = 0;
-    for (int Dp = 1; Dp < H; ++Dp)
+    BlockScan2(Ns * Lw + Np, N2, Buf, &O1, &O2, &T1, &T2);
+    const int In = H >= 2 ? PlaneInt[B] : 0;
     {
-      if (((Dp - 1) % NW) == Warp && (Dp - 1) / NW < 2)
-        EncDepth(G, Dp, NLeaves, B, Sm.Sig, Sm.IBuf, uint64_t(IntCur + In), 1, &DO1[(Dp - 1) / NW], &DT1[(Dp - 1) / NW],
-                 &DO2[(Dp - 1) / NW]);
-      In += Buf[64 + Dp];
+      uint64_t Pw = Cur + O1;
+      const uint32_t Low = (B + 1) >= 32 ? 0xFFFFFFFFu : ((1u << (B + 1)) - 1u);
+#pragma unroll
+      for (int K = 0; K < LPT; ++K)
+        if ((SignPrev >> K) & 1)
+        {
+          const uint32_t V = ((Neg >> K) & 1u) | ((M[K] & Low) << 1);
+          PutRun(Out.Scratch, Pw, V, Lw);
+          Pw += Lw;
+        }
+      PutRun(Out.Scratch, Pw, Pext16(Sm.Lut, W, P1), Np);
     }
-    PutRun(Out.Scratch, Cur + O1, R1, Ns + Nr + Np);
     PutRun(Out.Scratch, Cur + T1 + O2, R2, N2);
     if (Tid == 0)
       Out.Sizes[int64_t(G.Unit) * MaxNP + (B + CutAbs - Cut)] = uint32_t(In + T1 + T2);
     Cur += uint64_t(T1 + T2);
-    IntCur += In;
     SigL |= New;
     SignPrev = New;
   }
@@ -1848,7 +1922,7 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     const int Ns = __popc(SignPrev);
     int O1, O2, T1, T2;
     BlockScan2(Ns, 0, Buf, &O1, &O2, &T1, &T2);
-    PutRun(Out.Scratch, Cur + O1, Pext16(Sm.Lut, Neg, SignPrev), Ns);
+    PutRun(Out.Scratch, Cur + O1, Pext16(Sm.Lut, Neg, SignPrev), Ns); // B = -1: sign only
     Cur += uint64_t(T1);
     __syncthreads(); // IBuf complete
     const uint64_t End = Cur + uint64_t(IntCur);
@@ -1967,8 +2041,11 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     }
     return;
   }
+  uint32_t* Mags = (uint32_t*)Sm.PW; // decoder: magnitudes [k * BS + t] (same size as the encoder's bit planes)
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+    Mags[K * BS + Tid] = 0;
   uint32_t SigL = 0, SignPrev = 0, Neg = 0;
-  int BufI = 0;
   for (int B = P; B >= 0; --B)
   {
     int* Buf = Sm.Buf + 96; // second scan of the plane (the first uses Sm.Buf): consecutive scans alternate
@@ -1983,14 +2060,21 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     const uint32_t Act = Open & L.Valid & ~SigL;
     const uint32_t Cand = Act & L.Last & Eq;
     const uint32_t P1 = Act & ~Cand;
-    const int Ns = __popc(SignPrev), Nr = __popc(SigL), Np = __popc(P1);
+    const int Ns = __popc(SignPrev), Np = __popc(P1);
+    const int Lw = B + 2;
     int O1, O2, T1, T2;
     int* Buf2 = Sm.Buf; // first scan of the plane
-    BlockScan2N(Ns + Nr + Np, 0, Buf2, BS, &O1, &O2, &T1, &T2);
-    const uint32_t R1 = GetRun(In.Payload, Cur + O1, Ns + Nr + Np);
-    Neg |= Pdep16(Sm.Lut, R1, SignPrev);
-    uint32_t W = Ns < 32 ? Pdep16(Sm.Lut, R1 >> Ns, SigL) : 0u;
-    const uint32_t New1 = Ns + Nr < 32 ? Pdep16(Sm.Lut, R1 >> (Ns + Nr), P1) : 0u;
+    BlockScan2N(Ns * Lw + Np, 0, Buf2, BS, &O1, &O2, &T1, &T2);
+    uint64_t Pr = Cur + O1;
+    for (uint32_t Mk = SignPrev; Mk; Mk &= Mk - 1)
+    { // leaves significant at B + 1: sign, then the B + 1 low bits of the magnitude
+      const int K = __ffs(Mk) - 1;
+      const uint32_t V = GetRun(In.Payload, Pr, Lw);
+      Pr += Lw;
+      Neg |= (V & 1u) << K;
+      Mags[K * BS + Tid] = (1u << (B + 1)) | (V >> 1);
+    }
+    const uint32_t New1 = Pdep16(Sm.Lut, GetRun(In.Payload, Pr, Np), P1);
     const uint32_t Fl = GroupFlags(L, New1);
     const uint32_t C2 = Cand & Fl;
     const int N2 = __popc(C2);
@@ -1998,8 +2082,6 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     BlockScan2N(N2, 0, Buf, BS, &O3, &O4, &T3, &T4);
     const uint32_t R2 = GetRun(In.Payload, Cur + T1 + O3, N2);
     const uint32_t New = New1 | (Cand & ~Fl) | Pdep16(Sm.Lut, R2, C2);
-    W |= New;
-    Sm.PW[B * BS + Tid] = uint16_t(W);
     Cur += uint64_t(T1 + T3);
     SigL |= New;
     SignPrev = New;
@@ -2012,19 +2094,14 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     int O1, O2, T1, T2;
     BlockScan2N(Ns, 0, Buf, BS, &O1, &O2, &T1, &T2);
     Neg |= Pdep16(Sm.Lut, GetRun(In.Payload, Cur + O1, Ns), SignPrev);
+    for (uint32_t Mk = SignPrev; Mk; Mk &= Mk - 1)
+      Mags[(__ffs(Mk) - 1) * BS + Tid] = 1u;
   }
   /* magnitudes from the bit planes, dequantize and scatter (as DecodeSubbandTree + DecodeSubbandV11) */
   uint32_t M[LPT];
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
-    M[K] = 0;
-  for (int B = 0; B <= P; ++B)
-  {
-    uint32_t W = Sm.PW[B * BS + Tid];
-#pragma unroll
-    for (int K = 0; K < LPT; ++K)
-      M[K] |= ((W >> K) & 1u) << B;
-  }
+    M[K] = Mags[K * BS + Tid];
   const double Scale = ldexp(1.0, CutAbs);
   const double Bias = In.RecOffset - Rounding;
   const bool FMd = sizeof(Real) == 4 && P <= 22;
@@ -2848,7 +2925,9 @@ struct codec_impl
     int O1 = Axis == 0 ? 1 : 0, O2 = Axis == 2 ? 1 : 2;
     const bool XMajor = Axis == 0;
     const size_t MaxSmem = 96 * 1024;
-    int NL = XMajor ? std::max(1, std::min(32, 2048 / N)) : 8;
+    int NL = XMajor ? std::max(1, std::min(32, 2048 / N)) : 32; // z/y lines: 32 consecutive x (128-byte rows)
+    while (NL > 8 && 2 * size_t(N) * (NL + 1) * sizeof(Real) > 48 * 1024)
+      NL /= 2;
     while (NL > 1 && 2 * size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
       NL /= 2;
     size_t Smem = 2 * size_t(N) * (NL + 1) * sizeof(Real);
