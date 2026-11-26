@@ -60,7 +60,14 @@ decompress = process; best of 5 after a warm-up.
   - [x] decoder: internal nodes on a dedicated warp reading a reversed region at the unit end (runs ahead of the
         leaves; named barrier for the leaves); refinement bits emitted once at significance
   - [x] encoder: all internal-node bits in one parallel pre-pass (one block scan)
-  - [ ] fewer leaf barriers per plane; occupancy (registers 61-98); double-transform path; KMinMax fusion
+  - [x] data centred on the mean; float transform when tol >= std 2^-15 (2^-12 for double inputs): <= 0.03 dB
+  - [x] bricks of 16 along separable axes (level-0 units 16^3): +0.03-0.4% bits, decode up to +50%
+  - [x] separable passes in place on 2^k lattices (Mallat order at store/load)
+  - [-] 32 leaves per thread (fewer threads per unit): encoder slower, decoder same
+  - [-] separate internal-node decode kernel (one warp per unit, planes in global memory): -3..-10% at low rate
+  - [-] ballot-based warp scans, shared-memory copy of the internal region: no measurable change
+  - [-] no separable axis on the GPU: 2x faster but +15% (Hurricane) to +100% (SCALE) bits
+  - [ ] separable axis inside the fused level-0 kernel; fewer leaf barriers per plane
   - [ ] G4a. profile (nsys/ncu): transform vs coder vs container vs ANS; host syncs.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
@@ -79,8 +86,13 @@ decompress = process; best of 5 after a warm-up.
   polynomial extension reads N - 6); consecutive block scans must not share a buffer once the per-plane
   __syncthreads is gone (nondeterministic decode); the memory fence before the progress flag must be on every lane.
 
+- v6 (sweep gpu_idx2_v6): Nyx 51-99 / 61-96 GB/s, SCALE 23-73 / 25-68, Hurricane 19-50 / 21-51, Miranda
+  52-112 / 60-147 (cuSZ hicr 52-78 / 49-94). BD vs cuSZ hicr -55..-71%; matched-tolerance vs CPU -20..+1%.
+
 ## Summary (kept up to date)
-GPU idx2 v1.1 codes the same bits as the CPU (verified bit-exact) and stores them in a GPU container
-(BIC-coded tables + nvCOMP ANS payload) that is smaller than the CPU's zstd files at every matched tolerance.
-Rate-distortion: 55-94% fewer bits than every cuSZ pipeline. Speed is the open item: 6-45 GB/s vs cuSZ
-52-350 GB/s.
+GPU idx2 v1.1 (branch gpu-codec): same transform, quantizer and set of coded bits as the CPU version, a GPU stream
+layout (BIC tables, unit-major payload with plane bits ordered for prefix-sum decoding, internal-node bits reversed at
+the unit end) and nvCOMP ANS. Rate-distortion: 55-94% fewer bits than every cuSZ pipeline at equal PSNR; within
+-20%..+1% of the CPU files at the CPU's tolerances. Speed (RTX 6000 Ada): Nyx 51-99 / 61-96 GB/s (beats cuSZ hicr
+compression, matches its decompression at low/mid rates), SCALE 23-73 / 25-68, Hurricane 19-50 / 21-51, Miranda
+52-112 / 60-147. Remaining gap to cuSZ hicr: decompression of the separable-axis fields and the highest precisions.
