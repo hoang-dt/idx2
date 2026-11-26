@@ -115,6 +115,21 @@ Targets:
 - Full-dataset run (31 fields) launched: tthresh, SZx, idx2-base, v11 (b32), v11-b64.
 
 ## Summary (kept up to date)
-- New format v1.1 (default) in branch rd-brick-coder: brick-local CDF 9/7 with polynomial boundary
-  extension, octree bit-plane coder, auto levels, parallel encode/decode. Old v1.0 files still decode.
-- Dev set: -41.5% bits vs original idx2 at equal PSNR; faster encode (2x) and decode; 5-6x with 16 threads.
+- Branch `rd-brick-coder` (master untouched): new default format v1.1. CDF 9/7 lifting over whole levels
+  (global transform, bricks are only coding/storage units; region and resolution decoding kept through
+  lifting margins), polynomial boundary extension with exact basis norms, per-dataset separable axes,
+  octree (SPECK-like) bit-plane coder per brick subband with one exponent each, quantizer rounding offset,
+  zstd on stored chunks, f32 transform for float32 data at moderate precision, multi-threaded encode and
+  decode (byte-identical output). v1.0 files still decode.
+- Final RD (31 SDRBench fields, BD-rate of each codec vs idx2 v1.1, PSNR 40-140 dB, idx2 sizes include
+  the metadata file; positive = the codec needs more bits; wins = fields where idx2 v1.1 needs fewer bits):
+  | codec | mean BD | idx2 v1.1 wins |
+  |---|---|---|
+  | idx2 original (master) | +188.5% | 31/31 |
+  | SPERR | +17.7% | 27/31 (loses Hurricane TC -4.7%, QVAPOR -4.4%, W -1.3%, SCALE QV -2.5%) |
+  | SZ3 | +58.9% | 24/31 (loses sparse Hurricane: QCLOUD -55%, CLOUD -42%, QICE -24%, QRAIN -20%, QGRAUP -4%, PRECIP -1.5%; QMCPack -5%) |
+  | tthresh | +120.8% | 23/30 (loses all Miranda fields, -2..-34%) |
+  | MGARD | +194.6% | 30/31 (loses QCLOUD -8%) |
+  | SZx | +1104.6% | 29/29 |
+- Not closed: sparse fields vs SZ3 (C12), Miranda vs tthresh (C13), a few % vs SPERR on 4 fields.
+- Speed: see the final timing run (speed_final.jsonl, dashboard); E7 made float32 encode/decode ~23% faster.
