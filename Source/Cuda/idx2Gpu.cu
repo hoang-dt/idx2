@@ -894,6 +894,8 @@ struct coder_tables
   const uint32_t* LeafPos;
   const chunk_desc* Chunks;
   const double* Weights;
+  const float* WeightsF;    // float copies (float coder math)
+  const float* InvWeightsF; // 1 / weight
 };
 
 struct level_args
@@ -913,6 +915,7 @@ struct unit_geo
   bool Full;
   int64_t Base, Sx, Sy, Sz;   // level array addressing of the subband grid
   const double *Wx, *Wy, *Wz; // weights at subband index 0 (step Strd)
+  const float *Wxf, *Wyf, *Wzf, *Ixf, *Iyf, *Izf;
   int Stx, Sty, Stz;
   int Unit, Chunk;
 };
@@ -947,6 +950,12 @@ UnitGeo(const coder_tables& Tb, const level_args& La, int Bk, int Sub, unit_geo*
   G->Wx = Tb.Weights + C.WBase[0] + Fx;
   G->Wy = Tb.Weights + C.WBase[1] + Fy;
   G->Wz = Tb.Weights + C.WBase[2] + Fz;
+  G->Wxf = Tb.WeightsF + C.WBase[0] + Fx;
+  G->Wyf = Tb.WeightsF + C.WBase[1] + Fy;
+  G->Wzf = Tb.WeightsF + C.WBase[2] + Fz;
+  G->Ixf = Tb.InvWeightsF + C.WBase[0] + Fx;
+  G->Iyf = Tb.InvWeightsF + C.WBase[1] + Fy;
+  G->Izf = Tb.InvWeightsF + C.WBase[2] + Fz;
   G->Stx = S.Strd[0];
   G->Sty = S.Strd[1];
   G->Stz = S.Strd[2];
@@ -1250,6 +1259,7 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
     }
     int T1, O1 = WarpExcl(N1, &T1);
     uint64_t Pos = C + O1;
+    uint32_t LaneBits = (!Enc && N1 <= 32) ? GetRun(Rd, Pos, N1) : 0u;
     uint32_t FlagG = 0, CandG = 0; // groups (relative to G0): a child significant in pass 1 / parent new at B
     for (int Gi = G0; Gi < G1; ++Gi)
     {
@@ -1269,7 +1279,15 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
       }
       else
       {
-        New = Pdep(GetRun(Rd, Pos, N), P1);
+        uint32_t Bits;
+        if (N1 <= 32)
+        { // this lane's pass-1 bits were read at once
+          Bits = LaneBits;
+          LaneBits = N < 32 ? LaneBits >> N : 0u;
+        }
+        else
+          Bits = GetRun(Rd, Pos, N);
+        New = Pdep(Bits, P1);
         for (uint32_t M = New; M; M &= M - 1)
           SigC[Gi * Nc + __ffs(M) - 1] = int8_t(B);
       }
@@ -1283,6 +1301,8 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
     const int N2 = __popc(FlagG & CandG);
     int T2, O2 = WarpExcl(N2, &T2);
     Pos = C + T1 + O2;
+    uint32_t CandBits = (!Enc && N2 <= 32) ? GetRun(Rd, Pos, N2) : 0u;
+    int CandN = 0;
     for (uint32_t M = CandG; M; M &= M - 1)
     {
       const int Gi = G0 + __ffs(M) - 1;
@@ -1293,9 +1313,10 @@ InternalSegment(const unit_geo& G, int H, int NLeaves, int B, int8_t* Sig, uint3
       {
         if (Enc)
           PutRun(Wr, Pos, uint32_t(SigC[J] == B), 1);
-        else if (GetRun(Rd, Pos, 1))
+        else if (N2 <= 32 ? ((CandBits >> CandN) & 1u) : GetRun(Rd, Pos, 1))
           SigC[J] = int8_t(B);
         ++Pos;
+        ++CandN;
       }
       else if (!Enc)
         SigC[J] = int8_t(B); // implied
@@ -1430,14 +1451,16 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
   FillLut(Sm.Lut);
   __shared__ double WarpMax[32];
 
-  /* gather, weight, max */
-  double V[LPT];
+  /* gather, weight, max (float math for a float transform; double for a double transform) */
+  constexpr bool FM = sizeof(Real) == 4;
+  float Vf[LPT];
   uint32_t Valid = 0;
   double MaxAbs = 0;
+  float MaxF = 0;
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
   {
-    V[K] = 0;
+    Vf[K] = 0;
     int I = Tid * LPT + K;
     if (I < NLeaves)
     {
@@ -1445,13 +1468,24 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
       if (G.Full || LeafValid(G, Pos))
       {
         int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
-        double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
-        V[K] = W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
-        MaxAbs = fmax(MaxAbs, fabs(V[K]));
+        if (FM)
+        {
+          float W = (__ldg(&G.Wxf[X * G.Stx]) * __ldg(&G.Wyf[Y * G.Sty])) * __ldg(&G.Wzf[Z * G.Stz]);
+          Vf[K] = W * float(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
+          MaxF = fmaxf(MaxF, fabsf(Vf[K]));
+        }
+        else
+        {
+          double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
+          double V = W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
+          MaxAbs = fmax(MaxAbs, fabs(V));
+        }
         Valid |= 1u << K;
       }
     }
   }
+  if (FM)
+    MaxAbs = MaxF;
   for (int D = 16; D > 0; D >>= 1)
     MaxAbs = fmax(MaxAbs, __shfl_xor_sync(0xFFFFFFFFu, MaxAbs, D));
   if ((Tid & 31) == 0)
@@ -1496,16 +1530,39 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     }
     return;
   }
-  /* quantize (as the CPU: u64(i64(|v| * 2^-CutAbs + Rounding))), bit planes */
+  /* quantize (as the CPU: u64(i64(|v| * 2^-CutAbs + Rounding))), bit planes; float when the planes fit */
   const double Scale = ldexp(1.0, -CutAbs);
   uint32_t M[LPT];
   uint32_t Neg = 0;
-#pragma unroll
-  for (int K = 0; K < LPT; ++K)
+  const uint32_t MMax = P >= 31 ? 0xFFFFFFFFu : ((2u << P) - 1u);
+  if (FM && P <= 22)
   {
-    M[K] = uint32_t(int64_t(fabs(V[K]) * Scale + Rounding));
-    if (V[K] < 0)
-      Neg |= 1u << K;
+    const float Sf = float(Scale), Rf = float(Rounding);
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+    {
+      M[K] = min(uint32_t(fabsf(Vf[K]) * Sf + Rf), MMax);
+      if (Vf[K] < 0)
+        Neg |= 1u << K;
+    }
+  }
+  else
+  { // double: recompute the weighted values
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+    {
+      M[K] = 0;
+      if ((Valid >> K) & 1)
+      {
+        uint32_t Pos = __ldg(&G.LeafPos[Tid * LPT + K]);
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
+        double V = W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
+        M[K] = min(uint32_t(int64_t(fabs(V) * Scale + Rounding)), MMax);
+        if (V < 0)
+          Neg |= 1u << K;
+      }
+    }
   }
   for (int B = 0; B <= P; ++B)
   {
@@ -1771,6 +1828,8 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
   }
   const double Scale = ldexp(1.0, CutAbs);
   const double Bias = In.RecOffset - Rounding;
+  const bool FMd = sizeof(Real) == 4 && P <= 22;
+  const float ScaleF = float(Scale), BiasF = float(Bias);
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
   {
@@ -1782,6 +1841,13 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     if (M[K] == 0)
     {
       A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz] = Real(0);
+      continue;
+    }
+    if (FMd)
+    {
+      float Iw = (__ldg(&G.Ixf[X * G.Stx]) * __ldg(&G.Iyf[Y * G.Sty])) * __ldg(&G.Izf[Z * G.Stz]);
+      float Vv = (float(M[K]) + BiasF) * ScaleF * Iw;
+      A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz] = Real(((Neg >> K) & 1) ? -Vv : Vv);
       continue;
     }
     double Vv = (double(M[K]) + Bias) * Scale;
@@ -2160,6 +2226,8 @@ struct codec_impl
   uint32_t* DLeafPos = nullptr;
   chunk_desc* DChunks = nullptr;
   double* DWeights = nullptr;
+  float* DWeightsF = nullptr;
+  float* DInvWeightsF = nullptr;
   int* DUnitChunk = nullptr;
   /* work */
   void* Levels[MaxLevels] = {};
@@ -2210,8 +2278,8 @@ struct codec_impl
 
   void FreeTables()
   {
-    cudaFree(DSub); cudaFree(DTrees); cudaFree(DLeafPos); cudaFree(DChunks); cudaFree(DWeights); cudaFree(DUnitChunk);
-    DSub = nullptr; DTrees = nullptr; DLeafPos = nullptr; DChunks = nullptr; DWeights = nullptr; DUnitChunk = nullptr;
+    cudaFree(DSub); cudaFree(DTrees); cudaFree(DLeafPos); cudaFree(DChunks); cudaFree(DWeights); cudaFree(DWeightsF); cudaFree(DInvWeightsF); cudaFree(DUnitChunk);
+    DSub = nullptr; DTrees = nullptr; DLeafPos = nullptr; DChunks = nullptr; DWeights = nullptr; DWeightsF = nullptr; DInvWeightsF = nullptr; DUnitChunk = nullptr;
   }
   void Free()
   {
@@ -2265,7 +2333,10 @@ struct codec_impl
       for (int U = 0; U < Plan.Chunks[C].NUnits; ++U)
         UnitChunk[Plan.Chunks[C].UnitBase + U] = C;
     if (!Upload(&DSub, Plan.Subbands) || !Upload(&DTrees, Plan.Trees) || !Upload(&DLeafPos, Plan.LeafPos) ||
-        !Upload(&DChunks, Plan.Chunks) || !Upload(&DWeights, Plan.Weights) || !Upload(&DUnitChunk, UnitChunk))
+        !Upload(&DChunks, Plan.Chunks) || !Upload(&DWeights, Plan.Weights) ||
+        !Upload(&DWeightsF, std::vector<float>(Plan.Weights.begin(), Plan.Weights.end())) ||
+        !Upload(&DInvWeightsF, [&] { std::vector<float> V(Plan.Weights.size()); for (size_t I = 0; I < V.size(); ++I)
+                                       V[I] = Plan.Weights[I] != 0 ? float(1.0 / Plan.Weights[I]) : 0.f; return V; }()) || !Upload(&DUnitChunk, UnitChunk))
       return false;
     for (int L = 0; L < D.NLevels; ++L)
     {
@@ -2460,6 +2531,8 @@ struct codec_impl
     T.LeafPos = DLeafPos;
     T.Chunks = DChunks;
     T.Weights = DWeights;
+    T.WeightsF = DWeightsF;
+    T.InvWeightsF = DInvWeightsF;
     return T;
   }
 
