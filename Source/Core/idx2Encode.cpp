@@ -812,6 +812,8 @@ ExtractLowPass(const idx2_file& Idx2, const volume& A, volume* B)
   v3i S3((Ax & 1) ? 2 : 1, (Ax & 2) ? 2 : 1, (Ax & 4) ? 2 : 1);
   const f64* Src = (const f64*)A.Buffer.Data;
   f64* Dst = (f64*)B->Buffer.Data;
+  int NT = GetLiftThreads();
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
   for (int Z = 0; Z < N3.Z; ++Z)
     for (int Y = 0; Y < N3.Y; ++Y)
     {
@@ -831,14 +833,29 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
   const i8 Lc = Idx2->NLevels - 1;
   const wavelet_kind Kind = wavelet_kind(Idx2->WaveletKind);
   const int Axes = TransformAxes(*Idx2);
+  SetLiftThreads(P.NThreads);
   v3i D3 = Idx2->Dims3;
   brick_volume A;
   Resize(&A.Vol, D3, dtype::float64, &Mallocator());
   {
     prof_scope Ps(&ProfCopy_);
-    v2d MinMax = Copier.Copy(extent(D3), extent(D3), &A);
-    Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, MinMax.Min);
-    Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, MinMax.Max);
+    int NT = GetLiftThreads();
+    int NS = Min(D3.Z, NT * 4);
+    std::vector<v2d> MinMaxes(NS, v2d(traits<f64>::Max, traits<f64>::Min));
+#pragma omp parallel for num_threads(NT) schedule(dynamic) if (NT > 1)
+    for (int I = 0; I < NS; ++I)
+    { // each slab of z planes is copied by one thread
+      int Z0 = int(i64(D3.Z) * I / NS), Z1 = int(i64(D3.Z) * (I + 1) / NS);
+      if (Z1 <= Z0)
+        continue;
+      extent Slab(v3i(0, 0, Z0), v3i(D3.X, D3.Y, Z1 - Z0));
+      MinMaxes[I] = Copier.Copy(Slab, Slab, &A);
+    }
+    for (const v2d& MinMax : MinMaxes)
+    {
+      Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, MinMax.Min);
+      Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, MinMax.Max);
+    }
   }
   /* separable axes: decomposed on their own first */
   for (int Ax = 0; Ax < 3; ++Ax)
@@ -1120,6 +1137,7 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   idx2_RAII(encode_data, E, Init(&E));
   if (IsV11(*Idx2) && Idx2->GlobalTransform)
   {
+    SetLiftThreads(P.NThreads);
     idx2_PropagateIfError(ChooseSeparableAxesV11(Idx2, P, Copier));
     idx2_PropagateIfError(EncodeV11Global(Idx2, P, Copier, &E));
   }

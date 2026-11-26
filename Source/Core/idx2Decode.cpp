@@ -679,6 +679,7 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   const bool Parallel = P.NThreads > 1;
   if (Parallel)
     D.ThreadPool.reset(P.NThreads);
+  SetLiftThreads(P.NThreads);
   const f64 Tolerance = Max(Idx2.Tolerance, P.DecodeTolerance);
   const int CutDec = DecodeCutV11(Idx2, Tolerance);
   const wavelet_kind Kind = wavelet_kind(Idx2.WaveletKind);
@@ -758,6 +759,8 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
       v3i S3(Shift(0, 1) ? 2 : 1, Shift(1, 1) ? 2 : 1, Shift(2, 1) ? 2 : 1);
       v3i PD3 = Dims(Prev.Vol);
       const f64* Pv = (const f64*)Prev.Vol.Buffer.Data;
+      int NT = Max(1, P.NThreads);
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
       for (int Z = 0; Z < WD3.Z; Z += S3.Z)
       {
         int Pz = (WLo3.Z + Z) / S3.Z - PrevLo3.Z;
@@ -854,12 +857,21 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
       SF3[A] = (F3[A] >> Shift(A, Sl)) - PrevLo3[A];
       SS3[A] = Max(1, Strd3[A] >> Shift(A, Sl));
     }
-    grid Src(SF3, N3, SS3);
-    grid Dst(v3i(0), N3, v3i(1));
-    if (OutputVol->Type == dtype::float32)
-      CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol);
-    else
-      CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol);
+    int NT = Max(1, P.NThreads);
+    int NS = Min(N3.Z, NT * 4);
+#pragma omp parallel for num_threads(NT) schedule(dynamic) if (NT > 1)
+    for (int I = 0; I < NS; ++I)
+    { // slabs of output z planes in parallel
+      int Z0 = int(i64(N3.Z) * I / NS), Z1 = int(i64(N3.Z) * (I + 1) / NS);
+      if (Z1 <= Z0)
+        continue;
+      grid Src(SF3 + v3i(0, 0, Z0 * SS3.Z), v3i(N3.X, N3.Y, Z1 - Z0), SS3);
+      grid Dst(v3i(0, 0, Z0), v3i(N3.X, N3.Y, Z1 - Z0), v3i(1));
+      if (OutputVol->Type == dtype::float32)
+        CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol);
+      else
+        CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol);
+    }
   }
   Dealloc(&Prev.Vol);
 

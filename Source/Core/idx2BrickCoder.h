@@ -68,6 +68,13 @@ SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v
                          const v3i& Origin3, const v3i& LevelDims3, f64* W[3], int SepAxes = 0,
                          int SepPasses = 0);
 
+/* Number of threads used by the lifting of large (global) arrays */
+void
+SetLiftThreads(int N);
+
+int
+GetLiftThreads();
+
 /* Multi-level 1D lifting along one axis of a whole volume (the separable axes) */
 void
 SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind);
