@@ -549,9 +549,34 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
   const int NS = 2 * H + 2;
   const int NInternal = T.NodeBase[H];
 
-  /* two passes over the planes: count (sizes, reserve), then emit */
+  /* one pass over the planes: reserve an upper bound of the unit's bits (word aligned, zeroed by this block),
+  emit, record the sizes; the payload is compacted later */
   uint64_t UBase = 0;
-  for (int Pass = 0; Pass < 2; ++Pass)
+  {
+    __shared__ uint64_t SBase;
+    __shared__ int SValid;
+    if (Tid == 0)
+      SValid = 0;
+    __syncthreads();
+    atomicAdd(&SValid, __popc(uint32_t(Valid)));
+    __syncthreads();
+    const uint64_t Bound = uint64_t(P + 1) * uint64_t(SValid + NInternal) + uint64_t(SValid) + 64;
+    const uint64_t Words = (Bound + 31) / 32;
+    if (Tid == 0)
+    {
+      SBase = atomicAdd((unsigned long long*)Out.Cursor, (unsigned long long)(Words * 32));
+      if (SBase + Words * 32 > Out.ScratchBits)
+        atomicExch(Out.Error, 2);
+    }
+    __syncthreads();
+    UBase = SBase;
+    if (UBase + Words * 32 > Out.ScratchBits)
+      return;
+    for (uint64_t W = Tid; W < Words; W += BS)
+      Out.Scratch[UBase / 32 + W] = 0;
+    __syncthreads();
+  }
+  for (int Pass = 1; Pass < 2; ++Pass)
   {
     uint64_t PlaneOff = 0; // bit offset of the current plane stream in the unit's region
     for (int B = P; B >= 0; --B)
@@ -643,32 +668,18 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
       }
       int Off[MaxSeg];
       int Total = BlockScanSegs(Cnt, NS, Off, Sm);
-      if (Pass == 1)
-      {
-        for (int S = 0; S < NS; ++S)
-          PutRun(Out.Scratch, UBase + PlaneOff + Off[S], Run[S], Cnt[S]);
-      }
-      else if (Tid == 0)
+      for (int S = 0; S < NS; ++S)
+        PutRun(Out.Scratch, UBase + PlaneOff + Off[S], Run[S], Cnt[S]);
+      if (Tid == 0)
         Out.Sizes[int64_t(G.Unit) * MaxNP + (B + CutAbs - Cut)] = uint32_t(Total);
       PlaneOff += uint64_t(Total);
     }
-    if (Pass == 0)
+    if (Tid == 0)
     {
-      __shared__ uint64_t SBase;
-      if (Tid == 0)
-      {
-        SBase = atomicAdd((unsigned long long*)Out.Cursor, (unsigned long long)PlaneOff);
-        if (SBase + PlaneOff > Out.ScratchBits)
-          atomicExch(Out.Error, 2);
-        Out.UnitBase[G.Unit] = SBase;
-        Out.Exps[G.Unit] = uint8_t(TopAbs - Cut + 1);
-        for (int Pl = P + 1; Pl < MaxNP; ++Pl)
-          Out.Sizes[int64_t(G.Unit) * MaxNP + Pl] = 0;
-      }
-      __syncthreads();
-      UBase = SBase;
-      if (UBase + PlaneOff > Out.ScratchBits)
-        return;
+      Out.UnitBase[G.Unit] = UBase;
+      Out.Exps[G.Unit] = uint8_t(TopAbs - Cut + 1);
+      for (int Pl = P + 1; Pl < MaxNP; ++Pl)
+        Out.Sizes[int64_t(G.Unit) * MaxNP + Pl] = 0;
     }
   }
 }
@@ -1352,7 +1363,7 @@ struct codec_impl
     CK(cudaMalloc(&DExps, D.NUnits));
     CK(cudaMalloc(&DSizes, size_t(D.NUnits) * MaxNP * 4));
     CK(cudaMalloc(&DUnitBase, size_t(D.NUnits) * 8));
-    ScratchBits = uint64_t(std::max<int64_t>(NVals * 40, int64_t(1) << 24));
+    ScratchBits = uint64_t(std::max<int64_t>(NVals * 56, int64_t(1) << 24)); // per-unit upper bounds (padded units)
     CK(cudaMalloc(&DScratch, ScratchBits / 8 + 64));
     CK(cudaMalloc(&DCursor, 8));
     CK(cudaMalloc(&DError, 4));
@@ -1417,7 +1428,9 @@ struct codec_impl
     if (N < 2 || Ni <= 0 || Nj <= 0)
       return true;
     const int64_t NLines = int64_t(Ni) * Nj;
-    int NL = XMajor ? std::max(1, std::min(32, 4096 / N)) : 32;
+    static const int NLy = getenv("IDX2GPU_NLY") ? atoi(getenv("IDX2GPU_NLY")) : 8;
+    static const int NLx = getenv("IDX2GPU_NLX") ? atoi(getenv("IDX2GPU_NLX")) : 2048;
+    int NL = XMajor ? std::max(1, std::min(32, NLx / N)) : NLy;
     const size_t MaxSmem = 96 * 1024;
     while (NL > 1 && size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
       NL /= 2;
@@ -1567,7 +1580,6 @@ struct codec_impl
           return false;
     CK(cudaMemsetAsync(DCursor, 0, 8, S));
     CK(cudaMemsetAsync(DError, 0, 4, S));
-    CK(cudaMemsetAsync(DScratch, 0, ScratchBits / 8 + 64, S));
     enc_out Out;
     Out.Exps = DExps;
     Out.Sizes = DSizes;
