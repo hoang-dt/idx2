@@ -170,4 +170,18 @@ Targets:
   | MGARD | +194.6% | 30/31 (loses QCLOUD -8%) |
   | SZx | +1104.6% | 29/29 |
 - Not closed: sparse fields vs SZ3 (C12), Miranda vs tthresh (C13), a few % vs SPERR on 4 fields.
-- Speed: see the final timing run (speed_final.jsonl, dashboard); E7 made float32 encode/decode ~23% faster.
+- Speed (final timing: idx2 c1d0d88, SZx, SZ3, SPERR back to back on the least busy cores; MGARD and tthresh from
+  the earlier run; 4 fields x 4 settings; compared at equal PSNR by log-linear interpolation of the other
+  codec's MB/s, speedcmp.py / dashboard "speed_vs"). Points where idx2 v1.1 is faster:
+  | vs | 1t compress | 1t decompress | 16t compress | 16t decompress |
+  |---|---|---|---|---|
+  | SPERR | 9/9 | 9/9 | 9/9 | 9/9 |
+  | tthresh | 12/12 | 12/12 | 12/12 | 12/12 |
+  | MGARD | 12/12 | 12/12 | - | - |
+  | SZ3 | 11/12 | 9/12 | - | - |
+  | SZx | 6/11 | 7/11 | 11/11 | 11/11 |
+  1 thread, idx2 still slower than SZx on Hurricane TC (all 3 points; small field) and at ~108 dB on Nyx and
+  SCALE (coder bound), and than SZ3 decode at ~108-111 dB. 16 threads: idx2 1-2.5 GB/s compress, 0.5-1.1 GB/s
+  decompress; SZx's CLI does not scale with threads, SPERR does (0.14-0.48 GB/s).
+- Not closed: separable-layout trial on a smaller crop (64x64) would save ~0.03 s on Hurricane but its cost
+  margins move a lot with the crop size (TC 14% -> 1.5%): not safe, kept at 128.
