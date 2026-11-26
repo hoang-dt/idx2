@@ -82,6 +82,17 @@ Run(const char* File, int Nx, int Ny, int Nz, int Reps, int Sep, const std::vect
     uint8_t* DArch;
     cudaMalloc(&DArch, Bytes);
     cudaMemcpy(DArch, DComp, Bytes, cudaMemcpyDeviceToDevice);
+    if (const char* Ds = getenv("IDX2GPU_DUMP_STREAM"))
+    { // debug: the compressed stream
+      std::vector<uint8_t> Hs(Bytes);
+      cudaMemcpy(Hs.data(), DComp, Bytes, cudaMemcpyDeviceToHost);
+      std::string Fn = std::string(Ds) + "." + std::to_string(Idx) + ".bin";
+      if (FILE* Fo = fopen(Fn.c_str(), "wb"))
+      {
+        fwrite(Hs.data(), 1, Bytes, Fo);
+        fclose(Fo);
+      }
+    }
     bool Ok = true;
     for (int R = 0; R < Reps + 1 && Ok; ++R)
     {

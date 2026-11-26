@@ -19,21 +19,26 @@ namespace idx2gpu
 struct stream_header
 {
   uint32_t Magic = 0x32584449; // "IDX2"
-  uint32_t Version = 1;
+  uint32_t Version = 3;
   int32_t Dims[3] = { 0, 0, 0 };
   int32_t F64Input = 0;
   int32_t F32Transform = 1;
   int32_t SepAxes = 0;     // as chosen at encoding (mask)
   int32_t NLevels = 0;     // as chosen at encoding (0 = automatic)
   int32_t Cut = 0;         // lowest coded bit plane (absolute)
-  int32_t NPlanes = 0;     // planes Cut .. Cut + NPlanes - 1 can hold bits
   int32_t Rounding64 = 21;
   int32_t NUnits = 0, NChunks = 0;
   double RecOffset = 0.5;
   double Tolerance = 0;
   double Min = 0, Max = 0;
-  uint64_t ExpOffset = 0, WidthOffset = 0, SizeOffset = 0, PayloadOffset = 0; // bytes
-  uint64_t SizeBits = 0, PayloadBits = 0, TotalBytes = 0;
+  uint64_t TableOffset = 0, PayloadOffset = 0; // bytes; tables: BIC-coded exponents and bits per unit
+  uint64_t TableBits = 0, PayloadBits = 0, TotalBytes = 0;
+  /* lossless stage: the payload bytes coded with nvCOMP ANS (byte symbols) in chunks of AnsChunkBytes; the
+  payload region then holds uint32 compressed sizes[AnsChunks], padded to 16 bytes, then the chunks (each at
+  a 16-byte aligned offset) */
+  int32_t Lossless = 0;
+  uint32_t AnsChunkBytes = 0;
+  uint64_t AnsChunks = 0;
 };
 
 struct codec_impl;

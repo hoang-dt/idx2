@@ -8,6 +8,10 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 [payload: the (chunk, plane, unit) streams concatenated bit-exactly]. */
 
 #include "idx2Gpu.h"
+
+#if IDX2_GPU_NVCOMP
+#include <nvcomp/ans.h>
+#endif
 #include "idx2GpuTypes.h"
 
 #include <cub/cub.cuh>
@@ -673,11 +677,25 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
 struct dec_in
 {
   const uint8_t* Exps;
-  const uint64_t* Offsets;   // [(chunk, plane, unit) flattened] bit offset of the stream in the payload
+  const uint64_t* UnitOff;   // bit offset of each unit's streams in the payload (planes from the top, consecutive)
   const uint32_t* Payload;
-  int NP;
   double RecOffset;
+  int Stats, Level; // debug: bit statistics per (level, top plane, segment class)
 };
+
+constexpr int StatCls = 40;
+__device__ unsigned long long GStats[MaxLevels * 2 * StatCls * 2];
+
+__device__ __forceinline__ void
+StatRun(const dec_in& In, int Top, int Cls, uint32_t R, int C)
+{
+  if (!In.Stats || C <= 0)
+    return;
+  uint32_t Mk = C >= 32 ? 0xFFFFFFFFu : ((1u << C) - 1u);
+  int I = ((In.Level * 2 + Top) * StatCls + Cls) * 2;
+  atomicAdd(&GStats[I], (unsigned long long)__popc(R & Mk));
+  atomicAdd(&GStats[I + 1], (unsigned long long)C);
+}
 
 template <typename Real> __global__ void
 KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In)
@@ -724,12 +742,9 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
     M[0] = 1u << P;
   uint16_t Neg = 0;
   const int NS = 2 * H + 2;
-  const int64_t C0 = Tb.Chunks[G.Chunk].UnitBase, NU = Tb.Chunks[G.Chunk].NUnits;
+  uint64_t Seg = In.UnitOff[G.Unit]; // start of the current segment (the planes of a unit are consecutive)
   for (int B = P; B >= 0; --B)
   {
-    const int Pl = B + CutAbs - Cut;
-    const uint64_t SOff = In.Offsets[C0 * In.NP + int64_t(Pl) * NU + (G.Unit - C0)];
-    uint64_t Seg = SOff; // start of the current segment
     for (int J = Tid; J < NInternal; J += BS)
       Sm.Flag[J] = 0;
     __syncthreads();
@@ -744,6 +759,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
       Cnt[0] = C;
       int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
       uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
+      StatRun(In, B == P, 0, R, C);
       int N = 0;
 #pragma unroll
       for (int K = 0; K < MaxLPT; ++K)
@@ -800,6 +816,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
         Cnt[0] = C;
         int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
         uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
+        StatRun(In, B == P, 2 + (H - Dp) * 2 + Ps2, R, C);
         int N = 0;
         if (Leaf)
         {
@@ -879,6 +896,7 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
       Cnt[0] = C;
       int Tot = BlockScanSegs(Cnt, 1, Off, Sm);
       uint32_t R = GetRun(In.Payload, Seg + Off[0], C);
+      StatRun(In, B == P, 1, R, C);
       int N = 0;
 #pragma unroll
       for (int K = 0; K < MaxLPT; ++K)
@@ -916,99 +934,273 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
 Container kernels
 ------------------------------------------------------------------------------------------------ */
 
-/* Dense (chunk, plane, unit) array of stream sizes, and per (chunk, plane) max size */
-__global__ void
-KFlattenSizes(const uint32_t* Sizes, const chunk_desc* Chunks, int NChunks, int NP, uint32_t* Flat, uint32_t* MaxSize)
+/* Container tables: per segment of SegUnits units, the exponents (BIC of exp + 1) then the bit counts of
+the non-empty units (BIC of bits + 1); the bit lengths of the segments are coded by one top-level BIC tree.
+Binary interpolative coding in Teuhola's sequential form with bottom-short minimal binary codes, as in
+new-codec (Moffat 2024, "Binary Interpolative Coding Revisited"; Teuhola 2008). */
+constexpr int SegUnits = 64;
+
+struct bit_sink
 {
-  const int Cp = blockIdx.x; // chunk * NP + plane
-  const int C = Cp / NP, Pl = Cp % NP;
-  const chunk_desc Cd = Chunks[C];
-  uint32_t Mx = 0;
-  for (int U = threadIdx.x; U < Cd.NUnits; U += blockDim.x)
-  {
-    uint32_t S = Sizes[int64_t(Cd.UnitBase + U) * MaxNP + Pl];
-    Flat[int64_t(Cd.UnitBase) * NP + int64_t(Pl) * Cd.NUnits + U] = S;
-    Mx = max(Mx, S);
-  }
-  typedef cub::BlockReduce<uint32_t, 256> reduce_t;
-  __shared__ typename reduce_t::TempStorage Tmp;
-  uint32_t R = reduce_t(Tmp).Reduce(Mx, cuda::maximum<>{});
-  if (threadIdx.x == 0)
-    MaxSize[Cp] = R;
+  uint32_t* W; // nullptr: count only
+  uint64_t Pos;
+};
+
+__device__ __forceinline__ void
+Put(bit_sink& S, uint32_t Bits, int Len)
+{
+  if (S.W)
+    PutRun(S.W, S.Pos, Bits, Len);
+  S.Pos += uint64_t(Len);
 }
 
-__global__ void
-KWidths(const uint32_t* MaxSize, const chunk_desc* Chunks, int NCp, int NP, uint8_t* Widths, uint64_t* TableBits)
+struct bit_src
 {
-  for (int Cp = blockIdx.x * blockDim.x + threadIdx.x; Cp < NCp; Cp += gridDim.x * blockDim.x)
-  {
-    uint32_t M = MaxSize[Cp];
-    int W = M ? 32 - __clz(M) : 0;
-    Widths[Cp] = uint8_t(W);
-    TableBits[Cp] = uint64_t(W) * Chunks[Cp / NP].NUnits;
-  }
+  const uint32_t* W;
+  uint64_t Pos;
+};
+
+__device__ __forceinline__ uint32_t
+Get(bit_src& S, int Len)
+{
+  uint32_t V = GetRun(S.W, S.Pos, Len);
+  S.Pos += uint64_t(Len);
+  return V;
 }
 
-__global__ void
-KTableBitsFromWidths(const uint8_t* Widths, const chunk_desc* Chunks, int NCp, int NP, uint64_t* TableBits)
+__device__ __forceinline__ void
+GammaPut(bit_sink& S, uint32_t X) // X >= 1
 {
-  for (int Cp = blockIdx.x * blockDim.x + threadIdx.x; Cp < NCp; Cp += gridDim.x * blockDim.x)
-    TableBits[Cp] = uint64_t(Widths[Cp]) * Chunks[Cp / NP].NUnits;
+  int K = 31 - __clz(X);
+  Put(S, 1u << K, K + 1);
+  if (K)
+    Put(S, X & ((1u << K) - 1u), K);
 }
 
-__global__ void
-KPackSizes(const uint32_t* Flat, const uint8_t* Widths, const uint64_t* TableOff, const chunk_desc* Chunks, int NChunks,
-           int NP, uint32_t* Table)
+__device__ __forceinline__ uint32_t
+GammaGet(bit_src& S)
 {
-  const int Cp = blockIdx.x;
-  const int C = Cp / NP, Pl = Cp % NP;
-  const int W = Widths[Cp];
-  if (W == 0)
+  uint32_t Peek = GetRun(S.W, S.Pos, 32);
+  int K = __ffs(Peek) - 1;
+  S.Pos += uint64_t(K + 1);
+  return K ? ((1u << K) | Get(S, K)) : 1u;
+}
+
+/* V in [1, R] */
+__device__ __forceinline__ void
+BsbinPut(bit_sink& S, uint32_t V, uint32_t R)
+{
+  if (R <= 1)
     return;
-  const chunk_desc Cd = Chunks[C];
-  for (int U = threadIdx.x; U < Cd.NUnits; U += blockDim.x)
-    PutRun(Table, TableOff[Cp] + uint64_t(U) * W, Flat[int64_t(Cd.UnitBase) * NP + int64_t(Pl) * Cd.NUnits + U], W);
+  const int K = 32 - __clz(R - 1);
+  const uint32_t Short = uint32_t((uint64_t(1) << K) - R);
+  if (V <= Short)
+    Put(S, V - 1, K - 1);
+  else
+  {
+    const uint32_t L = V - 1 - Short;
+    Put(S, ((L & 1u) << (K - 1)) | (Short + (L >> 1)), K);
+  }
 }
 
-__global__ void
-KUnpackSizes(const uint32_t* Table, const uint8_t* Widths, const uint64_t* TableOff, const chunk_desc* Chunks, int NChunks,
-             int NP, uint32_t* Flat)
+__device__ __forceinline__ uint32_t
+BsbinGet(bit_src& S, uint32_t R)
 {
-  const int Cp = blockIdx.x;
-  const int C = Cp / NP, Pl = Cp % NP;
-  const int W = Widths[Cp];
-  const chunk_desc Cd = Chunks[C];
-  for (int U = threadIdx.x; U < Cd.NUnits; U += blockDim.x)
-    Flat[int64_t(Cd.UnitBase) * NP + int64_t(Pl) * Cd.NUnits + U] = W ? GetRun(Table, TableOff[Cp] + uint64_t(U) * W, W) : 0;
+  if (R <= 1)
+    return 1;
+  const int K = 32 - __clz(R - 1);
+  const uint32_t Short = uint32_t((uint64_t(1) << K) - R);
+  const uint32_t X = K > 1 ? Get(S, K - 1) : 0u;
+  if (X < Short)
+    return X + 1;
+  const uint32_t L = ((X - Short) << 1) | Get(S, 1);
+  return L + Short + 1;
 }
 
-/* Move the streams from the unit-major scratch to the (chunk, plane, unit) payload: one warp per unit,
-planes from the top */
-__global__ void
-KMovePayload(const uint32_t* Scratch, const uint64_t* UnitBase, const uint8_t* Exps, const uint32_t* Sizes,
-             const chunk_desc* Chunks, int NChunks, int NP, int Cut, const uint64_t* Offsets, uint32_t* Payload,
-             int NUnitsTotal, const int* UnitChunk)
+/* T[N - 1 .. 2N - 2] = leaves (>= 1) on input; internal nodes are filled */
+__device__ void
+BicPut(bit_sink& S, uint32_t* T, int N)
 {
-  const int Lane = threadIdx.x & 31;
-  const int U = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  if (U >= NUnitsTotal)
+  if (N <= 0)
+    return;
+  for (int P = N - 2; P >= 0; --P)
+    T[P] = T[2 * P + 1] + T[2 * P + 2] - 1;
+  GammaPut(S, T[0]);
+  for (int P = 0; P + 1 < N; ++P)
+  {
+    const uint32_t Pa = T[P], L = T[2 * P + 1], R = T[2 * P + 2];
+    BsbinPut(S, L <= R ? R - L + 1 : L - R, Pa);
+  }
+}
+
+__device__ void
+BicGet(bit_src& S, uint32_t* T, int N)
+{
+  if (N <= 0)
+    return;
+  T[0] = GammaGet(S);
+  for (int P = 0; P + 1 < N; ++P)
+  {
+    const uint32_t Pa = T[P], V = BsbinGet(S, Pa);
+    const uint32_t L = ((V + Pa) & 1u) == 0 ? 1 + (Pa - V) / 2 : (Pa + V + 1) / 2;
+    T[2 * P + 1] = L;
+    T[2 * P + 2] = Pa - L + 1;
+  }
+}
+
+/* total bits of each unit (planes 0 .. E - 1) */
+__global__ void
+KUnitTotals(const uint32_t* Sizes, const uint8_t* Exps, int NU, uint32_t* Tot)
+{
+  const int U = blockIdx.x * blockDim.x + threadIdx.x;
+  if (U >= NU)
     return;
   const int E = Exps[U];
-  if (E == 0)
+  uint32_t T = 0;
+  for (int Pl = 0; Pl < E; ++Pl)
+    T += Sizes[int64_t(U) * MaxNP + Pl];
+  Tot[U] = T;
+}
+
+/* one thread per segment; Out == nullptr: count the bits into SegLen */
+__global__ void
+KSegTables(const uint8_t* Exps, const uint32_t* Tot, int NU, int NSeg, uint32_t* Out, const uint64_t* TopBits,
+           const uint64_t* SegOff, uint32_t* SegLen)
+{
+  const int Sg = blockIdx.x * blockDim.x + threadIdx.x;
+  if (Sg >= NSeg)
     return;
-  const int P = E - 1; // planes 0 .. P (relative to Cut)
-  const chunk_desc Cd = Chunks[UnitChunk[U]];
-  uint64_t Src = UnitBase[U];
-  for (int Pl = P; Pl >= 0; --Pl)
+  uint32_t T[2 * SegUnits];
+  const int U0 = Sg * SegUnits, N = min(SegUnits, NU - U0);
+  bit_sink S{ Out, Out ? *TopBits + SegOff[Sg] : 0 };
+  int M = 0;
+  for (int I = 0; I < N; ++I)
   {
-    const uint32_t N = Sizes[int64_t(U) * MaxNP + Pl];
-    const uint64_t Dst = Offsets[int64_t(Cd.UnitBase) * NP + int64_t(Pl) * Cd.NUnits + (U - Cd.UnitBase)];
-    for (uint32_t B = Lane * 32u; B < N; B += 32u * 32u)
-    {
-      int Len = int(min(32u, N - B));
-      PutRun(Payload, Dst + B, GetRun(Scratch, Src + B, Len), Len);
-    }
-    Src += N;
+    const uint32_t E = Exps[U0 + I];
+    T[N - 1 + I] = E + 1;
+    M += E != 0;
+  }
+  BicPut(S, T, N);
+  int J = 0;
+  for (int I = 0; I < N; ++I)
+    if (Exps[U0 + I])
+      T[M - 1 + J++] = Tot[U0 + I] + 1;
+  BicPut(S, T, M);
+  if (!Out)
+    SegLen[Sg] = uint32_t(S.Pos);
+}
+
+__global__ void
+KSegTablesDec(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegOff, int NU, int NSeg, uint8_t* Exps,
+              uint32_t* Tot)
+{
+  const int Sg = blockIdx.x * blockDim.x + threadIdx.x;
+  if (Sg >= NSeg)
+    return;
+  uint32_t T[2 * SegUnits];
+  uint8_t Ex[SegUnits];
+  const int U0 = Sg * SegUnits, N = min(SegUnits, NU - U0);
+  bit_src S{ In, *TopBits + SegOff[Sg] };
+  BicGet(S, T, N);
+  int M = 0;
+  for (int I = 0; I < N; ++I)
+  {
+    Ex[I] = uint8_t(T[N - 1 + I] - 1);
+    Exps[U0 + I] = Ex[I];
+    M += Ex[I] != 0;
+  }
+  BicGet(S, T, M);
+  int J = 0;
+  for (int I = 0; I < N; ++I)
+    Tot[U0 + I] = Ex[I] ? T[M - 1 + J++] - 1 : 0u;
+}
+
+/* the top-level tree (segment bit lengths), one thread; Out == nullptr: count only */
+__global__ void
+KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint64_t* TopBits)
+{
+  for (int I = 0; I < NSeg; ++I)
+    Tree[NSeg - 1 + I] = SegLen[I] + 1;
+  bit_sink S{ Out, 0 };
+  BicPut(S, Tree, NSeg);
+  *TopBits = S.Pos;
+}
+
+__global__ void
+KTopTableDec(const uint32_t* In, int NSeg, uint32_t* Tree, uint32_t* SegLen, uint64_t* TopBits)
+{
+  bit_src S{ In, 0 };
+  BicGet(S, Tree, NSeg);
+  for (int I = 0; I < NSeg; ++I)
+    SegLen[I] = Tree[NSeg - 1 + I] - 1;
+  *TopBits = S.Pos;
+}
+
+/* ANS chunk descriptors (compression): chunk i of the raw payload -> slot i of the output area */
+__global__ void
+KAnsChunks(uint8_t* Raw, uint64_t RawBytes, uint32_t CS, int NC, uint8_t* Slots, uint64_t SlotBytes, void** PIn,
+           size_t* InSz, void** POut)
+{
+  for (int I = blockIdx.x * blockDim.x + threadIdx.x; I < NC; I += gridDim.x * blockDim.x)
+  {
+    PIn[I] = Raw + uint64_t(I) * CS;
+    InSz[I] = size_t(min(uint64_t(CS), RawBytes - uint64_t(I) * CS));
+    POut[I] = Slots + uint64_t(I) * SlotBytes;
+  }
+}
+
+/* gather the compressed chunks behind the size table (one block per chunk) */
+__global__ void
+KAnsGather(void* const* POut, const size_t* CompSz, const uint64_t* Off, uint8_t* Dst, uint32_t* SizeTab)
+{
+  const int I = blockIdx.x;
+  const uint8_t* Src = (const uint8_t*)POut[I];
+  const size_t N = CompSz[I];
+  if (threadIdx.x == 0)
+    SizeTab[I] = uint32_t(N);
+  const uint64_t D = Off[I];
+  for (size_t J = threadIdx.x * 16; J < N; J += blockDim.x * 16)
+  {
+    if (J + 16 <= N)
+      *(uint4*)(Dst + D + J) = *(const uint4*)(Src + J);
+    else
+      for (size_t K = J; K < N; ++K)
+        Dst[D + K] = Src[K];
+  }
+}
+
+/* ANS chunk descriptors (decompression), one thread: offsets from the size table */
+__global__ void
+KAnsDecChunks(const uint8_t* Pay, int NC, uint64_t RawBytes, uint32_t CS, uint8_t* Raw, const void** PIn, size_t* InSz,
+              size_t* OutCap, void** POut)
+{
+  const uint32_t* SizeTab = (const uint32_t*)Pay;
+  uint64_t Off = (uint64_t(NC) * 4 + 15) / 16 * 16;
+  for (int I = 0; I < NC; ++I)
+  {
+    PIn[I] = Pay + Off;
+    InSz[I] = SizeTab[I];
+    OutCap[I] = size_t(min(uint64_t(CS), RawBytes - uint64_t(I) * CS));
+    POut[I] = Raw + uint64_t(I) * CS;
+    Off += (uint64_t(SizeTab[I]) + 15) / 16 * 16;
+  }
+}
+
+/* Copy each unit's streams (contiguous in the scratch, planes from the top) to the payload: one warp per unit */
+__global__ void
+KMoveUnits(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* Tot, const uint64_t* UnitOff,
+           uint32_t* Payload, int NU)
+{
+  const int Lane = threadIdx.x & 31;
+  const int U = int((blockIdx.x * int64_t(blockDim.x) + threadIdx.x) >> 5);
+  if (U >= NU)
+    return;
+  const uint32_t N = Tot[U];
+  const uint64_t Src = UnitBase[U], Dst = UnitOff[U];
+  for (uint32_t B = Lane * 32u; B < N; B += 32u * 32u)
+  {
+    int Len = int(min(32u, N - B));
+    PutRun(Payload, Dst + B, GetRun(Scratch, Src + B, Len), Len);
   }
 }
 
@@ -1061,11 +1253,23 @@ struct codec_impl
   uint64_t ScratchBits = 0;
   uint64_t* DCursor = nullptr;
   int* DError = nullptr;
-  uint32_t* DFlat = nullptr;
-  uint64_t* DOffsets = nullptr;
-  uint32_t* DMaxSize = nullptr;
-  uint64_t* DTableBits = nullptr;
-  uint64_t* DTableOff = nullptr;
+  uint32_t* DTot = nullptr;     // bits per unit
+  uint64_t* DUnitOff = nullptr; // payload bit offset per unit
+  uint32_t* DSegLen = nullptr;
+  uint64_t* DSegOff = nullptr;
+  uint32_t* DTopTree = nullptr;
+  uint64_t* DTopBits = nullptr;
+  /* lossless stage */
+  static constexpr uint32_t AnsCS = 65536;
+  uint8_t* DRaw = nullptr;   // raw payload (compression input / decompression output)
+  void** DAnsPtrs = nullptr; // [3 * NCmax]: in, out, (spare)
+  size_t* DAnsSz = nullptr;  // [3 * NCmax]: in sizes, out sizes, capacities
+  uint64_t* DAnsOff = nullptr;
+  void* DAnsStatus = nullptr; // nvcompStatus_t[NCmax]
+  void* DAnsTemp = nullptr;
+  size_t AnsTempBytes = 0, AnsSlotBytes = 0;
+  int64_t AnsNCMax = 0;
+  bool AnsOk = false;
   double* DMinMax = nullptr;
   void* DCubTmp = nullptr;
   size_t CubTmpBytes = 0;
@@ -1092,10 +1296,12 @@ struct codec_impl
       LevelBytes[L] = 0;
     }
     cudaFree(DExps); cudaFree(DSizes); cudaFree(DUnitBase); cudaFree(DScratch); cudaFree(DCursor); cudaFree(DError);
-    cudaFree(DFlat); cudaFree(DOffsets); cudaFree(DMaxSize); cudaFree(DTableBits); cudaFree(DTableOff); cudaFree(DMinMax);
+    cudaFree(DTot); cudaFree(DUnitOff); cudaFree(DSegLen); cudaFree(DSegOff); cudaFree(DTopTree); cudaFree(DTopBits); cudaFree(DMinMax);
     cudaFree(DCubTmp); cudaFree(DOut);
+    cudaFree(DRaw); cudaFree(DAnsPtrs); cudaFree(DAnsSz); cudaFree(DAnsOff); cudaFree(DAnsTemp); cudaFree(DAnsStatus);
+    DRaw = nullptr; DAnsPtrs = nullptr; DAnsSz = nullptr; DAnsOff = nullptr; DAnsTemp = nullptr; DAnsStatus = nullptr; AnsOk = false;
     DExps = nullptr; DSizes = nullptr; DUnitBase = nullptr; DScratch = nullptr; DCursor = nullptr; DError = nullptr;
-    DFlat = nullptr; DOffsets = nullptr; DMaxSize = nullptr; DTableBits = nullptr; DTableOff = nullptr; DMinMax = nullptr;
+    DTot = nullptr; DUnitOff = nullptr; DSegLen = nullptr; DSegOff = nullptr; DTopTree = nullptr; DTopBits = nullptr; DMinMax = nullptr;
     DCubTmp = nullptr; DOut = nullptr; OutCap = 0; CubTmpBytes = 0;
   }
 
@@ -1146,19 +1352,42 @@ struct codec_impl
     CK(cudaMalloc(&DScratch, ScratchBits / 8 + 64));
     CK(cudaMalloc(&DCursor, 8));
     CK(cudaMalloc(&DError, 4));
-    CK(cudaMalloc(&DFlat, size_t(D.NUnits) * MaxNP * 4));
-    CK(cudaMalloc(&DOffsets, size_t(D.NUnits) * MaxNP * 8));
-    CK(cudaMalloc(&DMaxSize, size_t(D.NChunks) * MaxNP * 4));
-    CK(cudaMalloc(&DTableBits, size_t(D.NChunks) * MaxNP * 8));
-    CK(cudaMalloc(&DTableOff, size_t(D.NChunks) * MaxNP * 8));
+    const int NSeg = (D.NUnits + SegUnits - 1) / SegUnits;
+    CK(cudaMalloc(&DTot, size_t(D.NUnits) * 4));
+    CK(cudaMalloc(&DUnitOff, size_t(D.NUnits) * 8));
+    CK(cudaMalloc(&DSegLen, size_t(NSeg) * 4));
+    CK(cudaMalloc(&DSegOff, size_t(NSeg) * 8));
+    CK(cudaMalloc(&DTopTree, size_t(2 * NSeg) * 4));
+    CK(cudaMalloc(&DTopBits, 8));
     CK(cudaMalloc(&DMinMax, 2 * 1024 * 8));
     size_t T1 = 0, T2 = 0;
-    cub::DeviceScan::ExclusiveScan(nullptr, T1, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), int(D.NUnits * MaxNP));
-    cub::DeviceScan::ExclusiveSum(nullptr, T2, (uint64_t*)nullptr, (uint64_t*)nullptr, int(D.NChunks * MaxNP));
+    cub::DeviceScan::ExclusiveScan(nullptr, T1, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), int(D.NUnits));
+    cub::DeviceScan::ExclusiveScan(nullptr, T2, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), NSeg);
     CubTmpBytes = std::max(T1, T2);
     CK(cudaMalloc(&DCubTmp, CubTmpBytes));
-    OutCap = ScratchBits / 8 + size_t(D.NUnits) * (MaxNP * 4 + 1) + 4096;
+    OutCap = ScratchBits / 8 + size_t(D.NUnits) * 16 + 4096;
     CK(cudaMalloc(&DOut, OutCap));
+#if IDX2_GPU_NVCOMP
+    {
+      const uint64_t RawCap = ScratchBits / 8 + 64;
+      AnsNCMax = int64_t((RawCap + AnsCS - 1) / AnsCS);
+      CK(cudaMalloc(&DRaw, RawCap + 64));
+      CK(cudaMalloc(&DAnsPtrs, size_t(AnsNCMax) * 3 * sizeof(void*)));
+      CK(cudaMalloc(&DAnsSz, size_t(AnsNCMax) * 3 * sizeof(size_t)));
+      CK(cudaMalloc(&DAnsOff, size_t(AnsNCMax) * 8));
+      CK(cudaMalloc(&DAnsStatus, size_t(AnsNCMax) * sizeof(nvcompStatus_t)));
+      nvcompBatchedANSCompressOpts_t Co = nvcompBatchedANSCompressDefaultOpts;
+      nvcompBatchedANSDecompressOpts_t Do = nvcompBatchedANSDecompressDefaultOpts;
+      size_t Tc = 0, Td = 0, Mo = 0;
+      bool Ok = nvcompBatchedANSCompressGetTempSize(AnsNCMax, AnsCS, Co, &Tc, size_t(AnsNCMax) * AnsCS, 0) == nvcompSuccess &&
+                nvcompBatchedANSDecompressGetTempSize(AnsNCMax, AnsCS, Do, &Td, size_t(AnsNCMax) * AnsCS, 0) == nvcompSuccess &&
+                nvcompBatchedANSCompressGetMaxOutputChunkSize(AnsCS, Co, &Mo) == nvcompSuccess;
+      AnsSlotBytes = (Mo + 255) / 256 * 256;
+      AnsTempBytes = std::max<size_t>(std::max(Tc, Td), 256);
+      CK(cudaMalloc(&DAnsTemp, AnsTempBytes));
+      AnsOk = Ok;
+    }
+#endif
     for (int A = 0; A < 3; ++A)
       PlanDims[A] = Dims[A];
     PlanSep = Sep;
@@ -1379,10 +1608,15 @@ struct codec_impl
     const plan_desc& D = Plan.Desc;
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     dec_in In;
-    In.Exps = DComp + Hdr.ExpOffset;
-    In.Offsets = DOffsets;
-    In.Payload = (const uint32_t*)(DComp + Hdr.PayloadOffset);
-    In.NP = Hdr.NPlanes;
+    In.Exps = DExps;
+    In.UnitOff = DUnitOff;
+    In.Payload = Hdr.Lossless ? (const uint32_t*)DRaw : (const uint32_t*)(DComp + Hdr.PayloadOffset);
+    In.Stats = getenv("IDX2GPU_STATS") ? 1 : 0;
+    if (In.Stats)
+    {
+      static unsigned long long Zero[MaxLevels * 2 * StatCls * 2] = {};
+      cudaMemcpyToSymbolAsync(GStats, Zero, sizeof(Zero), 0, cudaMemcpyHostToDevice, S);
+    }
     In.RecOffset = Hdr.RecOffset;
     const double Rounding = Hdr.Rounding64 / 64.0;
     for (int L = D.NLevels - 1; L >= 0; --L)
@@ -1404,6 +1638,7 @@ struct codec_impl
       CoderLaunch(L, &BS, &Smem);
       CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
       int NBk = La.NB.x * La.NB.y * La.NB.z;
+      In.Level = L;
       KDecode<Real><<<unsigned(NBk * La.NSub), BS, Smem, S>>>(A, Tables(), La, Hdr.Cut, Rounding, In);
       CK(cudaGetLastError());
       if (const char* Dump = getenv("IDX2GPU_DUMP_DEC"))
@@ -1421,6 +1656,15 @@ struct codec_impl
       }
       if (!LiftLevel(A, Lv.D, Lv.Passes, D.Axes, false, S))
         return false;
+    }
+    if (In.Stats)
+    { // print: level top class ones total (binary entropy gain is computed offline)
+      static unsigned long long H[MaxLevels * 2 * StatCls * 2];
+      cudaMemcpyFromSymbolAsync(H, GStats, sizeof(H), 0, cudaMemcpyDeviceToHost, S);
+      cudaStreamSynchronize(S);
+      for (int I = 0; I < MaxLevels * 2 * StatCls; ++I)
+        if (H[2 * I + 1])
+          printf("stat %d %d %d %llu %llu\n", I / (2 * StatCls), (I / StatCls) % 2, I % StatCls, H[2 * I], H[2 * I + 1]);
     }
     Real* A0 = (Real*)Levels[0];
     for (int Ax = 2; Ax >= 0; --Ax)
@@ -1494,21 +1738,13 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   bool Ok = Hd.F32Transform ? C.EncodeT<float>(DIn, Tolerance, S) : C.EncodeT<double>(DIn, Tolerance, S);
   if (!Ok)
     return 0;
-  /* number of planes: max exponent */
-  std::vector<uint8_t> Ex(D.NUnits);
-  cudaMemcpyAsync(Ex.data(), C.DExps, D.NUnits, cudaMemcpyDeviceToHost, S);
-  int HErr = 0;
-  cudaMemcpyAsync(&HErr, C.DError, 4, cudaMemcpyDeviceToHost, S);
-  cudaStreamSynchronize(S);
-  if (HErr)
-  {
-    C.Err = HErr == 2 ? "scratch overflow" : "more than 32 bit planes in a unit (not supported yet)";
-    return 0;
-  }
+  const int NU = D.NUnits, NSeg = (NU + SegUnits - 1) / SegUnits;
   if (const char* Dump = getenv("IDX2GPU_DUMP_SIZES"))
   { // debug: per-unit plane sizes [unit * 32 + plane] and exponents
-    std::vector<uint32_t> Hs(size_t(D.NUnits) * MaxNP);
+    std::vector<uint32_t> Hs(size_t(NU) * MaxNP);
+    std::vector<uint8_t> Ex(NU);
     cudaMemcpy(Hs.data(), C.DSizes, Hs.size() * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(Ex.data(), C.DExps, NU, cudaMemcpyDeviceToHost);
     if (FILE* Fo = fopen(Dump, "wb"))
     {
       fwrite(Hs.data(), 4, Hs.size(), Fo);
@@ -1516,45 +1752,97 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       fclose(Fo);
     }
   }
-  int NP = 1;
-  for (uint8_t E : Ex)
-    NP = std::max(NP, int(E));
-  Hd.NPlanes = NP;
-  const int NCp = D.NChunks * NP;
-  /* sizes: dense (chunk, plane, unit), widths, table offsets, payload offsets */
-  KFlattenSizes<<<NCp, 256, 0, S>>>(C.DSizes, C.DChunks, D.NChunks, NP, C.DFlat, C.DMaxSize);
+  /* table sizes (count passes), payload offsets */
+  KUnitTotals<<<(NU + 255) / 256, 256, 0, S>>>(C.DSizes, C.DExps, NU, C.DTot);
+  KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, nullptr, nullptr, nullptr, C.DSegLen);
+  KTopTable<<<1, 1, 0, S>>>(C.DSegLen, NSeg, C.DTopTree, nullptr, C.DTopBits);
   size_t TmpBytes = C.CubTmpBytes;
-  /* output layout */
-  Hd.ExpOffset = (sizeof(stream_header) + 7) / 8 * 8;
-  Hd.WidthOffset = (Hd.ExpOffset + D.NUnits + 7) / 8 * 8;
-  Hd.SizeOffset = (Hd.WidthOffset + NCp + 7) / 8 * 8;
-  uint8_t* Widths = C.DOut + Hd.WidthOffset;
-  KWidths<<<(NCp + 255) / 256, 256, 0, S>>>(C.DMaxSize, C.DChunks, NCp, NP, Widths, C.DTableBits);
-  cub::DeviceScan::ExclusiveSum(C.DCubTmp, TmpBytes, C.DTableBits, C.DTableOff, NCp, S);
+  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
   TmpBytes = C.CubTmpBytes;
-  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DFlat, C.DOffsets, cuda::std::plus<>{}, uint64_t(0), int(int64_t(D.NUnits) * NP), S);
-  uint64_t Last[4];
-  cudaMemcpyAsync(&Last[0], C.DTableOff + NCp - 1, 8, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&Last[1], C.DTableBits + NCp - 1, 8, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&Last[2], C.DOffsets + int64_t(D.NUnits) * NP - 1, 8, cudaMemcpyDeviceToHost, S);
-  uint32_t LastSize = 0;
-  cudaMemcpyAsync(&LastSize, C.DFlat + int64_t(D.NUnits) * NP - 1, 4, cudaMemcpyDeviceToHost, S);
+  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DTot, C.DUnitOff, cuda::std::plus<>{}, uint64_t(0), NU, S);
+  uint64_t Last[3];
+  uint32_t LastLen[2];
+  int HErr = 0;
+  cudaMemcpyAsync(&Last[0], C.DTopBits, 8, cudaMemcpyDeviceToHost, S);
+  cudaMemcpyAsync(&Last[1], C.DSegOff + NSeg - 1, 8, cudaMemcpyDeviceToHost, S);
+  cudaMemcpyAsync(&Last[2], C.DUnitOff + NU - 1, 8, cudaMemcpyDeviceToHost, S);
+  cudaMemcpyAsync(&LastLen[0], C.DSegLen + NSeg - 1, 4, cudaMemcpyDeviceToHost, S);
+  cudaMemcpyAsync(&LastLen[1], C.DTot + NU - 1, 4, cudaMemcpyDeviceToHost, S);
+  cudaMemcpyAsync(&HErr, C.DError, 4, cudaMemcpyDeviceToHost, S);
   cudaStreamSynchronize(S);
-  Hd.SizeBits = Last[0] + Last[1];
-  Hd.PayloadBits = Last[2] + LastSize;
-  Hd.PayloadOffset = (Hd.SizeOffset + (Hd.SizeBits + 7) / 8 + 7) / 8 * 8;
+  if (HErr)
+  {
+    C.Err = HErr == 2 ? "scratch overflow" : "more than 32 bit planes in a unit (not supported yet)";
+    return 0;
+  }
+  Hd.TableBits = Last[0] + Last[1] + LastLen[0];
+  Hd.PayloadBits = Last[2] + LastLen[1];
+  Hd.TableOffset = (sizeof(stream_header) + 7) / 8 * 8;
+  Hd.PayloadOffset = (Hd.TableOffset + (Hd.TableBits + 7) / 8 + 15) / 16 * 16; // 16: ANS chunk alignment
   Hd.TotalBytes = (Hd.PayloadOffset + (Hd.PayloadBits + 7) / 8 + 7) / 8 * 8;
   if (Hd.TotalBytes > C.OutCap)
   {
     C.Err = "output overflow";
     return 0;
   }
-  cudaMemsetAsync(C.DOut + Hd.SizeOffset, 0, Hd.TotalBytes - Hd.SizeOffset, S);
-  cudaMemcpyAsync(C.DOut + Hd.ExpOffset, C.DExps, D.NUnits, cudaMemcpyDeviceToDevice, S);
-  KPackSizes<<<NCp, 256, 0, S>>>(C.DFlat, Widths, C.DTableOff, C.DChunks, D.NChunks, NP, (uint32_t*)(C.DOut + Hd.SizeOffset));
-  KMovePayload<<<unsigned((int64_t(D.NUnits) * 32 + 255) / 256), 256, 0, S>>>(
-    C.DScratch, C.DUnitBase, C.DExps, C.DSizes, C.DChunks, D.NChunks, NP, Hd.Cut, C.DOffsets,
-    (uint32_t*)(C.DOut + Hd.PayloadOffset), D.NUnits, C.DUnitChunk);
+  const char* AnsEnv = getenv("IDX2GPU_ANS");
+  Hd.Lossless = (C.AnsOk && !(AnsEnv && atoi(AnsEnv) == 0)) ? 1 : 0;
+  const uint64_t RawBytes = (Hd.PayloadBits + 7) / 8;
+  uint8_t* PayDst = C.DOut + Hd.PayloadOffset;
+  if (Hd.Lossless)
+  {
+    PayDst = C.DRaw;
+    cudaMemsetAsync(C.DRaw, 0, (RawBytes + 7) / 8 * 8 + 8, S);
+  }
+  cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.TotalBytes - Hd.TableOffset, S);
+  uint32_t* Tab = (uint32_t*)(C.DOut + Hd.TableOffset);
+  KTopTable<<<1, 1, 0, S>>>(C.DSegLen, NSeg, C.DTopTree, Tab, C.DTopBits);
+  KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
+  KMoveUnits<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
+                                                                     (uint32_t*)PayDst, NU);
+#if IDX2_GPU_NVCOMP
+  if (Hd.Lossless)
+  {
+    const int NC = int((RawBytes + C.AnsCS - 1) / C.AnsCS);
+    if (NC > C.AnsNCMax || uint64_t(NC) * C.AnsSlotBytes > C.ScratchBits / 8)
+    {
+      C.Err = "ANS buffers too small";
+      return 0;
+    }
+    void** PIn = C.DAnsPtrs;
+    void** POut = C.DAnsPtrs + C.AnsNCMax;
+    size_t* InSz = C.DAnsSz;
+    size_t* OutSz = C.DAnsSz + C.AnsNCMax;
+    KAnsChunks<<<(NC + 255) / 256, 256, 0, S>>>(C.DRaw, RawBytes, C.AnsCS, NC, (uint8_t*)C.DScratch, C.AnsSlotBytes, PIn, InSz, POut);
+    nvcompStatus_t St = nvcompBatchedANSCompressAsync((const void* const*)PIn, InSz, C.AnsCS, NC, C.DAnsTemp, C.AnsTempBytes,
+                                                      POut, OutSz, nvcompBatchedANSCompressDefaultOpts, nullptr, S);
+    if (St != nvcompSuccess)
+    {
+      C.Err = "nvcomp ANS compression failed";
+      return 0;
+    }
+    std::vector<size_t> Hc(NC);
+    std::vector<uint64_t> Ho(NC);
+    cudaMemcpyAsync(Hc.data(), OutSz, NC * sizeof(size_t), cudaMemcpyDeviceToHost, S);
+    cudaStreamSynchronize(S);
+    uint64_t Off = (uint64_t(NC) * 4 + 15) / 16 * 16;
+    for (int I = 0; I < NC; ++I)
+    {
+      Ho[I] = Off;
+      Off += (Hc[I] + 15) / 16 * 16;
+    }
+    Hd.AnsChunks = uint64_t(NC);
+    Hd.AnsChunkBytes = C.AnsCS;
+    Hd.TotalBytes = (Hd.PayloadOffset + Off + 7) / 8 * 8;
+    if (Hd.TotalBytes > C.OutCap)
+    {
+      C.Err = "output overflow";
+      return 0;
+    }
+    cudaMemcpyAsync(C.DAnsOff, Ho.data(), NC * 8, cudaMemcpyHostToDevice, S);
+    KAnsGather<<<NC, 256, 0, S>>>(POut, OutSz, C.DAnsOff, C.DOut + Hd.PayloadOffset, (uint32_t*)(C.DOut + Hd.PayloadOffset));
+  }
+#endif
   cudaMemcpyAsync(C.DOut, &Hd, sizeof(stream_header), cudaMemcpyHostToDevice, S);
   cudaStreamSynchronize(S);
   cudaError_t E = cudaGetLastError();
@@ -1563,9 +1851,10 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     C.Err = cudaGetErrorString(E);
     return 0;
   }
-  snprintf(C.StatsBuf, sizeof(C.StatsBuf), "units %d chunks %d planes %d f32tform %d header+exps+widths %llu sizes %llu payload %llu bytes",
-           D.NUnits, D.NChunks, NP, Hd.F32Transform, (unsigned long long)Hd.SizeOffset,
-           (unsigned long long)((Hd.SizeBits + 7) / 8), (unsigned long long)((Hd.PayloadBits + 7) / 8));
+  snprintf(C.StatsBuf, sizeof(C.StatsBuf), "units %d chunks %d f32tform %d header %llu tables %llu payload %llu bytes (stored %llu, ans %d)",
+           D.NUnits, D.NChunks, Hd.F32Transform, (unsigned long long)Hd.TableOffset,
+           (unsigned long long)((Hd.TableBits + 7) / 8), (unsigned long long)((Hd.PayloadBits + 7) / 8),
+           (unsigned long long)(Hd.TotalBytes - Hd.PayloadOffset), Hd.Lossless);
   *DOut = C.DOut;
   return size_t(Hd.TotalBytes);
 }
@@ -1592,14 +1881,42 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     return false;
   C.Hdr = Hd;
   const plan_desc& D = C.Plan.Desc;
-  const int NP = Hd.NPlanes, NCp = D.NChunks * NP;
-  const uint8_t* Widths = DComp + Hd.WidthOffset;
-  KTableBitsFromWidths<<<(NCp + 255) / 256, 256, 0, S>>>(Widths, C.DChunks, NCp, NP, C.DTableBits);
+  const int NU = D.NUnits, NSeg = (NU + SegUnits - 1) / SegUnits;
+  const uint32_t* Tab = (const uint32_t*)(DComp + Hd.TableOffset);
+  if (Hd.Lossless)
+  {
+#if IDX2_GPU_NVCOMP
+    const int NC = int(Hd.AnsChunks);
+    const uint64_t RawBytes = (Hd.PayloadBits + 7) / 8;
+    if (!C.AnsOk || NC > C.AnsNCMax || Hd.AnsChunkBytes != C.AnsCS)
+    {
+      C.Err = "ANS stream not supported by this build";
+      return false;
+    }
+    const void** PIn = (const void**)C.DAnsPtrs;
+    void** POut = C.DAnsPtrs + C.AnsNCMax;
+    size_t* InSz = C.DAnsSz;
+    size_t* Cap = C.DAnsSz + C.AnsNCMax;
+    size_t* Act = C.DAnsSz + 2 * C.AnsNCMax;
+    KAnsDecChunks<<<1, 1, 0, S>>>(DComp + Hd.PayloadOffset, NC, RawBytes, C.AnsCS, C.DRaw, PIn, InSz, Cap, POut);
+    nvcompBatchedANSDecompressOpts_t Do = nvcompBatchedANSDecompressDefaultOpts;
+    if (nvcompBatchedANSDecompressAsync(PIn, InSz, Cap, Act, NC, C.DAnsTemp, C.AnsTempBytes, POut, Do, (nvcompStatus_t*)C.DAnsStatus, S) !=
+        nvcompSuccess)
+    {
+      C.Err = "nvcomp ANS decompression failed";
+      return false;
+    }
+#else
+    C.Err = "built without nvCOMP";
+    return false;
+#endif
+  }
+  KTopTableDec<<<1, 1, 0, S>>>(Tab, NSeg, C.DTopTree, C.DSegLen, C.DTopBits);
   size_t TmpBytes = C.CubTmpBytes;
-  cub::DeviceScan::ExclusiveSum(C.DCubTmp, TmpBytes, C.DTableBits, C.DTableOff, NCp, S);
-  KUnpackSizes<<<NCp, 256, 0, S>>>((const uint32_t*)(DComp + Hd.SizeOffset), Widths, C.DTableOff, C.DChunks, D.NChunks, NP, C.DFlat);
+  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
+  KSegTablesDec<<<(NSeg + 127) / 128, 128, 0, S>>>(Tab, C.DTopBits, C.DSegOff, NU, NSeg, C.DExps, C.DTot);
   TmpBytes = C.CubTmpBytes;
-  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DFlat, C.DOffsets, cuda::std::plus<>{}, uint64_t(0), int(int64_t(D.NUnits) * NP), S);
+  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DTot, C.DUnitOff, cuda::std::plus<>{}, uint64_t(0), NU, S);
   bool Ok = Hd.F32Transform ? C.DecodeT<float>(DOut, DComp, S) : C.DecodeT<double>(DOut, DComp, S);
   return Ok;
 }
