@@ -15,6 +15,9 @@
 #include "sexpr.h"
 #include "zstd/zstd.h"
 #include <chrono>
+#include <atomic>
+#include <future>
+#include <vector>
 #include <stdlib.h>
 
 
@@ -367,7 +370,10 @@ DecodeSubbandV11(const idx2_file& Idx2,
                  const subband& S,
                  volume* BVol,
                  const v3i& Valid3,
-                 bool Parallel)
+                 bool Parallel,
+                 const v3i& Origin3,
+                 const v3i* LevelDims3,
+                 const v3i& GlobalOrigin3)
 {
   brick_coder_ws* Ws = &DecWs_.Ws;
   const u64 Brick = Ds.Brick;
@@ -453,14 +459,18 @@ DecodeSubbandV11(const idx2_file& Idx2,
   }
   dprof_scope ScatterScope(&DProfScatter_);
 
-  /* scatter to the brick */
+  /* scatter to the brick (which starts at Origin3 in BVol) */
   f64 Wbuf[3][256];
   f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
-  SubbandAxisWeights(wavelet_kind(Idx2.WaveletKind), Ds.Level, S, Idx2.BrickDims3, Valid3, W3);
+  if (LevelDims3)
+    SubbandAxisWeightsGlobal(wavelet_kind(Idx2.WaveletKind), Ds.Level, S, Idx2.BrickDims3, GlobalOrigin3, *LevelDims3, W3,
+                             Idx2.SeparableAxes, Idx2.SeparablePasses);
+  else
+    SubbandAxisWeights(wavelet_kind(Idx2.WaveletKind), Ds.Level, S, Idx2.BrickDims3, Valid3, W3);
   const f64* Vals = Begin(Ws->Vals);
   f64* Dst = (f64*)BVol->Buffer.Data;
   v3i N3 = Dims(*BVol);
-  v3i F3 = From(G), S3 = Strd(G);
+  v3i F3 = From(G) + Origin3, S3 = Strd(G);
   i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
   i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
   bool Full = SbValid3 == D3;
@@ -584,10 +594,291 @@ DecodeBrickV11(const idx2_file& Idx2, const params& P, decode_data* D, decode_st
 
 
 
+/* ------------------------------------------------------------------------------------------------
+v1.1 with the global transform: decode level by level (coarsest first). On each level the bricks
+covering the needed window are decoded into a level buffer, the low-pass positions are filled from
+the coarser level, and the window is inverse transformed. The windows include a margin so that the
+region that must be exact on each level is not affected by the window edges.
+------------------------------------------------------------------------------------------------ */
+
+struct level_window
+{
+  v3i Lo3, Hi3; // inclusive, in level coordinates
+};
+
+
+/* Collect the bricks of a level inside a brick extent, with their position inside their chunk */
+static void
+CollectBricks(const idx2_file& Idx2, i8 Level, const extent& BrickExt, std::vector<decode_state>* Out)
+{
+  v3i B3 = Idx2.BrickDims3 * Pow(Idx2.GroupBrick3, Level);
+  extent Ext(From(BrickExt) * B3, Dims(BrickExt) * B3);
+  Ext = Crop(Ext, extent(Idx2.Dims3));
+  extent ExtentInBricks, ExtentInChunks, ExtentInFiles, VolExtentInBricks, VolExtentInChunks, VolExtentInFiles;
+  ComputeExtentsForTraversal(Idx2, Ext, Level, &ExtentInBricks, &ExtentInChunks, &ExtentInFiles,
+                             &VolExtentInBricks, &VolExtentInChunks, &VolExtentInFiles);
+  idx2_FileTraverse(
+    idx2_ChunkTraverse(
+      idx2_BrickTraverse(
+        decode_state Ds;
+        Ds.BrickInChunk = Top.BrickInChunk;
+        Ds.Level = Level;
+        Ds.Brick3 = Top.BrickFrom3;
+        Ds.Brick = GetLinearBrick(Idx2, Level, Top.BrickFrom3);
+        Ds.Subband = 0;
+        Out->push_back(Ds);
+        ,
+        64,
+        Idx2.BricksOrderInChunk[Level],
+        ChunkTop.ChunkFrom3 * Idx2.BricksPerChunk3s[Level],
+        Idx2.BricksPerChunk3s[Level],
+        ExtentInBricks,
+        VolExtentInBricks);
+      ,
+      64,
+      Idx2.ChunksOrderInFile[Level],
+      FileTop.FileFrom3 * Idx2.ChunksPerFile3s[Level],
+      Idx2.ChunksPerFile3s[Level],
+      ExtentInChunks,
+      VolExtentInChunks);
+    , 64, Idx2.FilesOrder[Level], v3i(0), Idx2.NFiles3[Level], ExtentInFiles, VolExtentInFiles);
+}
+
+
+error<idx2_err_code>
+DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
+{
+  timer DecodeTimer;
+  StartTimer(&DecodeTimer);
+  if (P.OutMode == params::out_mode::HashMap)
+    return idx2_Error(idx2_err_code::NotSupportedInVersion, "--brick_map is not supported with the global transform\n");
+  grid OutGrid = GetGrid(Idx2, P.DecodeExtent);
+  mmap_volume OutVol;
+  volume OutVolMem;
+  idx2_CleanUp(if (P.OutMode == params::out_mode::RegularGridFile) { Unmap(&OutVol); });
+  if (P.OutMode == params::out_mode::RegularGridFile)
+  {
+    metadata Met;
+    memcpy(Met.Name, Idx2.Name, sizeof(Met.Name));
+    memcpy(Met.Field, Idx2.Field, sizeof(Met.Field));
+    Met.Dims3 = Dims(OutGrid);
+    Met.DType = Idx2.DType;
+    cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                             : idx2_PrintScratch("%s/%s-tolerance-%f.raw", P.OutDir, ToRawFileName(Met), P.DecodeTolerance);
+    MapVolume(OutFile, Met.Dims3, Met.DType, &OutVol, map_mode::Write);
+    printf("writing output volume to %s\n", OutFile);
+  }
+  else if (P.OutMode == params::out_mode::RegularGridMem)
+  {
+    OutVolMem.Buffer = *OutBuf;
+    SetDims(&OutVolMem, Dims(OutGrid));
+    OutVolMem.Type = Idx2.DType;
+  }
+
+  idx2_RAII(decode_data, D, Init(&D, &Idx2, &Mallocator()));
+  const bool Parallel = P.NThreads > 1;
+  if (Parallel)
+    D.ThreadPool.reset(P.NThreads);
+  const f64 Tolerance = Max(Idx2.Tolerance, P.DecodeTolerance);
+  const int CutDec = DecodeCutV11(Idx2, Tolerance);
+  const wavelet_kind Kind = wavelet_kind(Idx2.WaveletKind);
+  const int Axes = TransformAxes(Idx2);
+  const i8 Lc = Idx2.NLevels - 1;
+  const int Margin = 12; // lifting support of the inverse 9/7 (with boundary extension), with slack
+  const v3i BD3 = Idx2.BrickDims3;
+
+  /* level dims */
+  stack_array<v3i, idx2_file::MaxLevels + 1> LD;
+  LD[0] = Idx2.Dims3;
+  for (int L = 1; L <= Lc; ++L)
+    for (int A = 0; A < 3; ++A)
+      LD[L][A] = (Axes & (1 << A)) ? (LD[L - 1][A] + 1) / 2 : LD[L - 1][A];
+
+  /* the output level (resolution) */
+  v3i Strd3 = Strd(OutGrid);
+  int Sl = 31;
+  for (int A = 0; A < 3; ++A)
+    if (Axes & (1 << A))
+      Sl = Min(Sl, int(Log2Floor(Strd3[A])));
+  if (Sl == 31)
+    Sl = 0;
+  Sl = Min(Sl, int(Lc));
+  auto Shift = [&](int A, int L) { return (Axes & (1 << A)) ? L : 0; };
+
+  /* exact regions and decoding windows, per level */
+  stack_array<level_window, idx2_file::MaxLevels + 1> Ex, Win;
+  v3i OutFrom3 = From(OutGrid), OutLast3 = Last(OutGrid);
+  const int SepAxes = Idx2.SeparableAxes;
+  for (int A = 0; A < 3; ++A)
+  {
+    Ex[Sl].Lo3[A] = OutFrom3[A] >> Shift(A, Sl);
+    Ex[Sl].Hi3[A] = Min(LD[Sl][A] - 1, OutLast3[A] >> Shift(A, Sl));
+    if (SepAxes & (1 << A)) // the 1D transform along a separable axis needs the whole axis
+    {
+      Ex[Sl].Lo3[A] = 0;
+      Ex[Sl].Hi3[A] = LD[Sl][A] - 1;
+    }
+  }
+  for (int L = Sl + 1; L <= Lc; ++L)
+    for (int A = 0; A < 3; ++A)
+    {
+      int S = Shift(A, 1);
+      Ex[L].Lo3[A] = Max(0, (Ex[L - 1].Lo3[A] - Margin) >> S);
+      Ex[L].Hi3[A] = Min(LD[L][A] - 1, (Ex[L - 1].Hi3[A] + Margin + S) >> S);
+    }
+  for (int L = Sl; L <= Lc; ++L)
+    for (int A = 0; A < 3; ++A)
+    {
+      if (L == Lc)
+      {
+        Win[L].Lo3[A] = 0;
+        Win[L].Hi3[A] = LD[L][A] - 1;
+        continue;
+      }
+      int Lo = Max(0, Ex[L].Lo3[A] - Margin), Hi = Min(LD[L][A] - 1, Ex[L].Hi3[A] + Margin);
+      Win[L].Lo3[A] = (Lo / BD3[A]) * BD3[A];
+      Win[L].Hi3[A] = Min(LD[L][A] - 1, (Hi / BD3[A] + 1) * BD3[A] - 1);
+    }
+
+  brick_volume Prev; // reconstructed level L+1 (window Win[L+1])
+  v3i PrevLo3(0);
+  for (int L = Lc; L >= Sl; --L)
+  {
+    const bool Coarsest = L == Lc;
+    v3i WLo3 = Win[L].Lo3, WD3 = Win[L].Hi3 - Win[L].Lo3 + 1;
+    brick_volume Cur;
+    Resize(&Cur.Vol, WD3, dtype::float64, &Mallocator());
+    memset(Cur.Vol.Buffer.Data, 0, Size(Cur.Vol.Buffer));
+    f64* C = (f64*)Cur.Vol.Buffer.Data;
+
+    /* low pass positions from the coarser level */
+    if (!Coarsest)
+    {
+      dprof_scope Ps(&DProfParent_);
+      v3i S3(Shift(0, 1) ? 2 : 1, Shift(1, 1) ? 2 : 1, Shift(2, 1) ? 2 : 1);
+      v3i PD3 = Dims(Prev.Vol);
+      const f64* Pv = (const f64*)Prev.Vol.Buffer.Data;
+      for (int Z = 0; Z < WD3.Z; Z += S3.Z)
+      {
+        int Pz = (WLo3.Z + Z) / S3.Z - PrevLo3.Z;
+        if (Pz < 0 || Pz >= PD3.Z)
+          continue;
+        for (int Y = 0; Y < WD3.Y; Y += S3.Y)
+        {
+          int Py = (WLo3.Y + Y) / S3.Y - PrevLo3.Y;
+          if (Py < 0 || Py >= PD3.Y)
+            continue;
+          f64* Row = C + (i64(Z) * WD3.Y + Y) * WD3.X;
+          const f64* PRow = Pv + (i64(Pz) * PD3.Y + Py) * PD3.X;
+          for (int X = 0; X < WD3.X; X += S3.X)
+          {
+            int Px = (WLo3.X + X) / S3.X - PrevLo3.X;
+            if (Px >= 0 && Px < PD3.X)
+              Row[X] = PRow[Px];
+          }
+        }
+      }
+      Dealloc(&Prev.Vol);
+    }
+
+    /* the bricks in the window */
+    std::vector<decode_state> Bricks;
+    extent BrickExt(WLo3 / BD3, (Win[L].Hi3 / BD3) - (WLo3 / BD3) + 1);
+    CollectBricks(Idx2, i8(L), BrickExt, &Bricks);
+    const array<subband>& Sbs = LevelSubbands(Idx2, L);
+    std::atomic<int> Failed(0);
+    auto DecodeOne = [&](decode_state Ds, bool Par) {
+      v3i Origin3 = Ds.Brick3 * BD3;
+      v3i Valid3 = Min(BD3, LD[L] - Origin3);
+      for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
+      {
+        if (Sb == 0 && !Coarsest)
+          continue;
+        Ds.Subband = Sb;
+        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Cur.Vol, Valid3, Par,
+                                       Origin3 - WLo3, &LD[L], Origin3);
+        if (!Result)
+          ++Failed;
+      }
+    };
+    {
+      dprof_scope Ps(&DProfBrick_);
+      if (Parallel)
+      {
+        const i64 NB = i64(Bricks.size());
+        const i64 Group = Max(i64(1), NB / (8 * i64(P.NThreads)));
+        std::vector<std::future<void>> Futures;
+        for (i64 G = 0; G < NB; G += Group)
+          Futures.push_back(D.ThreadPool.submit([&, G]() {
+            for (i64 I = G; I < Min(NB, G + Group); ++I)
+              DecodeOne(Bricks[I], true);
+          }));
+        for (auto& F : Futures)
+          F.get();
+      }
+      else
+      {
+        for (const decode_state& Ds : Bricks)
+          DecodeOne(Ds, false);
+      }
+    }
+    if (Failed > 0)
+      return idx2_Error(idx2_err_code::ChunkNotFound, "failed to decode some bricks\n");
+
+    /* inverse transform of the window */
+    {
+      dprof_scope Ps(&DProfLift_);
+      InverseBrickLift(&Cur.Vol, WD3, LevelPasses(Idx2, L), Kind, Axes);
+    }
+    Prev = Cur;
+    PrevLo3 = WLo3;
+  }
+
+  /* inverse transform along the separable axes */
+  for (int A = 0; A < 3; ++A)
+    if (SepAxes & (1 << A))
+    {
+      dprof_scope Ps(&DProfLift_);
+      SeparableLift(false, &Prev.Vol, A, Idx2.SeparablePasses, Kind);
+    }
+
+  /* copy out (level Sl, window Win[Sl]) */
+  if (P.OutMode == params::out_mode::RegularGridFile || P.OutMode == params::out_mode::RegularGridMem)
+  {
+    dprof_scope Ps(&DProfOut_);
+    volume* OutputVol = P.OutMode == params::out_mode::RegularGridFile ? &OutVol.Vol : &OutVolMem;
+    v3i F3 = From(OutGrid), N3 = Dims(OutGrid);
+    v3i SF3, SS3;
+    for (int A = 0; A < 3; ++A)
+    {
+      SF3[A] = (F3[A] >> Shift(A, Sl)) - PrevLo3[A];
+      SS3[A] = Max(1, Strd3[A] >> Shift(A, Sl));
+    }
+    grid Src(SF3, N3, SS3);
+    grid Dst(v3i(0), N3, v3i(1));
+    if (OutputVol->Type == dtype::float32)
+      CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol);
+    else
+      CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol);
+  }
+  Dealloc(&Prev.Vol);
+
+  if (getenv("IDX2_PROF"))
+    printf("dprof: exp %.3f locate %.3f tree %.3f scatter %.3f lift %.3f parent %.3f brick %.3f out %.3f\n",
+           DProfExp_, DProfLocate_, DProfTree_, DProfScatter_, DProfLift_, DProfParent_, DProfBrick_, DProfOut_);
+  printf("total decode time   = %f\n", Seconds(ElapsedTime(&DecodeTimer)));
+  printf("total bytes decoded = %" PRIi64 "\n", D.BytesDecoded_.load() / 8);
+  return idx2_Error(err_code::NoError);
+}
+
+
+
 /* TODO: dealloc chunks after we are done with them */
 error<idx2_err_code>
 Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 {
+  if (IsV11(Idx2) && Idx2.GlobalTransform)
+    return DecodeV11Global(Idx2, P, OutBuf);
   timer DecodeTimer;
   StartTimer(&DecodeTimer);
   // TODO: we should add a --effective-mask

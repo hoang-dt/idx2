@@ -78,6 +78,8 @@ struct params
   metadata Meta;
   v2i Version = v2i(1, 1); // 1.1 = new brick coder (idx2BrickCoder.h); 1.0 = original format
   int WaveletKind = 1;      // (v1.1) 0 = CDF 5/3, 1 = CDF 9/7 (default)
+  int GlobalTransform = 1;  // (v1.1) 1 = whole-level transform (default), 0 = brick-local transform
+  int SeparableAxes = -1;   // (v1.1) mask of separable axes (-1 = automatic)
   // v3i Dims3 = v3i(256);
   v3i BrickDims3 = v3i(32);
   array<stack_array<char, 256>> InputFiles;
@@ -181,6 +183,9 @@ struct idx2_file
   static constexpr int UnsetBitPlane = -32768;
   int MinBitPlane = UnsetBitPlane; // lowest coded (absolute) bit plane
   f64 RecOffset = 0.5;           // reconstruction point inside the last decoded quantization bin
+  i8 GlobalTransform = 0;        // 1: each level is transformed as a whole (bricks are only coding units)
+  u8 SeparableAxes = 0;          // axes fully decomposed (1D, before the level hierarchy) instead of by levels
+  int SeparablePasses = 0;       // number of 1D transform passes along the separable axes
 
 #if VISUS_IDX2
 
@@ -211,6 +216,14 @@ idx2_Inline const array<subband>&
 LevelSubbands(const idx2_file& Idx2, int Level)
 {
   return (IsV11(Idx2) && Level + 1 == Idx2.NLevels) ? Idx2.SubbandsCoarse : Idx2.Subbands;
+}
+
+/* Mask of the axes that are transformed (those along which bricks have more than one sample) */
+idx2_Inline int
+TransformAxes(const idx2_file& Idx2)
+{
+  return ((Idx2.BrickDims3.X > 1 ? 1 : 0) | (Idx2.BrickDims3.Y > 1 ? 2 : 0) | (Idx2.BrickDims3.Z > 1 ? 4 : 0)) &
+         ~int(Idx2.SeparableAxes);
 }
 
 /* Number of transform passes done on the bricks of a given level */

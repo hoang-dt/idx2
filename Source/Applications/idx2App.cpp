@@ -179,6 +179,26 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
   // Parse the optional output directory (--out_dir)
   OptVal(Argc, Argv, "--out_dir", &P->OutDir);
 
+  // Parse the transform domain (--transform global|brick), v1.1 only
+  char Domain[16] = {};
+  if (OptVal(Argc, Argv, "--transform", Domain))
+    P->GlobalTransform = strcmp(Domain, "brick") == 0 ? 0 : 1;
+
+  // Parse the separable axes (--separable none|auto|x|y|z|xy|...), v1.1 global transform only
+  char Sep[16] = {};
+  if (OptVal(Argc, Argv, "--separable", Sep))
+  {
+    if (strcmp(Sep, "auto") == 0)
+      P->SeparableAxes = -1;
+    else
+    {
+      P->SeparableAxes = 0;
+      for (const char* C = Sep; *C; ++C)
+        if (*C >= 'x' && *C <= 'z')
+          P->SeparableAxes |= 1 << (*C - 'x');
+    }
+  }
+
   // Parse the number of threads (--threads), v1.1 only
   OptVal(Argc, Argv, "--threads", &P->NThreads);
 }
@@ -236,6 +256,7 @@ SetParams(idx2_file* Idx2, params* P)
   SetField(Idx2, P->Meta.Field);
   SetVersion(Idx2, P->Version);
   Idx2->WaveletKind = i8(P->WaveletKind);
+  Idx2->GlobalTransform = i8(P->GlobalTransform);
   SetDimensions(Idx2, P->Meta.Dims3);
   SetDataType(Idx2, P->Meta.DType);
   SetBrickSize(Idx2, P->BrickDims3);

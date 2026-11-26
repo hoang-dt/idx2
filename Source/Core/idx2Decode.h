@@ -80,9 +80,14 @@ DecompressBufZstd(const buffer& Input, buffer* Output);
 int
 DecodeCutV11(const idx2_file& Idx2, f64 Tolerance);
 
+error<idx2_err_code>
+DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf);
+
 expected<bool, idx2_err_code>
 DecodeSubbandV11(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int CutDec,
-                 const subband& S, volume* BVol, const v3i& Valid3, bool Parallel);
+                 const subband& S, volume* BVol, const v3i& Valid3, bool Parallel,
+                 const v3i& Origin3 = v3i(0), const v3i* LevelDims3 = nullptr,
+                 const v3i& GlobalOrigin3 = v3i(0));
 
 void
 CopyFromParentV11(const idx2_file& Idx2, const subband& S, const v3i& Brick3, const v3i& Valid3,

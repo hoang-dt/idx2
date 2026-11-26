@@ -6,6 +6,10 @@
 #include <math.h>
 #include <stdlib.h>
 #include <mutex>
+#include <algorithm>
+#include <vector>
+#include <tuple>
+#include <map>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #else
@@ -126,10 +130,13 @@ ScaleStep(f64* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, f64 EvenScale, f6
 }
 
 
+/* Lines shorter than this are not transformed (short lines are dominated by the boundaries) */
+static int MinLiftLen_ = []() { const char* E = getenv("IDX2_MINLEN"); return E ? atoi(E) : 2; }();
+
 static void
 LiftLines(bool Forward, wavelet_kind Kind, f64* P, int N, i64 St, int Na, i64 Sa)
 {
-  if (N < 2 || Na <= 0)
+  if (N < 2 || N < MinLiftLen_ || Na <= 0)
     return;
   if (Kind == wavelet_kind::Cdf53)
   {
@@ -175,8 +182,11 @@ LiftAxis(bool Forward, wavelet_kind Kind, f64* Base, const v3i& N3, const v3i& V
   if (D == 0)
   { // lines along X: transpose groups of 8 lines into a small buffer so the lifting vectorizes
     constexpr int Lanes = 8;
-    alignas(64) f64 T[256 * Lanes];
     int N = n3.X;
+    static thread_local std::vector<f64> TBuf;
+    if (i64(TBuf.size()) < i64(N) * Lanes)
+      TBuf.resize(i64(N) * Lanes);
+    f64* T = TBuf.data();
     for (int Z = 0; Z < n3.Z; ++Z)
     {
       for (int Y0 = 0; Y0 < n3.Y; Y0 += Lanes)
@@ -197,20 +207,24 @@ LiftAxis(bool Forward, wavelet_kind Kind, f64* Base, const v3i& N3, const v3i& V
     }
   }
   else if (D == 1)
-  { // lines along Y, vector over X
+  { // lines along Y, vector over X (tiles of X keep the working set in cache for large volumes)
+    constexpr int Tile = 64;
     for (int Z = 0; Z < n3.Z; ++Z)
-      LiftLines(Forward, Kind, Base + Z * Sz, n3.Y, Sy, n3.X, Sx);
+      for (int X0 = 0; X0 < n3.X; X0 += Tile)
+        LiftLines(Forward, Kind, Base + Z * Sz + X0 * Sx, n3.Y, Sy, Min(Tile, n3.X - X0), Sx);
   }
   else
   { // lines along Z, vector over X
+    constexpr int Tile = 64;
     for (int Y = 0; Y < n3.Y; ++Y)
-      LiftLines(Forward, Kind, Base + Y * Sy, n3.Z, Sz, n3.X, Sx);
+      for (int X0 = 0; X0 < n3.X; X0 += Tile)
+        LiftLines(Forward, Kind, Base + Y * Sy + X0 * Sx, n3.Z, Sz, Min(Tile, n3.X - X0), Sx);
   }
 }
 
 
 void
-ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind)
+ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
 {
   idx2_Assert(Vol->Type == dtype::float64);
   v3i N3 = Dims(*Vol);
@@ -219,14 +233,14 @@ ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind)
   {
     int S = 1 << K;
     for (int D = 0; D < 3; ++D)
-      if (N3[D] > 1)
+      if (N3[D] > 1 && (AxisMask & (1 << D)))
         LiftAxis(true, Kind, Base, N3, Valid3, S, D);
   }
 }
 
 
 void
-InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind)
+InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
 {
   idx2_Assert(Vol->Type == dtype::float64);
   v3i N3 = Dims(*Vol);
@@ -235,7 +249,7 @@ InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind)
   {
     int S = 1 << K;
     for (int D = 2; D >= 0; --D)
-      if (N3[D] > 1)
+      if (N3[D] > 1 && (AxisMask & (1 << D)))
         LiftAxis(false, Kind, Base, N3, Valid3, S, D);
   }
 }
@@ -330,32 +344,71 @@ static const f64*
 GetLineNorms(wavelet_kind Kind, int N, int D)
 {
   static std::mutex Mutex;
-  static f64* Cache[2][257][12] = {};
-  idx2_Assert(N >= 1 && N <= 256 && D >= 0 && D < 12);
+  static std::map<std::tuple<int, int, int>, std::vector<f64>> Cache;
+  idx2_Assert(N >= 1 && D >= 0 && D < 20);
   std::lock_guard<std::mutex> Lock(Mutex);
-  f64*& Out = Cache[int(Kind)][N][D];
-  if (!Out)
+  std::vector<f64>& Out = Cache[std::make_tuple(int(Kind), N, D)];
+  if (Out.empty())
   {
-    Out = new f64[N];
-    f64* X = new f64[N];
+    Out.resize(N);
+    std::vector<f64> X(N);
     for (int K = 0; K < N; ++K)
     {
-      for (int I = 0; I < N; ++I)
-        X[I] = 0;
+      std::fill(X.begin(), X.end(), 0.0);
       X[K] = 1;
       for (int Ps = D - 1; Ps >= 0; --Ps)
       {
         int S = 1 << Ps;
-        LiftLines(false, Kind, X, (N + S - 1) / S, S, 1, 1);
+        LiftLines(false, Kind, X.data(), (N + S - 1) / S, S, 1, 1);
       }
       f64 Sum = 0;
       for (int I = 0; I < N; ++I)
         Sum += X[I] * X[I];
       Out[K] = sqrt(Sum);
     }
-    delete[] X;
   }
-  return Out;
+  return Out.data();
+}
+
+
+static const f64* GetMallatNorms(wavelet_kind Kind, int N, int Passes);
+
+void
+SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
+                         const v3i& Origin3, const v3i& LevelDims3, f64* W[3], int SepAxes,
+                         int SepPasses)
+{
+  v3i F3 = From(S.Grid), S3 = Strd(S.Grid), D3 = Dims(S.Grid);
+  for (int A = 0; A < 3; ++A)
+  {
+    if (BrickDims3[A] <= 1)
+    {
+      for (int I = 0; I < D3[A]; ++I)
+        W[A][I] = 1;
+      continue;
+    }
+    if (SepAxes & (1 << A))
+    { // decomposed on its own (1D, global): the norms of that transform
+      const f64* Nu = GetMallatNorms(Kind, LevelDims3[A], SepPasses);
+      for (int I = 0; I < D3[A]; ++I)
+      {
+        int K = Origin3[A] + F3[A] + I * S3[A];
+        W[A][I] = K < LevelDims3[A] ? Nu[K] : 1.0;
+      }
+      continue;
+    }
+    bool High = S.LowHigh3[A] != 0;
+    int Dp = S.Level3Rev[A] + (High ? 1 : 0);
+    f64 Interior = BasisNorm(Kind, Dp, High);
+    f64 Base = BasisNorm(Kind, Level + Dp, High) / Interior;
+    int N = LevelDims3[A];
+    const f64* Nu = GetLineNorms(Kind, N, Dp);
+    for (int I = 0; I < D3[A]; ++I)
+    {
+      int K = Origin3[A] + F3[A] + I * S3[A];
+      W[A][I] = Base * ((K < N) ? Nu[K] : Interior);
+    }
+  }
 }
 
 
@@ -415,7 +468,38 @@ PacketAxes(const subband& S, const v3i& D3)
 static void
 Deinterleave(f64* R, const v3i& D3, const v3i& E3, int A, bool Forward)
 {
-  f64 Tmp[256];
+  if (A > 0)
+  { /* permute whole X rows (contiguous) */
+    int N = E3[A];
+    int H = (N + 1) / 2;
+    i64 RowLen = E3.X;
+    i64 St = A == 1 ? D3.X : i64(D3.X) * D3.Y;            // stride between rows along A
+    i64 So = A == 1 ? i64(D3.X) * D3.Y : D3.X;            // stride along the other axis
+    int NO = A == 1 ? E3.Z : E3.Y;
+    static thread_local std::vector<f64> RowBuf;
+    if (i64(RowBuf.size()) < i64(N) * RowLen)
+      RowBuf.resize(i64(N) * RowLen);
+    f64* Tmp = RowBuf.data();
+    for (int O = 0; O < NO; ++O)
+    {
+      f64* L = R + O * So;
+      for (int I = 0; I < N; ++I)
+        memcpy(Tmp + I * RowLen, L + I * St, RowLen * sizeof(f64));
+      for (int I = 0; I < N; ++I)
+      {
+        int J = (I & 1) ? H + I / 2 : I / 2;
+        if (Forward)
+          memcpy(L + J * St, Tmp + I * RowLen, RowLen * sizeof(f64));
+        else
+          memcpy(L + I * St, Tmp + J * RowLen, RowLen * sizeof(f64));
+      }
+    }
+    return;
+  }
+  static thread_local std::vector<f64> TmpBuf;
+  if (i64(TmpBuf.size()) < E3[A])
+    TmpBuf.resize(E3[A]);
+  f64* Tmp = TmpBuf.data();
   int N = E3[A];
   int H = (N + 1) / 2;
   i64 St = A == 0 ? 1 : A == 1 ? D3.X : i64(D3.X) * D3.Y;
@@ -472,7 +556,8 @@ PacketAxisNorms(wavelet_kind Kind, int N, int Levels, f64* W)
   const f64* Nu = GetLineNorms(Kind, N, Levels);
   for (int I = 0; I < N; ++I)
     W[I] = Nu[I];
-  f64 Tmp[256];
+  std::vector<f64> TmpV(N);
+  f64* Tmp = TmpV.data();
   int E = N;
   for (int L = 0; L < Levels && E >= 2; ++L)
   {
@@ -555,6 +640,62 @@ PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3
       }
     }
   }
+}
+
+
+/* Multi-level 1D lifting along one axis of a whole volume, with the result in Mallat order along that
+axis (the low pass first, then the high-pass bands from coarse to fine), so that every scale is a
+contiguous range of positions */
+void
+SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind)
+{
+  v3i D3 = Dims(*Vol);
+  f64* R = (f64*)Vol->Buffer.Data;
+  v3i Ext[32];
+  v3i E3 = D3;
+  for (int K = 0; K < NPasses; ++K)
+  {
+    Ext[K] = E3;
+    E3[Axis] = (E3[Axis] + 1) / 2;
+  }
+  if (Forward)
+  {
+    for (int K = 0; K < NPasses; ++K)
+    {
+      if (Ext[K][Axis] < 2)
+        break;
+      LiftBox(true, Kind, R, D3, Ext[K], Axis);
+      Deinterleave(R, D3, Ext[K], Axis, true);
+    }
+  }
+  else
+  {
+    for (int K = NPasses - 1; K >= 0; --K)
+    {
+      if (Ext[K][Axis] < 2)
+        continue;
+      Deinterleave(R, D3, Ext[K], Axis, false);
+      LiftBox(false, Kind, R, D3, Ext[K], Axis);
+    }
+  }
+}
+
+
+/* Synthesis norms of the separable transform along an axis, in Mallat order (cached) */
+static const f64*
+GetMallatNorms(wavelet_kind Kind, int N, int Passes)
+{
+  static std::mutex Mutex;
+  static std::map<std::tuple<int, int, int>, std::vector<f64>> Cache;
+  std::lock_guard<std::mutex> Lock(Mutex);
+  std::vector<f64>& Out = Cache[std::make_tuple(int(Kind), N, Passes)];
+  if (Out.empty())
+  {
+    Out.resize(N);
+    // PacketAxisNorms locks the line-norm cache (a different mutex)
+    PacketAxisNorms(Kind, N, Passes, Out.data());
+  }
+  return Out.data();
 }
 
 

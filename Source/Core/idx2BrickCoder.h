@@ -35,10 +35,10 @@ enum class wavelet_kind : i8
 /* Forward/inverse lifting of the valid region (Valid3) of a dense brick volume (f64).
 NPasses dyadic passes are performed; pass k works on the lattice with stride 2^k. */
 void
-ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind);
+ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask = 7);
 
 void
-InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind);
+InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask = 7);
 
 
 /* L2 norm of the 1D synthesis basis function at a given depth (1 = finest), low or high pass */
@@ -60,6 +60,17 @@ entries. */
 void
 SubbandAxisWeights(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
                    const v3i& Valid3, f64* W[3]);
+
+/* Same, for the global (whole-level) transform: the brick starts at Origin3 in a level array of
+dims LevelDims3, and the boundary corrections only apply at the edges of the level array */
+void
+SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
+                         const v3i& Origin3, const v3i& LevelDims3, f64* W[3], int SepAxes = 0,
+                         int SepPasses = 0);
+
+/* Multi-level 1D lifting along one axis of a whole volume (the separable axes) */
+void
+SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind);
 
 
 /* Wavelet packets inside a subband (experimental, IDX2_PKT): which axes of a subband of dims D3 are

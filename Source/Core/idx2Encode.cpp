@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <future>
+#include <memory>
 #include <vector>
 #include "thread-pool/BS_thread_pool.hpp"
 #include <cstdlib>
@@ -439,19 +440,27 @@ WriteBrickSubbandExponentV11(idx2_file* Idx2, encode_data* E, u64 Brick, u16 Val
 }
 
 
+/* Code one subband of a brick. BVol holds the coefficients; the brick starts at Origin3 in BVol
+(v3i(0) for the brick-local transform). With the global transform, LevelDims3 are the dims of the
+level array (used for the boundary-aware weights). */
 static void
 EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const volume& BVol,
-                 const v3i& Valid3)
+                 const v3i& Valid3, const v3i& Origin3 = v3i(0), const v3i* LevelDims3 = nullptr)
 {
   brick_coder_ws* Ws = &EncWs_.Ws;
   const u64 Brick = E->Brick[E->Level];
-  const grid& G = S.Grid;
+  grid G = S.Grid;
+  SetFrom(&G, From(S.Grid) + Origin3);
   v3i D3 = Dims(G);
-  v3i SbValid3 = SubbandValidDims(G, Valid3);
+  v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
   const subband_tree* T = GetSubbandTree(D3);
   f64 Wbuf[3][256];
   f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
-  SubbandAxisWeights(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3, Valid3, W3);
+  if (LevelDims3)
+    SubbandAxisWeightsGlobal(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3, Origin3, *LevelDims3, W3,
+                             Idx2->SeparableAxes, Idx2->SeparablePasses);
+  else
+    SubbandAxisWeights(wavelet_kind(Idx2->WaveletKind), E->Level, S, Idx2->BrickDims3, Valid3, W3);
 
   /* gather the coefficients in tree order */
   {
@@ -781,6 +790,281 @@ EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode
 }
 
 
+/* Dims of the next level array: the low-pass half (ceil) along the transformed axes */
+static v3i
+NextLevelDims(const idx2_file& Idx2, const v3i& D3)
+{
+  v3i N3 = D3;
+  for (int A = 0; A < 3; ++A)
+    if (TransformAxes(Idx2) & (1 << A))
+      N3[A] = (D3[A] + 1) / 2;
+  return N3;
+}
+
+
+/* Keep the samples at even positions (along the transformed axes) of A, as the next level array */
+static void
+ExtractLowPass(const idx2_file& Idx2, const volume& A, volume* B)
+{
+  v3i D3 = Dims(A), N3 = Dims(*B);
+  int Ax = TransformAxes(Idx2);
+  v3i S3((Ax & 1) ? 2 : 1, (Ax & 2) ? 2 : 1, (Ax & 4) ? 2 : 1);
+  const f64* Src = (const f64*)A.Buffer.Data;
+  f64* Dst = (f64*)B->Buffer.Data;
+  for (int Z = 0; Z < N3.Z; ++Z)
+    for (int Y = 0; Y < N3.Y; ++Y)
+    {
+      const f64* SrcRow = Src + (i64(Z) * S3.Z * D3.Y + i64(Y) * S3.Y) * D3.X;
+      f64* DstRow = Dst + (i64(Z) * N3.Y + Y) * N3.X;
+      for (int X = 0; X < N3.X; ++X)
+        DstRow[X] = SrcRow[X * S3.X];
+    }
+}
+
+
+/* v1.1 with the global transform: every level is transformed as a whole (no brick boundaries inside
+the volume); the bricks only partition the coefficients for coding/storage, exactly as before. */
+static error<idx2_err_code>
+EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_data* E)
+{
+  const i8 Lc = Idx2->NLevels - 1;
+  const wavelet_kind Kind = wavelet_kind(Idx2->WaveletKind);
+  const int Axes = TransformAxes(*Idx2);
+  v3i D3 = Idx2->Dims3;
+  brick_volume A;
+  Resize(&A.Vol, D3, dtype::float64, &Mallocator());
+  {
+    prof_scope Ps(&ProfCopy_);
+    v2d MinMax = Copier.Copy(extent(D3), extent(D3), &A);
+    Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, MinMax.Min);
+    Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, MinMax.Max);
+  }
+  /* separable axes: decomposed on their own first */
+  for (int Ax = 0; Ax < 3; ++Ax)
+    if (Idx2->SeparableAxes & (1 << Ax))
+    {
+      prof_scope Ps(&ProfTform_);
+      SeparableLift(true, &A.Vol, Ax, Idx2->SeparablePasses, Kind);
+    }
+  std::unique_ptr<BS::thread_pool> Pool;
+  if (P.NThreads > 1)
+    Pool.reset(new BS::thread_pool(P.NThreads));
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    {
+      prof_scope Ps(&ProfTform_);
+      ForwardBrickLift(&A.Vol, D3, LevelPasses(*Idx2, L), Kind, Axes);
+    }
+    const bool Coarsest = L == Lc;
+    const array<subband>& Sbs = LevelSubbands(*Idx2, L);
+    /* the bricks of this level, in traversal order */
+    std::vector<v3i> Bricks;
+    v3i NB3 = Idx2->NBricks3[L];
+    idx2_BrickTraverse(
+      Bricks.push_back(Top.BrickFrom3);
+      ,
+      128,
+      Idx2->BricksOrder[L],
+      v3i(0),
+      NB3,
+      extent(NB3),
+      extent(NB3));
+    auto CodeBrick = [&](encode_data* Ed, const v3i& B3) {
+      Ed->Level = L;
+      Ed->Bricks3[L] = B3;
+      Ed->Brick[L] = GetLinearBrick(*Idx2, L, B3);
+      v3i Origin3 = B3 * Idx2->BrickDims3;
+      v3i Valid3 = Min(Idx2->BrickDims3, D3 - Origin3);
+      idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+      {
+        if (Sb == 0 && !Coarsest)
+          continue;
+        Ed->Subband = Sb;
+        EncodeSubbandV11(Idx2, Ed, Sbs[Sb], Sb, A.Vol, Valid3, Origin3, &D3);
+      }
+    };
+    if (!Pool)
+    {
+      for (const v3i& B3 : Bricks)
+        CodeBrick(E, B3);
+    }
+    else
+    { // code groups of bricks in parallel, replay the recordings in order
+      const i64 NB = i64(Bricks.size());
+      const i64 Group = Max(i64(1), NB / (8 * i64(P.NThreads)));
+      const i64 NG = (NB + Group - 1) / Group;
+      std::vector<array<u8>> Records(NG);
+      std::vector<std::future<void>> Futures(NG);
+      for (i64 G = 0; G < NG; ++G)
+      {
+        Futures[G] = Pool->submit([&, G]() {
+          encode_data Et;
+          Init(&Et, &Mallocator());
+          Et.Recorder = &Records[G];
+          for (i64 I = G * Group; I < Min(NB, (G + 1) * Group); ++I)
+            CodeBrick(&Et, Bricks[I]);
+          Dealloc(&Et);
+        });
+      }
+      for (i64 G = 0; G < NG; ++G)
+      {
+        Futures[G].get();
+        ReplayV11(Idx2, E, Records[G]);
+        Dealloc(&Records[G]);
+      }
+    }
+    if (!Coarsest)
+    {
+      prof_scope Ps(&ProfParent_);
+      v3i N3 = NextLevelDims(*Idx2, D3);
+      brick_volume B;
+      Resize(&B.Vol, N3, dtype::float64, &Mallocator());
+      ExtractLowPass(*Idx2, A.Vol, &B.Vol);
+      Dealloc(&A.Vol);
+      A = B;
+      D3 = N3;
+    }
+  }
+  Dealloc(&A.Vol);
+  return idx2_Error(idx2_err_code::NoError);
+}
+
+
+/* Estimated number of bits to code the coefficients of a volume with the layout of T (global
+transform): sum over the significant (weighted, quantized) coefficients of log2(|q|) + 2 */
+static f64
+ProxyCostV11(const idx2_file& T, const volume& Crop)
+{
+  const wavelet_kind Kind = wavelet_kind(T.WaveletKind);
+  const int Axes = TransformAxes(T);
+  const i8 Lc = T.NLevels - 1;
+  v3i D3 = Dims(Crop);
+  brick_volume A;
+  Resize(&A.Vol, D3, dtype::float64, &Mallocator());
+  memcpy(A.Vol.Buffer.Data, Crop.Buffer.Data, Prod<i64>(D3) * sizeof(f64));
+  for (int Ax = 0; Ax < 3; ++Ax)
+    if (T.SeparableAxes & (1 << Ax))
+      SeparableLift(true, &A.Vol, Ax, T.SeparablePasses, Kind);
+  const f64 InvDelta = ldexp(1.0, -T.MinBitPlane);
+  f64 Cost = 0;
+  f64 Wbuf[3][256];
+  f64* W3[3] = { Wbuf[0], Wbuf[1], Wbuf[2] };
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    ForwardBrickLift(&A.Vol, D3, LevelPasses(T, L), Kind, Axes);
+    const bool Coarsest = L == Lc;
+    const array<subband>& Sbs = LevelSubbands(T, L);
+    v3i NB3 = T.NBricks3[L];
+    const f64* Src = (const f64*)A.Vol.Buffer.Data;
+    for (int Bz = 0; Bz < NB3.Z; ++Bz)
+      for (int By = 0; By < NB3.Y; ++By)
+        for (int Bx = 0; Bx < NB3.X; ++Bx)
+        {
+          v3i Origin3 = v3i(Bx, By, Bz) * T.BrickDims3;
+          v3i Valid3 = Min(T.BrickDims3, D3 - Origin3);
+          if (!(Valid3.X > 0 && Valid3.Y > 0 && Valid3.Z > 0))
+            continue;
+          idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+          {
+            if (Sb == 0 && !Coarsest)
+              continue;
+            const subband& S = Sbs[Sb];
+            SubbandAxisWeightsGlobal(Kind, L, S, T.BrickDims3, Origin3, D3, W3, T.SeparableAxes, T.SeparablePasses);
+            v3i V3 = SubbandValidDims(S.Grid, Valid3);
+            v3i F3 = From(S.Grid) + Origin3, St3 = Strd(S.Grid);
+            for (int Z = 0; Z < V3.Z; ++Z)
+              for (int Y = 0; Y < V3.Y; ++Y)
+              {
+                const f64* Row = Src + (i64(F3.Z + Z * St3.Z) * D3.Y + (F3.Y + Y * St3.Y)) * D3.X + F3.X;
+                f64 Wzy = W3[2][Z] * W3[1][Y] * InvDelta;
+                for (int X = 0; X < V3.X; ++X)
+                {
+                  f64 V = fabs(Row[X * St3.X]) * W3[0][X] * Wzy;
+                  if (V >= 1)
+                    Cost += log2(V) + 2;
+                }
+              }
+          }
+        }
+    if (!Coarsest)
+    {
+      v3i N3 = NextLevelDims(T, D3);
+      brick_volume B;
+      Resize(&B.Vol, N3, dtype::float64, &Mallocator());
+      ExtractLowPass(T, A.Vol, &B.Vol);
+      Dealloc(&A.Vol);
+      A = B;
+      D3 = N3;
+    }
+  }
+  Dealloc(&A.Vol);
+  return Cost;
+}
+
+
+/* (v1.1, automatic mode) Decide whether to use the separable axes proposed by Finalize: both
+layouts are tried on a central crop of the data (whole extent along the candidate axes) and the one
+with the smaller estimated cost is kept. Idx2 is finalized again if the layout changes. */
+static error<idx2_err_code>
+ChooseSeparableAxesV11(idx2_file* Idx2, const params& P, brick_copier& Copier)
+{
+  const int Cand = Idx2->SeparableAxes;
+  if (P.SeparableAxes >= 0 || Cand == 0)
+    return idx2_Error(idx2_err_code::NoError);
+  v3i From3(0), Dims3 = Idx2->Dims3;
+  for (int A = 0; A < 3; ++A)
+  {
+    if (Cand & (1 << A))
+      continue;
+    int Sz = Min(Idx2->Dims3[A], Max(128, Idx2->BrickDims3[A]));
+    From3[A] = (Idx2->Dims3[A] - Sz) / 2;
+    Dims3[A] = Sz;
+  }
+  extent Ext(From3, Dims3);
+  brick_volume C;
+  Resize(&C.Vol, Dims3, dtype::float64, &Mallocator());
+  Copier.Copy(Ext, extent(Dims3), &C);
+  f64 Cost[2] = { 0, 0 };
+  for (int I = 0; I < 2; ++I)
+  {
+    idx2_file T;
+    SetDimensions(&T, Dims3);
+    SetDataType(&T, Idx2->DType);
+    SetBrickSize(&T, Idx2->BrickDims3);
+    SetVersion(&T, Idx2->Version);
+    SetTolerance(&T, Idx2->Tolerance);
+    SetNumLevels(&T, 0);
+    T.WaveletKind = Idx2->WaveletKind;
+    T.GlobalTransform = 1;
+    T.MinBitPlane = Idx2->MinBitPlane;
+    params Pt = P;
+    Pt.SeparableAxes = I == 0 ? 0 : Cand;
+    Pt.NLevels = 0;
+    auto Ok = Finalize(&T, &Pt);
+    if (Ok.Code != idx2_err_code::NoError)
+    {
+      Dealloc(&T);
+      Dealloc(&C.Vol);
+      return idx2_Error(idx2_err_code::NoError); // keep the proposal
+    }
+    Cost[I] = ProxyCostV11(T, C.Vol);
+    Dealloc(&T);
+  }
+  Dealloc(&C.Vol);
+  if (getenv("IDX2_PROF"))
+    printf("separable axes %d: estimated cost %.0f (dyadic) vs %.0f (separable)\n", Cand, Cost[0], Cost[1]);
+  if (Cost[1] < Cost[0])
+    return idx2_Error(idx2_err_code::NoError);
+  /* the dyadic layout is better: finalize again without separable axes */
+  params Pd = P;
+  Pd.SeparableAxes = 0;
+  Idx2->SeparableAxes = 0;
+  Idx2->SeparablePasses = 0;
+  Idx2->NLevels = i8(P.NLevels);
+  return Finalize(Idx2, &Pd);
+}
+
+
 // TODO: return true error code
 struct channel_ptr
 {
@@ -833,7 +1117,12 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   const int BrickBytes = Prod(Idx2->BrickDimsExt3) * sizeof(f64);
   BrickAlloc_ = free_list_allocator(BrickBytes);
   idx2_RAII(encode_data, E, Init(&E));
-  if (IsV11(*Idx2) && P.NThreads > 1)
+  if (IsV11(*Idx2) && Idx2->GlobalTransform)
+  {
+    idx2_PropagateIfError(ChooseSeparableAxesV11(Idx2, P, Copier));
+    idx2_PropagateIfError(EncodeV11Global(Idx2, P, Copier, &E));
+  }
+  else if (IsV11(*Idx2) && P.NThreads > 1)
   {
     idx2_PropagateIfError(EncodeV11Parallel(Idx2, P, Copier, &E));
   }

@@ -149,6 +149,8 @@ def codec_idx2(exe, path, dims, dtype, tol, work, core, reps, extra):
   dec = f"{work}/dec.raw"
   dec_cmd = [exe, "--decode", f"{out}/{name}/{field}.idx2", "--in_dir", out, "--out_dir", work,
              "--out_file", "dec.raw", "--tolerance", repr(tol)]
+  if "--threads" in extra:
+    dec_cmd += ["--threads", extra[extra.index("--threads") + 1]]
   dec_s = best_of(lambda: run(dec_cmd, core)[0], reps)
   return nbytes, enc_s, dec_s, dec
 
@@ -175,6 +177,41 @@ def codec_szx(exe, path, dims, dtype, eb, work, core, reps, extra):
   return os.path.getsize(comp), enc_s, dec_s, dec
 
 
+def codec_sz3(exe, path, dims, dtype, eb, work, core, reps, extra):
+  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/SZ3/install-marie/lib:{EXT}/SZ3/install-marie/lib64")
+  comp = f"{work}/c.sz3"; dec = f"{work}/dec.raw"
+  t = "-f" if dtype == "float32" else "-d"
+  enc_cmd = [exe, t, "-i", path, "-z", comp, "-3", *map(str, dims), "-M", "ABS", repr(eb)]
+  enc_s = best_of(lambda: run(enc_cmd, core, env)[0], reps)
+  dec_cmd = [exe, t, "-z", comp, "-o", dec, "-3", *map(str, dims), "-M", "ABS", repr(eb)]
+  dec_s = best_of(lambda: run(dec_cmd, core, env)[0], reps)
+  return os.path.getsize(comp), enc_s, dec_s, dec
+
+
+def codec_sperr(exe, path, dims, dtype, val, work, core, reps, extra, mode="psnr", threads=1):
+  comp = f"{work}/c.sperr"; dec = f"{work}/dec.raw"
+  ft = "32" if dtype == "float32" else "64"
+  enc_cmd = [exe, "-c", "--ftype", ft, "--dims", *map(str, dims), f"--{mode}", repr(val),
+             "--bitstream", comp, "--omp", str(threads), path] + list(extra)
+  enc_s = best_of(lambda: run(enc_cmd, core)[0], reps)
+  dec_cmd = [exe, "-d", "--decomp_f" if dtype == "float32" else "--decomp_d", dec, "--omp", str(threads), comp]
+  dec_s = best_of(lambda: run(dec_cmd, core)[0], reps)
+  return os.path.getsize(comp), enc_s, dec_s, dec
+
+
+def codec_mgard(exe, path, dims, dtype, tol, work, core, reps, extra, threads=1):
+  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/MGARD/install-marie/lib:{EXT}/MGARD/install-marie/lib64:"
+             f"{EXT}/mgard-deps/install/lib:{EXT}/mgard-deps/install/lib64", OMP_NUM_THREADS=str(threads))
+  comp = f"{work}/c.mgard"; dec = f"{work}/dec.raw"
+  t = "s" if dtype == "float32" else "d"
+  enc_cmd = [exe, "-z", "-i", path, "-o", comp, "-dt", t, "-dim", "3", *map(str, reversed(dims)),
+             "-em", "abs", "-e", repr(tol), "-s", "0", "-l", "huffman-zstd", "-d", "serial", "-v", "0"] + list(extra)
+  enc_s = best_of(lambda: run(enc_cmd, core, env)[0], reps)
+  dec_cmd = [exe, "-x", "-i", comp, "-o", dec, "-d", "serial", "-v", "0"]
+  dec_s = best_of(lambda: run(dec_cmd, core, env)[0], reps)
+  return os.path.getsize(comp), enc_s, dec_s, dec
+
+
 def sweep(codec, rng):
   if codec.startswith("idx2"):
     return [("tol", rng * 2.0 ** -k) for k in range(5, 33, 3)]
@@ -182,6 +219,14 @@ def sweep(codec, rng):
     return [("psnr", float(p)) for p in range(30, 141, 10)]
   if codec == "szx":
     return [("eb", rng * 10.0 ** -k) for k in range(1, 8)]
+  if codec == "sz3":
+    return [("eb", rng * 2.0 ** -k) for k in range(3, 31, 3)]
+  if codec == "sperr":
+    return [("psnr", float(p)) for p in range(30, 151, 10)]
+  if codec == "sperr-pwe":
+    return [("pwe", rng * 2.0 ** -k) for k in range(3, 31, 3)]
+  if codec == "mgard":
+    return [("tol", rng * 2.0 ** -k) for k in range(3, 31, 3)]
   raise ValueError(codec)
 
 
@@ -195,9 +240,15 @@ def main():
   ap.add_argument("--tthresh", default=f"{EXT}/tthresh/build-marie/tthresh")
   ap.add_argument("--szx", default=f"{EXT}/SZx/install-marie/bin/szx")
   ap.add_argument("--szx-mode", default="2")
+  ap.add_argument("--sz3", default=f"{EXT}/SZ3/install-marie/bin/sz3")
+  ap.add_argument("--sperr", default=f"{EXT}/SPERR/build-marie/bin/sperr3d")
+  ap.add_argument("--mgard", default=f"{EXT}/MGARD/install-marie/bin/mgard-x")
+  ap.add_argument("--mgard-extra", default="")
+  ap.add_argument("--sperr-extra", default="")
+  ap.add_argument("--threads", type=int, default=1, help="threads for idx2 (--threads), sperr (--omp), mgard (OMP)")
   ap.add_argument("--tag", default="")
   ap.add_argument("--out", required=True)
-  ap.add_argument("--core", type=int, default=20)
+  ap.add_argument("--core", default="20", help="core or core list for taskset (e.g. 26-31)")
   ap.add_argument("--reps", type=int, default=1)
   ap.add_argument("--kmin", type=int, default=None, help="idx2: min k in tol = range*2^-k")
   ap.add_argument("--kmax", type=int, default=None)
@@ -222,8 +273,19 @@ def main():
           for pname, pval in pts:
             try:
               if codec.startswith("idx2"):
-                nb, es, ds, dec = codec_idx2(args.idx2, path, dims, dtype, pval, work, args.core, args.reps,
-                                             args.idx2_extra.split() if args.idx2_extra else [])
+                ex = args.idx2_extra.split() if args.idx2_extra else []
+                if args.threads > 1:
+                  ex += ["--threads", str(args.threads)]
+                nb, es, ds, dec = codec_idx2(args.idx2, path, dims, dtype, pval, work, args.core, args.reps, ex)
+              elif codec == "sz3":
+                nb, es, ds, dec = codec_sz3(args.sz3, path, dims, dtype, pval, work, args.core, args.reps, [])
+              elif codec in ("sperr", "sperr-pwe"):
+                nb, es, ds, dec = codec_sperr(args.sperr, path, dims, dtype, pval, work, args.core, args.reps,
+                                              args.sperr_extra.split() if args.sperr_extra else [],
+                                              mode=pname, threads=args.threads)
+              elif codec == "mgard":
+                nb, es, ds, dec = codec_mgard(args.mgard, path, dims, dtype, pval, work, args.core, args.reps,
+                                              args.mgard_extra.split() if args.mgard_extra else [], threads=args.threads)
               elif codec == "tthresh":
                 nb, es, ds, dec = codec_tthresh(args.tthresh, path, dims, dtype, pval, work, args.core, args.reps, [])
               elif codec == "szx":

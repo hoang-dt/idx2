@@ -178,6 +178,9 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
   {
     fprintf(Fp, "    (wavelet %d)\n", int(Idx2.WaveletKind));
     fprintf(Fp, "    (min-bit-plane %d)\n", Idx2.MinBitPlane);
+    fprintf(Fp, "    (transform-domain %d)\n", int(Idx2.GlobalTransform));
+    fprintf(Fp, "    (separable-axes %d)\n", int(Idx2.SeparableAxes));
+    fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
   }
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
@@ -336,6 +339,21 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
           idx2_Assert(Expr->type == SE_INT);
           Idx2->WaveletKind = i8(Expr->i);
         }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "separable-axes"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->SeparableAxes = u8(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "separable-passes"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->SeparablePasses = int(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "transform-domain"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->GlobalTransform = i8(Expr->i);
+        }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "min-bit-plane"))
         {
           idx2_Assert(Expr->type == SE_INT);
@@ -392,7 +410,7 @@ ComputeTransformOrder(idx2_file* Idx2, const params& P, char* TformOrder)
   int J = 0;
   idx2_For (int, D, 0, 3)
   {
-    if (Idx2->BrickDims3[D] > 1)
+    if (Idx2->BrickDims3[D] > 1 && !(Idx2->SeparableAxes & (1 << D)))
       TformOrder[J++] = char('X' + D);
   }
   TformOrder[J++] = '+';
@@ -423,7 +441,7 @@ BuildSubbands(idx2_file* Idx2, const params& P)
     Idx2->BrickDimsExt3 = Idx2->BrickDims3;
     int MinDim = traits<int>::Max;
     idx2_For (int, D, 0, 3)
-      if (Idx2->BrickDims3[D] > 1)
+      if (TransformAxes(*Idx2) & (1 << D))
         MinDim = Min(MinDim, Idx2->BrickDims3[D]);
     Idx2->NPassesCoarse = MinDim == traits<int>::Max ? 1 : Max(1, int(Log2Floor(MinDim)));
     BuildSubbands(Idx2->BrickDims3, Idx2->NPassesCoarse, Idx2->TransformOrder, &Idx2->SubbandsCoarse);
@@ -513,14 +531,24 @@ ComputeGlobalBricksOrder(idx2_file* Idx2, const params& P, const char* TformOrde
     v3i N3 = Idx2->NBricks3[I];
     v3i LogN3 = v3i(Log2Ceil(N3.X), Log2Ceil(N3.Y), Log2Ceil(N3.Z));
     int MinLogN3 = Min(LogN3.X, LogN3.Y, LogN3.Z);
-    v3i LeftOver3 =
-      LogN3 -
-      v3i(Idx2->BrickDims3.X > 1, Idx2->BrickDims3.Y > 1, Idx2->BrickDims3.Z > 1) * MinLogN3;
+    v3i Tf3(Idx2->BrickDims3.X > 1, Idx2->BrickDims3.Y > 1, Idx2->BrickDims3.Z > 1);
+    if (Idx2->SeparableAxes)
+    { // (v1.1) separable axes are not part of the level hierarchy
+      int Ax = TransformAxes(*Idx2);
+      Tf3 = v3i((Ax & 1) != 0, (Ax & 2) != 0, (Ax & 4) != 0);
+      MinLogN3 = traits<int>::Max;
+      idx2_For (int, D, 0, 3)
+        if (Tf3[D])
+          MinLogN3 = Min(MinLogN3, LogN3[D]);
+      if (MinLogN3 == traits<int>::Max)
+        MinLogN3 = 0;
+    }
+    v3i LeftOver3 = LogN3 - Tf3 * MinLogN3;
     char BrickOrder[128];
     int J = 0;
     idx2_For (int, D, 0, 3)
     {
-      if (Idx2->BrickDims3[D] == 1)
+      if (!Tf3[D])
       {
         while (LeftOver3[D]-- > 0)
           BrickOrder[J++] = char('X' + D);
@@ -699,18 +727,18 @@ GuessNumLevelsIfNeeded(idx2_file* Idx2)
     brick order per transformed axis), so that thin dimensions do not limit the hierarchy */
     int NAxes = 0;
     idx2_For (int, D, 0, 3)
-      NAxes += Idx2->BrickDims3[D] > 1;
+      NAxes += (TransformAxes(*Idx2) >> D) & 1;
     v3i NBricks3 = (Idx2->Dims3 + Idx2->BrickDims3 - 1) / Idx2->BrickDims3;
     while (Idx2->NLevels < idx2_file::MaxLevels)
     {
       int Bits = 0;
       idx2_For (int, D, 0, 3)
-        Bits += Log2Ceil(NBricks3[D]);
+        Bits += (TransformAxes(*Idx2) & (1 << D)) ? Log2Ceil(NBricks3[D]) : 0;
       if (Bits < NAxes)
         break;
       ++Idx2->NLevels;
       idx2_For (int, D, 0, 3)
-        NBricks3[D] = Idx2->BrickDims3[D] > 1 ? (NBricks3[D] + 1) / 2 : NBricks3[D];
+        NBricks3[D] = (TransformAxes(*Idx2) & (1 << D)) ? (NBricks3[D] + 1) / 2 : NBricks3[D];
     }
     Idx2->NLevels = Max(Idx2->NLevels, i8(1));
   }
@@ -777,6 +805,32 @@ Finalize(idx2_file* Idx2, params* P)
   idx2_PropagateIfError(CheckBrickSize(Idx2, *P));
   P->Tolerance = Max(fabs(P->Tolerance), Idx2->Tolerance);
   //printf("tolerance = %.16f\n", P->Tolerance);
+  if (IsV11(*Idx2) && Idx2->GlobalTransform && P->Action == action::Encode)
+  { /* separable axes: an axis whose (1D) wavelet depth differs from the others is decomposed on its
+    own before the level hierarchy (like SPERR's wavelet packets); -1 = automatic */
+    auto Depth = [](int Len) { int K = 0; while (Len >= 9 && K < 6) { ++K; Len -= Len / 2; } return K; };
+    int Mask = P->SeparableAxes;
+    if (Mask < 0)
+    {
+      Mask = 0;
+      idx2_For (int, D, 0, 3)
+      {
+        if (Idx2->BrickDims3[D] <= 1)
+          continue;
+        int Others = 0;
+        idx2_For (int, E, 0, 3)
+          if (E != D && Idx2->BrickDims3[E] > 1)
+            Others = Max(Others, Depth(Idx2->Dims3[E]));
+        if (Others > 0 && Depth(Idx2->Dims3[D]) + 1 < Others)
+          Mask |= 1 << D;
+      }
+    }
+    Idx2->SeparableAxes = u8(Mask);
+    Idx2->SeparablePasses = 0;
+    idx2_For (int, D, 0, 3)
+      if (Mask & (1 << D))
+        Idx2->SeparablePasses = Max(Idx2->SeparablePasses, Depth(Idx2->Dims3[D]));
+  }
   GuessNumLevelsIfNeeded(Idx2);
   if (!(Idx2->NLevels <= idx2_file::MaxLevels))
     return idx2_Error(idx2_err_code::TooManyLevels, "Max # of levels = %d\n", Idx2->MaxLevels);
@@ -819,7 +873,7 @@ BrickValidDims(const idx2_file& Idx2, int Level, const v3i& Brick3)
   v3i D3 = Idx2.Dims3;
   for (int L = 0; L < Level; ++L)
     idx2_For (int, D, 0, 3)
-      if (Idx2.BrickDims3[D] > 1)
+      if (TransformAxes(Idx2) & (1 << D))
         D3[D] = (D3[D] + 1) / 2;
   return Min(Idx2.BrickDims3, D3 - Brick3 * Idx2.BrickDims3);
 }
