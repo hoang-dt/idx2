@@ -852,6 +852,11 @@ GetGrid(const idx2_file& Idx2, const extent& Ext)
   v3i Last3 = Last(CroppedExt);
   Last3 = ((Last3 + Strd3 - 1) / Strd3) * Strd3; // move last to the right
   First3 = (First3 / Strd3) * Strd3; // move first to the left
+  if (IsV11(Idx2))
+  { // v1.1 has no extrapolated sample past the end of the volume: stay inside it
+    v3i MaxLast3 = ((Idx2.Dims3 - 1) / Strd3) * Strd3;
+    Last3 = Min(Last3, MaxLast3);
+  }
 
   return grid(First3, (Last3 - First3) / Strd3 + 1, Strd3);
 }
