@@ -2539,14 +2539,22 @@ KMinMax(const T* X, int64_t N, double* Out)
   T Lo = X[0], Hi = X[0];
   T Sm = 0, Sq = 0;
   const T X0 = X[0]; // sums of (x - x0): no cancellation for offset data
-  for (int64_t I = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; I < N; I += int64_t(gridDim.x) * blockDim.x)
+  // a sample: one chunk of blockDim elements out of every Every chunks (the statistics only centre the data and choose
+  // the transform precision); Out[.. + 4] counts the samples
+  const int Every = gridDim.y;
+  int64_t Cnt = 0;
+  for (int64_t C = blockIdx.x; C * Every * blockDim.x < N; C += gridDim.x)
   {
+    const int64_t I = (C * Every) * blockDim.x + threadIdx.x;
+    if (I >= N)
+      continue;
     const T V = X[I];
     Lo = V < Lo ? V : Lo;
     Hi = V > Hi ? V : Hi;
     const T Dv = V - X0;
     Sm += Dv;
     Sq += Dv * Dv;
+    ++Cnt;
   }
   typedef cub::BlockReduce<double, 256> reduce_t;
   __shared__ typename reduce_t::TempStorage T1, T2, T3, T4;
@@ -2554,12 +2562,15 @@ KMinMax(const T* X, int64_t N, double* Out)
   double H = reduce_t(T2).Reduce(double(Hi), cuda::maximum<>{});
   double U = reduce_t(T3).Sum(double(Sm));
   double Q = reduce_t(T4).Sum(double(Sq));
+  __shared__ typename reduce_t::TempStorage T5;
+  double Nc = reduce_t(T5).Sum(double(Cnt));
   if (threadIdx.x == 0)
   {
-    Out[4 * blockIdx.x] = L;
-    Out[4 * blockIdx.x + 1] = H;
-    Out[4 * blockIdx.x + 2] = U;
-    Out[4 * blockIdx.x + 3] = Q;
+    Out[5 * blockIdx.x] = L;
+    Out[5 * blockIdx.x + 1] = H;
+    Out[5 * blockIdx.x + 2] = U;
+    Out[5 * blockIdx.x + 3] = Q;
+    Out[5 * blockIdx.x + 4] = Nc;
   }
 }
 
@@ -2792,7 +2803,7 @@ struct codec_impl
     CK(cudaMalloc(&DSegOff, size_t(NSeg) * 8));
     CK(cudaMalloc(&DTopTree, size_t(2 * NSeg) * 4));
     CK(cudaMalloc(&DTopBits, 8));
-    CK(cudaMalloc(&DMinMax, 4 * 1024 * 8));
+    CK(cudaMalloc(&DMinMax, 5 * 1024 * 8));
     size_t T1 = 0, T2 = 0;
     cub::DeviceScan::ExclusiveScan(nullptr, T1, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), int(D.NUnits));
     cub::DeviceScan::ExclusiveScan(nullptr, T2, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), NSeg);
@@ -3483,13 +3494,14 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   /* value range (for the header and the precision choice) */
   {
     const int NB = 1024;
+    static const int Every = getenv("IDX2GPU_STATS_EVERY") ? atoi(getenv("IDX2GPU_STATS_EVERY")) : 16;
     if (D.F64Input)
-      KMinMax<double><<<NB, 256, 0, S>>>((const double*)DIn, NVals, C.DMinMax);
+      KMinMax<double><<<dim3(NB, Every), 256, 0, S>>>((const double*)DIn, NVals, C.DMinMax);
     else
-      KMinMax<float><<<NB, 256, 0, S>>>((const float*)DIn, NVals, C.DMinMax);
-    std::vector<double> H(4 * NB);
+      KMinMax<float><<<dim3(NB, Every), 256, 0, S>>>((const float*)DIn, NVals, C.DMinMax);
+    std::vector<double> H(5 * NB);
     double X0 = 0;
-    cudaMemcpyAsync(H.data(), C.DMinMax, 4 * NB * 8, cudaMemcpyDeviceToHost, S);
+    cudaMemcpyAsync(H.data(), C.DMinMax, 5 * NB * 8, cudaMemcpyDeviceToHost, S);
     if (D.F64Input)
       cudaMemcpyAsync(&X0, DIn, 8, cudaMemcpyDeviceToHost, S);
     else
@@ -3500,20 +3512,22 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       X0 = X0f;
     }
     cudaStreamSynchronize(S);
-    double Lo = H[0], Hi = H[1], Sum = 0, Sq = 0;
+    double Lo = H[0], Hi = H[1], Sum = 0, Sq = 0, Ns = 0;
     for (int B = 0; B < NB; ++B)
     {
-      Lo = std::min(Lo, H[4 * B]);
-      Hi = std::max(Hi, H[4 * B + 1]);
-      Sum += H[4 * B + 2];
-      Sq += H[4 * B + 3];
+      Lo = std::min(Lo, H[5 * B]);
+      Hi = std::max(Hi, H[5 * B + 1]);
+      Sum += H[5 * B + 2];
+      Sq += H[5 * B + 3];
+      Ns += H[5 * B + 4];
     }
-    const double Md = Sum / double(NVals); // mean of x - x0
+    Ns = std::max(Ns, 1.0);
+    const double Md = Sum / Ns; // mean of x - x0 (sampled)
     C.Hdr = stream_header();
     C.Hdr.Min = Lo;
     C.Hdr.Max = Hi;
     C.Hdr.Center = std::min(Hi, std::max(Lo, X0 + Md));
-    C.Std = std::sqrt(std::max(0.0, Sq / double(NVals) - Md * Md));
+    C.Std = std::sqrt(std::max(0.0, Sq / Ns - Md * Md));
   }
   stream_header& Hd = C.Hdr;
   for (int A = 0; A < 3; ++A)
