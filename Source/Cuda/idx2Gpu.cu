@@ -20,6 +20,7 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -51,6 +52,99 @@ constexpr double Beta97 = -0.052980118572961;
 constexpr double Gamma97 = 0.882911075530934;
 constexpr double Delta97 = 0.443506852043971;
 constexpr double K97 = 1.230174104914001;
+
+/* Double-float number (hi + lo, ~48-bit mantissa): the high-precision transform on GPUs with slow FP64 (the FP32 pipes
+do the arithmetic). Error-free transforms with explicit FMAs (not contracted or reassociated by the compiler). */
+struct df64
+{
+  float hi, lo;
+  df64() = default;
+  __host__ __device__ constexpr df64(float H, float L) : hi(H), lo(L) {}
+  __host__ __device__ constexpr df64(double D) : hi(float(D)), lo(float(D - double(float(D)))) {}
+  __host__ __device__ constexpr df64(float F) : hi(F), lo(0.f) {}
+  __host__ __device__ df64(int I) : df64(double(I)) {}
+  __host__ __device__ explicit operator double() const { return double(hi) + double(lo); }
+  __host__ __device__ explicit operator float() const { return hi + lo; }
+};
+
+#if defined(__CUDA_ARCH__)
+#define DF_ADD(a, b) __fadd_rn(a, b)
+#define DF_SUB(a, b) __fsub_rn(a, b)
+#define DF_MUL(a, b) __fmul_rn(a, b)
+#else
+#define DF_ADD(a, b) ((a) + (b))
+#define DF_SUB(a, b) ((a) - (b))
+#define DF_MUL(a, b) ((a) * (b))
+#endif
+
+/* (the _rn intrinsics are never contracted into FMAs: the error terms stay exact) */
+__host__ __device__ __forceinline__ df64
+QuickTwoSum(float A, float B) // |A| >= |B|
+{
+  const float S = DF_ADD(A, B);
+  return df64(S, DF_SUB(B, DF_SUB(S, A)));
+}
+
+__host__ __device__ __forceinline__ df64
+operator+(df64 A, df64 B)
+{
+  const float S = DF_ADD(A.hi, B.hi), Bb = DF_SUB(S, A.hi);
+  float E = DF_ADD(DF_SUB(A.hi, DF_SUB(S, Bb)), DF_SUB(B.hi, Bb));
+  E = DF_ADD(E, DF_ADD(A.lo, B.lo));
+  return QuickTwoSum(S, E);
+}
+
+__host__ __device__ __forceinline__ df64
+operator-(df64 A)
+{
+  return df64(-A.hi, -A.lo);
+}
+
+__host__ __device__ __forceinline__ df64
+operator-(df64 A, df64 B)
+{
+  return A + (-B);
+}
+
+__host__ __device__ __forceinline__ df64
+operator*(df64 A, df64 B)
+{
+  const float P = DF_MUL(A.hi, B.hi);
+  float E = fmaf(A.hi, B.hi, -P);
+  E = fmaf(A.hi, B.lo, E);
+  E = fmaf(A.lo, B.hi, E);
+  return QuickTwoSum(P, E);
+}
+
+__host__ __device__ __forceinline__ df64& operator+=(df64& A, df64 B) { return A = A + B; }
+__host__ __device__ __forceinline__ df64& operator-=(df64& A, df64 B) { return A = A - B; }
+__host__ __device__ __forceinline__ df64& operator*=(df64& A, df64 B) { return A = A * B; }
+__host__ __device__ __forceinline__ bool operator<(df64 A, df64 B) { return A.hi < B.hi || (A.hi == B.hi && A.lo < B.lo); }
+__host__ __device__ __forceinline__ bool operator>(df64 A, df64 B) { return B < A; }
+
+__host__ __device__ __forceinline__ df64
+Abs(df64 A)
+{
+  return A.hi < 0.f ? -A : A;
+}
+
+/* floor(A) for 0 <= A, saturated to Max (float arithmetic only: hi carries the integer part above 2^24) */
+__device__ __forceinline__ uint32_t
+FloorU32(df64 A, uint32_t Max)
+{
+  const float H = A.hi, L = A.lo;
+  if (!(H < 4294967296.f))
+    return Max;
+  int64_t M;
+  if (H >= 16777216.f) // H is an integer
+    M = int64_t(__float2uint_rz(H)) + __float2int_rd(L);
+  else
+  {
+    const float Fh = floorf(H);
+    M = int64_t(__float2uint_rz(Fh)) + __float2int_rd(__fadd_rn(__fsub_rn(H, Fh), L));
+  }
+  return M < 0 ? 0u : uint32_t(min(int64_t(Max), M));
+}
 
 /* v + Off in the wider of the two types, converted to To */
 template <typename To, typename Ti> __device__ __forceinline__ To
@@ -1058,6 +1152,8 @@ struct coder_tables
   const double* Weights;
   const float* WeightsF;    // float copies (float coder math)
   const float* InvWeightsF; // 1 / weight
+  const df64* WeightsD;     // double-float copies (df64 transform)
+  const df64* InvWeightsD;
 };
 
 struct level_args
@@ -1078,6 +1174,7 @@ struct unit_geo
   int64_t Base, Sx, Sy, Sz;   // level array addressing of the subband grid
   const double *Wx, *Wy, *Wz; // weights at subband index 0 (step Strd)
   const float *Wxf, *Wyf, *Wzf, *Ixf, *Iyf, *Izf;
+  const df64 *Wxd, *Wyd, *Wzd, *Ixd, *Iyd, *Izd;
   int Stx, Sty, Stz;
   int Unit, Chunk;
 };
@@ -1118,6 +1215,12 @@ UnitGeo(const coder_tables& Tb, const level_args& La, int Bk, int Sub, unit_geo*
   G->Ixf = Tb.InvWeightsF + C.WBase[0] + Fx;
   G->Iyf = Tb.InvWeightsF + C.WBase[1] + Fy;
   G->Izf = Tb.InvWeightsF + C.WBase[2] + Fz;
+  G->Wxd = Tb.WeightsD + C.WBase[0] + Fx;
+  G->Wyd = Tb.WeightsD + C.WBase[1] + Fy;
+  G->Wzd = Tb.WeightsD + C.WBase[2] + Fz;
+  G->Ixd = Tb.InvWeightsD + C.WBase[0] + Fx;
+  G->Iyd = Tb.InvWeightsD + C.WBase[1] + Fy;
+  G->Izd = Tb.InvWeightsD + C.WBase[2] + Fz;
   G->Stx = S.Strd[0];
   G->Sty = S.Strd[1];
   G->Stz = S.Strd[2];
@@ -3283,6 +3386,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   const tree_desc& T = *G.T;
   const int NLeaves = T.NLeaves, H = T.Height;
   constexpr bool FM = sizeof(Real) == 4;
+  constexpr bool DF = std::is_same<Real, df64>::value;
   { /* gather in raster order of the subband grid (neighbouring lanes, neighbouring addresses), by leaf index */
     const int Lx = 31 - __clz(T.D[0]), Lxy = Lx + 31 - __clz(T.D[1]);
     const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
@@ -3292,14 +3396,19 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
       const bool XYIn = G.Full || (X < G.SbV[0] && Y < G.SbV[1]);
       const int64_t Axy = G.Base + X * G.Sx + Y * G.Sy;
       const float Wxyf = FM ? __ldg(&G.Wxf[X * G.Stx]) * __ldg(&G.Wyf[Y * G.Sty]) : 0.f;
-      const double Wxy = FM ? 0.0 : __ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty]);
+      const double Wxy = (FM || DF) ? 0.0 : __ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty]);
+      df64 WxyD = df64(0.f);
+      if constexpr (DF)
+        WxyD = G.Wxd[X * G.Stx] * G.Wyd[Y * G.Sty];
 #pragma unroll 4
       for (int R = Tid, Z = Tid >> Lxy; R < NLeaves; R += BS, Z += Dz)
       {
         Real V = Real(0);
         if (XYIn && (G.Full || Z < G.SbV[2]))
         {
-          if (FM)
+          if constexpr (DF)
+            V = Real((WxyD * G.Wzd[Z * G.Stz]) * df64(A[Axy + Z * G.Sz]));
+          else if (FM)
             V = Real((Wxyf * __ldg(&G.Wzf[Z * G.Stz])) * float(A[Axy + Z * G.Sz]));
           else
             V = Real((Wxy * __ldg(&G.Wz[Z * G.Stz])) * double(A[Axy + Z * G.Sz]));
@@ -3321,6 +3430,8 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
           const float W = (__ldg(&G.Wxf[X * G.Stx]) * __ldg(&G.Wyf[Y * G.Sty])) * __ldg(&G.Wzf[Z * G.Stz]);
           V = Real(W * float(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]));
         }
+        else if constexpr (DF)
+          V = Real(((G.Wxd[X * G.Stx] * G.Wyd[Y * G.Sty]) * G.Wzd[Z * G.Stz]) * df64(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]));
         else
         {
           const double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
@@ -3336,6 +3447,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   uint32_t Valid = 0;
   double MaxAbs = 0;
   float MaxF = 0;
+  df64 MaxD = df64(0.f);
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
   {
@@ -3349,6 +3461,12 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
         Vf[K] = float(V);
         MaxF = fmaxf(MaxF, fabsf(Vf[K]));
       }
+      else if constexpr (DF)
+      {
+        const df64 Av = Abs(df64(V));
+        if (MaxD < Av)
+          MaxD = Av;
+      }
       else
         MaxAbs = fmax(MaxAbs, fabs(double(V)));
       Valid |= 1u << K;
@@ -3356,6 +3474,8 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   }
   if (FM)
     MaxAbs = MaxF;
+  if constexpr (DF)
+    MaxAbs = double(MaxD);
   for (int D = 16; D > 0; D >>= 1)
     MaxAbs = fmax(MaxAbs, __shfl_xor_sync(0xFFFFFFFFu, MaxAbs, D));
   if ((Tid & 31) == 0)
@@ -3404,7 +3524,25 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   uint32_t M[LPT];
   uint32_t Neg = 0;
   const uint32_t MMax = P >= 31 ? 0xFFFFFFFFu : ((2u << P) - 1u);
-  if (FM && P <= 22)
+  if (DF && CutAbs > -120 && CutAbs < 120)
+  { // double-float: |v| 2^-cut + rounding (exact scaling), floor in float arithmetic
+    const float Sf = __int_as_float((127 - CutAbs) << 23); // 2^-CutAbs
+    const df64 Rd = df64(float(Rounding));
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+    {
+      M[K] = 0;
+      if ((Valid >> K) & 1)
+      {
+        const df64 V = df64(Vs[Tid * LPT + K + ((Tid * LPT + K) >> 5)]);
+        const df64 Av = Abs(V);
+        M[K] = FloorU32(df64(__fmul_rn(Av.hi, Sf), __fmul_rn(Av.lo, Sf)) + Rd, MMax);
+        if (V.hi < 0.f)
+          Neg |= 1u << K;
+      }
+    }
+  }
+  else if (FM && P <= 22)
   {
     const float Sf = float(Scale), Rf = float(Rounding);
 #pragma unroll
@@ -3703,6 +3841,8 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
   const double Bias = In.RecOffset - Rounding;
   const bool FMd = sizeof(Real) == 4 && E - 1 <= 22;
   const float ScaleF = float(Scale), BiasF = float(Bias);
+  constexpr bool DF = std::is_same<Real, df64>::value;
+  const df64 BiasD = DF ? df64(Bias) : df64(0.f);
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
   {
@@ -3720,6 +3860,13 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
         float Iw = (__ldg(&G.Ixf[X * G.Stx]) * __ldg(&G.Iyf[Y * G.Sty])) * __ldg(&G.Izf[Z * G.Stz]);
         float Vv = (float(Mg) + BiasF) * ScaleF * Iw;
         Val = Real(Ng ? -Vv : Vv);
+      }
+      else if constexpr (DF)
+      { // ((m + bias) 2^cut) (1/wx)(1/wy)(1/wz), m split exactly into two floats
+        df64 Vv = (QuickTwoSum(float(Mg & 0xFFFFFF00u), float(Mg & 0xFFu)) + BiasD) * df64(ScaleF);
+        if (Ng)
+          Vv = -Vv;
+        Val = Real(Vv * ((G.Ixd[X * G.Stx] * G.Iyd[Y * G.Sty]) * G.Izd[Z * G.Stz]));
       }
       else
       {
@@ -4317,6 +4464,8 @@ struct codec_impl
   double* DWeights = nullptr;
   float* DWeightsF = nullptr;
   float* DInvWeightsF = nullptr;
+  df64* DWeightsD = nullptr;
+  df64* DInvWeightsD = nullptr;
   int* DUnitChunk = nullptr;
   /* work */
   void* Levels[MaxLevels] = {};
@@ -4375,6 +4524,26 @@ struct codec_impl
       cudaEventDestroy(EvModel);
   }
   uint64_t* DScal = nullptr; // KScalars output
+  /* the high-precision transform in double-float on GPUs with slow FP64 (IDX2GPU_DF64=0/1 forces it) */
+  int Df64 = -1;
+  bool UseDf64(const char* Force = nullptr)
+  {
+    if (Force)
+      return atoi(Force) != 0;
+    if (Df64 < 0)
+    {
+      const char* E = getenv("IDX2GPU_DF64");
+      int Dev = 0, R = 1;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&R, cudaDevAttrSingleToDoublePrecisionPerfRatio, Dev);
+      Df64 = E ? (atoi(E) ? 1 : 0) : (R > 4 ? 1 : 0);
+#if defined(IDX2_GPU_NOFMAD)
+      if (!E)
+        Df64 = 0; // bit-exact with the CPU: native double
+#endif
+    }
+    return Df64 == 1;
+  }
   /* pinned staging for small device-to-host reads (pageable copies serialize at ~7 us each) */
   uint8_t* HPin = nullptr;
   size_t PinCap = 0;
@@ -4396,8 +4565,8 @@ struct codec_impl
 
   void FreeTables()
   {
-    cudaFree(DSub); cudaFree(DTrees); cudaFree(DLeafPos); cudaFree(DChunks); cudaFree(DWeights); cudaFree(DWeightsF); cudaFree(DInvWeightsF); cudaFree(DUnitChunk);
-    DSub = nullptr; DTrees = nullptr; DLeafPos = nullptr; DChunks = nullptr; DWeights = nullptr; DWeightsF = nullptr; DInvWeightsF = nullptr; DUnitChunk = nullptr;
+    cudaFree(DSub); cudaFree(DTrees); cudaFree(DLeafPos); cudaFree(DChunks); cudaFree(DWeights); cudaFree(DWeightsF); cudaFree(DInvWeightsF); cudaFree(DWeightsD); cudaFree(DInvWeightsD); cudaFree(DUnitChunk);
+    DSub = nullptr; DTrees = nullptr; DLeafPos = nullptr; DChunks = nullptr; DWeights = nullptr; DWeightsF = nullptr; DInvWeightsF = nullptr; DWeightsD = nullptr; DInvWeightsD = nullptr; DUnitChunk = nullptr;
   }
   void Free()
   {
@@ -4462,7 +4631,10 @@ struct codec_impl
         !Upload(&DChunks, Plan.Chunks) || !Upload(&DWeights, Plan.Weights) ||
         !Upload(&DWeightsF, std::vector<float>(Plan.Weights.begin(), Plan.Weights.end())) ||
         !Upload(&DInvWeightsF, [&] { std::vector<float> V(Plan.Weights.size()); for (size_t I = 0; I < V.size(); ++I)
-                                       V[I] = Plan.Weights[I] != 0 ? float(1.0 / Plan.Weights[I]) : 0.f; return V; }()) || !Upload(&DUnitChunk, UnitChunk))
+                                       V[I] = Plan.Weights[I] != 0 ? float(1.0 / Plan.Weights[I]) : 0.f; return V; }()) || !Upload(&DUnitChunk, UnitChunk) ||
+        !Upload(&DWeightsD, std::vector<df64>(Plan.Weights.begin(), Plan.Weights.end())) ||
+        !Upload(&DInvWeightsD, [&] { std::vector<df64> V(Plan.Weights.size()); for (size_t I = 0; I < V.size(); ++I)
+                                       V[I] = df64(Plan.Weights[I] != 0 ? 1.0 / Plan.Weights[I] : 0.0); return V; }()))
       return false;
     for (int L = 0; L < D.NLevels; ++L)
     {
@@ -4701,6 +4873,8 @@ struct codec_impl
     T.Weights = DWeights;
     T.WeightsF = DWeightsF;
     T.InvWeightsF = DInvWeightsF;
+    T.WeightsD = DWeightsD;
+    T.InvWeightsD = DInvWeightsD;
     return T;
   }
 
@@ -6105,7 +6279,9 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     cudaMemcpyToSymbol(GHist3, Z.data(), 8 * 64 * 64 * 8);
     cudaMemcpyToSymbol(GHistOn, &On, 4);
   }
-  bool Ok = Hd.F32Transform ? C.EncodeT<float>(DIn, Tolerance, S) : C.EncodeT<double>(DIn, Tolerance, S);
+  bool Ok = Hd.F32Transform ? C.EncodeT<float>(DIn, Tolerance, S)
+          : C.UseDf64()      ? C.EncodeT<df64>(DIn, Tolerance, S)
+                             : C.EncodeT<double>(DIn, Tolerance, S);
   if (!Ok)
     return 0;
   Hd.Version = C.V5 ? 5 : 4;
@@ -6367,7 +6543,9 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
   KSegTablesDec<<<(NSeg + 127) / 128, 128, 0, S>>>(Tab, C.DTopBits, C.DSegOff, NU, NSeg, C.DExps, C.DTot);
   TmpBytes = C.CubTmpBytes;
   cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DTot, C.DUnitOff, cuda::std::plus<>{}, uint64_t(0), NU, S);
-  bool Ok = Hd.F32Transform ? C.DecodeT<float>(DOut, DComp, S) : C.DecodeT<double>(DOut, DComp, S);
+  bool Ok = Hd.F32Transform ? C.DecodeT<float>(DOut, DComp, S)
+          : C.UseDf64(getenv("IDX2GPU_DF64D")) ? C.DecodeT<df64>(DOut, DComp, S)
+                             : C.DecodeT<double>(DOut, DComp, S);
   return Ok;
 }
 

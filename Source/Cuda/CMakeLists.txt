@@ -13,6 +13,7 @@ set_target_properties(idx2Gpu PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION
 target_compile_options(idx2Gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --expt-relaxed-constexpr>)
 if (IDX2_GPU_NOFMAD)
   target_compile_options(idx2Gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+  target_compile_definitions(idx2Gpu PRIVATE IDX2_GPU_NOFMAD=1)
 endif()
 
 # nvCOMP (lossless ANS stage): -DIDX2_NVCOMP_DIR=<prefix with include/nvcomp and lib64/libnvcomp.so>
