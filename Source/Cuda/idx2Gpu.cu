@@ -2568,7 +2568,7 @@ constexpr int NDCtx = 256;  // d contexts: class * 32 + Ep
 constexpr int DStride = 34; // cumulative frequencies per d context (d <= 31: 33 used)
 constexpr int NMCtx = 48;   // mask contexts: class * 6 + bucket(Ep)
 constexpr int MStride = 258;
-constexpr int DLutBits = 5, MLutBits = 6;
+constexpr int DLutBits = 7, MLutBits = 8; // decoder slot -> first candidate symbol (finer buckets: shorter search)
 constexpr int CumMBase = NDCtx * DStride; // the mask tables follow the d tables
 constexpr int NCum = CumMBase + NMCtx * MStride;
 constexpr int HistN = NDCtx * 32 + NMCtx * 256; // histogram keys: d: ctx * 32 + d; masks: NDCtx * 32 + ctx * 256 + m
@@ -3920,11 +3920,15 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
       Out(R, Real(0));
     return;
   }
+  /* float math (FMd): the weights are applied in the raster-order write-out (x, y fixed per thread), so the leaf
+  positions are needed only for partial units or the double math */
+  const bool FMd = sizeof(Real) == 4 && E - 1 <= 22;
+  const bool NeedPos = !G.Full || !FMd;
   uint32_t Pos[LPT];
   uint32_t Valid = 0;
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
-    Pos[K] = Tid * LPT + K < NLeaves ? __ldg(&G.LeafPos[Tid * LPT + K]) : 0u;
+    Pos[K] = (NeedPos && Tid * LPT + K < NLeaves) ? __ldg(&G.LeafPos[Tid * LPT + K]) : 0u;
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
     if (Tid * LPT + K < NLeaves && (G.Full || LeafValid(G, Pos[K])))
@@ -3977,7 +3981,6 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
   }
   const double Scale = ldexp(1.0, Cut);
   const double Bias = In.RecOffset - Rounding;
-  const bool FMd = sizeof(Real) == 4 && E - 1 <= 22;
   const float ScaleF = float(Scale), BiasF = float(Bias);
   constexpr bool DF = std::is_same<Real, df64>::value;
   const df64 BiasD = DF ? df64(Bias) : df64(0.f);
@@ -3994,9 +3997,8 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
       const uint32_t Mg = (1u << Eb) | (Eb ? (R >> 1) & ((1u << Eb) - 1u) : 0u);
       const bool Ng = R & 1u;
       if (FMd)
-      {
-        float Iw = (__ldg(&G.Ixf[X * G.Stx]) * __ldg(&G.Iyf[Y * G.Sty])) * __ldg(&G.Izf[Z * G.Stz]);
-        float Vv = (float(Mg) + BiasF) * ScaleF * Iw;
+      { // ((m + bias) scale), weighted at the write-out
+        const float Vv = (float(Mg) + BiasF) * ScaleF;
         Val = Real(Ng ? -Vv : Vv);
       }
       else if constexpr (DF)
@@ -4020,6 +4022,12 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
   }
   __syncthreads();
   const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
+  auto Weighted = [&](int R, Real V) -> Real { // FMd: v * ((1/wx 1/wy) 1/wz)
+    if (!FMd)
+      return V;
+    const int X = R & (T.D[0] - 1), Y = (R >> Lx) & (T.D[1] - 1), Z = R >> Lxy;
+    return Real(float(V) * ((__ldg(&G.Ixf[X * G.Stx]) * __ldg(&G.Iyf[Y * G.Sty])) * __ldg(&G.Izf[Z * G.Stz])));
+  };
   if (Dense)
   {
     Real* Du = Dense + int64_t(G.Unit - DenseFirst) * NLeaves;
@@ -4027,7 +4035,7 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
     for (int R = Tid; R < NLeaves; R += blockDim.x)
     {
       const int I = __ldg(&Inv[R]);
-      Du[R] = Vs[I + (I >> 5)];
+      Du[R] = Weighted(R, Vs[I + (I >> 5)]);
     }
     return;
   }
@@ -4035,7 +4043,7 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
   for (int R = Tid; R < NLeaves; R += blockDim.x)
   {
     const int I = __ldg(&Inv[R]);
-    Out(R, Vs[I + (I >> 5)]);
+    Out(R, Weighted(R, Vs[I + (I >> 5)]));
   }
 }
 
