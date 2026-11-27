@@ -3890,15 +3890,15 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
 }
 
 /* Decoder v5: the magnitudes of a unit from its leaf planes and tails, dequantized and scattered */
-template <typename Real> __global__ void
-KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In, const int8_t* VAll, int Mode,
-       Real* Dense, int DenseFirst)
+template <typename Real> __device__ __forceinline__ void
+ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double Rounding, const dec_in& In,
+          const int8_t* VAll, int Mode, Real* Dense, int DenseFirst, int Bi)
 { // Dense: unit-major raster output (empty units are not written) // Mode 0: every unit; 1: the empty units only (zeros); 2: the non-empty units only // dynamic shared memory: the unit's values by leaf index (padded), written out leaf by leaf (coalesced)
   extern __shared__ unsigned char SmemRaw[];
   Real* Vs = (Real*)SmemRaw;
   __shared__ int Buf[96];
   const int Tid = threadIdx.x;
-  const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
+  const int Sub = Bi % La.NSub, Bk = Bi / La.NSub;
   unit_geo G;
   UnitGeo(Tb, La, Bk, Sub, &G);
   const tree_desc& T = *G.T;
@@ -4045,6 +4045,45 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
     const int I = __ldg(&Inv[R]);
     Out(R, Weighted(R, Vs[I + (I >> 5)]));
   }
+}
+
+/* one block per unit (List == nullptr), or blocks looping over the listed blocks (the non-empty units of a dense
+level: an empty unit writes nothing there) */
+template <typename Real> __global__ void
+KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In, const int8_t* VAll, int Mode,
+       Real* Dense, int DenseFirst, const int* List, const int* ListCnt)
+{
+  if (!List)
+  {
+    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, int(blockIdx.x));
+    return;
+  }
+  const int N = *ListCnt;
+  for (int I = blockIdx.x; I < N; I += gridDim.x)
+  {
+    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, __ldg(&List[I]));
+    __syncthreads(); // shared memory reused by the next unit
+  }
+}
+
+/* the blocks (Bk * NSub + Sub) of a level whose unit is not empty */
+__global__ void
+KListUnits(coder_tables Tb, level_args La, const uint8_t* Exps, int NBlocks, int* List, int* Cnt)
+{
+  const int B = blockIdx.x * blockDim.x + threadIdx.x;
+  bool On = false;
+  if (B < NBlocks)
+  {
+    const int Sub = B % La.NSub, Bk = B / La.NSub;
+    On = Exps[Tb.Chunks[La.ChunkBegin + Sub].UnitBase + Bk] != 0;
+  }
+  const unsigned M = __ballot_sync(0xFFFFFFFFu, On);
+  int Base = 0;
+  if ((threadIdx.x & 31) == 0 && M)
+    Base = atomicAdd(Cnt, __popc(M));
+  Base = __shfl_sync(0xFFFFFFFFu, Base, 0);
+  if (On)
+    List[Base + __popc(M & ((1u << (threadIdx.x & 31)) - 1u))] = B;
 }
 
 /* ------------------------------------------------------------------------------------------------
@@ -4412,15 +4451,66 @@ KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint6
 
 /* decoder: sequential (truncated binary codes), one thread, the tree in shared memory when it fits */
 __global__ void
-KTopTableDec(const uint32_t* In, int NSeg, uint32_t* Tree, uint32_t* SegLen, uint64_t* TopBits)
-{
+KTopTableDec(const uint32_t* In, int NSeg, uint32_t* Tree, uint32_t* SegLen, uint64_t* TopBits, int NWords)
+{ // NWords > 0: the table bits are staged in shared memory after the tree (a chain of dependent reads otherwise)
   extern __shared__ uint32_t TSm[];
   uint32_t* T = Tree ? Tree : TSm;
+  uint32_t* Bits = TSm + (Tree ? 0 : 2 * NSeg);
+  for (int I = threadIdx.x; I < NWords; I += blockDim.x)
+    Bits[I] = __ldg(&In[I]);
+  if (NWords)
+    __syncthreads();
   if (threadIdx.x == 0)
   {
-    bit_src S{ In, 0 };
-    BicGet(S, T, NSeg);
-    *TopBits = S.Pos;
+    if (NWords)
+    { // BicGet with shared-memory reads
+      uint64_t Pos = 0;
+      auto Run = [&](int Len) -> uint32_t {
+        if (Len <= 0)
+          return 0u;
+        const uint64_t Wd = Pos >> 5;
+        const int Sh = int(Pos & 31);
+        uint64_t X = Bits[Wd];
+        if (Sh + Len > 32)
+          X |= uint64_t(Bits[Wd + 1]) << 32;
+        Pos += uint64_t(Len);
+        const uint32_t R = uint32_t(X >> Sh);
+        return Len == 32 ? R : (R & ((1u << Len) - 1u));
+      };
+      if (NSeg > 0)
+      {
+        { // gamma
+          const uint64_t Wd = Pos >> 5;
+          const int Sh = int(Pos & 31);
+          const uint64_t X = (uint64_t(Bits[Wd]) | (uint64_t(Bits[Wd + 1]) << 32)) >> Sh;
+          const int K = __ffs(uint32_t(X)) - 1;
+          Pos += uint64_t(K + 1);
+          T[0] = K ? ((1u << K) | Run(K)) : 1u;
+        }
+        for (int P = 0; P + 1 < NSeg; ++P)
+        {
+          const uint32_t Pa = T[P];
+          uint32_t V = 1;
+          if (Pa > 1)
+          {
+            const int K = 32 - __clz(Pa - 1);
+            const uint32_t Short = uint32_t((uint64_t(1) << K) - Pa);
+            const uint32_t X = K > 1 ? Run(K - 1) : 0u;
+            V = X < Short ? X + 1 : (((X - Short) << 1) | Run(1)) + Short + 1;
+          }
+          const uint32_t L = ((V + Pa) & 1u) == 0 ? 1 + (Pa - V) / 2 : (Pa + V + 1) / 2;
+          T[2 * P + 1] = L;
+          T[2 * P + 2] = Pa - L + 1;
+        }
+      }
+      *TopBits = Pos;
+    }
+    else
+    {
+      bit_src S{ In, 0 };
+      BicGet(S, T, NSeg);
+      *TopBits = S.Pos;
+    }
   }
   __syncthreads();
   for (int I = threadIdx.x; I < NSeg; I += blockDim.x)
@@ -4666,6 +4756,10 @@ struct codec_impl
     if (HPin)
       cudaFreeHost(HPin);
     cudaFree(DScal);
+    cudaFree(DList);
+    cudaFree(DListCnt);
+    for (int L = 0; L < MaxLevels; ++L)
+      cudaFree(DDenseL[L]);
     if (EvModel)
       cudaEventDestroy(EvModel);
     if (SEnc)
@@ -5377,11 +5471,29 @@ struct codec_impl
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     const Real* Low = nullptr;
     const int* LL = nullptr;
+    static const bool OvlEnv = !(getenv("IDX2GPU_DECOVL") && atoi(getenv("IDX2GPU_DECOVL")) == 0);
+    const bool Ovl = OvlEnv && Hdr.Version == 5 && !ReconSplit && OvlInit();
+    if (Ovl)
+    { // the per-level reconstructions (coarse to fine) on the second stream, overlapping the lifting
+      CK(cudaEventRecord(EvJoin, S));
+      CK(cudaStreamWaitEvent(SEnc, EvJoin, 0));
+      for (int L = D.NLevels - 1; L >= 0; --L)
+      {
+        if (!DecodeLevel<Real>(L, (Real*)Levels[L], In, SEnc))
+          return false;
+        CK(cudaEventRecord(EvLev[L], SEnc));
+      }
+    }
     for (int L = D.NLevels - 1; L >= 0; --L)
     {
       const level_desc& Lv = D.Levels[L];
       Real* A = (Real*)Levels[L];
-      if (!DecodeLevel<Real>(L, A, In, S))
+      if (Ovl)
+      {
+        CK(cudaStreamWaitEvent(S, EvLev[L], 0));
+        UseLevelDense(L);
+      }
+      else if (!DecodeLevel<Real>(L, A, In, S))
         return false;
       if (L + 1 == D.NLevels)
       { // coarsest level: in place with the per-axis kernels
@@ -5565,8 +5677,20 @@ struct codec_impl
   /* v5 decoder: unit-major detail coefficients for the inverse lifting (levels made of parity subbands) */
   void* DDense = nullptr;
   size_t DenseBytes = 0;
+  int* DList = nullptr;    // KRecon: the non-empty units of a dense level
+  int* DListCnt = nullptr; // per level
   bool CurDense = false; // the next Lift3I reads DDense with CurDn
   dense_desc CurDn = {};
+  void* DDenseL[MaxLevels] = {};
+  size_t DenseBytesL[MaxLevels] = {};
+  bool LvDense[MaxLevels] = {};
+  dense_desc LvDn[MaxLevels] = {};
+  void UseLevelDense(int L)
+  { // the next Lift3I reads level L's dense coefficients (if any)
+    CurDense = LvDense[L];
+    CurDn = LvDn[L];
+    DDense = DDenseL[L];
+  }
   bool DenseLevel(int L, dense_desc* Dd, int* First) const
   {
     static const bool Off = (getenv("IDX2GPU_DENSE") && atoi(getenv("IDX2GPU_DENSE")) == 0) ||
@@ -5643,21 +5767,44 @@ struct codec_impl
     CK(cudaFuncSetAttribute(KRecon<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(std::max<size_t>(SmR, 1))));
     Real* Dense = nullptr;
     int First = 0;
-    CurDense = false;
-    if (Mode != 1 && DenseLevel(L, &CurDn, &First))
-    {
-      const size_t Need = size_t(CurDn.NL) * size_t(NBk * La.NSub) * sizeof(Real);
-      if (Need > DenseBytes)
+    LvDense[L] = false;
+    if (Mode != 1 && DenseLevel(L, &LvDn[L], &First))
+    { // one buffer per level: the levels' reconstructions may run ahead of the lifting (second stream)
+      const size_t Need = size_t(LvDn[L].NL) * size_t(NBk * La.NSub) * sizeof(Real);
+      if (Need > DenseBytesL[L])
       {
-        cudaFree(DDense);
-        DenseBytes = Need;
-        CK(cudaMalloc(&DDense, DenseBytes));
+        cudaFree(DDenseL[L]);
+        DenseBytesL[L] = Need;
+        CK(cudaMalloc(&DDenseL[L], Need));
       }
-      Dense = (Real*)DDense;
-      CurDense = true;
+      Dense = (Real*)DDenseL[L];
+      LvDense[L] = true;
     }
-    KRecon<Real><<<unsigned(NBk * La.NSub), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV, Mode,
-                                                        Dense, First);
+    UseLevelDense(L);
+    static const bool ListOn = !(getenv("IDX2GPU_RECONLIST") && atoi(getenv("IDX2GPU_RECONLIST")) == 0);
+    if (Dense && ListOn)
+    { // the non-empty units only, by a grid that fills the GPU once
+      const int NBl = NBk * La.NSub;
+      if (!DList)
+      {
+        CK(cudaMalloc(&DList, size_t(std::max(1, Plan.Desc.NUnits)) * 4));
+        CK(cudaMalloc(&DListCnt, MaxLevels * 4));
+      }
+      CK(cudaMemsetAsync(DListCnt + L, 0, 4, S));
+      KListUnits<<<unsigned((NBl + 255) / 256), 256, 0, S>>>(Tables(), La, In.Exps, NBl, DList, DListCnt + L);
+      static int NSM = 0;
+      if (!NSM)
+      {
+        int Dev = 0;
+        cudaGetDevice(&Dev);
+        cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
+      }
+      KRecon<Real><<<unsigned(std::min(NBl, 8 * NSM)), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In,
+                                                                     DV, Mode, Dense, First, DList, DListCnt + L);
+    }
+    else
+      KRecon<Real><<<unsigned(NBk * La.NSub), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV, Mode,
+                                                            Dense, First, nullptr, nullptr);
     CK(cudaGetLastError());
     return true;
   }
@@ -6888,7 +7035,12 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
   }
   {
     const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0;
-    KTopTableDec<<<1, 256, TopSm, S>>>(Tab, NSeg, TopSm ? nullptr : C.DTopTree, C.DSegLen, C.DTopBits);
+    const int TabWords = int((Hd.TableBits + 31) / 32) + 2;
+    const bool Stage = TopSm && TopSm + size_t(TabWords) * 4 <= 96 * 1024;
+    const size_t Sm = Stage ? TopSm + size_t(TabWords) * 4 : TopSm;
+    if (Sm > 48 * 1024)
+      CK(cudaFuncSetAttribute(KTopTableDec, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    KTopTableDec<<<1, 256, Sm, S>>>(Tab, NSeg, TopSm ? nullptr : C.DTopTree, C.DSegLen, C.DTopBits, Stage ? TabWords : 0);
   }
   size_t TmpBytes = C.CubTmpBytes;
   cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
