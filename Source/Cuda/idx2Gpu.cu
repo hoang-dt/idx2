@@ -2553,7 +2553,7 @@ KHist(const uint16_t* Pk, const uint64_t* Tot, unsigned* Hist)
 /* encoder model, one warp per context: normalized 12-bit frequencies (every symbol seen keeps >= 1; the excess is
 taken from the largest frequencies, the deficit given to the most frequent symbol), cumulative table, presence flag */
 __global__ void __launch_bounds__(32)
-KNormFreq(const unsigned* Hist, uint16_t* Cum, uint8_t* Pres, uint32_t* STab)
+KNormFreq(const unsigned* Hist, uint16_t* Cum, uint8_t* Pres, uint2* STab)
 {
   const int Cx = blockIdx.x, Lane = threadIdx.x;
   const bool Dc = Cx < NDCtx;
@@ -2629,8 +2629,13 @@ KNormFreq(const unsigned* Hist, uint16_t* Cum, uint8_t* Pres, uint32_t* STab)
     const int Sy = Lane + 32 * K;
     if (Sy < St)
       Cm[Sy] = uint16_t(Sy < N ? Acc + Ex : (1 << RansQ));
-    if (Sy < N)
-      STab[HistKey(Cx, Sy)] = uint32_t(Acc + Ex) | (uint32_t(F[K]) << 16);
+    if (Sy < N && F[K])
+    { // exact division by F (Granlund-Montgomery, 33-bit magic as 32 bits + add-and-shift)
+      const uint32_t Fd = uint32_t(F[K]);
+      const int L = Fd > 1 ? 32 - __clz(Fd - 1) : 0;
+      const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fd)) / Fd + 1);
+      STab[HistKey(Cx, Sy)] = make_uint2(Mg, uint32_t(Acc + Ex) | (Fd << 12) | (uint32_t(L) << 25));
+    }
     Acc += Tk;
   }
   for (int S = 256 + Lane; S < St; S += 32)
@@ -3161,7 +3166,7 @@ KClearLP(bfs_args B)
 
 /* rANS encoder, one warp per warp of KBfs: its recorded steps backwards (words backwards into Words[S0 ..)) */
 __global__ void __launch_bounds__(128)
-KRansEnc(bfs_args B, const uint32_t* STab, uint16_t* Words, uint32_t* NWords, uint32_t* States)
+KRansEnc(bfs_args B, const uint2* STab, uint16_t* Words, uint32_t* NWords, uint32_t* States)
 {
   const int Lane = threadIdx.x & 31;
   const unsigned LtM = (1u << Lane) - 1u;
@@ -3174,8 +3179,8 @@ KRansEnc(bfs_args B, const uint32_t* STab, uint16_t* Words, uint32_t* NWords, ui
   uint64_t P = S1;
   uint32_t X = 0x80000000u | GetRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
   const int NSt = int(B.NSteps[Wp]);
-  __shared__ uint32_t SbAll[4][1024]; // a chunk of 32 steps: <= 1024 symbols
-  uint32_t* Sb = SbAll[threadIdx.x >> 5];
+  __shared__ uint2 SbAll[4][1024]; // a chunk of 32 steps: <= 1024 symbols
+  uint2* Sb = SbAll[threadIdx.x >> 5];
   for (int K1 = NSt; K1 > 0; K1 -= 32)
   {
     const int K0 = max(0, K1 - 32), Nk = K1 - K0;
@@ -3192,13 +3197,10 @@ KRansEnc(bfs_args B, const uint32_t* STab, uint16_t* Words, uint32_t* NWords, ui
       const unsigned M = __shfl_sync(0xFFFFFFFFu, Mj, J);
       const int Off = __shfl_sync(0xFFFFFFFFu, Ex, J);
       const bool Act = (M >> Lane) & 1;
-      uint32_t F = 1, Cl = 0;
+      uint2 E = make_uint2(0, 0);
       if (Act)
-      {
-        const uint32_t E = Sb[Off + __popc(M & LtM)];
-        Cl = E & 0xFFFFu;
-        F = E >> 16;
-      }
+        E = Sb[Off + __popc(M & LtM)];
+      const uint32_t F = (E.y >> 12) & 0x1FFFu;
       const bool Emit = Act && uint64_t(X) >= (uint64_t(F) << (32 - RansQ));
       const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
       Ptr -= __popc(Bm);
@@ -3208,7 +3210,12 @@ KRansEnc(bfs_args B, const uint32_t* STab, uint16_t* Words, uint32_t* NWords, ui
         X >>= 16;
       }
       if (Act)
-        X = ((X / F) << RansQ) + (X % F) + Cl;
+      { // x' = (x / f) * 2^12 + x % f + c = x + c + q (2^12 - f)
+        const int L = int(E.y >> 25);
+        const uint32_t T = __umulhi(E.x, X);
+        const uint32_t Q = (T + ((X - T) >> min(L, 1))) >> max(L - 1, 0);
+        X = X + (E.y & 0xFFFu) + Q * ((1u << RansQ) - F);
+      }
     }
     P = Pc;
     __syncwarp();
@@ -3251,7 +3258,7 @@ KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uin
 }
 
 /* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits) */
-template <typename Real> __global__ void
+template <typename Real> __global__ void __launch_bounds__(256, 4)
 KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
          uint32_t* Cnt, int SigBytes)
 { // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
@@ -3845,6 +3852,110 @@ KUnitTotals(const uint32_t* Sizes, const uint8_t* Exps, int NU, uint32_t* Tot)
   Tot[U] = T;
 }
 
+__device__ __forceinline__ int
+BsbinLen(uint32_t V, uint32_t R);
+
+/* BicPut by one warp (N <= 64, T in shared memory, leaves T[N - 1 ..] set): sums, code lengths, warp prefix, the codes
+written at Pos (Out zeroed; nullptr: count only); returns the bit count */
+__device__ int
+WarpBicPut(uint32_t* T, int N, uint32_t* Out, uint64_t Pos)
+{
+  const int Lane = threadIdx.x & 31;
+  if (N <= 0)
+    return 0;
+  __syncwarp();
+  if (N >= 2)
+    for (int D = 31 - __clz(N - 1); D >= 0; --D)
+    {
+      const int P = (1 << D) - 1 + Lane;
+      if (Lane < (1 << D) && P <= N - 2)
+        T[P] = T[2 * P + 1] + T[2 * P + 2] - 1;
+      __syncwarp();
+    }
+  /* entries 2 lane, 2 lane + 1: 0 = gamma(T[0]), 1 + P = bsbin of node P */
+  uint32_t V[2], R[2];
+  int Ln[2];
+#pragma unroll
+  for (int J = 0; J < 2; ++J)
+  {
+    const int E = 2 * Lane + J;
+    Ln[J] = 0;
+    V[J] = 0;
+    R[J] = 0;
+    if (E < N)
+    {
+      if (E == 0)
+      {
+        V[J] = T[0];
+        Ln[J] = 2 * (31 - __clz(T[0])) + 1;
+      }
+      else
+      {
+        const int P = E - 1;
+        const uint32_t L = T[2 * P + 1], Rr = T[2 * P + 2];
+        R[J] = T[P];
+        V[J] = L <= Rr ? Rr - L + 1 : L - Rr;
+        Ln[J] = BsbinLen(V[J], R[J]);
+      }
+    }
+  }
+  int Tot;
+  const int Ex = WarpExcl(Ln[0] + Ln[1], &Tot);
+  if (Out)
+  {
+    bit_sink S{ Out, Pos + uint64_t(Ex) };
+#pragma unroll
+    for (int J = 0; J < 2; ++J)
+      if (2 * Lane + J < N)
+      {
+        if (2 * Lane + J == 0)
+          GammaPut(S, V[J]);
+        else
+          BsbinPut(S, V[J], R[J]);
+      }
+  }
+  __syncwarp();
+  return Tot;
+}
+
+/* one warp per segment (the exponent tree, then the totals of the non-empty units); Out == nullptr: count the bits
+into SegLen */
+__global__ void __launch_bounds__(128)
+KSegTablesW(const uint8_t* Exps, const uint32_t* Tot, int NU, int NSeg, uint32_t* Out, const uint64_t* TopBits,
+            const uint64_t* SegOff, uint32_t* SegLen)
+{
+  __shared__ uint32_t TAll[4][2 * SegUnits];
+  const int Lane = threadIdx.x & 31;
+  const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (Sg >= NSeg)
+    return;
+  uint32_t* T = TAll[threadIdx.x >> 5];
+  const int U0 = Sg * SegUnits, N = min(SegUnits, NU - U0);
+  const uint64_t Pos = Out ? *TopBits + SegOff[Sg] : 0;
+  uint32_t E[2], Tt[2];
+#pragma unroll
+  for (int J = 0; J < 2; ++J)
+  {
+    const int I = Lane + 32 * J;
+    E[J] = I < N ? Exps[U0 + I] : 0u;
+    Tt[J] = I < N ? Tot[U0 + I] : 0u;
+    if (I < N)
+      T[N - 1 + I] = E[J] + 1;
+  }
+  const int B1 = WarpBicPut(T, N, Out, Pos);
+  /* the non-empty units' totals, in unit order */
+  const unsigned M0 = __ballot_sync(0xFFFFFFFFu, E[0] != 0), M1 = __ballot_sync(0xFFFFFFFFu, E[1] != 0);
+  const int M = __popc(M0) + __popc(M1);
+  const unsigned LtM = (1u << Lane) - 1u;
+  if (E[0])
+    T[M - 1 + __popc(M0 & LtM)] = Tt[0] + 1;
+  if (E[1])
+    T[M - 1 + __popc(M0) + __popc(M1 & LtM)] = Tt[1] + 1;
+  const int B2 = WarpBicPut(T, M, Out, Pos + uint64_t(B1));
+  if (!Out && Lane == 0)
+    SegLen[Sg] = uint32_t(B1 + B2);
+}
+
 /* one thread per segment; Out == nullptr: count the bits into SegLen */
 __global__ void
 KSegTables(const uint8_t* Exps, const uint32_t* Tot, int NU, int NSeg, uint32_t* Out, const uint64_t* TopBits,
@@ -4225,6 +4336,8 @@ struct codec_impl
     if (HPin)
       cudaFreeHost(HPin);
     cudaFree(DScal);
+    if (EvModel)
+      cudaEventDestroy(EvModel);
   }
   uint64_t* DScal = nullptr; // KScalars output
   /* pinned staging for small device-to-host reads (pageable copies serialize at ~7 us each) */
@@ -5015,7 +5128,8 @@ struct codec_impl
   std::vector<uint16_t> HCum;
   std::vector<uint8_t> HPres; // encoder: context present
   uint8_t* DPres = nullptr;
-  uint32_t* DSTab = nullptr; // encoder: (cum | freq << 16) by histogram key
+  cudaEvent_t EvModel = nullptr;
+  uint2* DSTab = nullptr; // encoder: (division magic, cum | freq << 12 | shift << 25) by histogram key
   std::vector<uint8_t> HLut;
 
   void BuildLut()
@@ -5089,7 +5203,7 @@ struct codec_impl
     CK(cudaMalloc(&DHist, HistN * 4));
     CK(cudaMalloc(&DCum, NCum * 2));
     CK(cudaMalloc(&DPres, NDCtx + NMCtx));
-    CK(cudaMalloc(&DSTab, HistN * 4));
+    CK(cudaMalloc(&DSTab, HistN * 8));
     CK(cudaMalloc(&DLut, NLut));
     (void)NS;
     return SetupUnitInfo();
@@ -5419,6 +5533,16 @@ struct codec_impl
     KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab);
     HCum.resize(NCum);
     HPres.resize(NDCtx + NMCtx);
+    const size_t PinB = size_t(NW) * 12 + 4 + size_t(NCum) * 2 + HPres.size();
+    uint8_t* Pn = Pin(PinB);
+    if (!Pn)
+      return false;
+    uint8_t* PnC = Pn + size_t(NW) * 12 + 4;
+    CK(cudaMemcpyAsync(PnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
+    CK(cudaMemcpyAsync(PnC + size_t(NCum) * 2, DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
+    if (!EvModel)
+      CK(cudaEventCreateWithFlags(&EvModel, cudaEventDisableTiming));
+    CK(cudaEventRecord(EvModel, S));
     std::vector<uint32_t> Nw(std::max(1, NW)), Sb(std::max(1, NW));
     std::vector<int> Cu(NW + 1);
     if (NW)
@@ -5427,27 +5551,11 @@ struct codec_impl
       Ba.Carry = Payload;
       KRansEnc<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       CK(cudaGetLastError());
-    }
-    const size_t PinB = size_t(NW) * 12 + 4 + size_t(NCum) * 2 + HPres.size();
-    uint8_t* Pn = Pin(PinB);
-    if (!Pn)
-      return false;
-    if (NW)
-    {
       CK(cudaMemcpyAsync(Pn, DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
       CK(cudaMemcpyAsync(Pn + size_t(NW) * 4, DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
       CK(cudaMemcpyAsync(Pn + size_t(NW) * 8, DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
     }
-    uint8_t* PnC = Pn + size_t(NW) * 12 + 4;
-    CK(cudaMemcpyAsync(PnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
-    CK(cudaMemcpyAsync(PnC + size_t(NCum) * 2, DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
-    CK(cudaStreamSynchronize(S));
-    if (NW)
-    {
-      memcpy(Nw.data(), Pn, size_t(NW) * 4);
-      memcpy(Sb.data(), Pn + size_t(NW) * 4, size_t(NW) * 4);
-      memcpy(Cu.data(), Pn + size_t(NW) * 8, size_t(NW + 1) * 4);
-    }
+    CK(cudaEventSynchronize(EvModel)); // the model tables (the rANS pass is still running)
     memcpy(HCum.data(), PnC, size_t(NCum) * 2);
     memcpy(HPres.data(), PnC + size_t(NCum) * 2, HPres.size());
     /* the tables (frequencies from the cumulative tables) */
@@ -5464,6 +5572,13 @@ struct codec_impl
         for (int Sy = 0; Sy < N; ++Sy)
           F[Sy] = uint16_t(Cm[Sy + 1] - Cm[Sy]);
       PutTable(Bw, F, N, !Dc);
+    }
+    CK(cudaStreamSynchronize(S));
+    if (NW)
+    {
+      memcpy(Nw.data(), Pn, size_t(NW) * 4);
+      memcpy(Sb.data(), Pn + size_t(NW) * 4, size_t(NW) * 4);
+      memcpy(Cu.data(), Pn + size_t(NW) * 8, size_t(NW + 1) * 4);
     }
     std::vector<uint64_t>& Off = HOff; // kept: read by the asynchronous upload
     Off.assign(NW + 1, 0);
@@ -5928,7 +6043,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   }
   /* table sizes (count passes), payload offsets */
   KUnitTotals<<<(NU + 255) / 256, 256, 0, S>>>(C.DSizes, C.DExps, NU, C.DTot);
-  KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, nullptr, nullptr, nullptr, C.DSegLen);
+  KSegTablesW<<<(NSeg + 3) / 4, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, nullptr, nullptr, nullptr, C.DSegLen);
   const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0; // tree in shared memory
   uint32_t* TopTree = TopSm ? nullptr : C.DTopTree;
   KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, nullptr, C.DTopBits);
@@ -5999,7 +6114,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.TotalBytes - Hd.TableOffset, S);
   uint32_t* Tab = (uint32_t*)(C.DOut + Hd.TableOffset);
   KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, Tab, C.DTopBits);
-  KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
+  KSegTablesW<<<(NSeg + 3) / 4, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
   if (!C.V5)
     KMoveUnits<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
                                                                        (uint32_t*)PayDst, NU);
