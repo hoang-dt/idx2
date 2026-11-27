@@ -112,6 +112,38 @@ decompress = process; best of 5 after a warm-up.
   - [-] empty units zero-filled on a second stream during the symbol decode: no gain (dense layout made it moot).
   - [ ] encoder: forward lifting writing the dense layout (KEncode5 gather 1 ms), fused record + rANS encode
         (cooperative launch), fewer syncs; decoder: KBfs is latency-bound at low rates (30-160 warps).
+- [~] G9. Encoder speed (branch gpu-enc; every step byte-identical unless noted). Nyx 1e-4 encode 70 -> 112 GB/s,
+  Hurricane 1e-4 34 -> 63, SCALE 1e-6 30 -> 40, Miranda 1e-4 116 -> 155 (and decode up too: shared kernels).
+  Tool: bench/gpu/gpu_trace.sh <field> <tol> (per-op GPU timeline of one Compress: kernels, copies, gaps).
+  - [x] KMinMax grid was dim3(NB, 16) but ignored blockIdx.y: 16x redundant (306 -> 68 us on Nyx)
+  - [x] KRecord: symbol recording by one block per rANS warp, 8 rounds at once with block prefixes (KBfs<false> was
+        warp-serial): 665 -> 290 us. The encoder knows every plane, so rounds have no sequential dependency.
+  - [x] KRansEnc: 32 steps at a time, the chunk's symbols staged in shared memory as table entries; exact
+        Granlund-Montgomery reciprocal division (magic per symbol from KNormFreq): 628 -> 360 us. Still latency-bound
+        (1200 warps = 8/SM); a 2-step-ahead table load made no difference.
+  - [x] model on the device (KNormFreq, one warp per context, same rules as the host NormFreq); the tables are
+        serialized on the host while KRansEnc runs (event); word-based bit writer. Host gap 250 -> 30 us.
+  - [x] (context, symbol) packed in 16 bits = histogram key; KHist 8 symbols per 128-bit load: 107 -> 57 us.
+  - [x] pinned staging + one scalar-gather kernel for the container sizes (pageable 1-element copies cost ~7 us each)
+  - [x] KTopTable as one block (level sums, code lengths, block prefix): 50 + 92 -> 4 + 5 us; KSegTables a warp per
+        segment (warp BIC): 24 + 45 -> 2 + 4 us; decoder top table in shared memory
+  - [x] small 3D levels: XY tile kernel (strided read of the finer low pass) + one Z pass instead of extract + 3 passes
+        (Nyx level 1: 0.81 -> 0.35 ms)
+  - [x] steady-state Z schedule in straight-line code (interior groups: steps 0..3 at K-1..K-4, emit K-4, K-3 for one
+        parity, nothing for the other): KLift3F 2.55 -> 2.24, KLift3J 2.9 -> 2.64 ms
+  - [x] edge tiles: register lifting per axis (only the axis touching a line end takes TileLift): KLift3F -> 2.06,
+        KLift3J -> 2.35 ms. KLift3F is issue-bound (DRAM 54%, ~800 warp instr per warp per 4-slice batch);
+        a 2-batch-deep register prefetch made no difference.
+  - [x] KEncode5: 4 blocks/SM (launch bounds), xy weight/address hoisted, shifts for power-of-two child counts, node
+        counts from NodeBase, one scan for counts + tail bits, tails packed in shared memory: 1.39 -> 1.20 ms
+  - [x] df64 (double-float) high-precision transform when FP32:FP64 > 4: the double lifting kernels were FP64-pipe
+        bound (80%). Error-free ops must use __fadd_rn/__fmul_rn (FMA contraction of hi*hi + e broke two-sum: -1.2 dB).
+        Needs native df64 quantization/dequantization (df64<->double conversions are FP64 ops). Byte-identical to
+        double on Hurricane/SCALE/Miranda 1e-6; encode +12%, decode +24%.
+  - [x] KSepAll: per-line base addresses (64-bit div/mod per element was the ALU bottleneck), shift indexing:
+        Hurricane/SCALE +5..10% at every tolerance
+  - [ ] more rANS warps at high symbol counts (WarpFill 2400: +0.2% size, decode +4-14%): format trade-off, not done
+  - [ ] decoder small levels: Z pass then XY tiles (mirror of the encoder change)
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).
