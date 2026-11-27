@@ -74,7 +74,10 @@ decompress = process; best of 5 after a warm-up.
         correct, but 146 registers / 25% occupancy and 16 dependent warp scans per plane: decode -8..-25%;
         capping registers spills (-50%). new-codec's barrier-free design relies on per-thread substreams with
         stored lengths (6% size at their low rates) - too costly here at < 0.1 bpv.
-  - [ ] fewer leaf barriers per plane; the double-precision path
+  - [-] leaf candidates always coded (one scan per plane instead of two): +0.5% bits, decode -3..-5% (A/B):
+        with the run-ahead internal warp, the internal chain is the critical path, not the leaf barriers
+  - [-] that plus the separate internal-node kernel: decode -3..-9% (A/B). The integrated design stays.
+  - [ ] faster internal-node chain (per-depth constants cached, fewer dependent loads); double-precision path
   - [ ] G4a. profile (nsys/ncu): transform vs coder vs container vs ANS; host syncs.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
