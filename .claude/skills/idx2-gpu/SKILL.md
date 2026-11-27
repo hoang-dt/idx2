@@ -76,6 +76,13 @@ IDX2GPU_WARPSTAT=<csv>.
   (ceil(warps / SMs) warps per block); a second partial wave doubled the decoder's rANS time.
 - The rANS kernels take as long as their slowest warp: balance warps on cost (steps), not symbols. Sparse units have
   few symbols per step (a round takes 1 + the largest d count of its 32 frames).
+- Decoder: `gpu_dtrace.sh <field> <tol>` is the decode-side timeline (gpu_trace.sh covers the encoder).
+- A kernel that grows past 64 registers drops to one 512-thread block per SM: check `res2.sh <mangled name part>`
+  (cuobjdump -res-usage) after adding per-thread state, and cap with __launch_bounds__(threads, 2).
+- rANS decode cost is dominated by the slot -> symbol search: the lookup tables are decoder-only (no format change);
+  more buckets are cheap. Blocks of KBfs hold up to 32 warps (launch_bounds 1024): keep the grid one wave.
+- Knobs: IDX2GPU_BANDMB (separable-z band buffer, 40; 0 = whole level), IDX2GPU_BANDL2=0, IDX2GPU_RECONLIST=0,
+  IDX2GPU_DECOVL=0, IDX2GPU_F32_SHIFT (float transform if tol >= std 2^-shift; default 17, 14 for f64 inputs).
 - Check launch geometry against the kernel: KMinMax was launched dim3(NB, 16) but never read blockIdx.y (16x work).
 - 64-bit div/mod per element (line index -> address) made KSepAll ALU-bound: precompute per-line bases.
 - Patching this file from Git Bash: python heredocs turn a backslash-n inside C strings into real newlines. Write patch
