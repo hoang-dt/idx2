@@ -77,7 +77,8 @@ decompress = process; best of 5 after a warm-up.
   - [-] leaf candidates always coded (one scan per plane instead of two): +0.5% bits, decode -3..-5% (A/B):
         with the run-ahead internal warp, the internal chain is the critical path, not the leaf barriers
   - [-] that plus the separate internal-node kernel: decode -3..-9% (A/B). The integrated design stays.
-  - [ ] faster internal-node chain (per-depth constants cached, fewer dependent loads); double-precision path
+  - [-] tree description copied to shared memory per block: encoder -15%, decoder flat (A/B)
+  - [ ] faster internal-node chain; double-precision path
   - [ ] G4a. profile (nsys/ncu): transform vs coder vs container vs ANS; host syncs.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
@@ -100,6 +101,8 @@ decompress = process; best of 5 after a warm-up.
   52-112 / 60-147 (cuSZ hicr 52-78 / 49-94). BD vs cuSZ hicr -55..-71%; matched-tolerance vs CPU -20..+1%.
 
 - v7 (gpu_idx2_v7): Nyx 51-98 / 61-98, SCALE 27-78 / 33-79, Hurricane 24-58 / 27-66, Miranda 55-116 / 68-156 GB/s.
+
+- v8 (gpu_idx2_v8): Nyx 53-105 / 60-98, SCALE 28-84 / 33-80, Hurricane 24-56 / 29-66, Miranda 56-119 / 66-157.
 
 ## Summary (kept up to date)
 GPU idx2 v1.1 (branch gpu-codec): same transform, quantizer and set of coded bits as the CPU version, a GPU stream
