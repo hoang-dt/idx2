@@ -318,7 +318,7 @@ loading (inverse): position p of pass j = ctz(p) (q = p >> j odd) goes to ceil(E
 low pass p >> Kp to p >> Kp. Type conversion and centring of the input (forward) or output (inverse). */
 template <typename Ti, typename To, typename Real> __global__ void
 KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int NPasses,
-        int Forward, int XMajor, double OffInD, double OffOutD)
+        int Forward, int XMajor, double OffInD, double OffOutD, int64_t OSa, int64_t OSi, int64_t OSj, int64_t OOff)
 {
   extern __shared__ unsigned char SmemRaw[];
   const double OffIn = -OffInD, OffOut = OffOutD;
@@ -327,7 +327,7 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
   const int64_t L0 = int64_t(blockIdx.x) * NL;
   const int Nl = int(min(int64_t(NL), NLines - L0));
   __shared__ int Ext[32];       // extent of each pass
-  __shared__ int64_t LBase[32]; // address of each line (NL <= 32)
+  __shared__ int64_t LBase[32], OBase[32]; // address of each line in In and Out (NL <= 32)
   int E = N, Kp = 0;
   for (int K = 0; K < NPasses; ++K)
   {
@@ -341,6 +341,7 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
   {
     const int64_t L = L0 + threadIdx.x;
     LBase[threadIdx.x] = (L % Ni) * Si + (L / Ni) * Sj;
+    OBase[threadIdx.x] = (L % Ni) * OSi + (L / Ni) * OSj + OOff;
   }
   __syncthreads();
   const bool P2 = !XMajor && (Nl & (Nl - 1)) == 0;
@@ -395,7 +396,7 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
     else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
     else { Li = Idx % Nl; P = Idx / Nl; }
     const int Q = Forward ? Mallat(P) : P;
-    Out[LBase[Li] + int64_t(Q) * Sa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
+    Out[OBase[Li] + int64_t(Q) * OSa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
   }
 }
 
@@ -734,6 +735,7 @@ struct lift3_args
   const int* ZOps;
   double Off;        // forward: subtracted from the input; inverse: added to the output
   dense_desc Dn;     // inverse: the coefficient layout
+  int TileY0 = 0, OutY0 = 0, OutNy = 0; // KLift2D: first tile row; output row y -> y - OutY0 in planes of OutNy rows
   int ZKa = 0, ZKb = -1, ZPar = 0; // Z schedule steady range [ZKa, ZKb]: groups K of parity ZPar run the fixed
                                    // pattern (steps 0..3 at K - 1 .. K - 4, emit K - 4, K - 3), the others nothing
 };
@@ -1140,7 +1142,7 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
   const int Hx = (A.Axes & 1) && A.Nx >= 2 ? 4 : 0, Hy = (A.Axes & 2) && A.Ny >= 2 ? 4 : 0;
-  const int X0 = blockIdx.x * TX, Y0 = blockIdx.y * TY;
+  const int X0 = blockIdx.x * TX, Y0 = (blockIdx.y + A.TileY0) * TY;
   const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
@@ -1151,6 +1153,7 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
   Real* T = (Real*)SmemRaw; // [NB][(TY + 8) * Ld]
   const int Tid = threadIdx.x, NT = blockDim.x;
   const int64_t Plane = int64_t(A.Nx) * A.Ny, LPlane = int64_t(A.Lx) * A.Ly;
+  const int64_t OPlane = int64_t(A.Nx) * (A.OutNy ? A.OutNy : A.Ny); // output planes (a band buffer: fewer rows)
   const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0;
   const int Ox = X0 - Gx0, Nox = min(TX, A.Nx - X0), Oy = Y0 - Gy0, Noy = min(TY, A.Ny - Y0);
   for (int K0 = blockIdx.z * NB; K0 < A.Nz; K0 += gridDim.z * NB) // z-slices are independent here
@@ -1208,13 +1211,13 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
     {
       const int Jy = Idx / Nox, Jx = Idx - Jy * Nox;
       const Real* Ts = T + ((Oy + Jy) * Ld + Ox + Jx);
-      To* Dst = Out + (K0 * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx);
+      To* Dst = Out + (K0 * OPlane + int64_t(Y0 + Jy - A.OutY0) * A.Nx + X0 + Jx);
 #pragma unroll
       for (int Bs = 0; Bs < NB; ++Bs)
         if (Bs < Nb)
         {
           const Real V = Ts[Bs * SS];
-          Dst[Bs * Plane] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
+          Dst[Bs * OPlane] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
         }
     }
     __syncthreads();
@@ -5115,6 +5118,7 @@ struct codec_impl
     CK(cudaGetLastError());
     return true;
   }
+  int BandY0 = 0, BandRows = 0; // XY inverse of a band of rows (multiple of 32) into a band buffer (0: whole level)
   /* fused inverse lifting of one level: Coef (detail) + Low (low pass, dims LL) -> Out (type To) */
   template <typename To, typename Real> bool Lift3I(const Real* Coef, const Real* Low, const int* LL, To* Out, const int* LD,
                                                     int Axes, cudaStream_t S, double Off = 0)
@@ -5134,6 +5138,13 @@ struct codec_impl
       const size_t Sm2 = sizeof(Real) * size_t(NB2) * (TY2 + 8) * (TX2 + 9);
       CK(cudaFuncSetAttribute(KLift2D<Real, To, Real, TX2, TY2, NB2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm2)));
       dim3 G2((LD[0] + TX2 - 1) / TX2, (LD[1] + TY2 - 1) / TY2, (LD[2] + NB2 - 1) / NB2);
+      if (BandRows)
+      { // rows [BandY0, BandY0 + BandRows) into a buffer of BandRows rows
+        A.TileY0 = BandY0 / TY2;
+        A.OutY0 = BandY0;
+        A.OutNy = BandRows;
+        G2.y = (std::min(BandRows, LD[1] - BandY0) + TY2 - 1) / TY2;
+      }
       KLift2D<Real, To, Real, TX2, TY2, NB2, false><<<G2, 512, Sm2, S>>>(Coef, Low, Out, A);
       CK(cudaGetLastError());
       return true;
@@ -5189,8 +5200,9 @@ struct codec_impl
 
   /* all passes of the separable transform along Axis in one launch (In -> Out, may alias) */
   template <typename Ti, typename To, typename Real> bool SepAll(const Ti* In, To* Out, const int* D, int Axis, int NPasses,
-                                                                 bool Forward, cudaStream_t S, double OffIn = 0, double OffOut = 0)
-  {
+                                                                 bool Forward, cudaStream_t S, double OffIn = 0, double OffOut = 0,
+                                                                 const int64_t* OStr = nullptr, int64_t OOff = 0)
+  { // OStr: output element strides (x, y, z) when they differ from the input's (OOff: output offset)
     const int N = D[Axis];
     if (N < 2)
     {
@@ -5215,9 +5227,37 @@ struct codec_impl
     }
     CK(cudaFuncSetAttribute(KSepAll<Ti, To, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
     const int64_t NLines = int64_t(D[O1]) * D[O2];
+    const int64_t* Os = OStr ? OStr : St;
     KSepAll<Ti, To, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, S>>>(In, Out, N, St[Axis], D[O1], St[O1], St[O2],
                                                                                 NLines, NL, NPasses, Forward ? 1 : 0, XMajor ? 1 : 0,
-                                                                                OffIn, OffOut);
+                                                                                OffIn, OffOut, Os[Axis], Os[O1], Os[O2], OOff);
+    CK(cudaGetLastError());
+    return true;
+  }
+
+  /* inverse z of a band (dims Db = {nx, rows in this band, nz}; the buffer's planes hold BufRows rows) -> Out */
+  template <typename Real, typename To> bool SepAllBand(const Real* In, To* Out, const int* Db, int BufRows, int NPasses,
+                                                        cudaStream_t S, double OffOut, const int64_t* OStr, int64_t OOff)
+  {
+    const int N = Db[2];
+    const size_t MaxSmem = 96 * 1024;
+    int NL = 32;
+    while (NL > 8 && size_t(N) * (NL + 1) * sizeof(Real) > 24 * 1024)
+      NL /= 2;
+    while (NL > 1 && size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
+      NL /= 2;
+    const size_t Smem = size_t(N) * (NL + 1) * sizeof(Real);
+    if (Smem > MaxSmem)
+    {
+      Err = "separable axis too long for the shared-memory transform";
+      return false;
+    }
+    CK(cudaFuncSetAttribute(KSepAll<Real, To, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
+    const int64_t NLines = int64_t(Db[0]) * Db[1];
+    const int64_t Sa = int64_t(Db[0]) * BufRows;
+    KSepAll<Real, To, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, S>>>(In, Out, N, Sa, Db[0], 1, Db[0], NLines, NL,
+                                                                                 NPasses, 0, 0, 0.0, OffOut, OStr[2], OStr[0],
+                                                                                 OStr[1], OOff);
     CK(cudaGetLastError());
     return true;
   }
@@ -5387,7 +5427,59 @@ struct codec_impl
         LL = Lv.D;
         continue;
       }
-      if (D.SepAxes)
+      static const double BandMB = getenv("IDX2GPU_BANDMB") ? atof(getenv("IDX2GPU_BANDMB")) : 40.0;
+      if (D.SepAxes == 4 && !(D.Axes & 4) && BandMB > 0)
+      { // separable z on an XY level: per band of rows, the XY inverse into an L2-sized buffer (reused, so it is not
+        // written back), then the z inverse from it to the output
+        Real* T0 = (Real*)Tmp0;
+        const int* LD = Lv.D;
+        const double RowBytes = double(LD[0]) * LD[2] * sizeof(Real);
+        int Rows = std::max(32, int(BandMB * 1048576.0 / RowBytes) / 32 * 32);
+        Rows = std::min(Rows, (LD[1] + 31) / 32 * 32);
+        const bool Dense0 = CurDense; // (Lift3I consumes the flag: set it for every band)
+        static const bool Persist = !(getenv("IDX2GPU_BANDL2") && atoi(getenv("IDX2GPU_BANDL2")) == 0);
+        if (Persist)
+        { // keep the band buffer in L2 (persisting window)
+          int Dev = 0, MaxP = 0;
+          cudaGetDevice(&Dev);
+          cudaDeviceGetAttribute(&MaxP, cudaDevAttrMaxPersistingL2CacheSize, Dev);
+          const size_t Bb = size_t(Rows) * size_t(RowBytes);
+          cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::min<size_t>(Bb, size_t(MaxP)));
+          cudaStreamAttrValue Av = {};
+          Av.accessPolicyWindow.base_ptr = T0;
+          Av.accessPolicyWindow.num_bytes = Bb;
+          Av.accessPolicyWindow.hitRatio = std::min(1.0f, float(double(MaxP) / double(std::max<size_t>(Bb, 1))));
+          Av.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+          Av.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+          cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &Av);
+        }
+        for (int Y0 = 0; Y0 < LD[1]; Y0 += Rows)
+        {
+          const int Nr = std::min(Rows, LD[1] - Y0);
+          BandY0 = Y0;
+          BandRows = Rows;
+          CurDense = Dense0;
+          const bool Ok1 = Lift3I<Real, Real>(A, Low, LL, T0, LD, D.Axes, S);
+          BandRows = 0;
+          if (!Ok1)
+            return false;
+          const int Db[3] = { LD[0], Nr, LD[2] };
+          const int64_t Os[3] = { 1, int64_t(LD[0]), int64_t(LD[0]) * LD[1] };
+          const int64_t Oo = int64_t(Y0) * LD[0];
+          bool Ok = D.F64Input ? SepAllBand<Real, double>(T0, (double*)DOutV, Db, Rows, D.SepPasses, S, C0, Os, Oo)
+                               : SepAllBand<Real, float>(T0, (float*)DOutV, Db, Rows, D.SepPasses, S, C0, Os, Oo);
+          if (!Ok)
+            return false;
+        }
+        if (Persist)
+        {
+          cudaStreamAttrValue Av = {};
+          Av.accessPolicyWindow.num_bytes = 0;
+          cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &Av);
+          cudaCtxResetPersistingL2Cache();
+        }
+      }
+      else if (D.SepAxes)
       {
         Real* T0 = (Real*)Tmp0;
         if (!Lift3I<Real, Real>(A, Low, LL, T0, Lv.D, D.Axes, S))
