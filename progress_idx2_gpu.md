@@ -112,8 +112,9 @@ decompress = process; best of 5 after a warm-up.
   - [-] empty units zero-filled on a second stream during the symbol decode: no gain (dense layout made it moot).
   - [ ] encoder: forward lifting writing the dense layout (KEncode5 gather 1 ms), fused record + rANS encode
         (cooperative launch), fewer syncs; decoder: KBfs is latency-bound at low rates (30-160 warps).
-- [~] G9. Encoder speed (branch gpu-enc; every step byte-identical unless noted). Nyx 1e-4 encode 70 -> 112 GB/s,
-  Hurricane 1e-4 34 -> 63, SCALE 1e-6 30 -> 40, Miranda 1e-4 116 -> 155 (and decode up too: shared kernels).
+- [x] G9. Encoder speed (sweep gpu_idx2_v12; every step byte-identical unless noted): encode 1.4-1.8x, decode
+  1.1-1.45x vs v10, sizes/PSNR unchanged. Nyx 75-145 / 79-179 GB/s, SCALE 40-105 / 42-118, Hurricane 38-82 / 41-85,
+  Miranda 81-168 / 88-210. Faster than cuSZ hicr compression everywhere except Hurricane/SCALE at 3e-6, 1e-6 (df64).
   Tool: bench/gpu/gpu_trace.sh <field> <tol> (per-op GPU timeline of one Compress: kernels, copies, gaps).
   - [x] KMinMax grid was dim3(NB, 16) but ignored blockIdx.y: 16x redundant (306 -> 68 us on Nyx)
   - [x] KRecord: symbol recording by one block per rANS warp, 8 rounds at once with block prefixes (KBfs<false> was
@@ -143,7 +144,15 @@ decompress = process; best of 5 after a warm-up.
   - [x] KSepAll: per-line base addresses (64-bit div/mod per element was the ALU bottleneck), shift indexing:
         Hurricane/SCALE +5..10% at every tolerance
   - [ ] more rANS warps at high symbol counts (WarpFill 2400: +0.2% size, decode +4-14%): format trade-off, not done
-  - [ ] decoder small levels: Z pass then XY tiles (mirror of the encoder change)
+  - [x] rANS warps cut on a per-unit cost estimate (frames x (6 + largest d count) + symbols; fit of per-warp decoder
+        cycles, R2 0.99) instead of symbols: the slowest warp had 1.7-2.3x the mean steps. Decoder blocks sized for one
+        wave (a second partial wave of 8 blocks doubled the time). KBfs decode -22..-36%, KRansEnc -11..-23%, size +-0.01%.
+  - [x] per-level coder (KEncode5) on a second stream, overlapping the next level's lifting: +1..5%
+  - [x] decoder small levels: Z pass then XY tiles (mirror of the encoder change): Nyx decode +3..6%
+  - [-] KRansEnc staging fully unrolled (all loads first): slower (+25%); 2-batch prefetch in KLift3F: no change;
+        KEncode5 gather unroll 8: no change / slower for df64
+  - [ ] KLift3F/J are issue-bound (Z ring in smem, 1.9x XY halo): a redesign (bigger tiles, register ring) is next;
+        KLift3J fetch (CoefAt per element: two dependent loads); KEncode5<df64> occupancy (34 KB smem per block)
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).
@@ -165,6 +174,8 @@ decompress = process; best of 5 after a warm-up.
 
 - v8 (gpu_idx2_v8): Nyx 53-105 / 60-98, SCALE 28-84 / 33-80, Hurricane 24-56 / 29-66, Miranda 56-119 / 66-157.
 
+- v12 (gpu_idx2_v12, G9): Nyx 75-145 / 79-179, SCALE 40-105 / 42-118, Hurricane 38-82 / 41-85, Miranda 81-168 / 88-210.
+
 - v10 (gpu_idx2_v10, v5 stream): Nyx 49-99 / 73-140, SCALE 28-79 / 32-99, Hurricane 22-45 / 29-70, Miranda
   51-105 / 65-175 GB/s; BD vs CPU v1.1 -1.1..-3.5%, vs cuSZ hicr -56..-73%.
 
@@ -172,7 +183,8 @@ decompress = process; best of 5 after a warm-up.
 GPU idx2 v1.1 (branch gpu-codec): same transform and quantizer as the CPU version. Stream v5: per-unit exponent tables
 (BIC), each tree node's significance plane coded directly (split masks + plane deltas, static-context rANS, 32 chains per
 warp decoded breadth-first), raw leaf tails. Rate-distortion: 1-3.5% fewer bits than the CPU v1.1 files (BD), 56-94%
-fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 49-99 / 73-140, SCALE 28-79 /
-32-99, Hurricane 22-45 / 29-70, Miranda 51-105 / 65-175 (cuSZ hicr 52-78 / 49-94). v4 streams still decode
-(IDX2GPU_V4=1 encodes them). Remaining gaps: encode at the highest precisions; Hurricane/SCALE at the tightest
-tolerances.
+fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 75-145 / 79-179, SCALE 40-105 /
+42-118, Hurricane 38-82 / 41-85, Miranda 81-168 / 88-210 (cuSZ hicr 52-78 / 49-94); high-precision transform in
+double-float on GPUs with slow FP64. v4 streams still decode
+(IDX2GPU_V4=1 encodes them). Remaining gaps: Hurricane/SCALE at 3e-6 and 1e-6 (extended-precision transform);
+the 3D lifting kernels are issue-bound.
