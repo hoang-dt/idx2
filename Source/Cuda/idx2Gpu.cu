@@ -776,6 +776,69 @@ CoefAt(const Real* C, const lift3_args& A, int X, int Y, int K)
   return C[(D.SubOff[Code] + Bk) * D.NL + R];
 }
 
+/* Inverse lifting input at a fixed (x, y) for any z: the low pass (Low, at the even positions of the lifted axes) or
+the detail coefficient (level array or the unit-major dense layout). The x, y parts are precomputed; for the dense
+layout the coefficient bases of the two z parities are cached per brick row along z (the unit-empty test included). */
+template <typename Real> struct coef_slot
+{
+  const Real* B0; // coefficients, even z (level array: the column base)
+  const Real* B1; // odd z (nullptr: empty unit)
+  int Lxy;        // low-pass xy offset, -1: not a low-pass column
+  int Bxy, CodeXY, Rxy, Bz; // dense: brick (x, y part), subband code bits (x, y), raster offset (x, y), cached brick z
+};
+
+template <typename Real> __device__ __forceinline__ void
+SlotInit(coef_slot<Real>& S, const lift3_args& A, const Real* C, int X, int Y)
+{
+  const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0;
+  S.Lxy = ((!Sx || !(X & 1)) && (!Sy || !(Y & 1))) ? (Y >> Sy) * A.Lx + (X >> Sx) : -1;
+  S.Bz = -1;
+  if (!A.Dn.Exps)
+  {
+    S.B0 = S.B1 = C + (int64_t(Y) * A.Nx + X);
+    S.Bxy = S.CodeXY = S.Rxy = 0;
+    return;
+  }
+  const dense_desc& D = A.Dn;
+  const int Qx = X & ((1 << D.Lb[0]) - 1), Qy = Y & ((1 << D.Lb[1]) - 1);
+  S.CodeXY = (Sx ? (Qx & 1) : 0) | (Sy ? (Qy & 1) << 1 : 0);
+  S.Bxy = (X >> D.Lb[0]) + D.NBx * (Y >> D.Lb[1]);
+  S.Rxy = (Sx ? Qx >> 1 : Qx) + ((Sy ? Qy >> 1 : Qy) << D.Ls[0]);
+  S.B0 = S.B1 = nullptr;
+}
+
+template <typename Real> __device__ __forceinline__ Real
+SlotGet(coef_slot<Real>& S, const lift3_args& A, const Real* C, const Real* Low, int K)
+{
+  const int Sz = (A.Axes & 4) ? 1 : 0;
+  if (S.Lxy >= 0 && (!Sz || !(K & 1)))
+    return Low[int64_t(K >> Sz) * (int64_t(A.Lx) * A.Ly) + S.Lxy];
+  if (!A.Dn.Exps)
+    return S.B0[int64_t(K) * A.Nx * A.Ny];
+  const dense_desc& D = A.Dn;
+  const int Bz = K >> D.Lb[2];
+  if (Bz != S.Bz)
+  { // a new brick row along z: the two parities' units
+    S.Bz = Bz;
+    const int Bk = S.Bxy + D.NBx * D.NBy * Bz;
+#pragma unroll
+    for (int Zp = 0; Zp < 2; ++Zp)
+    {
+      const int Code = S.CodeXY | (Sz ? Zp << 2 : 0);
+      const Real* P = nullptr;
+      if (Code && __ldg(&D.Exps[D.SubU[Code] + Bk]))
+        P = C + ((D.SubOff[Code] + Bk) * D.NL + S.Rxy);
+      if (Zp == 0)
+        S.B0 = P;
+      else
+        S.B1 = P;
+    }
+  }
+  const int Qz = K & ((1 << D.Lb[2]) - 1);
+  const Real* P = (Sz && (Qz & 1)) ? S.B1 : S.B0;
+  return P ? P[(Sz ? Qz >> 1 : Qz) << (D.Ls[0] + D.Ls[1])] : Real(0);
+}
+
 /* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting */
 template <typename Ti, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__(TX * TY)
 KLift3F(const Ti* In, Real* Out, lift3_args A)
@@ -969,7 +1032,7 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
 /* Inverse with the forward kernel's structure: per input z-slice the Y then X inverse in the tile (halo), then
 the Z inverse streaming on the interior columns only. The axis order differs from the CPU's (Z, Y, X), so the
 result differs from it by float rounding only. Input: detail Coef + low pass Low (even lifted positions). */
-template <typename To, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__(TX * TY)
+template <typename To, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__(TX * TY, 2)
 KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
@@ -993,18 +1056,16 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   Real* Rg = Ring + Tid;
   const int64_t Plane = int64_t(A.Nx) * A.Ny, LPlane = int64_t(A.Lx) * A.Ly;
   const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0, Sz = (A.Axes & 4) ? 1 : 0;
+  To* const OutCol = Out + (int64_t(Y) * A.Nx + X); // this thread's column
   auto Emit = [&](int O) {
     if (Mine)
-      Out[O * Plane + int64_t(Y) * A.Nx + X] = AddOff<To, Real>(ZAt(Rg, NT, O), A.Off);
+      OutCol[O * Plane] = AddOff<To, Real>(ZAt(Rg, NT, O), A.Off);
   };
   constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
-  int SmI[PF], Gx[PF], Gy[PF];
+  int SmI[PF];
+  coef_slot<Real> Sl[PF];
   Real Pf[NB][PF];
-  auto Fetch = [&](int J, int K) -> Real {
-    const int Xg = Gx[J], Yg = Gy[J];
-    const bool IsLow = (!Sx || !(Xg & 1)) && (!Sy || !(Yg & 1)) && (!Sz || !(K & 1));
-    return IsLow ? Low[int64_t(K >> Sz) * LPlane + int64_t(Yg >> Sy) * A.Lx + (Xg >> Sx)] : CoefAt(Coef, A, Xg, Yg, K);
-  };
+  auto Fetch = [&](int J, int K) -> Real { return SlotGet(Sl[J], A, Coef, Low, K); };
   auto Prefetch = [&](int K0) {
 #pragma unroll
     for (int Bs = 0; Bs < NB; ++Bs)
@@ -1018,13 +1079,12 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   {
     int Idx = Tid + J * NT;
     SmI[J] = -1;
-    Gx[J] = Gy[J] = 0;
+    SlotInit(Sl[J], A, Coef, Gx0, Gy0);
     if (Idx < Wx * Wy)
     {
       int Iy = Idx / Wx, Ix = Idx % Wx;
       SmI[J] = Iy * Ld + Ix;
-      Gx[J] = Gx0 + Ix;
-      Gy[J] = Gy0 + Iy;
+      SlotInit(Sl[J], A, Coef, Gx0 + Ix, Gy0 + Iy);
     }
   }
   Prefetch(0);
@@ -1096,20 +1156,30 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
   for (int K0 = blockIdx.z * NB; K0 < A.Nz; K0 += gridDim.z * NB) // z-slices are independent here
   {
     const int Nb = min(NB, A.Nz - K0);
-    for (int Idx = Tid; Idx < Wx * Wy * Nb; Idx += NT)
-    {
-      const int Bs = Idx / (Wx * Wy), R = Idx - Bs * (Wx * Wy), Iy = R / Wx, Ix = R - Iy * Wx;
-      const int X = Gx0 + Ix, Y = Gy0 + Iy, K = K0 + Bs;
-      Real V;
+    for (int Idx = Tid; Idx < Wx * Wy; Idx += NT)
+    { // one (x, y) per item, its NB slices (the address and coefficient-layout work once per item)
+      const int Iy = Idx / Wx, Ix = Idx - Iy * Wx;
+      const int X = Gx0 + Ix, Y = Gy0 + Iy;
+      Real* Td = T + (Iy * Ld + Ix);
       if (Fwd)
-        V = AddOff<Real, Ti>(In[int64_t(X) * A.Isx + int64_t(Y) * A.Isy + int64_t(K) * A.Isz], -A.Off);
+      {
+        const Ti* Src = In + (int64_t(X) * A.Isx + int64_t(Y) * A.Isy + int64_t(K0) * A.Isz);
+#pragma unroll
+        for (int Bs = 0; Bs < NB; ++Bs)
+          if (Bs < Nb)
+            Td[Bs * SS] = AddOff<Real, Ti>(Src[Bs * A.Isz], -A.Off);
+      }
       else
       {
-        const bool IsLow = (!Sx || !(X & 1)) && (!Sy || !(Y & 1));
-        V = (Low && IsLow) ? Low[int64_t(K) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)] // (Low == nullptr: in In)
-                           : Real(CoefAt((const Real*)In, A, X, Y, K));
+        coef_slot<Real> Sl;
+        SlotInit(Sl, A, (const Real*)In, X, Y);
+        if (!Low)
+          Sl.Lxy = -1; // the low pass is in In
+#pragma unroll
+        for (int Bs = 0; Bs < NB; ++Bs)
+          if (Bs < Nb)
+            Td[Bs * SS] = SlotGet(Sl, A, (const Real*)In, Low, K0 + Bs);
       }
-      T[Bs * SS + Iy * Ld + Ix] = V;
     }
     __syncthreads();
     if (Fwd)
@@ -1134,11 +1204,18 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
       else if (Hx)
         TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
     }
-    for (int Idx = Tid; Idx < Nox * Noy * Nb; Idx += NT)
+    for (int Idx = Tid; Idx < Nox * Noy; Idx += NT)
     {
-      const int Bs = Idx / (Nox * Noy), R = Idx - Bs * (Nox * Noy), Jy = R / Nox, Jx = R - Jy * Nox;
-      const Real V = T[Bs * SS + (Oy + Jy) * Ld + Ox + Jx];
-      Out[(K0 + Bs) * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
+      const int Jy = Idx / Nox, Jx = Idx - Jy * Nox;
+      const Real* Ts = T + ((Oy + Jy) * Ld + Ox + Jx);
+      To* Dst = Out + (K0 * Plane + int64_t(Y0 + Jy) * A.Nx + X0 + Jx);
+#pragma unroll
+      for (int Bs = 0; Bs < NB; ++Bs)
+        if (Bs < Nb)
+        {
+          const Real V = Ts[Bs * SS];
+          Dst[Bs * Plane] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
+        }
     }
     __syncthreads();
   }
