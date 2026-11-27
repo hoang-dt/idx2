@@ -83,6 +83,16 @@ decompress = process; best of 5 after a warm-up.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
   - [ ] G4d. remove host syncs (device-side layout), CUDA graph.
+- [~] G8. Exponent-first format (v5): store each node's significance plane directly, no plane loops in the decoder.
+  - [x] study (IDX2GPU_HIST, gpu_hist.sh): d = parent plane - child plane (parent + 1 = never) of every coded node,
+        implied last children excluded. Unary bits of d = today's significance bits. Entropy with context
+        (class = height above the leaves, parent plane): total 0.96-0.986 of today's stored size (signs and
+        refinement bits raw); order-0 per class only: 1.0-1.21 (bad); 7 parent-plane buckets ~ full context.
+        new-codec: node-major order is free in rate; their gains came from entropy-coded split masks.
+  - [~] v5: symbols d coded with a static-model interleaved rANS (contexts (pass, class, parent plane), 12-bit),
+        one stream per (depth, pass A = non-last children / B = last children not implied), 32-lane segments;
+        tails (sign + bits below the MSB) raw per unit, offsets from the exponents. Decoder: per depth a count /
+        scan / context / rANS / scatter pass over all units, then one reconstruction kernel per level.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).

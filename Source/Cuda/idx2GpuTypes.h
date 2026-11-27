@@ -26,6 +26,8 @@ struct tree_desc
   int NodeBase[MaxDepth + 1];  // index of the first node of depth d in a per-unit node array
   int NNodes;                  // total nodes (all depths, leaves included)
   int64_t LeafPosBase;         // offset of the packed leaf positions (x | y << 10 | z << 20)
+  int VBase[MaxDepth + 1];     // v5: offset of each depth in the per-unit node planes (VBase[Height]: the leaves)
+  int VStride;                 // v5: bytes of a unit's node planes
 };
 
 /* A subband of a brick on some level: From/Strd/Dims of its grid inside the brick */
@@ -48,6 +50,7 @@ struct chunk_desc
   int Level, Sub;   // Sub = index into the subband table
   int UnitBase, NUnits;
   int64_t WBase[3]; // offsets of this subband's per-position weight tables (one per axis, level D[a] entries)
+  int64_t NodeBase = 0; // v5: offset of the chunk's per-unit node planes (NodeStride bytes per unit)
 };
 
 struct plan_desc

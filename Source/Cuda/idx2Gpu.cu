@@ -1361,6 +1361,11 @@ BlockScan2N(int A, int B, int* Buf, int Nt, int* OffA, int* OffB, int* TotA, int
   *TotB = Tb;
 }
 
+__device__ int GHistOn;
+__device__ unsigned long long GHist[8 * 64 * 64]; // study: [class][parent plane][d]
+__device__ unsigned long long GHist2[8 * 32 * 256]; // study: [class][parent plane][mask of significant children]
+__device__ unsigned long long GHist3[8 * 64 * 64]; // study: [class][parent plane][d of significant children, not implied]
+
 struct enc_out
 {
   uint8_t* Exps;         // per unit: 0 = empty, else Top - Cut + 1
@@ -1961,6 +1966,52 @@ KEncode(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding,
     __syncthreads();
   }
   const int NInternal = T.NodeBase[H];
+  if (GHistOn)
+  { // study: (class, parent plane, d = parent - child plane (parent + 1: never)) of every coded node
+    for (int Dp = 1; Dp < H; ++Dp)
+    {
+      const int Nc = T.NChildren[Dp - 1], Nd = NLeaves / T.NodeLeaves[Dp];
+      for (int J = Tid; J < Nd; J += BS)
+      {
+        if (!NodeExists(G, Dp, J))
+          continue;
+        const int Ps = Sm.Sig[T.NodeBase[Dp - 1] + J / Nc];
+        if (Ps < 0)
+          continue;
+        const int Sc = Sm.Sig[T.NodeBase[Dp] + J];
+        if (IsLastChild(G, Dp, J))
+        {
+          bool Other = false;
+          for (int C = J - J % Nc; C < J; ++C)
+            Other = Other || (NodeExists(G, Dp, C) && Sm.Sig[T.NodeBase[Dp] + C] == Ps);
+          if (!Other)
+            continue; // implied
+        }
+        const int D = Sc < 0 ? Ps + 1 : Ps - Sc;
+        atomicAdd(&GHist[(H - Dp) * 4096 + Ps * 64 + D], 1ull);
+      }
+    }
+    for (int K = 0; K < LPT; ++K)
+    {
+      if (!((Valid >> K) & 1))
+        continue;
+      const int Gi = K / L.Ncp;
+      const int Ps = H > 0 ? Sm.Sig[L.PBase + Gi] : P;
+      if (Ps < 0)
+        continue;
+      const int Sc = M[K] ? 31 - __clz(M[K]) : -1;
+      if (H > 0 && ((L.Last >> K) & 1))
+      {
+        bool Other = false;
+        for (int C = Gi * L.Ncp; C < K; ++C)
+          Other = Other || (((Valid >> C) & 1) && M[C] && 31 - __clz(M[C]) == Ps);
+        if (!Other)
+          continue;
+      }
+      const int D = Sc < 0 ? Ps + 1 : Ps - Sc;
+      atomicAdd(&GHist[Ps * 64 + D], 1ull);
+    }
+  }
 
   /* reserve an upper bound of the unit's bits (word aligned, zeroed by this block) */
   uint64_t UBase;
@@ -2257,6 +2308,992 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
   }
 }
 
+
+/* ------------------------------------------------------------------------------------------------
+Version 5: exponent-first coding. Every node of a unit's tree has a plane V (-1: never significant; the root:
+the unit's top plane; a leaf: the MSB of its magnitude). A unit is coded depth-first from the root: for each
+significant internal node (plane Ep), a split-mask symbol (which existing children are significant; implied when
+only one child exists), then for each significant child d = Ep - V (implied when Ep = 0, or for the last
+significant child when no earlier one has d = 0). Contexts: class = min(height of the children, 7); masks:
+(class, parent-plane bucket), d: (class, Ep). The symbols are rANS-coded in chains: one chain (one 32-bit state,
+one lane) per range of consecutive units, 32 chains per warp interleaving their 16-bit words. The leaf tails (sign,
+then the bits below the MSB) are raw, unit by unit, leaves in order.
+------------------------------------------------------------------------------------------------ */
+constexpr int RansQ = 12;   // probability bits
+constexpr int RansL = 1 << 16;
+constexpr int NDCtx = 256;  // d contexts: class * 32 + Ep
+constexpr int DStride = 34; // cumulative frequencies per d context (d <= 31: 33 used)
+constexpr int NMCtx = 48;   // mask contexts: class * 6 + bucket(Ep)
+constexpr int MStride = 258;
+constexpr int DLutBits = 5, MLutBits = 6;
+constexpr int CumMBase = NDCtx * DStride; // the mask tables follow the d tables
+constexpr int NCum = CumMBase + NMCtx * MStride;
+constexpr int HistN = NDCtx * 32 + NMCtx * 256; // histogram keys: d: ctx * 32 + d; masks: NDCtx * 32 + ctx * 256 + m
+constexpr int LutMBase = NDCtx << DLutBits;
+constexpr int NLut = LutMBase + (NMCtx << MLutBits);
+
+__host__ __device__ __forceinline__ int
+EpBucket(int Ep)
+{
+  return Ep <= 2 ? Ep : Ep <= 4 ? 3 : Ep <= 7 ? 4 : 5;
+}
+
+/* per-unit node planes: the depths one after the other, each padded to 16 bytes (the leaves last) */
+static void
+V5Layout(tree_desc* T)
+{
+  int B = 0;
+  for (int D = 0; D <= T->Height; ++D)
+  {
+    T->VBase[D] = B;
+    if (D < T->Height)
+      B += ((T->NLeaves / T->NodeLeaves[D]) + 15) & ~15;
+  }
+  T->VStride = B + ((T->NLeaves + 15) & ~15);
+}
+
+__host__ __device__ __forceinline__ int
+V5DepthBase(const tree_desc& T, int Dp)
+{
+  return T.VBase[min(Dp, T.Height)];
+}
+
+__host__ __device__ __forceinline__ int
+V5LeafOff(const tree_desc& T)
+{
+  return T.VBase[T.Height];
+}
+
+__host__ __device__ __forceinline__ int
+V5Stride(const tree_desc& T)
+{
+  return T.VStride;
+}
+
+struct v5_args
+{
+  coder_tables Tb;
+  int NTrees;
+  const level_args* La; // per level (device memory)
+  const int* UnitChunk;
+  const uint8_t* Exps;
+  int8_t* V;
+  int NU;
+};
+
+/* what the symbol coder needs of a unit: its tree and the valid extent of its subband grid (partial units) */
+struct v5_geo
+{
+  const tree_desc* T;
+  const uint32_t* LeafPos;
+  int SbV[3];
+  bool Full;
+};
+
+/* Trees: the tree table to point into (shared memory copy, or A.Tb.Trees) */
+__device__ __forceinline__ int8_t*
+V5Unit(const v5_args& A, int U, v5_geo* G, const tree_desc* Trees)
+{
+  const int C = A.UnitChunk[U];
+  const chunk_desc& Cd = A.Tb.Chunks[C];
+  const level_args& La = A.La[Cd.Level];
+  const subband_desc& S = A.Tb.Subbands[Cd.Sub];
+  const int Bk = U - Cd.UnitBase;
+  const int Bx = Bk % La.NB.x, By = (Bk / La.NB.x) % La.NB.y, Bz = Bk / (La.NB.x * La.NB.y);
+  const int O[3] = { Bx * La.BD.x, By * La.BD.y, Bz * La.BD.z };
+  const int LDa[3] = { La.LD.x, La.LD.y, La.LD.z }, BDa[3] = { La.BD.x, La.BD.y, La.BD.z };
+  bool Full = true;
+  for (int Ax = 0; Ax < 3; ++Ax)
+  {
+    const int Valid = min(BDa[Ax], LDa[Ax] - O[Ax]);
+    const int V = Valid <= S.From[Ax] ? 0 : min(S.Dims[Ax], (Valid - S.From[Ax] + S.Strd[Ax] - 1) / S.Strd[Ax]);
+    G->SbV[Ax] = V;
+    Full = Full && V == S.Dims[Ax];
+  }
+  G->Full = Full;
+  G->T = Trees + S.Tree;
+  G->LeafPos = A.Tb.LeafPos + G->T->LeafPosBase;
+  return A.V + Cd.NodeBase + int64_t(Bk) * G->T->VStride;
+}
+
+__device__ __forceinline__ bool
+V5Exists(const v5_geo& G, int Dp, int J)
+{
+  if (G.Full)
+    return true;
+  const uint32_t Pos = __ldg(&G.LeafPos[Dp >= G.T->Height ? int64_t(J) : int64_t(J) * G.T->NodeLeaves[Dp]]);
+  return int(Pos & 0x3FF) < G.SbV[0] && int((Pos >> 10) & 0x3FF) < G.SbV[1] && int((Pos >> 20) & 0x3FF) < G.SbV[2];
+}
+
+/* copy of the tree table in shared memory */
+__device__ __forceinline__ void
+V5LoadTrees(const v5_args& A, tree_desc* Sm)
+{
+  const int N = A.NTrees * int(sizeof(tree_desc) / 4);
+  for (int I = threadIdx.x; I < N; I += blockDim.x)
+    ((uint32_t*)Sm)[I] = ((const uint32_t*)A.Tb.Trees)[I];
+}
+
+/* Per-unit data of the symbol coder (host-built): node-plane offset, tree, valid extent (partial units) */
+struct uinfo
+{
+  int64_t NodeOff;
+  int Tree;
+  uint32_t Sb; // SbV[0] | SbV[1] << 10 | SbV[2] << 20 | Full << 30
+};
+
+__global__ void
+KPassTot(const uint32_t* Cnt, const uint64_t* Base, int NU, uint64_t* Tot)
+{
+  *Tot = NU ? Base[NU - 1] + Cnt[NU - 1] : 0;
+}
+
+__host__ __device__ __forceinline__ int
+HistKey(int Cx, int Sy)
+{
+  return Cx < NDCtx ? Cx * 32 + Sy : NDCtx * 32 + (Cx - NDCtx) * 256 + Sy;
+}
+
+/* encoder: histogram of (context, symbol) (warp-aggregated shared-memory counts) */
+__global__ void __launch_bounds__(256)
+KHist(const uint8_t* Sym, const uint16_t* Ctx, const uint64_t* Tot, unsigned* Hist)
+{
+  extern __shared__ unsigned Hs[]; // [HistN]
+  for (int I = threadIdx.x; I < HistN; I += blockDim.x)
+    Hs[I] = 0;
+  __syncthreads();
+  const uint64_t N = *Tot;
+  const uint64_t Step = uint64_t(gridDim.x) * blockDim.x;
+  for (uint64_t I0 = uint64_t(blockIdx.x) * blockDim.x; I0 < N; I0 += Step)
+  {
+    const uint64_t I = I0 + threadIdx.x;
+    const int Key = I < N ? HistKey(Ctx[I], Sym[I]) : -1;
+    const unsigned M = __match_any_sync(0xFFFFFFFFu, Key);
+    if (Key >= 0 && (threadIdx.x & 31) == __ffs(M) - 1)
+      atomicAdd(&Hs[Key], unsigned(__popc(M)));
+  }
+  __syncthreads();
+  for (int I = threadIdx.x; I < HistN; I += blockDim.x)
+    if (Hs[I])
+      atomicAdd(&Hist[I], Hs[I]);
+}
+
+/* warp k starts at the first unit whose symbols start at or after k * Total / NW; WarpU[NW] = NU */
+__global__ void
+KChains(const uint64_t* Base, int NU, const uint64_t* Tot, int NW, int* WarpU)
+{
+  const int K = blockIdx.x * blockDim.x + threadIdx.x;
+  if (K > NW)
+    return;
+  if (K == 0 || K == NW)
+  {
+    WarpU[K] = K == 0 ? 0 : NU;
+    return;
+  }
+  const uint64_t Tg = uint64_t((double(*Tot) * K) / NW);
+  int Lo = 0, Hi = NU; // first U with Base[U] >= Tg
+  while (Lo < Hi)
+  {
+    const int M = (Lo + Hi) >> 1;
+    if (Base[M] < Tg)
+      Lo = M + 1;
+    else
+      Hi = M;
+  }
+  WarpU[K] = Lo;
+}
+
+__device__ __forceinline__ uint64_t
+ChainSym(const uint64_t* Base, const uint64_t* Tot, int NU, int U)
+{
+  return U >= NU ? *Tot : Base[U];
+}
+
+struct bfs_args
+{
+  const uinfo* UI;
+  const uint8_t* Exps;
+  int8_t* V;
+  const uint32_t* LeafPos;
+  const tree_desc* Trees;
+  int NTrees, NU, NW, MaxFr;
+  const int* WarpU;
+  uint64_t* Front; // [2][NU * MaxFr] frames (unit << 32 | node << 8 | plane)
+  /* decoder */
+  const uint8_t* Region;
+  const uint64_t* SegOff;
+  const uint16_t* Cum;
+  const uint8_t* Lut;
+  /* encoder */
+  const uint64_t* Base;
+  const uint64_t* Tot;
+  uint32_t* StepMask;
+  uint8_t* Sym;
+  uint16_t* Ctx;
+  uint32_t* NSteps;
+};
+
+__device__ __forceinline__ uint64_t
+LoadKids8(const int8_t* P, int Nc)
+{
+  if (Nc == 8)
+    return *(const uint64_t*)P;
+  uint64_t K = ~uint64_t(0);
+  for (int C = 0; C < Nc; ++C)
+    K = (K & ~(uint64_t(0xFF) << (8 * C))) | (uint64_t(uint8_t(P[C])) << (8 * C));
+  return K;
+}
+
+/* Breadth-first coding of the units of one warp: the frames (significant internal nodes) of one depth, 32 at a time
+(lane l takes frame r * 32 + l): one step for the split masks, then steps for the children's d until every lane is
+done; the significant internal children form the next depth's frames. Each step is one rANS symbol per active lane
+(lane = state). Dec: decode (tables in shared memory) and write the children's planes; else: record the steps
+(StepMask, and the active lanes' symbols and contexts in order) for KRansEnc. */
+template <bool Dec> __global__ void __launch_bounds__(128)
+KBfs(bfs_args B)
+{
+  extern __shared__ uint32_t SmemW[];
+  uint16_t* Cm = (uint16_t*)SmemW;
+  uint8_t* Lut = (uint8_t*)(Cm + (Dec ? NCum : 0));
+  tree_desc* Trees = (tree_desc*)(Lut + (Dec ? NLut : 0));
+  if (Dec)
+  {
+    for (int I = threadIdx.x; I < NCum / 2; I += blockDim.x)
+      ((uint32_t*)Cm)[I] = ((const uint32_t*)B.Cum)[I];
+    for (int I = threadIdx.x; I < NLut / 4; I += blockDim.x)
+      ((uint32_t*)Lut)[I] = ((const uint32_t*)B.Lut)[I];
+  }
+  for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
+    ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
+  __syncthreads();
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= B.NW)
+    return;
+  const int U0 = B.WarpU[Wp], U1 = B.WarpU[Wp + 1];
+  uint64_t* FA = B.Front + int64_t(U0) * B.MaxFr;
+  uint64_t* FB = B.Front + int64_t(B.NU) * B.MaxFr + int64_t(U0) * B.MaxFr;
+  /* rANS decoder state */
+  uint32_t X = 0, W0 = 0, W1 = 0, W2 = 0;
+  int Ptr = 0, WB = 0, NWd = 0;
+  const uint16_t* Wd16 = nullptr;
+  /* encoder state */
+  uint64_t SymPos = 0, S0 = 0;
+  uint32_t NSt = 0;
+  if (Dec)
+  {
+    const uint32_t* St = (const uint32_t*)(B.Region + B.SegOff[Wp]);
+    Wd16 = (const uint16_t*)(St + 32);
+    NWd = int((B.SegOff[Wp + 1] - B.SegOff[Wp] - 128) / 2);
+    X = St[Lane];
+    W0 = Lane < NWd ? Wd16[Lane] : 0u;
+    W1 = 32 + Lane < NWd ? Wd16[32 + Lane] : 0u;
+    W2 = 64 + Lane < NWd ? Wd16[64 + Lane] : 0u;
+  }
+  else
+  {
+    S0 = ChainSym(B.Base, B.Tot, B.NU, U0);
+    SymPos = S0;
+  }
+  /* one warp step: Act lanes code one symbol of context Cx (encoder: Sy) */
+  auto Step = [&](bool Act, int Cx, int Sy) -> int {
+    if (!Dec)
+    {
+      const unsigned M = __ballot_sync(0xFFFFFFFFu, Act);
+      if (M)
+      {
+        if (Lane == 0)
+          B.StepMask[S0 + NSt] = M;
+        if (Act)
+        {
+          const uint64_t I = SymPos + __popc(M & LtM);
+          B.Sym[I] = uint8_t(Sy);
+          B.Ctx[I] = uint16_t(Cx);
+        }
+        SymPos += __popc(M);
+        ++NSt;
+      }
+      return Sy;
+    }
+    int S = 0;
+    if (Act)
+    {
+      const uint32_t Slot = X & ((1u << RansQ) - 1u);
+      const uint16_t* Cc;
+      if (Cx < NDCtx)
+      {
+        Cc = Cm + Cx * DStride;
+        S = Lut[(Cx << DLutBits) | (Slot >> (RansQ - DLutBits))];
+      }
+      else
+      {
+        Cc = Cm + CumMBase + (Cx - NDCtx) * MStride;
+        S = Lut[LutMBase + ((Cx - NDCtx) << MLutBits) + (Slot >> (RansQ - MLutBits))];
+      }
+      while (Cc[S + 1] <= Slot)
+        ++S;
+      X = (uint32_t(Cc[S + 1]) - Cc[S]) * (X >> RansQ) + Slot - Cc[S];
+    }
+    const bool Need = Act && X < uint32_t(RansL);
+    const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Need);
+    const int Idx = Ptr - WB + __popc(Bm & LtM);
+    const uint32_t V0 = __shfl_sync(0xFFFFFFFFu, W0, Idx & 31), V1 = __shfl_sync(0xFFFFFFFFu, W1, Idx & 31);
+    if (Need)
+      X = (X << 16) | (Idx < 32 ? V0 : V1);
+    Ptr += __popc(Bm);
+    if (Ptr - WB >= 32)
+    {
+      W0 = W1;
+      W1 = W2;
+      W2 = WB + 96 + Lane < NWd ? Wd16[WB + 96 + Lane] : 0u;
+      WB += 32;
+    }
+    return S;
+  };
+  /* depth 0: the roots of the non-empty units */
+  int NF = 0;
+  for (int R = U0; R < U1; R += 32)
+  {
+    const int U = R + Lane;
+    int E = 0;
+    if (U < U1)
+    {
+      E = B.Exps[U];
+      if (E && Trees[B.UI[U].Tree].Height < 1)
+        E = 0;
+    }
+    const unsigned M = __ballot_sync(0xFFFFFFFFu, E != 0);
+    if (E)
+      FA[NF + __popc(M & LtM)] = (uint64_t(uint32_t(U)) << 32) | uint64_t(E - 1);
+    NF += __popc(M);
+  }
+  for (int D = 0; NF > 0; ++D)
+  {
+    int NN = 0;
+    for (int R = 0; R < NF; R += 32)
+    {
+      const int I = R + Lane;
+      const bool Has = I < NF;
+      const uint64_t F = Has ? FA[I] : 0;
+      const int U = int(F >> 32), Node = int((F >> 8) & 0xFFFFFu), Ep = int(F & 0xFF);
+      int Nc = 0, H = 0, Cls = 0;
+      uint32_t Ex = 0;
+      int8_t* Pk = nullptr; // the children's planes
+      if (Has)
+      {
+        const uinfo Ui = B.UI[U];
+        const tree_desc& T = Trees[Ui.Tree];
+        H = T.Height;
+        Nc = T.NChildren[D];
+        Cls = min(H - D - 1, 7);
+        Pk = B.V + Ui.NodeOff + T.VBase[D + 1] + Node * Nc;
+        Ex = (1u << Nc) - 1u;
+        if (!(Ui.Sb >> 30))
+        { // partial unit: the children whose first leaf lies inside the valid extent
+          Ex = 0;
+          const int Sx = Ui.Sb & 0x3FF, Sy = (Ui.Sb >> 10) & 0x3FF, Sz = (Ui.Sb >> 20) & 0x3FF;
+          const int Nl = D + 1 >= H ? 1 : T.NodeLeaves[D + 1];
+          for (int C = 0; C < Nc; ++C)
+          {
+            const uint32_t Pos = __ldg(&B.LeafPos[T.LeafPosBase + int64_t(Node * Nc + C) * Nl]);
+            if (int(Pos & 0x3FF) < Sx && int((Pos >> 10) & 0x3FF) < Sy && int((Pos >> 20) & 0x3FF) < Sz)
+              Ex |= 1u << C;
+          }
+        }
+      }
+      const uint64_t K = (!Dec && Has) ? LoadKids8(Pk, Nc) : ~uint64_t(0);
+      /* split mask */
+      const bool NeedM = Has && (Ex & (Ex - 1));
+      int TrueM = 0;
+      if (!Dec && NeedM)
+        for (int C = 0; C < Nc; ++C)
+          if (((Ex >> C) & 1) && int8_t(K >> (8 * C)) >= 0)
+            TrueM |= 1 << C;
+      uint32_t Msk = Ex;
+      {
+        const int Sy = Step(NeedM, NDCtx + Cls * 6 + EpBucket(Ep), TrueM);
+        if (NeedM)
+          Msk = uint32_t(Sy);
+      }
+      /* d of the significant children (default: d = 0, i.e. the parent's plane) */
+      uint64_t Bm = 0;
+      for (int C = 0; C < 8; ++C)
+        if ((Msk >> C) & 1)
+          Bm |= uint64_t(0xFF) << (8 * C);
+      uint64_t Kd = (~Bm) | (Bm & (uint64_t(uint8_t(Ep)) * 0x0101010101010101ull));
+      uint32_t Rem = Ep > 0 ? Msk : 0u;
+      bool Z = false;
+      for (;;)
+      {
+        if (Rem && !(Rem & (Rem - 1)) && !Z)
+          Rem = 0; // implied: the last significant child with no earlier d = 0
+        const bool Act = Rem != 0;
+        if (!__any_sync(0xFFFFFFFFu, Act))
+          break;
+        const int C = Act ? __ffs(Rem) - 1 : 0;
+        const int TrueD = (!Dec && Act) ? Ep - int(int8_t(K >> (8 * C))) : 0;
+        const int Sy = Step(Act, Cls * 32 + Ep, TrueD);
+        if (Act)
+        {
+          Kd = (Kd & ~(uint64_t(0xFF) << (8 * C))) | (uint64_t(uint8_t(int8_t(Ep - Sy))) << (8 * C));
+          Z = Z || Sy == 0;
+          Rem &= Rem - 1;
+        }
+      }
+      if (Dec && Has)
+      {
+        if (Nc == 8)
+          *(uint64_t*)Pk = Kd;
+        else
+          for (int C = 0; C < Nc; ++C)
+            Pk[C] = int8_t(Kd >> (8 * C));
+      }
+      /* the next depth's frames */
+      const uint32_t Push = (Has && D + 1 < H) ? Msk : 0u;
+      int Tn;
+      int O = NN + WarpExcl(__popc(Push), &Tn);
+      for (uint32_t M = Push; M; M &= M - 1)
+      {
+        const int C = __ffs(M) - 1;
+        FB[O++] = (uint64_t(uint32_t(U)) << 32) | (uint64_t(Node * Nc + C) << 8) | uint64_t(uint8_t(int8_t(Kd >> (8 * C))));
+      }
+      NN += Tn;
+    }
+    uint64_t* Tmp = FA;
+    FA = FB;
+    FB = Tmp;
+    NF = NN;
+  }
+  if (!Dec && Lane == 0)
+    B.NSteps[Wp] = NSt;
+}
+
+/* rANS encoder, one warp per warp of KBfs: its recorded steps backwards (words backwards into Words[S0 ..)) */
+__global__ void __launch_bounds__(128)
+KRansEnc(bfs_args B, const uint16_t* Cum, uint16_t* Words, uint32_t* NWords, uint32_t* States)
+{
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= B.NW)
+    return;
+  const uint64_t S0 = ChainSym(B.Base, B.Tot, B.NU, B.WarpU[Wp]), S1 = ChainSym(B.Base, B.Tot, B.NU, B.WarpU[Wp + 1]);
+  uint16_t* W = Words + S0;
+  int Ptr = int(S1 - S0);
+  uint64_t P = S1;
+  uint32_t X = RansL;
+  const int NSt = int(B.NSteps[Wp]);
+  for (int K = NSt - 1; K >= 0; --K)
+  {
+    const unsigned M = B.StepMask[S0 + K];
+    P -= __popc(M);
+    const bool Act = (M >> Lane) & 1;
+    uint32_t F = 1, Cl = 0;
+    if (Act)
+    {
+      const uint64_t I = P + __popc(M & LtM);
+      const int Sy = B.Sym[I], Cx = B.Ctx[I];
+      const uint16_t* Cm = Cum + (Cx < NDCtx ? Cx * DStride : CumMBase + (Cx - NDCtx) * MStride);
+      Cl = __ldg(&Cm[Sy]);
+      F = uint32_t(__ldg(&Cm[Sy + 1])) - Cl;
+    }
+    const bool Emit = Act && uint64_t(X) >= (uint64_t(F) << (32 - RansQ));
+    const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+    Ptr -= __popc(Bm);
+    if (Emit)
+    {
+      W[Ptr + __popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+      X >>= 16;
+    }
+    if (Act)
+      X = ((X / F) << RansQ) + (X % F) + Cl;
+  }
+  States[int64_t(Wp) * 32 + Lane] = X;
+  if (Lane == 0)
+    NWords[Wp] = uint32_t(S1 - S0) - uint32_t(Ptr); // the words are at W[Ptr ..]
+}
+
+/* gather the warps' segments (32 states, then the words padded to 4 bytes) into the symbol region */
+__global__ void
+KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uint32_t* States, const uint64_t* SegOff,
+            uint8_t* Dst)
+{
+  const int Wp = blockIdx.x;
+  uint32_t* D = (uint32_t*)(Dst + SegOff[Wp]);
+  if (threadIdx.x < 32)
+    D[threadIdx.x] = States[int64_t(Wp) * 32 + threadIdx.x];
+  const uint32_t Nw = NWords[Wp];
+  const uint64_t S1 = ChainSym(B.Base, B.Tot, B.NU, B.WarpU[Wp + 1]);
+  const uint16_t* Src = Words + S1 - Nw;
+  uint16_t* Dw = (uint16_t*)(D + 32);
+  for (uint32_t I = threadIdx.x; I < Nw; I += blockDim.x)
+    Dw[I] = Src[I];
+  if (threadIdx.x == 0 && (Nw & 1))
+    Dw[Nw] = 0;
+}
+
+/* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits) */
+template <typename Real> __global__ void
+KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
+         uint32_t* Cnt)
+{
+  extern __shared__ unsigned char SmemRaw[];
+  int8_t* Sig = (int8_t*)SmemRaw;
+  __shared__ int Buf[96], Buf2[96];
+  __shared__ double WarpMax[32];
+  __shared__ int Root;
+  const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
+  const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
+  unit_geo G;
+  UnitGeo(Tb, La, Bk, Sub, &G);
+  const tree_desc& T = *G.T;
+  const int NLeaves = T.NLeaves, H = T.Height;
+  constexpr bool FM = sizeof(Real) == 4;
+  float Vf[LPT];
+  uint32_t Valid = 0;
+  double MaxAbs = 0;
+  float MaxF = 0;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+  {
+    Vf[K] = 0;
+    int I = Tid * LPT + K;
+    if (I < NLeaves)
+    {
+      uint32_t Pos = __ldg(&G.LeafPos[I]);
+      if (G.Full || LeafValid(G, Pos))
+      {
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        if (FM)
+        {
+          float W = (__ldg(&G.Wxf[X * G.Stx]) * __ldg(&G.Wyf[Y * G.Sty])) * __ldg(&G.Wzf[Z * G.Stz]);
+          Vf[K] = W * float(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
+          MaxF = fmaxf(MaxF, fabsf(Vf[K]));
+        }
+        else
+        {
+          double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
+          double V = W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
+          MaxAbs = fmax(MaxAbs, fabs(V));
+        }
+        Valid |= 1u << K;
+      }
+    }
+  }
+  if (FM)
+    MaxAbs = MaxF;
+  for (int D = 16; D > 0; D >>= 1)
+    MaxAbs = fmax(MaxAbs, __shfl_xor_sync(0xFFFFFFFFu, MaxAbs, D));
+  if ((Tid & 31) == 0)
+    WarpMax[Warp] = MaxAbs;
+  __syncthreads();
+  if (Tid == 0)
+  {
+    double M = 0;
+    for (int W = 0; W < BS / 32; ++W)
+      M = fmax(M, WarpMax[W]);
+    WarpMax[0] = M;
+  }
+  __syncthreads();
+  MaxAbs = WarpMax[0];
+  int TopAbs = -100000;
+  if (MaxAbs > 0)
+  {
+    int E;
+    frexp(MaxAbs + Rounding * ldexp(1.0, Cut), &E);
+    TopAbs = E - 1;
+  }
+  auto Empty = [&]() {
+    if (Tid == 0)
+    {
+      Cnt[G.Unit] = 0;
+      Out.Exps[G.Unit] = 0;
+      for (int Pl = 0; Pl < MaxNP; ++Pl)
+        Out.Sizes[int64_t(G.Unit) * MaxNP + Pl] = 0;
+    }
+  };
+  if (!(MaxAbs > 0) || TopAbs < Cut)
+  {
+    Empty();
+    return;
+  }
+  const int CutAbs = max(Cut, TopAbs - 61);
+  const int P = TopAbs - CutAbs;
+  if (P >= MaxNP || CutAbs != Cut)
+  {
+    if (Tid == 0)
+      atomicExch(Out.Error, 1);
+    Empty();
+    return;
+  }
+  const double Scale = ldexp(1.0, -CutAbs);
+  uint32_t M[LPT];
+  uint32_t Neg = 0;
+  const uint32_t MMax = P >= 31 ? 0xFFFFFFFFu : ((2u << P) - 1u);
+  if (FM && P <= 22)
+  {
+    const float Sf = float(Scale), Rf = float(Rounding);
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+    {
+      M[K] = min(uint32_t(fabsf(Vf[K]) * Sf + Rf), MMax);
+      if (Vf[K] < 0)
+        Neg |= 1u << K;
+    }
+  }
+  else
+  {
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+    {
+      M[K] = 0;
+      if ((Valid >> K) & 1)
+      {
+        uint32_t Pos = __ldg(&G.LeafPos[Tid * LPT + K]);
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
+        double V = W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]);
+        M[K] = min(uint32_t(int64_t(fabs(V) * Scale + Rounding)), MMax);
+        if (V < 0)
+          Neg |= 1u << K;
+      }
+    }
+  }
+  int Lv[LPT]; // leaf planes
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+    Lv[K] = ((Valid >> K) & 1) && M[K] ? 31 - __clz(M[K]) : -1;
+  /* internal planes: leaf parents (groups of Ncp leaves of this thread), then the max of the children */
+  if (H > 0)
+  {
+    const int Ncp = T.NChildren[H - 1];
+    const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) / Ncp;
+    const int PB = T.NodeBase[H - 1] + (Tid * LPT) / Ncp;
+    for (int Gi = 0; Gi < NG; ++Gi)
+    {
+      int S = -1;
+#pragma unroll
+      for (int K = 0; K < LPT; ++K)
+        if (K / Ncp == Gi)
+          S = max(S, Lv[K]);
+      Sig[PB + Gi] = int8_t(S);
+    }
+  }
+  __syncthreads();
+  for (int Dp = H - 2; Dp >= 0; --Dp)
+  {
+    int Nd = NLeaves / T.NodeLeaves[Dp], Nc = T.NChildren[Dp];
+    for (int J = Tid; J < Nd; J += BS)
+    {
+      int S = -1;
+      for (int C = 0; C < Nc; ++C)
+        S = max(S, int(Sig[T.NodeBase[Dp + 1] + J * Nc + C]));
+      Sig[T.NodeBase[Dp] + J] = int8_t(S);
+    }
+    __syncthreads();
+  }
+  if (Tid == 0)
+    Root = H > 0 ? int(Sig[0]) : Lv[0];
+  __syncthreads();
+  if (Root < 0)
+  {
+    Empty();
+    return;
+  }
+  if (GHistOn)
+  { // study: split masks (significant children) + d of the significant children
+    auto Grp = [&](int Cls, int Ep, const int* Vc, int Nc, uint32_t Ex) {
+      if (Ep < 0 || !Ex)
+        return;
+      uint32_t Mk = 0;
+      for (int C = 0; C < Nc; ++C)
+        if (((Ex >> C) & 1) && Vc[C] >= 0)
+          Mk |= 1u << C;
+      atomicAdd(&GHist2[(Cls * 32 + min(Ep, 31)) * 256 + Mk], 1ull);
+      const int Ls = 31 - __clz(Mk);
+      bool Z = false;
+      for (int C = 0; C < Ls; ++C)
+        Z = Z || (((Mk >> C) & 1) && Vc[C] == Ep);
+      for (int C = 0; C <= Ls; ++C)
+        if ((Mk >> C) & 1)
+        {
+          if (C == Ls && !Z)
+            continue; // implied
+          atomicAdd(&GHist3[(Cls * 64 + Ep) * 64 + (Ep - Vc[C])], 1ull);
+        }
+    };
+    for (int Dp = 1; Dp < H; ++Dp)
+    {
+      const int Nc = T.NChildren[Dp - 1], Ngr = NLeaves / T.NodeLeaves[Dp - 1];
+      for (int Gi = Tid; Gi < Ngr; Gi += BS)
+      {
+        int Vc[8];
+        uint32_t Ex = 0;
+        for (int C = 0; C < Nc; ++C)
+        {
+          Vc[C] = Sig[T.NodeBase[Dp] + Gi * Nc + C];
+          if (NodeExists(G, Dp, Gi * Nc + C))
+            Ex |= 1u << C;
+        }
+        Grp(H - Dp, Dp == 1 ? Root : int(Sig[T.NodeBase[Dp - 1] + Gi]), Vc, Nc, Ex);
+      }
+    }
+    if (H > 0)
+    {
+      const int Ncp = T.NChildren[H - 1];
+      const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) / Ncp;
+      for (int Gi = 0; Gi < NG; ++Gi)
+      {
+        int Vc[8];
+        uint32_t Ex = 0;
+        for (int C = 0; C < Ncp; ++C)
+        {
+          const int K = Gi * Ncp + C;
+          Vc[C] = K < LPT ? Lv[K] : -1;
+          if (K < LPT && ((Valid >> K) & 1))
+            Ex |= 1u << C;
+        }
+        Grp(0, H == 1 ? Root : int(Sig[T.NodeBase[H - 1] + (Tid * LPT) / Ncp + Gi]), Vc, Ncp, Ex);
+      }
+    }
+  }
+  { // node planes
+    const chunk_desc& Cd = Tb.Chunks[G.Chunk];
+    int8_t* Vu = VAll + Cd.NodeBase + int64_t(G.Unit - Cd.UnitBase) * V5Stride(T);
+    for (int Dp = 0; Dp < H; ++Dp)
+    {
+      int8_t* Vd = Vu + V5DepthBase(T, Dp);
+      for (int J = Tid; J < T.NodeBase[Dp + 1] - T.NodeBase[Dp]; J += BS)
+        Vd[J] = Sig[T.NodeBase[Dp] + J];
+    }
+    if (Tid * LPT < NLeaves)
+    {
+      uint32_t W[4] = { 0, 0, 0, 0 };
+#pragma unroll
+      for (int K = 0; K < LPT; ++K)
+        W[K >> 2] |= uint32_t(uint8_t(int8_t(Lv[K]))) << (8 * (K & 3));
+      *(uint4*)(Vu + V5LeafOff(T) + Tid * LPT) = make_uint4(W[0], W[1], W[2], W[3]);
+    }
+  }
+  { /* symbols of the unit (as KBfs codes them): a split mask per significant internal node with > 1 existing
+    child, a d per significant child unless implied */
+    auto Dcount = [&](int Ep, uint32_t Msk, const int* Vc) -> int {
+      if (Ep <= 0 || !Msk)
+        return 0;
+      const int L = 31 - __clz(Msk);
+      bool Zx = false;
+      for (int C = 0; C < L; ++C)
+        Zx = Zx || (((Msk >> C) & 1) && Vc[C] == Ep);
+      return __popc(Msk) - (Zx ? 0 : 1);
+    };
+    int Cn = 0;
+    for (int Dp = 0; Dp + 1 < H; ++Dp)
+    {
+      const int Nc = T.NChildren[Dp], Nd = NLeaves / T.NodeLeaves[Dp];
+      for (int J = Tid; J < Nd; J += BS)
+      {
+        const int Ep = Sig[T.NodeBase[Dp] + J];
+        if (Ep < 0)
+          continue;
+        int Vc[8];
+        uint32_t Ex = 0, Msk = 0;
+        for (int C = 0; C < Nc; ++C)
+        {
+          Vc[C] = Sig[T.NodeBase[Dp + 1] + J * Nc + C];
+          if (G.Full || NodeExists(G, Dp + 1, J * Nc + C))
+          {
+            Ex |= 1u << C;
+            if (Vc[C] >= 0)
+              Msk |= 1u << C;
+          }
+        }
+        Cn += ((Ex & (Ex - 1)) ? 1 : 0) + Dcount(Ep, Msk, Vc);
+      }
+    }
+    if (H > 0)
+    {
+      const int Ncp = T.NChildren[H - 1];
+      const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) / Ncp;
+      for (int Gi = 0; Gi < NG; ++Gi)
+      {
+        const int Ep = H == 1 ? Root : int(Sig[T.NodeBase[H - 1] + (Tid * LPT) / Ncp + Gi]);
+        if (Ep < 0)
+          continue;
+        int Vc[8];
+        uint32_t Ex = 0, Msk = 0;
+        for (int C = 0; C < Ncp; ++C)
+        {
+          const int K = Gi * Ncp + C;
+          Vc[C] = K < LPT ? Lv[K] : -1;
+          if (K < LPT && ((Valid >> K) & 1))
+          {
+            Ex |= 1u << C;
+            if (Vc[C] >= 0)
+              Msk |= 1u << C;
+          }
+        }
+        Cn += ((Ex & (Ex - 1)) ? 1 : 0) + Dcount(Ep, Msk, Vc);
+      }
+    }
+    int O1, O2, T1, T2;
+    BlockScan2(Cn, 0, Buf2, &O1, &O2, &T1, &T2);
+    if (Tid == 0)
+      Cnt[G.Unit] = uint32_t(T1);
+  }
+  /* tails */
+  int Nb = 0;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+    Nb += Lv[K] >= 0 ? 1 + Lv[K] : 0;
+  int Off, Od, Tot, Td;
+  BlockScan2(Nb, 0, Buf, &Off, &Od, &Tot, &Td);
+  __shared__ uint64_t SBase;
+  const uint64_t Words = (uint64_t(Tot) + 31) / 32;
+  if (Tid == 0)
+  {
+    SBase = atomicAdd((unsigned long long*)Out.Cursor, (unsigned long long)(Words * 32));
+    if (SBase + Words * 32 > Out.ScratchBits)
+      atomicExch(Out.Error, 2);
+  }
+  __syncthreads();
+  const uint64_t UBase = SBase;
+  if (UBase + Words * 32 > Out.ScratchBits)
+    return;
+  for (uint64_t W = Tid; W < Words; W += BS)
+    Out.Scratch[UBase / 32 + W] = 0;
+  __syncthreads();
+  uint64_t Pw = UBase + Off;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+    if (Lv[K] >= 0)
+    {
+      const int E = Lv[K];
+      const uint32_t Mant = M[K] & ((1u << E) - 1u);
+      PutRun(Out.Scratch, Pw, ((Neg >> K) & 1u) | (Mant << 1), 1 + E);
+      Pw += 1 + E;
+    }
+  if (Tid == 0)
+  {
+    Out.Exps[G.Unit] = uint8_t(Root + 1);
+    Out.Sizes[int64_t(G.Unit) * MaxNP] = uint32_t(Tot);
+    for (int Pl = 1; Pl < MaxNP; ++Pl)
+      Out.Sizes[int64_t(G.Unit) * MaxNP + Pl] = 0;
+    Out.UnitBase[G.Unit] = UBase;
+  }
+}
+
+/* Decoder v5: the magnitudes of a unit from its leaf planes and tails, dequantized and scattered */
+template <typename Real> __global__ void
+KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In, const int8_t* VAll)
+{
+  __shared__ int Buf[96];
+  const int Tid = threadIdx.x;
+  const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
+  unit_geo G;
+  UnitGeo(Tb, La, Bk, Sub, &G);
+  const tree_desc& T = *G.T;
+  const int NLeaves = T.NLeaves, H = T.Height;
+  const int E = In.Exps[G.Unit];
+  uint32_t Valid = 0;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+  {
+    int I = Tid * LPT + K;
+    if (I < NLeaves && (G.Full || LeafValid(G, __ldg(&G.LeafPos[I]))))
+      Valid |= 1u << K;
+  }
+  if (E == 0)
+  {
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      if ((Valid >> K) & 1)
+      {
+        uint32_t Pos = __ldg(&G.LeafPos[Tid * LPT + K]);
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz] = Real(0);
+      }
+    return;
+  }
+  int Lv[LPT];
+  if (H == 0)
+  {
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      Lv[K] = K == 0 && Tid == 0 ? E - 1 : -1;
+  }
+  else
+  {
+    uint4 W = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
+    uint32_t Ok = 0; // leaves whose ancestors are all significant (the planes below an insignificant node are not written)
+    if (Tid * LPT < NLeaves)
+    {
+      const chunk_desc& Cd = Tb.Chunks[G.Chunk];
+      const int8_t* Vu = VAll + Cd.NodeBase + int64_t(G.Unit - Cd.UnitBase) * V5Stride(T);
+      W = *(const uint4*)(Vu + V5LeafOff(T) + Tid * LPT);
+      const int Ncp = T.NChildren[H - 1];
+      for (int K0 = 0; K0 < LPT; K0 += Ncp)
+      {
+        const int L0 = Tid * LPT + K0;
+        bool Sg = L0 < NLeaves;
+        for (int D = 1; D < H && Sg; ++D)
+          Sg = Vu[V5DepthBase(T, D) + L0 / T.NodeLeaves[D]] >= 0;
+        if (Sg)
+          Ok |= ((1u << Ncp) - 1u) << K0;
+      }
+    }
+    const uint32_t Ws[4] = { W.x, W.y, W.z, W.w };
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      Lv[K] = ((Ok >> K) & 1) ? int(int8_t(uint8_t(Ws[K >> 2] >> (8 * (K & 3))))) : -1;
+  }
+  int Nb = 0;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+  {
+    if (!((Valid >> K) & 1))
+      Lv[K] = -1;
+    Nb += Lv[K] >= 0 ? 1 + Lv[K] : 0;
+  }
+  int Off, Od, Tot, Td;
+  BlockScan2(Nb, 0, Buf, &Off, &Od, &Tot, &Td);
+  uint64_t Pr = In.UnitOff[G.Unit] + Off;
+  const double Scale = ldexp(1.0, Cut);
+  const double Bias = In.RecOffset - Rounding;
+  const bool FMd = sizeof(Real) == 4 && E - 1 <= 22;
+  const float ScaleF = float(Scale), BiasF = float(Bias);
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+  {
+    if (!((Valid >> K) & 1))
+      continue;
+    uint32_t Pos = __ldg(&G.LeafPos[Tid * LPT + K]);
+    int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+    Real* Dst = A + G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz;
+    if (Lv[K] < 0)
+    {
+      *Dst = Real(0);
+      continue;
+    }
+    const int Eb = Lv[K];
+    const uint32_t R = GetRun(In.Payload, Pr, 1 + Eb);
+    Pr += 1 + Eb;
+    const uint32_t Mg = (1u << Eb) | (Eb ? (R >> 1) & ((1u << Eb) - 1u) : 0u);
+    const bool Ng = R & 1u;
+    if (FMd)
+    {
+      float Iw = (__ldg(&G.Ixf[X * G.Stx]) * __ldg(&G.Iyf[Y * G.Sty])) * __ldg(&G.Izf[Z * G.Stz]);
+      float Vv = (float(Mg) + BiasF) * ScaleF * Iw;
+      *Dst = Real(Ng ? -Vv : Vv);
+      continue;
+    }
+    double Vv = (double(Mg) + Bias) * Scale;
+    if (Ng)
+      Vv = -Vv;
+    double W = (__ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty])) * __ldg(&G.Wz[Z * G.Stz]);
+    *Dst = Real(Vv / W);
+  }
+}
 
 /* ------------------------------------------------------------------------------------------------
 Container kernels
@@ -2721,6 +3758,7 @@ struct codec_impl
     DExps = nullptr; DSizes = nullptr; DUnitBase = nullptr; DScratch = nullptr; DCursor = nullptr; DError = nullptr;
     DTot = nullptr; DUnitOff = nullptr; DSegLen = nullptr; DSegOff = nullptr; DTopTree = nullptr; DTopBits = nullptr; DMinMax = nullptr;
     DCubTmp = nullptr; DOut = nullptr; OutCap = 0; CubTmpBytes = 0;
+    FreeV5();
   }
 
   template <typename T> bool Upload(T** D, const std::vector<T>& H)
@@ -2749,6 +3787,8 @@ struct codec_impl
       Err = "only CDF 9/7 is implemented";
       return false;
     }
+    if (!SetupV5())
+      return false;
     std::vector<int> UnitChunk(D.NUnits);
     for (int C = 0; C < D.NChunks; ++C)
       for (int U = 0; U < Plan.Chunks[C].NUnits; ++U)
@@ -3288,8 +4328,15 @@ struct codec_impl
     int BS;
     size_t Smem;
     CoderLaunch(L, &BS, &Smem);
-    CK(cudaFuncSetAttribute(KEncode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     int NBk = La.NB.x * La.NB.y * La.NB.z;
+    if (V5)
+    {
+      KEncode5<Real><<<unsigned(NBk * La.NSub), BS, size_t(Plan.Desc.MaxNodes) + 16, S>>>(
+        (const Real*)Levels[L], Tables(), La, Hdr.Cut, Plan.Desc.Rounding64 / 64.0, EncOut, DV, DCnt);
+      CK(cudaGetLastError());
+      return true;
+    }
+    CK(cudaFuncSetAttribute(KEncode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     KEncode<Real><<<unsigned(NBk * La.NSub), BS, Smem, S>>>((const Real*)Levels[L], Tables(), La, Hdr.Cut,
                                                             Plan.Desc.Rounding64 / 64.0, EncOut);
     CK(cudaGetLastError());
@@ -3302,8 +4349,14 @@ struct codec_impl
     int BS;
     size_t Smem;
     CoderLaunch(L, &BS, &Smem);
-    CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     int NBk = La.NB.x * La.NB.y * La.NB.z;
+    if (Hdr.Version == 5)
+    {
+      KRecon<Real><<<unsigned(NBk * La.NSub), BS, 0, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV);
+      CK(cudaGetLastError());
+      return true;
+    }
+    CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     KDecode<Real><<<unsigned(NBk * La.NSub), BS + 32, Smem, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In);
     CK(cudaGetLastError());
     return true;
@@ -3311,10 +4364,533 @@ struct codec_impl
 
   enc_out EncOut;
 
+  /* ---------------- version 5 (exponent-first, chains of units) ---------------- */
+  bool V5 = true;
+  int64_t TotNodes = 0;
+  int8_t* DV = nullptr;
+  level_args* DLaArr = nullptr;
+  uint8_t* DSymB = nullptr;
+  uint16_t* DCtxB = nullptr;
+  uint16_t* DWordsB = nullptr;
+  uint32_t* DCnt = nullptr;
+  uint64_t* DBase = nullptr;
+  uint64_t* DTotSym = nullptr;
+  unsigned* DHist = nullptr;
+  uint16_t* DCum = nullptr;
+  uint8_t* DLut = nullptr;
+  int* DChainU = nullptr;
+  uint32_t* DNWords = nullptr;
+  uint32_t* DStates = nullptr;
+  uint64_t* DSegOffB = nullptr;
+  size_t ChainCap = 0;
+  std::vector<uint8_t> Model; // encoder: the model region
+  uint64_t SymBytes = 0;      // encoder: bytes of the symbol region
+  int NChains = 0;
+  std::vector<uint16_t> HCum;
+  std::vector<uint8_t> HLut;
+
+  void BuildLut()
+  { // slot bucket -> first candidate symbol, per context
+    HLut.assign(NLut, 0);
+    for (int Cx = 0; Cx < NDCtx + NMCtx; ++Cx)
+    {
+      const bool Dc = Cx < NDCtx;
+      const uint16_t* C = &HCum[Dc ? size_t(Cx) * DStride : CumMBase + size_t(Cx - NDCtx) * MStride];
+      const int Bits = Dc ? DLutBits : MLutBits, NS = Dc ? 32 : 256;
+      uint8_t* L = &HLut[Dc ? size_t(Cx) << DLutBits : LutMBase + (size_t(Cx - NDCtx) << MLutBits)];
+      int Sy = 0;
+      for (int B = 0; B < (1 << Bits); ++B)
+      {
+        const uint32_t Slot = uint32_t(B) << (RansQ - Bits);
+        while (Sy < NS - 1 && C[Sy + 1] <= Slot)
+          ++Sy;
+        L[B] = uint8_t(Sy);
+      }
+    }
+  }
+
+  void FreeV5()
+  {
+    cudaFree(DV); cudaFree(DLaArr); DLaArr = nullptr; cudaFree(DSymB); cudaFree(DCtxB); cudaFree(DWordsB); cudaFree(DCnt); cudaFree(DBase); cudaFree(DTotSym);
+    cudaFree(DHist); cudaFree(DCum); cudaFree(DLut); cudaFree(DChainU); cudaFree(DNWords); cudaFree(DStates); cudaFree(DSegOffB);
+    DV = nullptr; DSymB = nullptr; DCtxB = nullptr; DWordsB = nullptr; DCnt = nullptr; DBase = nullptr; DTotSym = nullptr;
+    DHist = nullptr; DCum = nullptr; DLut = nullptr; DChainU = nullptr; DNWords = nullptr; DStates = nullptr; DSegOffB = nullptr;
+    ChainCap = 0;
+    FreeBfs();
+  }
+
+  bool SetupV5()
+  {
+    const plan_desc& D = Plan.Desc;
+    int64_t NB = 0;
+    for (tree_desc& T : Plan.Trees)
+      V5Layout(&T);
+    for (chunk_desc& Cd : Plan.Chunks)
+    {
+      const tree_desc& T = Plan.Trees[Plan.Subbands[Cd.Sub].Tree];
+      Cd.NodeBase = NB;
+      NB += int64_t(Cd.NUnits) * V5Stride(T);
+    }
+    TotNodes = NB;
+    {
+      std::vector<level_args> Las(std::max(1, D.NLevels));
+      for (int L = 0; L < D.NLevels; ++L)
+        Las[L] = LevelArgs(L);
+      if (!Upload(&DLaArr, Las))
+        return false;
+    }
+    const size_t NU = size_t(D.NUnits), NS = 2 * size_t(TotNodes) + 64; // symbols <= nodes + internal nodes
+    CK(cudaMalloc(&DV, size_t(TotNodes) + 64));
+    CK(cudaMalloc(&DCnt, NU * 4));
+    CK(cudaMalloc(&DBase, NU * 8));
+    CK(cudaMalloc(&DTotSym, 8));
+    CK(cudaMalloc(&DHist, HistN * 4));
+    CK(cudaMalloc(&DCum, NCum * 2));
+    CK(cudaMalloc(&DLut, NLut));
+    (void)NS;
+    return SetupUnitInfo();
+  }
+
+  bool ChainAlloc(size_t N)
+  {
+    if (N <= ChainCap)
+      return true;
+    cudaFree(DChainU); cudaFree(DNWords); cudaFree(DStates); cudaFree(DSegOffB); cudaFree(DNSteps);
+    ChainCap = std::max<size_t>((N + 31) / 32 * 32, 1024);
+    CK(cudaMalloc(&DNSteps, (ChainCap / 32 + 1) * 4));
+    CK(cudaMalloc(&DChainU, (ChainCap + 1) * 4));
+    CK(cudaMalloc(&DNWords, ChainCap / 32 * 4 + 4));
+    CK(cudaMalloc(&DStates, ChainCap * 4));
+    CK(cudaMalloc(&DSegOffB, (ChainCap / 32 + 1) * 8));
+    return true;
+  }
+
+  v5_args V5Args() const
+  {
+    v5_args A;
+    A.Tb = Tables();
+    A.La = DLaArr;
+    A.NTrees = int(Plan.Trees.size());
+    A.UnitChunk = DUnitChunk;
+    A.Exps = DExps;
+    A.V = DV;
+    A.NU = Plan.Desc.NUnits;
+    return A;
+  }
+
+  /* normalized 12-bit frequencies of N symbols (every symbol seen keeps >= 1) */
+  static void NormFreq(const unsigned* C, int N, uint16_t* F)
+  {
+    uint64_t Tot = 0;
+    for (int S = 0; S < N; ++S)
+      Tot += C[S];
+    for (int S = 0; S < N; ++S)
+      F[S] = 0;
+    if (!Tot)
+      return;
+    int Sum = 0, Big = 0;
+    for (int S = 0; S < N; ++S)
+    {
+      if (C[S])
+        F[S] = uint16_t(std::max<uint64_t>(1, (uint64_t(C[S]) * (1u << RansQ) + Tot / 2) / Tot));
+      Sum += F[S];
+      if (C[S] > C[Big])
+        Big = S;
+    }
+    while (Sum > (1 << RansQ))
+    { // take from the largest frequencies
+      int B = -1;
+      for (int S = 0; S < N; ++S)
+        if (F[S] > 1 && (B < 0 || F[S] > F[B]))
+          B = S;
+      const int Take = std::min(Sum - (1 << RansQ), F[B] - 1);
+      F[B] = uint16_t(F[B] - Take);
+      Sum -= Take;
+    }
+    F[Big] = uint16_t(F[Big] + ((1 << RansQ) - Sum));
+  }
+
+  struct bit_writer
+  {
+    std::vector<uint8_t>* B;
+    uint64_t Pos;
+    void Put(uint32_t V, int N)
+    {
+      for (int I = 0; I < N; ++I, ++Pos)
+      {
+        if ((Pos >> 3) >= B->size())
+          B->push_back(0);
+        if ((V >> I) & 1)
+          (*B)[Pos >> 3] |= uint8_t(1u << (Pos & 7));
+      }
+    }
+    void Gamma(uint32_t V) // V >= 1
+    {
+      int N = 31 - __builtin_clz(V);
+      Put(0, N);
+      Put(1, 1);
+      Put(V & ((1u << N) - 1u), N);
+    }
+  };
+  struct bit_reader
+  {
+    const uint8_t* B;
+    size_t Size;
+    uint64_t Pos;
+    uint32_t Get(int N)
+    {
+      uint32_t V = 0;
+      for (int I = 0; I < N; ++I, ++Pos)
+        if ((Pos >> 3) < Size && ((B[Pos >> 3] >> (Pos & 7)) & 1))
+          V |= 1u << I;
+      return V;
+    }
+    uint32_t Gamma()
+    {
+      int N = 0;
+      while (!Get(1) && N < 32)
+        ++N;
+      return (1u << N) | Get(N);
+    }
+  };
+
+  /* one table: [present][d tables: gamma(f + 1) per symbol | masks: gamma(nonzero), (gamma(gap + 1), gamma(f)) each] */
+  static void PutTable(bit_writer& Bw, const uint16_t* F, int N, bool Sparse)
+  {
+    bool Any = false;
+    for (int S = 0; S < N; ++S)
+      Any = Any || F[S];
+    Bw.Put(Any ? 1 : 0, 1);
+    if (!Any)
+      return;
+    if (!Sparse)
+    {
+      for (int S = 0; S < N; ++S)
+        Bw.Gamma(F[S] + 1u);
+      return;
+    }
+    int Nz = 0;
+    for (int S = 0; S < N; ++S)
+      Nz += F[S] != 0;
+    Bw.Gamma(uint32_t(Nz));
+    int Prev = -1;
+    for (int S = 0; S < N; ++S)
+      if (F[S])
+      {
+        Bw.Gamma(uint32_t(S - Prev));
+        Bw.Gamma(F[S]);
+        Prev = S;
+      }
+  }
+  static bool GetTable(bit_reader& Br, uint16_t* F, int N, bool Sparse)
+  {
+    for (int S = 0; S < N; ++S)
+      F[S] = 0;
+    if (!Br.Get(1))
+      return false;
+    if (!Sparse)
+    {
+      for (int S = 0; S < N; ++S)
+        F[S] = uint16_t(Br.Gamma() - 1);
+      return true;
+    }
+    const int Nz = int(Br.Gamma());
+    int Prev = -1;
+    for (int I = 0; I < Nz; ++I)
+    {
+      Prev += int(Br.Gamma());
+      const uint32_t V = Br.Gamma();
+      if (Prev >= 0 && Prev < N)
+        F[Prev] = uint16_t(V);
+    }
+    return true;
+  }
+  /* cumulative table of context Cx from frequencies (absent: a valid table that is never used) */
+  void SetCum(int Cx, const uint16_t* F, bool Present)
+  {
+    const bool Dc = Cx < NDCtx;
+    const int N = Dc ? 32 : 256, St = Dc ? DStride : MStride;
+    uint16_t* Cm = &HCum[Dc ? size_t(Cx) * DStride : CumMBase + size_t(Cx - NDCtx) * MStride];
+    int Acc = 0;
+    for (int S = 0; S < St; ++S)
+    {
+      Cm[S] = uint16_t(Present ? Acc : (S == 0 ? 0 : 1 << RansQ));
+      if (S < N && Present)
+        Acc += F[S];
+    }
+  }
+
+  /* ---- breadth-first symbol coder ---- */
+  uinfo* DUI = nullptr;
+  int MaxFr = 1;
+  uint64_t* DFront = nullptr;
+  uint32_t* DStepMask = nullptr;
+  uint32_t* DNSteps = nullptr;
+  size_t SymCap = 0;
+  int* DErrV5 = nullptr;
+
+  bool SetupUnitInfo()
+  {
+    const plan_desc& D = Plan.Desc;
+    std::vector<uinfo> UI(std::max(1, D.NUnits));
+    MaxFr = 1;
+    for (const tree_desc& T : Plan.Trees)
+      for (int Dp = 0; Dp < T.Height; ++Dp)
+        MaxFr = std::max(MaxFr, T.NLeaves / T.NodeLeaves[Dp]);
+    for (const chunk_desc& Cd : Plan.Chunks)
+    {
+      const level_desc& Lv = D.Levels[Cd.Level];
+      const subband_desc& S = Plan.Subbands[Cd.Sub];
+      const tree_desc& T = Plan.Trees[S.Tree];
+      for (int Bk = 0; Bk < Cd.NUnits; ++Bk)
+      {
+        const int Bx = Bk % Lv.NB[0], By = (Bk / Lv.NB[0]) % Lv.NB[1], Bz = Bk / (Lv.NB[0] * Lv.NB[1]);
+        const int O[3] = { Bx * D.BrickD[0], By * D.BrickD[1], Bz * D.BrickD[2] };
+        uint32_t Sb = 0;
+        bool Full = true;
+        for (int A = 0; A < 3; ++A)
+        {
+          const int Valid = std::min(D.BrickD[A], Lv.D[A] - O[A]);
+          const int V = Valid <= S.From[A] ? 0 : std::min(S.Dims[A], (Valid - S.From[A] + S.Strd[A] - 1) / S.Strd[A]);
+          Sb |= uint32_t(V) << (10 * A);
+          Full = Full && V == S.Dims[A];
+        }
+        uinfo& U = UI[Cd.UnitBase + Bk];
+        U.NodeOff = Cd.NodeBase + int64_t(Bk) * T.VStride;
+        U.Tree = S.Tree;
+        U.Sb = Sb | (Full ? 1u << 30 : 0u);
+      }
+    }
+    if (!Upload(&DUI, UI))
+      return false;
+    CK(cudaMalloc(&DErrV5, 4));
+    return true;
+  }
+  void FreeBfs()
+  {
+    cudaFree(DUI); cudaFree(DFront); cudaFree(DStepMask); cudaFree(DNSteps); cudaFree(DErrV5);
+    DUI = nullptr; DFront = nullptr; DStepMask = nullptr; DNSteps = nullptr; DErrV5 = nullptr; SymCap = 0;
+  }
+  bool FrontAlloc()
+  {
+    if (!DFront)
+      CK(cudaMalloc(&DFront, 2 * size_t(Plan.Desc.NUnits) * MaxFr * 8 + 64));
+    return true;
+  }
+  bool SymAlloc(size_t N)
+  {
+    if (N <= SymCap)
+      return true;
+    cudaFree(DSymB); cudaFree(DCtxB); cudaFree(DWordsB); cudaFree(DStepMask);
+    SymCap = std::max<size_t>(N + N / 8, 1 << 20);
+    CK(cudaMalloc(&DSymB, SymCap));
+    CK(cudaMalloc(&DCtxB, SymCap * 2));
+    CK(cudaMalloc(&DWordsB, SymCap * 2));
+    CK(cudaMalloc(&DStepMask, SymCap * 4));
+    return true;
+  }
+  bfs_args BfsArgs() const
+  {
+    bfs_args B = {};
+    B.UI = DUI;
+    B.Exps = DExps;
+    B.V = DV;
+    B.LeafPos = DLeafPos;
+    B.Trees = DTrees;
+    B.NTrees = int(Plan.Trees.size());
+    B.NU = Plan.Desc.NUnits;
+    B.NW = NChains;
+    B.MaxFr = MaxFr;
+    B.WarpU = DChainU;
+    B.Front = DFront;
+    B.SegOff = DSegOffB;
+    B.Cum = DCum;
+    B.Lut = DLut;
+    B.Base = DBase;
+    B.Tot = DTotSym;
+    B.StepMask = DStepMask;
+    B.Sym = DSymB;
+    B.Ctx = DCtxB;
+    B.NSteps = DNSteps;
+    return B;
+  }
+
+  /* encoder: the symbols of every unit (counts from KEncode5 in DCnt), the model, the rANS warps (the region is
+  gathered later by GatherSymbols) */
+  bool EncodeSymbols(cudaStream_t S)
+  {
+    const int NU = Plan.Desc.NUnits;
+    size_t TmpBytes = CubTmpBytes;
+    cub::DeviceScan::ExclusiveScan(DCubTmp, TmpBytes, DCnt, DBase, cuda::std::plus<>{}, uint64_t(0), NU, S);
+    KPassTot<<<1, 1, 0, S>>>(DCnt, DBase, NU, DTotSym);
+    uint64_t Tot = 0;
+    CK(cudaMemcpyAsync(&Tot, DTotSym, 8, cudaMemcpyDeviceToHost, S));
+    CK(cudaStreamSynchronize(S));
+    static const double WarpBits = getenv("IDX2GPU_RANS_WARPBITS") ? atof(getenv("IDX2GPU_RANS_WARPBITS")) : 131072.0;
+    NChains = Tot ? int(std::min<double>(std::max(1.0, std::floor(double(Tot) * 2.0 / WarpBits + 0.5)), double(NU))) : 0;
+    const int NW = NChains;
+    if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !SymAlloc(size_t(Tot) + 64) || !FrontAlloc())
+      return false;
+    std::vector<unsigned> Hh(HistN, 0);
+    if (NW)
+    {
+      KChains<<<unsigned((NW + 256) / 256), 256, 0, S>>>(DBase, NU, DTotSym, NW, DChainU);
+      const bfs_args Ba = BfsArgs();
+      const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
+      KBfs<false><<<unsigned((NW + 3) / 4), 128, TS, S>>>(Ba);
+      CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
+      CK(cudaFuncSetAttribute(KHist, cudaFuncAttributeMaxDynamicSharedMemorySize, HistN * 4));
+      KHist<<<256, 256, HistN * 4, S>>>(DSymB, DCtxB, DTotSym, DHist);
+      CK(cudaGetLastError());
+      CK(cudaMemcpyAsync(Hh.data(), DHist, Hh.size() * 4, cudaMemcpyDeviceToHost, S));
+      CK(cudaStreamSynchronize(S));
+    }
+    /* model */
+    HCum.assign(NCum, 0);
+    std::vector<uint8_t> Tab;
+    bit_writer Bw{ &Tab, 0 };
+    for (int Cx = 0; Cx < NDCtx + NMCtx; ++Cx)
+    {
+      const bool Dc = Cx < NDCtx;
+      const int N = Dc ? (Cx & 31) + 1 : 256;
+      const unsigned* C = &Hh[HistKey(Cx, 0)];
+      uint16_t F[256] = {};
+      NormFreq(C, N, F);
+      bool Any = false;
+      for (int Sy = 0; Sy < N; ++Sy)
+        Any = Any || F[Sy];
+      if (!(Dc && (Cx & 31) == 0)) // d contexts of plane 0 are never coded
+        PutTable(Bw, F, N, !Dc);
+      SetCum(Cx, F, Any);
+    }
+    CK(cudaMemcpyAsync(DCum, HCum.data(), HCum.size() * 2, cudaMemcpyHostToDevice, S));
+    BuildLut();
+    CK(cudaMemcpyAsync(DLut, HLut.data(), HLut.size(), cudaMemcpyHostToDevice, S));
+    std::vector<uint32_t> Nw(std::max(1, NW));
+    std::vector<int> Cu(NW + 1);
+    if (NW)
+    {
+      const bfs_args Ba = BfsArgs();
+      KRansEnc<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DCum, DWordsB, DNWords, DStates);
+      CK(cudaGetLastError());
+      CK(cudaMemcpyAsync(Nw.data(), DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
+      CK(cudaMemcpyAsync(Cu.data(), DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
+    }
+    CK(cudaStreamSynchronize(S));
+    std::vector<uint64_t> Off(NW + 1);
+    uint64_t O = 0;
+    for (int K = 0; K < NW; ++K)
+    {
+      Off[K] = O;
+      O += 128 + uint64_t((Nw[K] + 1) / 2) * 4;
+    }
+    Off[NW] = O;
+    SymBytes = O;
+    if (NW)
+    {
+      CK(cudaMemcpyAsync(DSegOffB, Off.data(), size_t(NW + 1) * 8, cudaMemcpyHostToDevice, S));
+      CK(cudaStreamSynchronize(S)); // Off is a temporary
+    }
+    /* model region: [u32 warps][u32 first unit of warps 1 ..][u32 words per warp][tables (bits)] */
+    Model.clear();
+    auto PutU32 = [&](uint32_t V) {
+      for (int B = 0; B < 4; ++B)
+        Model.push_back(uint8_t(V >> (8 * B)));
+    };
+    PutU32(uint32_t(NW));
+    for (int K = 1; K < NW; ++K)
+      PutU32(uint32_t(Cu[K]));
+    for (int K = 0; K < NW; ++K)
+      PutU32(Nw[K]);
+    Model.insert(Model.end(), Tab.begin(), Tab.end());
+    return true;
+  }
+
+  void GatherSymbols(uint8_t* Dst, cudaStream_t S)
+  {
+    if (NChains)
+      KRansGather<<<unsigned(NChains), 256, 0, S>>>(BfsArgs(), DWordsB, DNWords, DStates, DSegOffB, Dst);
+  }
+
+  /* decoder: parse the model region (host copy) */
+  bool ParseModel(const std::vector<uint8_t>& M, cudaStream_t S)
+  {
+    size_t Pos = 0;
+    auto GetU32 = [&]() -> uint32_t {
+      uint32_t V = 0;
+      for (int B = 0; B < 4; ++B)
+        V |= uint32_t(Pos < M.size() ? M[Pos++] : 0) << (8 * B);
+      return V;
+    };
+    NChains = int(GetU32());
+    const int NW = NChains;
+    std::vector<int> Cu(NW + 1);
+    Cu[0] = 0;
+    for (int K = 1; K < NW; ++K)
+      Cu[K] = int(GetU32());
+    Cu[NW] = Plan.Desc.NUnits;
+    std::vector<uint64_t> Off(NW + 1);
+    uint64_t O = 0;
+    for (int K = 0; K < NW; ++K)
+    {
+      const uint32_t Nw = GetU32();
+      Off[K] = O;
+      O += 128 + uint64_t((Nw + 1) / 2) * 4;
+    }
+    Off[NW] = O;
+    bit_reader Br{ M.data() + Pos, M.size() - Pos, 0 };
+    HCum.assign(NCum, 0);
+    for (int Cx = 0; Cx < NDCtx + NMCtx; ++Cx)
+    {
+      const bool Dc = Cx < NDCtx;
+      const int N = Dc ? (Cx & 31) + 1 : 256;
+      uint16_t F[256] = {};
+      bool Pr = false;
+      if (!(Dc && (Cx & 31) == 0))
+        Pr = GetTable(Br, F, N, !Dc);
+      if (Pr)
+      {
+        int Sum = 0;
+        for (int Sy = 0; Sy < N; ++Sy)
+          Sum += F[Sy];
+        if (Sum != (1 << RansQ))
+        {
+          Err = "v5 model: bad frequency table";
+          return false;
+        }
+      }
+      SetCum(Cx, F, Pr);
+    }
+    if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !FrontAlloc())
+      return false;
+    CK(cudaMemcpyAsync(DCum, HCum.data(), HCum.size() * 2, cudaMemcpyHostToDevice, S));
+    BuildLut();
+    CK(cudaMemcpyAsync(DLut, HLut.data(), HLut.size(), cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DChainU, Cu.data(), Cu.size() * 4, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DSegOffB, Off.data(), Off.size() * 8, cudaMemcpyHostToDevice, S));
+    CK(cudaStreamSynchronize(S)); // the host vectors are temporaries
+    return true;
+  }
+
+  /* decoder: all the warps in one kernel (node planes -> DV) */
+  bool DecodeSymbols(const uint8_t* Region, cudaStream_t S)
+  {
+    if (!NChains)
+      return true;
+    bfs_args Ba = BfsArgs();
+    Ba.Region = Region;
+    const int Sm = NCum * 2 + NLut + int(Plan.Trees.size() * sizeof(tree_desc));
+    CK(cudaFuncSetAttribute(KBfs<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, Sm));
+    KBfs<true><<<unsigned((NChains + 3) / 4), 128, Sm, S>>>(Ba);
+    CK(cudaGetLastError());
+    return true;
+  }
+
   template <typename Real> bool EncodeT(const void* DIn, double Tol, cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
+    V5 = Fused && !(getenv("IDX2GPU_V4") && atoi(getenv("IDX2GPU_V4")));
     if (Fused)
     {
       CK(cudaMemsetAsync(DCursor, 0, 8, S));
@@ -3406,6 +4982,16 @@ struct codec_impl
     }
     In.RecOffset = Hdr.RecOffset;
     const double Rounding = Hdr.Rounding64 / 64.0;
+    if (Hdr.Version == 5)
+    {
+      if (!Fused)
+      {
+        Err = "v5 streams need the fused path";
+        return false;
+      }
+      if (!DecodeSymbols(DComp + Hdr.SymOffset, S))
+        return false;
+    }
     if (Fused)
       return DecodeFused<Real>(DOutV, S, In);
     for (int L = D.NLevels - 1; L >= 0; --L)
@@ -3547,9 +5133,41 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   Hd.Tolerance = Tolerance;
   Hd.NUnits = D.NUnits;
   Hd.NChunks = D.NChunks;
+  static const char* HistFile = getenv("IDX2GPU_HIST");
+  if (HistFile)
+  {
+    static std::vector<unsigned long long> Z(8 * 32 * 256);
+    const int On = 1;
+    cudaMemcpyToSymbol(GHist, Z.data(), 8 * 64 * 64 * 8);
+    cudaMemcpyToSymbol(GHist2, Z.data(), 8 * 32 * 256 * 8);
+    cudaMemcpyToSymbol(GHist3, Z.data(), 8 * 64 * 64 * 8);
+    cudaMemcpyToSymbol(GHistOn, &On, 4);
+  }
   bool Ok = Hd.F32Transform ? C.EncodeT<float>(DIn, Tolerance, S) : C.EncodeT<double>(DIn, Tolerance, S);
   if (!Ok)
     return 0;
+  Hd.Version = C.V5 ? 5 : 4;
+  if (C.V5 && !C.EncodeSymbols(S))
+    return 0;
+  if (HistFile)
+  {
+    std::vector<unsigned long long> Hh(8 * 64 * 64);
+    const int Off = 0;
+    cudaStreamSynchronize(S);
+    cudaMemcpyFromSymbol(Hh.data(), GHist, Hh.size() * 8);
+    std::vector<unsigned long long> H2(8 * 32 * 256), H3(Hh.size());
+    cudaMemcpyFromSymbol(H2.data(), GHist2, H2.size() * 8);
+    cudaMemcpyFromSymbol(H3.data(), GHist3, H3.size() * 8);
+    cudaMemcpyToSymbol(GHistOn, &Off, 4);
+    if (FILE* Fo = fopen(HistFile, "ab"))
+    {
+      fwrite(&Tolerance, 8, 1, Fo);
+      fwrite(Hh.data(), 8, Hh.size(), Fo);
+      fwrite(H2.data(), 8, H2.size(), Fo);
+      fwrite(H3.data(), 8, H3.size(), Fo);
+      fclose(Fo);
+    }
+  }
   const int NU = D.NUnits, NSeg = (NU + SegUnits - 1) / SegUnits;
   if (const char* Dump = getenv("IDX2GPU_DUMP_SIZES"))
   { // debug: per-unit plane sizes [unit * 32 + plane] and exponents
@@ -3591,6 +5209,14 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   Hd.PayloadBits = Last[2] + LastLen[1];
   Hd.TableOffset = (sizeof(stream_header) + 7) / 8 * 8;
   Hd.PayloadOffset = (Hd.TableOffset + (Hd.TableBits + 7) / 8 + 15) / 16 * 16; // 16: ANS chunk alignment
+  if (C.V5)
+  {
+    Hd.ModelOffset = Hd.PayloadOffset;
+    Hd.ModelBytes = C.Model.size();
+    Hd.SymOffset = (Hd.ModelOffset + Hd.ModelBytes + 15) / 16 * 16;
+    Hd.SymBytes = C.SymBytes;
+    Hd.PayloadOffset = (Hd.SymOffset + Hd.SymBytes + 15) / 16 * 16;
+  }
   Hd.TotalBytes = (Hd.PayloadOffset + (Hd.PayloadBits + 7) / 8 + 7) / 8 * 8;
   if (Hd.TotalBytes > C.OutCap)
   {
@@ -3598,7 +5224,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     return 0;
   }
   const char* AnsEnv = getenv("IDX2GPU_ANS");
-  Hd.Lossless = (C.AnsOk && !(AnsEnv && atoi(AnsEnv) == 0)) ? 1 : 0;
+  Hd.Lossless = (C.AnsOk && !(AnsEnv && atoi(AnsEnv) == 0) && (!C.V5 || (AnsEnv && atoi(AnsEnv) == 1))) ? 1 : 0;
   const uint64_t RawBytes = (Hd.PayloadBits + 7) / 8;
   uint8_t* PayDst = C.DOut + Hd.PayloadOffset;
   if (Hd.Lossless)
@@ -3612,6 +5238,12 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
   KMoveUnits<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
                                                                      (uint32_t*)PayDst, NU);
+  if (C.V5)
+  {
+    if (Hd.ModelBytes)
+      cudaMemcpyAsync(C.DOut + Hd.ModelOffset, C.Model.data(), Hd.ModelBytes, cudaMemcpyHostToDevice, S);
+    C.GatherSymbols(C.DOut + Hd.SymOffset, S);
+  }
 #if IDX2_GPU_NVCOMP
   if (Hd.Lossless)
   {
@@ -3668,10 +5300,11 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     C.Err = cudaGetErrorString(E);
     return 0;
   }
-  snprintf(C.StatsBuf, sizeof(C.StatsBuf), "units %d chunks %d f32tform %d std %.6g center %.6g tol/std 2^%.2f sep %d/%d levels %d header %llu tables %llu payload %llu bytes (stored %llu, ans %d)",
-           D.NUnits, D.NChunks, Hd.F32Transform, C.Std, Hd.Center, std::log2(Hd.Tolerance / std::max(C.Std, 1e-300)),
+  snprintf(C.StatsBuf, sizeof(C.StatsBuf), "v%u units %d chunks %d f32tform %d std %.6g center %.6g tol/std 2^%.2f sep %d/%d levels %d header %llu tables %llu model %llu symbols %llu (%d chains) payload %llu bytes (stored %llu, ans %d)",
+           Hd.Version, D.NUnits, D.NChunks, Hd.F32Transform, C.Std, Hd.Center, std::log2(Hd.Tolerance / std::max(C.Std, 1e-300)),
            D.SepAxes, D.SepPasses, D.NLevels, (unsigned long long)Hd.TableOffset,
-           (unsigned long long)((Hd.TableBits + 7) / 8), (unsigned long long)((Hd.PayloadBits + 7) / 8),
+           (unsigned long long)((Hd.TableBits + 7) / 8), (unsigned long long)Hd.ModelBytes, (unsigned long long)Hd.SymBytes,
+           C.V5 ? C.NChains : 0, (unsigned long long)((Hd.PayloadBits + 7) / 8),
            (unsigned long long)(Hd.TotalBytes - Hd.PayloadOffset), Hd.Lossless);
   *DOut = C.DOut;
   return size_t(Hd.TotalBytes);
@@ -3700,6 +5333,19 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
   C.Hdr = Hd;
   const plan_desc& D = C.Plan.Desc;
   const int NU = D.NUnits, NSeg = (NU + SegUnits - 1) / SegUnits;
+  if (Hd.Version == 5)
+  {
+    std::vector<uint8_t> M(Hd.ModelBytes);
+    if (Hd.ModelBytes && cudaMemcpy(M.data(), DComp + Hd.ModelOffset, Hd.ModelBytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+      return false;
+    if (!C.ParseModel(M, S))
+      return false;
+  }
+  else if (Hd.Version != 4)
+  {
+    C.Err = "unsupported stream version";
+    return false;
+  }
   const uint32_t* Tab = (const uint32_t*)(DComp + Hd.TableOffset);
   if (Hd.Lossless)
   {

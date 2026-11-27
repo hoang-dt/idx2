@@ -40,6 +40,10 @@ struct stream_header
   uint32_t AnsChunkBytes = 0;
   uint64_t AnsChunks = 0;
   double Center = 0; // subtracted before the transform (the mean), added back after the inverse
+  /* Version 5 (exponent-first): the node planes are coded as rANS symbols (model region: pass/segment table and
+  the frequency tables; symbol region: per segment 32 states then the 16-bit words); the payload holds the tails
+  (sign + bits below the MSB of every significant coefficient), unit by unit */
+  uint64_t ModelOffset = 0, ModelBytes = 0, SymOffset = 0, SymBytes = 0;
 };
 
 struct codec_impl;
