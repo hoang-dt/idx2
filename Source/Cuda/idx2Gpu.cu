@@ -3498,6 +3498,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
       *(uint4*)(Vu + V5LeafOff(T) + Tid * LPT) = make_uint4(W[0], W[1], W[2], W[3]);
     }
   }
+  int Nb = 0, Off, Tot;
   { /* symbols of the unit (as KBfs codes them): a split mask per significant internal node with > 1 existing
     child, a d per significant child unless implied */
     auto Dcount = [&](int Ep, uint32_t Msk, const int* Vc) -> int {
@@ -3563,18 +3564,15 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
         }
       }
     }
-    int O1, O2, T1, T2;
-    BlockScan2(Cn, 0, Buf2, &O1, &O2, &T1, &T2);
+    /* one scan: symbol counts and tail bits (sign + bits below the MSB per significant leaf) */
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      Nb += Lv[K] >= 0 ? 1 + Lv[K] : 0;
+    int O1, T1;
+    BlockScan2(Cn, Nb, Buf2, &O1, &Off, &T1, &Tot);
     if (Tid == 0)
       Cnt[G.Unit] = uint32_t(T1);
   }
-  /* tails */
-  int Nb = 0;
-#pragma unroll
-  for (int K = 0; K < LPT; ++K)
-    Nb += Lv[K] >= 0 ? 1 + Lv[K] : 0;
-  int Off, Od, Tot, Td;
-  BlockScan2(Nb, 0, Buf, &Off, &Od, &Tot, &Td);
   __shared__ uint64_t SBase;
   const uint64_t Words = (uint64_t(Tot) + 31) / 32;
   if (Tid == 0)
@@ -3587,19 +3585,24 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   const uint64_t UBase = SBase;
   if (UBase + Words * 32 > Out.ScratchBits)
     return;
-  for (uint64_t W = Tid; W < Words; W += BS)
-    Out.Scratch[UBase / 32 + W] = 0;
+  /* the tails packed in shared memory (the coefficient buffer is free), then copied out */
+  uint32_t* Tw = (uint32_t*)Vs;
+  for (int W = Tid; W < int(Words); W += BS)
+    Tw[W] = 0;
   __syncthreads();
-  uint64_t Pw = UBase + Off;
+  uint64_t Pw = uint64_t(Off);
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
     if (Lv[K] >= 0)
     {
       const int E = Lv[K];
       const uint32_t Mant = M[K] & ((1u << E) - 1u);
-      PutRun(Out.Scratch, Pw, ((Neg >> K) & 1u) | (Mant << 1), 1 + E);
+      PutRun(Tw, Pw, ((Neg >> K) & 1u) | (Mant << 1), 1 + E);
       Pw += 1 + E;
     }
+  __syncthreads();
+  for (int W = Tid; W < int(Words); W += BS)
+    Out.Scratch[UBase / 32 + W] = Tw[W];
   if (Tid == 0)
   {
     Out.Exps[G.Unit] = uint8_t(Root + 1);
