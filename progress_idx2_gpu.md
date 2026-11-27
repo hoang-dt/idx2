@@ -83,16 +83,35 @@ decompress = process; best of 5 after a warm-up.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
   - [ ] G4d. remove host syncs (device-side layout), CUDA graph.
-- [~] G8. Exponent-first format (v5): store each node's significance plane directly, no plane loops in the decoder.
-  - [x] study (IDX2GPU_HIST, gpu_hist.sh): d = parent plane - child plane (parent + 1 = never) of every coded node,
-        implied last children excluded. Unary bits of d = today's significance bits. Entropy with context
-        (class = height above the leaves, parent plane): total 0.96-0.986 of today's stored size (signs and
-        refinement bits raw); order-0 per class only: 1.0-1.21 (bad); 7 parent-plane buckets ~ full context.
-        new-codec: node-major order is free in rate; their gains came from entropy-coded split masks.
-  - [~] v5: symbols d coded with a static-model interleaved rANS (contexts (pass, class, parent plane), 12-bit),
-        one stream per (depth, pass A = non-last children / B = last children not implied), 32-lane segments;
-        tails (sign + bits below the MSB) raw per unit, offsets from the exponents. Decoder: per depth a count /
-        scan / context / rANS / scatter pass over all units, then one reconstruction kernel per level.
+- [x] G8. Exponent-first format (v5 stream, sweep gpu_idx2_v10): each node's significance plane stored directly,
+  no plane loops anywhere. Size -2..-6% vs v8 (BD vs CPU v1.1 now -1.1..-3.5%), decode 0.96-1.46x (Nyx 73-140 GB/s),
+  encode 0.77-0.98x.
+  - [x] study (IDX2GPU_HIST, gpu_hist.sh): d = parent plane - child plane of every coded node. Static context
+        (class = height above the leaves, parent plane) entropy: 0.96-0.986 of v4's stored size; order-0 per class:
+        up to 1.21 (bad). Split masks (which children are significant, joint symbol) + d of the significant
+        children: another -1..-9% of the symbol bits.
+  - [x] layout: per significant internal node a split-mask symbol (context class x parent-plane bucket), then d
+        per significant child (context class x parent plane; implied when the parent plane is 0 or for the last
+        significant child with no earlier d = 0); leaf tails raw (sign + bits below the MSB). Static 12-bit rANS
+        tables in the stream (gamma-coded, masks sparse).
+  - [-] per-depth global passes (count/scan/context/rANS/scatter kernels per depth): passes serialize the rANS
+        chains: decode 3x slower than v4.
+  - [-] one lane = one chain walking whole trees depth-first: 2000 warp instructions per step (divergence), local
+        memory (kernel param address taken -> 1.2 KB stack; dynamic indexing).
+  - [x] warp = 32 chains over a range of units, breadth-first: lanes take the frames (significant nodes) of one
+        depth 32 at a time, one mask step then d steps (uniform code). Directory per warp: first unit + word count.
+  - [x] rANS states start from 31 payload bits (bits-back style: the decoder's final states give them back): the
+        flush costs ~1 bit per state instead of 32. States stored with a 4-bit length (top bit implied), varint
+        directory: ~22 bytes per warp; a warp per 3600 symbols (+0.6% size) at low rates, up to 1200 warps.
+  - [x] decoder: 4-16 warps per block (one table copy in shared memory, 53 KB), frames/unit info prefetched.
+  - [x] reconstruction: values staged in shared memory, written in raster order (inverse leaf table); for levels made
+        of parity subbands the coefficients go unit-major (dense, coalesced, empty units not written) and the inverse
+        lifting fetch maps (x, y, z) -> (subband, brick, raster): KRecon 1.1 -> 0.25 ms (Nyx 1e-2), lifting 3.4 -> 2.5.
+  - [x] encoder: coalesced raster gather through shared memory, per-unit symbol counts in KEncode5, histogram 4
+        symbols per thread, one fewer host sync.
+  - [-] empty units zero-filled on a second stream during the symbol decode: no gain (dense layout made it moot).
+  - [ ] encoder: forward lifting writing the dense layout (KEncode5 gather 1 ms), fused record + rANS encode
+        (cooperative launch), fewer syncs; decoder: KBfs is latency-bound at low rates (30-160 warps).
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).
@@ -114,10 +133,14 @@ decompress = process; best of 5 after a warm-up.
 
 - v8 (gpu_idx2_v8): Nyx 53-105 / 60-98, SCALE 28-84 / 33-80, Hurricane 24-56 / 29-66, Miranda 56-119 / 66-157.
 
+- v10 (gpu_idx2_v10, v5 stream): Nyx 49-99 / 73-140, SCALE 28-79 / 32-99, Hurricane 22-45 / 29-70, Miranda
+  51-105 / 65-175 GB/s; BD vs CPU v1.1 -1.1..-3.5%, vs cuSZ hicr -56..-73%.
+
 ## Summary (kept up to date)
-GPU idx2 v1.1 (branch gpu-codec): same transform, quantizer and set of coded bits as the CPU version, a GPU stream
-layout (BIC tables, unit-major payload with plane bits ordered for prefix-sum decoding, internal-node bits reversed at
-the unit end) and nvCOMP ANS. Rate-distortion: 55-94% fewer bits than every cuSZ pipeline at equal PSNR; within
--20%..+1% of the CPU files at the CPU's tolerances. Speed (RTX 6000 Ada): Nyx 51-99 / 61-96 GB/s (beats cuSZ hicr
-compression, matches its decompression at low/mid rates), SCALE 23-73 / 25-68, Hurricane 19-50 / 21-51, Miranda
-52-112 / 60-147. Remaining gap to cuSZ hicr: decompression of the separable-axis fields and the highest precisions.
+GPU idx2 v1.1 (branch gpu-codec): same transform and quantizer as the CPU version. Stream v5: per-unit exponent tables
+(BIC), each tree node's significance plane coded directly (split masks + plane deltas, static-context rANS, 32 chains per
+warp decoded breadth-first), raw leaf tails. Rate-distortion: 1-3.5% fewer bits than the CPU v1.1 files (BD), 56-94%
+fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 49-99 / 73-140, SCALE 28-79 /
+32-99, Hurricane 22-45 / 29-70, Miranda 51-105 / 65-175 (cuSZ hicr 52-78 / 49-94). v4 streams still decode
+(IDX2GPU_V4=1 encodes them). Remaining gaps: encode at the highest precisions; Hurricane/SCALE at the tightest
+tolerances.
