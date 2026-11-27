@@ -4832,7 +4832,14 @@ struct codec_impl
     {
       const level_desc& Lv = D.Levels[L];
       Real* A = (Real*)Levels[L];
-      if (L + 1 < D.NLevels && !SmallLevel(L))
+      static const bool SmallXY = !(getenv("IDX2GPU_SMALLXY") && atoi(getenv("IDX2GPU_SMALLXY")) == 0);
+      if (SmallXY && L > 0 && L + 1 < D.NLevels && SmallLevel(L) && Lv.Passes == 1)
+      { // small 3D level: XY tiles over every slice (strided read of the finer level's low pass), then Z per axis
+        if (!Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes & 3, S) ||
+            !LiftLevel(A, Lv.D, 1, D.Axes & 4, true, S))
+          return false;
+      }
+      else if (L + 1 < D.NLevels && !SmallLevel(L))
       {
         bool Ok = SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
                 : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
