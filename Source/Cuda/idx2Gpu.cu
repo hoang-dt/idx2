@@ -273,9 +273,11 @@ LiftStepShS(Real* Sh, int N, int NL, int NLp, int St, int Parity, Real Coef)
 {
   const int Half = Parity ? N / 2 : (N + 1) / 2;
   const int S = St * NLp;
+  const bool P2 = (NL & (NL - 1)) == 0;
+  const int Lnl = __ffs(NL) - 1;
   for (int Idx = threadIdx.x; Idx < Half * NL; Idx += blockDim.x)
   {
-    int Li = Idx % NL, K = Idx / NL, I = 2 * K + Parity;
+    const int Li = P2 ? Idx & (NL - 1) : Idx % NL, K = P2 ? Idx >> Lnl : Idx / NL, I = 2 * K + Parity;
     Real* X = Sh + Li;
     Real L, R;
     if (I > 0)
@@ -300,9 +302,11 @@ LiftStepShS(Real* Sh, int N, int NL, int NLp, int St, int Parity, Real Coef)
 template <typename Real> __device__ __forceinline__ void
 ScaleShS(Real* Sh, int N, int NL, int NLp, int St, Real Even, Real Odd)
 {
+  const bool P2 = (NL & (NL - 1)) == 0;
+  const int Lnl = __ffs(NL) - 1;
   for (int Idx = threadIdx.x; Idx < N * NL; Idx += blockDim.x)
   {
-    int Li = Idx % NL, I = Idx / NL;
+    const int Li = P2 ? Idx & (NL - 1) : Idx % NL, I = P2 ? Idx >> Lnl : Idx / NL;
     Sh[I * St * NLp + Li] *= (I & 1) ? Odd : Even;
   }
   __syncthreads();
@@ -322,15 +326,25 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
   Real* A = (Real*)SmemRaw;
   const int64_t L0 = int64_t(blockIdx.x) * NL;
   const int Nl = int(min(int64_t(NL), NLines - L0));
-  int Ext[32];
+  __shared__ int Ext[32];       // extent of each pass
+  __shared__ int64_t LBase[32]; // address of each line (NL <= 32)
   int E = N, Kp = 0;
   for (int K = 0; K < NPasses; ++K)
   {
-    Ext[K] = E;
+    if (threadIdx.x == 0)
+      Ext[K] = E;
     if (E >= 2)
       Kp = K + 1;
     E = (E + 1) / 2;
   }
+  if (threadIdx.x < Nl)
+  {
+    const int64_t L = L0 + threadIdx.x;
+    LBase[threadIdx.x] = (L % Ni) * Si + (L / Ni) * Sj;
+  }
+  __syncthreads();
+  const bool P2 = !XMajor && (Nl & (Nl - 1)) == 0;
+  const int Lnl = __ffs(Nl) - 1;
   auto Mallat = [&](int P) -> int {
     if (P == 0)
       return 0;
@@ -344,10 +358,10 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
   {
     int Li, P;
     if (XMajor) { Li = Idx / N; P = Idx % N; }
+    else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
     else { Li = Idx % Nl; P = Idx / Nl; }
-    int64_t L = L0 + Li;
     const int Q = Forward ? P : Mallat(P);
-    A[P * NLp + Li] = AddOff<Real, Ti>(In[(L % Ni) * Si + (L / Ni) * Sj + int64_t(Q) * Sa], OffIn);
+    A[P * NLp + Li] = AddOff<Real, Ti>(In[LBase[Li] + int64_t(Q) * Sa], OffIn);
   }
   __syncthreads();
   if (Forward)
@@ -378,10 +392,10 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
   {
     int Li, P;
     if (XMajor) { Li = Idx / N; P = Idx % N; }
+    else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
     else { Li = Idx % Nl; P = Idx / Nl; }
-    int64_t L = L0 + Li;
     const int Q = Forward ? Mallat(P) : P;
-    Out[(L % Ni) * Si + (L / Ni) * Sj + int64_t(Q) * Sa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
+    Out[LBase[Li] + int64_t(Q) * Sa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
   }
 }
 
