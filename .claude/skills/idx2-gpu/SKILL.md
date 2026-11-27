@@ -21,10 +21,19 @@ Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scr
   otherwise gives old numbers); `gpu_ncu.sh <kernel regex> <launch-skip>`; `gpu_ncusass.sh` + `ncu_hot.py` for
   per-source-line stall samples.
 - A/B: `gpu_ab.sh` (srcA = another commit's tree). Marie is shared: runs vary +-10%; interleave A/B.
+- Encoder/decoder timeline: `gpu_trace.sh <field> <tol>` (every GPU op of the last Compress: start, duration, gap; host
+  gaps show as large `gap`). Quick check after a change: `bench/gpu/v5test.sh` (bytes + PSNR + speed, 4 fields x 3 tols;
+  a pure speed change must keep the bytes identical). `tm.sh <field> <tol> [build]` runs one case with IDX2GPU_TIMING.
+- Kernel analysis: `ncux.sh <kernel> <skip> <field> <tol>` (occupancy, IPC, DRAM bytes, FP64/FMA/ALU pipe use: tells
+  FP64-bound vs issue-bound vs memory-bound), `ncumem.sh`, `hotk.sh <kernel> <skip> <field> <tol>` (stall samples per
+  source line) then `src/bench/gpu/byinst.sh` (same, sorted by executed instructions).
+- rANS warp balance: `wstat.sh <field> <tol> <stepbal>` -> results/wstat_*.csv (per warp steps, symbols, units,
+  frames, encoder and decoder cycles from clock64; fit a cost model with numpy lstsq).
 
 ## Stream v5 (default; Source/Cuda/idx2Gpu.cu "Version 5")
-KEncode5 (per unit: node planes -> DV, raw tails, symbol counts) -> EncodeSymbols (KBfs<false> records warp steps,
-KHist, host model, KRansEnc backwards, KRansGather). Decoder: ParseModel (host) -> KClearLP -> KBfs<true> (32 rANS
+KEncode5 (per unit: node planes -> DV, raw tails, symbol counts, warp-partition cost) -> EncodeSymbols (KChains cuts
+the warps on the cost prefix, KRecord records the steps with a block per warp, KHist, KNormFreq builds the model on the
+device, KRansEnc backwards with exact reciprocal division; the host serializes the tables while it runs; KRansGather). Decoder: ParseModel (host) -> KClearLP -> KBfs<true> (32 rANS
 chains per warp, breadth-first frames) -> KRecon per level (dense unit-major output read by KLift3J/KLift2D via
 CoefAt). Encode v4 streams with IDX2GPU_V4=1 (both versions decode). A/B per version: bench/gpu/v5test.sh.
 Study tools: IDX2GPU_HIST=<file> + bench/gpu/gpu_hist.sh (context histograms, v4 encoder only for GHist).
@@ -37,6 +46,12 @@ IDX2GPU_STATS=7 (previous internal decoder, debug).
 v5: IDX2GPU_RANS_WARPSYMS (symbols per rANS warp, default 3600: ~22 B each), IDX2GPU_RANS_WARPFILL (warps wanted to
 fill the GPU, 1200), IDX2GPU_RANS_WARPBITS (longest chain, 131072 bits), IDX2GPU_BFS_WPB (decoder warps per block),
 IDX2GPU_DENSE=0 (level-array coefficients instead of unit-major), IDX2GPU_RECON_SPLIT=1 (empty units on a 2nd stream).
+Encoder: IDX2GPU_STEPBAL=0 (cut warps on symbols instead of the cost estimate), IDX2GPU_BALFR/BALSY (cost = frames x
+(BALFR + largest d count) + BALSY x symbols; 6/1), IDX2GPU_OLDREC=1 (warp-serial KBfs<false> recorder),
+IDX2GPU_SMALLXY=0 (small 3D levels: extract + 3 per-axis passes), IDX2GPU_ZSTEADY=0 (Z lifting all table-driven).
+High precision: IDX2GPU_DF64=0/1 (encoder transform in double-float vs double; default on when the device's
+FP32:FP64 ratio > 4, off in the nofmad build), IDX2GPU_DF64D (decoder). Debug: IDX2GPU_TIMING (rANS steps/activity),
+IDX2GPU_WARPSTAT=<csv>.
 
 ## Pitfalls
 - Polynomial extension reads N - 2, N - 4, N - 6: a tile at the far end must start at <= N - 12.
@@ -54,3 +69,14 @@ IDX2GPU_DENSE=0 (level-array coefficients instead of unit-major), IDX2GPU_RECON_
 - rANS warps are latency-bound when few (low rates): one SM-wide block with many warps sharing the table copy beats
   4-warp blocks (53 KB smem allows one block per SM).
 - ssh on marie: env vars cannot prefix commands inside the csh-quoted string; write a wrapper script (nsys_v4.sh).
+- Double-float (df64) arithmetic: build the error-free transforms from __fadd_rn/__fsub_rn/__fmul_rn. With plain
+  operators the default --fmad=true contracts hi*hi + e into an FMA after inlining and silently loses ~1 dB. Any
+  df64<->double conversion per element is FP64 work again: quantize/dequantize natively (FloorU32, split integers).
+- A kernel whose blocks use > 50 KB of shared memory runs one block per SM: size the blocks so the grid is one wave
+  (ceil(warps / SMs) warps per block); a second partial wave doubled the decoder's rANS time.
+- The rANS kernels take as long as their slowest warp: balance warps on cost (steps), not symbols. Sparse units have
+  few symbols per step (a round takes 1 + the largest d count of its 32 frames).
+- Check launch geometry against the kernel: KMinMax was launched dim3(NB, 16) but never read blockIdx.y (16x work).
+- 64-bit div/mod per element (line index -> address) made KSepAll ALU-bound: precompute per-line bases.
+- Patching this file from Git Bash: python heredocs turn a backslash-n inside C strings into real newlines. Write patch
+  scripts with the Write tool and use raw strings (r'''...''') for code containing escapes.

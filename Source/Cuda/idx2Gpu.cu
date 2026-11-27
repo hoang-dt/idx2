@@ -4579,8 +4579,32 @@ struct codec_impl
     cudaFree(DScal);
     if (EvModel)
       cudaEventDestroy(EvModel);
+    if (SEnc)
+    {
+      for (int L = 0; L < MaxLevels; ++L)
+        cudaEventDestroy(EvLev[L]);
+      cudaEventDestroy(EvJoin);
+      cudaStreamDestroy(SEnc);
+    }
   }
   uint64_t* DScal = nullptr; // KScalars output
+  /* encoder: second stream for the per-level coder (overlaps the next level's lifting) */
+  cudaStream_t SEnc = nullptr;
+  cudaEvent_t EvLev[MaxLevels] = {}, EvJoin = nullptr;
+  bool OvlInit()
+  {
+    if (SEnc)
+      return true;
+    if (cudaStreamCreateWithFlags(&SEnc, cudaStreamNonBlocking) != cudaSuccess)
+    {
+      SEnc = nullptr;
+      return false;
+    }
+    for (int L = 0; L < MaxLevels; ++L)
+      cudaEventCreateWithFlags(&EvLev[L], cudaEventDisableTiming);
+    cudaEventCreateWithFlags(&EvJoin, cudaEventDisableTiming);
+    return true;
+  }
   /* the high-precision transform in double-float on GPUs with slow FP64 (IDX2GPU_DF64=0/1 forces it) */
   int Df64 = -1;
   bool UseDf64(const char* Force = nullptr)
@@ -5157,6 +5181,8 @@ struct codec_impl
       SrcKind = 3;
     }
     int64_t Isx = 1, Isy = D.Levels[0].D[0], Isz = int64_t(D.Levels[0].D[0]) * D.Levels[0].D[1];
+    static const bool OvlEnv = !(getenv("IDX2GPU_ENCOVL") && atoi(getenv("IDX2GPU_ENCOVL")) == 0);
+    const bool Ovl = OvlEnv && V5 && OvlInit();
     for (int L = 0; L < D.NLevels; ++L)
     {
       const level_desc& Lv = D.Levels[L];
@@ -5197,13 +5223,23 @@ struct codec_impl
         if (!LiftLevel(A, Lv.D, Lv.Passes, D.Axes, true, S))
           return false;
       }
-      if (!EncodeLevel<Real>(L, S))
+      if (Ovl)
+      { // the level's coder runs on the second stream while the next level is lifted
+        CK(cudaEventRecord(EvLev[L], S));
+        CK(cudaStreamWaitEvent(SEnc, EvLev[L], 0));
+      }
+      if (!EncodeLevel<Real>(L, Ovl ? SEnc : S))
         return false;
       Src = A;
       SrcKind = 3;
       Isx = (D.Axes & 1) ? 2 : 1;
       Isy = int64_t(Lv.D[0]) * ((D.Axes & 2) ? 2 : 1);
       Isz = int64_t(Lv.D[0]) * Lv.D[1] * ((D.Axes & 4) ? 2 : 1);
+    }
+    if (Ovl)
+    {
+      CK(cudaEventRecord(EvJoin, SEnc));
+      CK(cudaStreamWaitEvent(S, EvJoin, 0));
     }
     return true;
   }
