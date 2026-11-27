@@ -69,7 +69,12 @@ decompress = process; best of 5 after a warm-up.
   - [-] no separable axis on the GPU: 2x faster but +15% (Hurricane) to +100% (SCALE) bits
   - [x] XY-only levels (separable z) by a 2D tile kernel parallel over z-slices: Hurricane +20-30%, SCALE +10-17%
   - [x] 3D levels with < 256 XY tiles on the per-axis kernels: +3-8%
-  - [ ] fewer leaf barriers per plane; the double-precision path; KMinMax fused into the first pass
+  - [x] statistics from a 1/16 sample (KMinMax 16x cheaper)
+  - [-] warp-per-unit decoder (no block barriers, stream reordered warp-major, values written at significance):
+        correct, but 146 registers / 25% occupancy and 16 dependent warp scans per plane: decode -8..-25%;
+        capping registers spills (-50%). new-codec's barrier-free design relies on per-thread substreams with
+        stored lengths (6% size at their low rates) - too costly here at < 0.1 bpv.
+  - [ ] fewer leaf barriers per plane; the double-precision path
   - [ ] G4a. profile (nsys/ncu): transform vs coder vs container vs ANS; host syncs.
   - [ ] G4b. f32 transform + coder everywhere possible; fewer block syncs in the coder; warp-level units.
   - [ ] G4c. fused XY tiles / Z streaming lifting; coding fused with the transform; L2 reuse.
