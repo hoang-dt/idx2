@@ -2929,7 +2929,7 @@ LoadKids8(const int8_t* P, int Nc)
 done; the significant internal children form the next depth's frames. Each step is one rANS symbol per active lane
 (lane = state). Dec: decode (tables in shared memory) and write the children's planes; else: record the steps
 (StepMask, and the active lanes' symbols and contexts in order) for KRansEnc. */
-template <bool Dec> __global__ void __launch_bounds__(512)
+template <bool Dec> __global__ void __launch_bounds__(1024)
 KBfs(bfs_args B)
 {
   extern __shared__ uint32_t SmemW[];
@@ -6079,8 +6079,8 @@ struct codec_impl
     /* warps (32 rANS states each, ~40 bytes of directory and flush): enough to fill the GPU (WarpFill) while the
     overhead stays ~0.5% (a warp per WarpSyms symbols, ~22 bytes each), and chains of at most ~WarpBits / 2 symbols per warp */
     static const double WarpBits = getenv("IDX2GPU_RANS_WARPBITS") ? atof(getenv("IDX2GPU_RANS_WARPBITS")) : 131072.0;
-    static const double WarpSyms = getenv("IDX2GPU_RANS_WARPSYMS") ? atof(getenv("IDX2GPU_RANS_WARPSYMS")) : 3600.0;
-    static const double WarpFill = getenv("IDX2GPU_RANS_WARPFILL") ? atof(getenv("IDX2GPU_RANS_WARPFILL")) : 1200.0;
+    static const double WarpSyms = getenv("IDX2GPU_RANS_WARPSYMS") ? atof(getenv("IDX2GPU_RANS_WARPSYMS")) : 1800.0;
+    static const double WarpFill = getenv("IDX2GPU_RANS_WARPFILL") ? atof(getenv("IDX2GPU_RANS_WARPFILL")) : 2272.0; // 16 warps x 142 SMs: one wave of the decoder
     const double Nw0 = std::max(double(Tot) * 2.0 / WarpBits, std::min(double(Tot) / WarpSyms, WarpFill));
     NChains = NU ? int(std::min<double>(std::max(1.0, std::floor(Nw0 + 0.5)), double(NU))) : 0;
     const int NW = NChains;
@@ -6329,7 +6329,7 @@ struct codec_impl
       cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
       NSM = std::max(NSM, 1);
     }
-    const int WPB = WPBEnv ? WPBEnv : std::min(16, std::max(4, (NChains + NSM - 1) / NSM)); // one wave (one block per SM)
+    const int WPB = WPBEnv ? WPBEnv : std::min(32, std::max(4, (NChains + NSM - 1) / NSM)); // one wave (one block per SM, <= 1024 threads)
     KBfs<true><<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, Sm, S>>>(Ba);
     if (const char* Ws = getenv("IDX2GPU_WARPSTAT"))
       if (DWarpStat && HWarpStat.size() == size_t(NChains) * 3)
