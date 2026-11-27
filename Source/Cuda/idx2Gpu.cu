@@ -19,6 +19,7 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 #include <cuda/std/functional>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -625,7 +626,30 @@ struct lift3_args
   const int* ZOps;
   double Off;        // forward: subtracted from the input; inverse: added to the output
   dense_desc Dn;     // inverse: the coefficient layout
+  int ZKa = 0, ZKb = -1, ZPar = 0; // Z schedule steady range [ZKa, ZKb]: groups K of parity ZPar run the fixed
+                                   // pattern (steps 0..3 at K - 1 .. K - 4, emit K - 4, K - 3), the others nothing
 };
+
+/* Z lifting after sample K entered the ring: the steady pattern in straight-line code, the table elsewhere (same ops,
+same order) */
+template <typename Real, typename EmitF> __device__ __forceinline__ void
+ZStep(const lift3_args& A, int K, const Real* C, Real* Rg, int NT, EmitF&& Emit)
+{
+  if (K >= A.ZKa && K <= A.ZKb)
+  {
+    if ((K & 1) == A.ZPar)
+    {
+      Rg[((K - 1) & (ZRing - 1)) * NT] += C[0] * (ZAt(Rg, NT, K - 2) + ZAt(Rg, NT, K));
+      Rg[((K - 2) & (ZRing - 1)) * NT] += C[1] * (ZAt(Rg, NT, K - 3) + ZAt(Rg, NT, K - 1));
+      Rg[((K - 3) & (ZRing - 1)) * NT] += C[2] * (ZAt(Rg, NT, K - 4) + ZAt(Rg, NT, K - 2));
+      Rg[((K - 4) & (ZRing - 1)) * NT] += C[3] * (ZAt(Rg, NT, K - 5) + ZAt(Rg, NT, K - 3));
+      Emit(K - 4);
+      Emit(K - 3);
+    }
+  }
+  else
+    ZRun(A.ZStart, A.ZOps, K, A.Nz, C, Rg, NT, Emit);
+}
 
 /* a detail coefficient of the level at (X, Y, K) */
 template <typename Real> __device__ __forceinline__ Real
@@ -738,7 +762,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
       if (LiftZ)
       {
         Rg[(K & (ZRing - 1)) * NT] = V[Bs];
-        ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
+        ZStep(A, K, Cz, Rg, NT, Emit);
       }
       else if (Mine)
         Out[K * Plane + int64_t(Y) * A.Nx + X] = V[Bs];
@@ -825,7 +849,7 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
     if (LiftZ)
     {
       Rg[(K & (ZRing - 1)) * NT] = V * ((K & 1) ? Real(1.0 / K97) : Real(K97));
-      ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
+      ZStep(A, K, Cz, Rg, NT, Emit);
     }
     else
       Slice(K, V);
@@ -934,7 +958,7 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
       if (LiftZ)
       {
         Rg[(K & (ZRing - 1)) * NT] = V[Bs] * ((K & 1) ? Real(1.0 / K97) : Real(K97));
-        ZRun(A.ZStart, A.ZOps, K, A.Nz, Cz, Rg, NT, Emit);
+        ZStep(A, K, Cz, Rg, NT, Emit);
       }
       else if (Mine)
         Out[K * Plane + int64_t(Y) * A.Nx + X] = AddOff<To, Real>(V[Bs], A.Off);
@@ -4291,6 +4315,7 @@ struct codec_impl
   void* Tmp0 = nullptr;       // separable axes: level-0 working array
   int* DZ = nullptr;          // Z schedules: per (N, direction): [start (N + 2)][ops]
   std::map<std::pair<int, int>, std::pair<int64_t, int64_t>> ZOff;
+  std::map<std::pair<int, int>, std::array<int, 3>> ZSteady; // steady range of the Z schedule (lift3_args::ZKa ..)
   bool Fused = true;
   uint8_t* DExps = nullptr;
   uint32_t* DSizes = nullptr;
@@ -4456,6 +4481,47 @@ struct codec_impl
           if (N < 2 || ZOff.count({ N, F }))
             continue;
           BuildZSched(N, F == 1, &St, &Op);
+          { /* the longest run of groups K < N matching the steady pattern (active parity) or empty (other parity) */
+            int Best[3] = { 0, -1, 0 };
+            for (int Par = 0; Par < 2; ++Par)
+            {
+              int Ka = -1;
+              for (int K = 0; K <= N; ++K)
+              {
+                bool Ok = K < N;
+                if (Ok)
+                {
+                  const int B = St[K], E = St[K + 1];
+                  if ((K & 1) != Par)
+                    Ok = B == E;
+                  else
+                  {
+                    const int Want[6] = { (0 << 16) | (K - 1), (1 << 16) | (K - 2), (2 << 16) | (K - 3),
+                                          (3 << 16) | (K - 4), (4 << 16) | (K - 4), (4 << 16) | (K - 3) };
+                    Ok = E - B == 6 && K >= 6 && K + 2 < N;
+                    for (int J = 0; Ok && J < 6; ++J)
+                      Ok = Op[B + J] == Want[J];
+                  }
+                }
+                if (Ok && Ka < 0)
+                  Ka = K;
+                if (!Ok && Ka >= 0)
+                {
+                  if (K - 1 - Ka > Best[1] - Best[0])
+                  {
+                    Best[0] = Ka;
+                    Best[1] = K - 1;
+                    Best[2] = Par;
+                  }
+                  Ka = -1;
+                }
+              }
+            }
+            static const bool NoSteady = getenv("IDX2GPU_ZSTEADY") && atoi(getenv("IDX2GPU_ZSTEADY")) == 0;
+            if (NoSteady)
+              Best[0] = 0, Best[1] = -1;
+            ZSteady[{ N, F }] = { Best[0], Best[1], Best[2] };
+          }
           int64_t S0 = int64_t(All.size());
           All.insert(All.end(), St.begin(), St.end());
           int64_t O0 = int64_t(All.size());
@@ -4678,6 +4744,12 @@ struct codec_impl
       auto Z = ZOff.at({ LD[2], 1 });
       A.ZStart = DZ + Z.first;
       A.ZOps = DZ + Z.second;
+      {
+        const std::array<int, 3>& Zs = ZSteady.at({ LD[2], 1 });
+        A.ZKa = Zs[0];
+        A.ZKb = Zs[1];
+        A.ZPar = Zs[2];
+      }
     }
     if (!(A.Axes & 4) || LD[2] < 2)
     { // XY levels: large tiles, no Z ring
@@ -4731,6 +4803,12 @@ struct codec_impl
         auto Z = ZOff.at({ LD[2], 0 });
         A.ZStart = DZ + Z.first;
         A.ZOps = DZ + Z.second;
+        {
+          const std::array<int, 3>& Zs = ZSteady.at({ LD[2], 0 });
+          A.ZKa = Zs[0];
+          A.ZKb = Zs[1];
+          A.ZPar = Zs[2];
+        }
       }
       const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
       CK(cudaFuncSetAttribute(KLift3J<To, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
@@ -4747,6 +4825,12 @@ struct codec_impl
       auto Z = ZOff.at({ LD[2], 0 });
       A.ZStart = DZ + Z.first;
       A.ZOps = DZ + Z.second;
+      {
+        const std::array<int, 3>& Zs = ZSteady.at({ LD[2], 0 });
+        A.ZKa = Zs[0];
+        A.ZKb = Zs[1];
+        A.ZPar = Zs[2];
+      }
     }
     const size_t Sm = Lift3SmemI<Real, TX, TY, NB>();
     CK(cudaFuncSetAttribute(KLift3I<To, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
