@@ -1099,7 +1099,7 @@ UnitGeo(const coder_tables& Tb, const level_args& La, int Bk, int Sub, unit_geo*
   for (int A = 0; A < 3; ++A)
   {
     int Valid = min(BDa[A], LDa[A] - O[A]);
-    int V = Valid <= S.From[A] ? 0 : min(S.Dims[A], (Valid - S.From[A] + S.Strd[A] - 1) / S.Strd[A]);
+    int V = Valid <= S.From[A] ? 0 : min(S.Dims[A], (Valid - S.From[A] + S.Strd[A] - 1) >> (__ffs(S.Strd[A]) - 1));
     G->SbV[A] = V;
     Full = Full && V == S.Dims[A];
   }
@@ -3286,6 +3286,29 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   { /* gather in raster order of the subband grid (neighbouring lanes, neighbouring addresses), by leaf index */
     const int Lx = 31 - __clz(T.D[0]), Lxy = Lx + 31 - __clz(T.D[1]);
     const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
+    if ((BS & ((1 << Lxy) - 1)) == 0)
+    { // x, y fixed per thread: the xy weight and address hoisted; z steps by BS >> Lxy
+      const int X = Tid & (T.D[0] - 1), Y = (Tid >> Lx) & (T.D[1] - 1), Dz = BS >> Lxy;
+      const bool XYIn = G.Full || (X < G.SbV[0] && Y < G.SbV[1]);
+      const int64_t Axy = G.Base + X * G.Sx + Y * G.Sy;
+      const float Wxyf = FM ? __ldg(&G.Wxf[X * G.Stx]) * __ldg(&G.Wyf[Y * G.Sty]) : 0.f;
+      const double Wxy = FM ? 0.0 : __ldg(&G.Wx[X * G.Stx]) * __ldg(&G.Wy[Y * G.Sty]);
+#pragma unroll 4
+      for (int R = Tid, Z = Tid >> Lxy; R < NLeaves; R += BS, Z += Dz)
+      {
+        Real V = Real(0);
+        if (XYIn && (G.Full || Z < G.SbV[2]))
+        {
+          if (FM)
+            V = Real((Wxyf * __ldg(&G.Wzf[Z * G.Stz])) * float(A[Axy + Z * G.Sz]));
+          else
+            V = Real((Wxy * __ldg(&G.Wz[Z * G.Stz])) * double(A[Axy + Z * G.Sz]));
+        }
+        const int I = __ldg(&Inv[R]);
+        Vs[I + (I >> 5)] = V;
+      }
+    }
+    else
 #pragma unroll 4
     for (int R = Tid; R < NLeaves; R += BS)
     {
@@ -3423,15 +3446,15 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   /* internal planes: leaf parents (groups of Ncp leaves of this thread), then the max of the children */
   if (H > 0)
   {
-    const int Ncp = T.NChildren[H - 1];
-    const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) / Ncp;
-    const int PB = T.NodeBase[H - 1] + (Tid * LPT) / Ncp;
+    const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1; // a power of two
+    const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) >> Lcp;
+    const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
     for (int Gi = 0; Gi < NG; ++Gi)
     {
       int S = -1;
 #pragma unroll
       for (int K = 0; K < LPT; ++K)
-        if (K / Ncp == Gi)
+        if ((K >> Lcp) == Gi)
           S = max(S, Lv[K]);
       Sig[PB + Gi] = int8_t(S);
     }
@@ -3439,7 +3462,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   __syncthreads();
   for (int Dp = H - 2; Dp >= 0; --Dp)
   {
-    int Nd = NLeaves / T.NodeLeaves[Dp], Nc = T.NChildren[Dp];
+    const int Nd = T.NodeBase[Dp + 1] - T.NodeBase[Dp], Nc = T.NChildren[Dp];
     for (int J = Tid; J < Nd; J += BS)
     {
       int S = -1;
@@ -3489,7 +3512,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
     int Cn = 0;
     for (int Dp = 0; Dp + 1 < H; ++Dp)
     {
-      const int Nc = T.NChildren[Dp], Nd = NLeaves / T.NodeLeaves[Dp];
+      const int Nc = T.NChildren[Dp], Nd = T.NodeBase[Dp + 1] - T.NodeBase[Dp];
       for (int J = Tid; J < Nd; J += BS)
       {
         const int Ep = Sig[T.NodeBase[Dp] + J];
@@ -3512,14 +3535,14 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
     }
     if (H > 0)
     {
-      const int Ncp = T.NChildren[H - 1];
-      const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) / Ncp;
-      const int PB = T.NodeBase[H - 1] + (Tid * LPT) / Ncp;
+      const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1;
+      const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) >> Lcp;
+      const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
       uint32_t SigM = 0, EqM = 0; // leaves: significant; equal to their parent's plane
 #pragma unroll
       for (int K = 0; K < LPT; ++K)
       {
-        const int Ep = H == 1 ? Root : int(Sig[PB + K / Ncp]);
+        const int Ep = H == 1 ? Root : int(Sig[PB + (K >> Lcp)]);
         if (((Valid >> K) & 1) && Lv[K] >= 0)
           SigM |= 1u << K;
         if (Lv[K] == Ep)
