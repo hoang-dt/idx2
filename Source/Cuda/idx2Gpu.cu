@@ -683,8 +683,9 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
   // interior tile: full halo on both lifted axes, the segments touch neither line end (register path)
-  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
-                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  // per axis: full halo, the segment touches neither line end (register path along that axis)
+  const bool InX = Hx && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx;
+  const bool InY = Hy && Gy0 == Y0 - 4 && Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
   constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
   const Real Cz[4] = { Real(Alpha97), Real(Beta97), Real(Gamma97), Real(Delta97) };
   Real* T = (Real*)SmemRaw;   // [NB][(TY + 8) * Ld]
@@ -736,18 +737,14 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
     if (K0 + NB < A.Nz)
       Prefetch(K0 + NB);
     __syncthreads();
-    if (Inner)
-    {
-      RegLiftTile<Real, TX, TY, NB, 0>(T, 0, TY + 8, true);
-      RegLiftTile<Real, TX, TY, NB, 1>(T, 4, TX, true);
-    }
-    else
-    {
-      if (Hx)
-        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
-      if (Hy)
-        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, X0 - Gx0, min(TX, A.Nx - X0), true);
-    }
+    if (InX)
+      RegLiftTile<Real, TX, TY, NB, 0>(T, 0, Wy, true);
+    else if (Hx)
+      TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
+    if (InY)
+      RegLiftTile<Real, TX, TY, NB, 1>(T, X0 - Gx0, min(TX, A.Nx - X0), true);
+    else if (Hy)
+      TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, X0 - Gx0, min(TX, A.Nx - X0), true);
     Real V[NB];
 #pragma unroll
     for (int Bs = 0; Bs < NB; ++Bs)
@@ -786,8 +783,9 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
   // interior tile: full halo on both lifted axes, the segments touch neither line end (register path)
-  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
-                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  // per axis: full halo, the segment touches neither line end (register path along that axis)
+  const bool InX = Hx && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx;
+  const bool InY = Hy && Gy0 == Y0 - 4 && Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
   constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
   const Real Cz[4] = { Real(-Delta97), Real(-Gamma97), Real(-Beta97), Real(-Alpha97) };
   Real* T = (Real*)SmemRaw;
@@ -804,18 +802,14 @@ KLift3I(const Real* Coef, const Real* Low, To* Out, lift3_args A)
     if (!Pend)
       return;
     __syncthreads();
-    if (Inner)
-    {
-      RegLiftTile<Real, TX, TY, NB, 1>(T, 0, TX + 8, false);
-      RegLiftTile<Real, TX, TY, NB, 0>(T, 4, TY, false);
-    }
-    else
-    {
-      if (Hy)
-        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
-      if (Hx)
-        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
-    }
+    if (InY)
+      RegLiftTile<Real, TX, TY, NB, 1>(T, 0, Wx, false);
+    else if (Hy)
+      TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
+    if (InX)
+      RegLiftTile<Real, TX, TY, NB, 0>(T, Oy, Noy, false);
+    else if (Hx)
+      TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
     for (int Idx = Tid; Idx < Nox * Noy * Pend; Idx += NT)
     {
       int Bs = Idx / (Nox * Noy), R = Idx - Bs * (Nox * Noy);
@@ -873,8 +867,9 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
   const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
-  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
-                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  // per axis: full halo, the segment touches neither line end (register path along that axis)
+  const bool InX = Hx && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx;
+  const bool InY = Hy && Gy0 == Y0 - 4 && Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
   constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
   const Real Cz[4] = { Real(-Delta97), Real(-Gamma97), Real(-Beta97), Real(-Alpha97) };
   Real* T = (Real*)SmemRaw;
@@ -932,18 +927,14 @@ KLift3J(const Real* Coef, const Real* Low, To* Out, lift3_args A)
     if (K0 + NB < A.Nz)
       Prefetch(K0 + NB);
     __syncthreads();
-    if (Inner)
-    {
-      RegLiftTile<Real, TX, TY, NB, 1>(T, 0, TX + 8, false);
-      RegLiftTile<Real, TX, TY, NB, 0>(T, 4, TY, false);
-    }
-    else
-    {
-      if (Hy)
-        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
-      if (Hx)
-        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Y0 - Gy0, min(TY, A.Ny - Y0), false);
-    }
+    if (InY)
+      RegLiftTile<Real, TX, TY, NB, 1>(T, 0, Wx, false);
+    else if (Hy)
+      TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
+    if (InX)
+      RegLiftTile<Real, TX, TY, NB, 0>(T, Y0 - Gy0, min(TY, A.Ny - Y0), false);
+    else if (Hx)
+      TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Y0 - Gy0, min(TY, A.Ny - Y0), false);
     Real V[NB];
 #pragma unroll
     for (int Bs = 0; Bs < NB; ++Bs)
@@ -980,8 +971,9 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
   const int Gx0 = Hx ? max(0, min(X0 - Hx, A.Nx - 12)) : X0, Gx1 = min(A.Nx, X0 + TX + Hx);
   const int Gy0 = Hy ? max(0, min(Y0 - Hy, A.Ny - 12)) : Y0, Gy1 = min(A.Ny, Y0 + TY + Hy);
   const int Wx = Gx1 - Gx0, Wy = Gy1 - Gy0;
-  const bool Inner = Hx && Hy && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx && Gy0 == Y0 - 4 &&
-                     Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
+  // per axis: full halo, the segment touches neither line end (register path along that axis)
+  const bool InX = Hx && Gx0 == X0 - 4 && Gx1 == X0 + TX + 4 && Gx1 < A.Nx;
+  const bool InY = Hy && Gy0 == Y0 - 4 && Gy1 == Y0 + TY + 4 && Gy1 < A.Ny;
   constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
   Real* T = (Real*)SmemRaw; // [NB][(TY + 8) * Ld]
   const int Tid = threadIdx.x, NT = blockDim.x;
@@ -1008,33 +1000,25 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
     __syncthreads();
     if (Fwd)
     {
-      if (Inner)
-      {
-        RegLiftTile<Real, TX, TY, NB, 0>(T, 0, TY + 8, true);
-        RegLiftTile<Real, TX, TY, NB, 1>(T, 4, TX, true);
-      }
-      else
-      {
-        if (Hx)
-          TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
-        if (Hy)
-          TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, Ox, Nox, true);
-      }
+      if (InX)
+        RegLiftTile<Real, TX, TY, NB, 0>(T, 0, Wy, true);
+      else if (Hx)
+        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
+      if (InY)
+        RegLiftTile<Real, TX, TY, NB, 1>(T, Ox, Nox, true);
+      else if (Hy)
+        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, Ox, Nox, true);
     }
     else
     {
-      if (Inner)
-      {
-        RegLiftTile<Real, TX, TY, NB, 1>(T, 0, TX + 8, false);
-        RegLiftTile<Real, TX, TY, NB, 0>(T, 4, TY, false);
-      }
-      else
-      {
-        if (Hy)
-          TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
-        if (Hx)
-          TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
-      }
+      if (InY)
+        RegLiftTile<Real, TX, TY, NB, 1>(T, 0, Wx, false);
+      else if (Hy)
+        TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, 0, Wx, false);
+      if (InX)
+        RegLiftTile<Real, TX, TY, NB, 0>(T, Oy, Noy, false);
+      else if (Hx)
+        TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, Oy, Noy, false);
     }
     for (int Idx = Tid; Idx < Nox * Noy * Nb; Idx += NT)
     {

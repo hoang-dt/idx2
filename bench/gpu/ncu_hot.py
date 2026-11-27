@@ -41,7 +41,9 @@ for r in rows[start:]:
 tot = sum(a[0] for a in agg.values()) or 1
 toti = sum(a[1] for a in agg.values()) or 1
 print("total samples %.0f, instructions %.3g" % (tot, toti))
-for (ln, src), a in sorted(agg.items(), key=lambda x: -x[1][0])[:int(sys.argv[2]) if len(sys.argv) > 2 else 30]:
+import os
+key = (lambda x: -x[1][1]) if os.environ.get("BYINST") else (lambda x: -x[1][0])
+for (ln, src), a in sorted(agg.items(), key=key)[:int(sys.argv[2]) if len(sys.argv) > 2 else 30]:
     top = sorted(a[2].items(), key=lambda x: -x[1])[:3]
     print("%5.1f%% inst %4.1f%% L%-5d %-90s %s" % (100 * a[0] / tot, 100 * a[1] / toti, ln, src.strip()[:90],
                                                   " ".join("%s=%.0f%%" % (k[6:], 100 * v / max(a[0], 1)) for k, v in top)))
