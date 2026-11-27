@@ -1106,7 +1106,8 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
       else
       {
         const bool IsLow = (!Sx || !(X & 1)) && (!Sy || !(Y & 1));
-        V = IsLow ? Low[int64_t(K) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)] : Real(CoefAt((const Real*)In, A, X, Y, K));
+        V = (Low && IsLow) ? Low[int64_t(K) * LPlane + int64_t(Y >> Sy) * A.Lx + (X >> Sx)] // (Low == nullptr: in In)
+                           : Real(CoefAt((const Real*)In, A, X, Y, K));
       }
       T[Bs * SS + Iy * Ld + Ix] = V;
     }
@@ -5276,6 +5277,18 @@ struct codec_impl
             KConvert<float, Real><<<1024, 256, 0, S>>>((float*)DOutV, A, NVals, C0);
         }
         Low = A;
+        LL = Lv.D;
+        continue;
+      }
+      static const bool SmallXY = !(getenv("IDX2GPU_SMALLXY") && atoi(getenv("IDX2GPU_SMALLXY")) == 0);
+      if (SmallXY && L > 0 && SmallLevel(L) && Lv.Passes == 1 && !CurDense)
+      { // small 3D level (mirror of the encoder): insert the low pass, Z in place, then the XY tile kernel -> Rec[L]
+        int3 Sd = make_int3((D.Axes & 1) ? 2 : 1, (D.Axes & 2) ? 2 : 1, (D.Axes & 4) ? 2 : 1);
+        KInsertLowPass<Real><<<1024, 256, 0, S>>>(A, make_int3(Lv.D[0], Lv.D[1], Lv.D[2]), Low, make_int3(LL[0], LL[1], LL[2]), Sd);
+        if (!LiftLevel(A, Lv.D, 1, D.Axes & 4, false, S) ||
+            !Lift3I<Real, Real>(A, nullptr, Lv.D, (Real*)Rec[L], Lv.D, D.Axes & 3, S))
+          return false;
+        Low = (const Real*)Rec[L];
         LL = Lv.D;
         continue;
       }
