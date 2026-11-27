@@ -2473,6 +2473,24 @@ struct uinfo
   uint32_t Sb; // SbV[0] | SbV[1] << 10 | SbV[2] << 20 | Full << 30
 };
 
+/* container scalars for one host read: top-table bits, last segment offset, last unit offset, last segment length,
+last unit total, error flag, symbol total */
+__global__ void
+KScalars(const uint64_t* TopBits, const uint64_t* LastSegOff, const uint64_t* LastUnitOff, const uint32_t* LastSegLen,
+         const uint32_t* LastTot, const int* Err, const uint64_t* TotSym, uint64_t* Out)
+{
+  if (threadIdx.x == 0)
+  {
+    Out[0] = *TopBits;
+    Out[1] = *LastSegOff;
+    Out[2] = *LastUnitOff;
+    Out[3] = *LastSegLen;
+    Out[4] = *LastTot;
+    Out[5] = uint64_t(*Err);
+    Out[6] = TotSym ? *TotSym : 0;
+  }
+}
+
 __global__ void
 KPassTot(const uint32_t* Cnt, const uint64_t* Base, int NU, uint64_t* Tot)
 {
@@ -3880,25 +3898,95 @@ KSegTablesDec(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegOf
     Tot[U0 + I] = Ex[I] ? T[M - 1 + J++] - 1 : 0u;
 }
 
-/* the top-level tree (segment bit lengths), one thread; Out == nullptr: count only */
-__global__ void
-KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint64_t* TopBits)
+__device__ __forceinline__ int
+BsbinLen(uint32_t V, uint32_t R)
 {
-  for (int I = 0; I < NSeg; ++I)
-    Tree[NSeg - 1 + I] = SegLen[I] + 1;
-  bit_sink S{ Out, 0 };
-  BicPut(S, Tree, NSeg);
-  *TopBits = S.Pos;
+  if (R <= 1)
+    return 0;
+  const int K = 32 - __clz(R - 1);
+  return V <= uint32_t((uint64_t(1) << K) - R) ? K - 1 : K;
 }
 
+/* the top-level tree (segment bit lengths) = BicPut, one block: sums level by level, code lengths, block prefix, all
+codes written at once (Out zeroed); Out == nullptr: count only. The tree is in shared memory when it fits. */
+__global__ void __launch_bounds__(1024)
+KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint64_t* TopBits)
+{
+  extern __shared__ uint32_t TSm[];
+  __shared__ int Sc[32];
+  uint32_t* T = Tree ? Tree : TSm;
+  const int N = NSeg;
+  if (N <= 0)
+  {
+    if (threadIdx.x == 0)
+      *TopBits = 0;
+    return;
+  }
+  for (int I = threadIdx.x; I < N; I += blockDim.x)
+    T[N - 1 + I] = SegLen[I] + 1;
+  __syncthreads();
+  if (N >= 2)
+    for (int D = 31 - __clz(N - 1); D >= 0; --D) // internal nodes 0 .. N - 2, level D: 2^D - 1 .. 2^(D + 1) - 2
+    {
+      const int P0 = (1 << D) - 1, P1 = min((2 << D) - 2, N - 2);
+      for (int P = P0 + threadIdx.x; P <= P1; P += blockDim.x)
+        T[P] = T[2 * P + 1] + T[2 * P + 2] - 1;
+      __syncthreads();
+    }
+  /* entries: 0 = gamma(T[0]), 1 + P = bsbin of node P */
+  const int NE = N, Ipt = (NE + blockDim.x - 1) / blockDim.x, E0 = min(NE, int(threadIdx.x) * Ipt), E1 = min(NE, E0 + Ipt);
+  auto Entry = [&](int E, uint32_t* V, uint32_t* R) -> int {
+    if (E == 0)
+    {
+      *V = T[0];
+      return 2 * (31 - __clz(T[0])) + 1;
+    }
+    const int P = E - 1;
+    const uint32_t Pa = T[P], L = T[2 * P + 1], Rr = T[2 * P + 2];
+    *V = L <= Rr ? Rr - L + 1 : L - Rr;
+    *R = Pa;
+    return BsbinLen(*V, Pa);
+  };
+  int Loc = 0;
+  for (int E = E0; E < E1; ++E)
+  {
+    uint32_t V, R = 0;
+    Loc += Entry(E, &V, &R);
+  }
+  int Tot;
+  const int Ex = BlockExcl(Loc, &Tot, Sc);
+  if (Out)
+  {
+    bit_sink S{ Out, uint64_t(Ex) };
+    for (int E = E0; E < E1; ++E)
+    {
+      uint32_t V, R = 0;
+      Entry(E, &V, &R);
+      if (E == 0)
+        GammaPut(S, V);
+      else
+        BsbinPut(S, V, R);
+    }
+  }
+  if (threadIdx.x == 0)
+    *TopBits = uint64_t(Tot);
+}
+
+/* decoder: sequential (truncated binary codes), one thread, the tree in shared memory when it fits */
 __global__ void
 KTopTableDec(const uint32_t* In, int NSeg, uint32_t* Tree, uint32_t* SegLen, uint64_t* TopBits)
 {
-  bit_src S{ In, 0 };
-  BicGet(S, Tree, NSeg);
-  for (int I = 0; I < NSeg; ++I)
-    SegLen[I] = Tree[NSeg - 1 + I] - 1;
-  *TopBits = S.Pos;
+  extern __shared__ uint32_t TSm[];
+  uint32_t* T = Tree ? Tree : TSm;
+  if (threadIdx.x == 0)
+  {
+    bit_src S{ In, 0 };
+    BicGet(S, T, NSeg);
+    *TopBits = S.Pos;
+  }
+  __syncthreads();
+  for (int I = threadIdx.x; I < NSeg; I += blockDim.x)
+    SegLen[I] = T[NSeg - 1 + I] - 1;
 }
 
 /* ANS chunk descriptors (compression): chunk i of the raw payload -> slot i of the output area */
@@ -4131,7 +4219,32 @@ struct codec_impl
   std::string Err;
   char StatsBuf[512] = {};
 
-  ~codec_impl() { Free(); }
+  ~codec_impl()
+  {
+    Free();
+    if (HPin)
+      cudaFreeHost(HPin);
+    cudaFree(DScal);
+  }
+  uint64_t* DScal = nullptr; // KScalars output
+  /* pinned staging for small device-to-host reads (pageable copies serialize at ~7 us each) */
+  uint8_t* HPin = nullptr;
+  size_t PinCap = 0;
+  uint8_t* Pin(size_t Bytes)
+  {
+    if (Bytes > PinCap)
+    {
+      if (HPin)
+        cudaFreeHost(HPin);
+      PinCap = std::max<size_t>(Bytes, 1 << 20);
+      if (cudaMallocHost(&HPin, PinCap) != cudaSuccess)
+      {
+        HPin = nullptr;
+        PinCap = 0;
+      }
+    }
+    return HPin;
+  }
 
   void FreeTables()
   {
@@ -5270,7 +5383,6 @@ struct codec_impl
     size_t TmpBytes = CubTmpBytes;
     cub::DeviceScan::ExclusiveScan(DCubTmp, TmpBytes, DCnt, DBase, cuda::std::plus<>{}, uint64_t(0), Plan.Desc.NUnits, S);
     KPassTot<<<1, 1, 0, S>>>(DCnt, DBase, Plan.Desc.NUnits, DTotSym);
-    cudaMemcpyAsync(&TotSymH, DTotSym, 8, cudaMemcpyDeviceToHost, S);
   }
 
   /* encoder: the symbols of every unit (counts from KEncode5 in DCnt), the model, the rANS warps (the region is
@@ -5315,13 +5427,29 @@ struct codec_impl
       Ba.Carry = Payload;
       KRansEnc<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       CK(cudaGetLastError());
-      CK(cudaMemcpyAsync(Nw.data(), DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
-      CK(cudaMemcpyAsync(Sb.data(), DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
-      CK(cudaMemcpyAsync(Cu.data(), DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
     }
-    CK(cudaMemcpyAsync(HCum.data(), DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
-    CK(cudaMemcpyAsync(HPres.data(), DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
+    const size_t PinB = size_t(NW) * 12 + 4 + size_t(NCum) * 2 + HPres.size();
+    uint8_t* Pn = Pin(PinB);
+    if (!Pn)
+      return false;
+    if (NW)
+    {
+      CK(cudaMemcpyAsync(Pn, DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
+      CK(cudaMemcpyAsync(Pn + size_t(NW) * 4, DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
+      CK(cudaMemcpyAsync(Pn + size_t(NW) * 8, DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
+    }
+    uint8_t* PnC = Pn + size_t(NW) * 12 + 4;
+    CK(cudaMemcpyAsync(PnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
+    CK(cudaMemcpyAsync(PnC + size_t(NCum) * 2, DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
     CK(cudaStreamSynchronize(S));
+    if (NW)
+    {
+      memcpy(Nw.data(), Pn, size_t(NW) * 4);
+      memcpy(Sb.data(), Pn + size_t(NW) * 4, size_t(NW) * 4);
+      memcpy(Cu.data(), Pn + size_t(NW) * 8, size_t(NW + 1) * 4);
+    }
+    memcpy(HCum.data(), PnC, size_t(NCum) * 2);
+    memcpy(HPres.data(), PnC + size_t(NCum) * 2, HPres.size());
     /* the tables (frequencies from the cumulative tables) */
     bit_writer Bw;
     for (int Cx = 0; Cx < NDCtx + NMCtx; ++Cx)
@@ -5801,7 +5929,9 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   /* table sizes (count passes), payload offsets */
   KUnitTotals<<<(NU + 255) / 256, 256, 0, S>>>(C.DSizes, C.DExps, NU, C.DTot);
   KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, nullptr, nullptr, nullptr, C.DSegLen);
-  KTopTable<<<1, 1, 0, S>>>(C.DSegLen, NSeg, C.DTopTree, nullptr, C.DTopBits);
+  const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0; // tree in shared memory
+  uint32_t* TopTree = TopSm ? nullptr : C.DTopTree;
+  KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, nullptr, C.DTopBits);
   size_t TmpBytes = C.CubTmpBytes;
   cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
   TmpBytes = C.CubTmpBytes;
@@ -5809,15 +5939,23 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   uint64_t Last[3];
   uint32_t LastLen[2];
   int HErr = 0;
-  cudaMemcpyAsync(&Last[0], C.DTopBits, 8, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&Last[1], C.DSegOff + NSeg - 1, 8, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&Last[2], C.DUnitOff + NU - 1, 8, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&LastLen[0], C.DSegLen + NSeg - 1, 4, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&LastLen[1], C.DTot + NU - 1, 4, cudaMemcpyDeviceToHost, S);
-  cudaMemcpyAsync(&HErr, C.DError, 4, cudaMemcpyDeviceToHost, S);
   if (C.V5)
     C.CountSymbols(S);
+  if (!C.DScal && cudaMalloc(&C.DScal, 64) != cudaSuccess)
+    return 0;
+  KScalars<<<1, 32, 0, S>>>(C.DTopBits, C.DSegOff + NSeg - 1, C.DUnitOff + NU - 1, C.DSegLen + NSeg - 1, C.DTot + NU - 1,
+                            C.DError, C.V5 ? C.DTotSym : nullptr, C.DScal);
+  uint64_t* Sc = (uint64_t*)C.Pin(64);
+  cudaMemcpyAsync(Sc, C.DScal, 7 * 8, cudaMemcpyDeviceToHost, S);
   cudaStreamSynchronize(S);
+  Last[0] = Sc[0];
+  Last[1] = Sc[1];
+  Last[2] = Sc[2];
+  LastLen[0] = uint32_t(Sc[3]);
+  LastLen[1] = uint32_t(Sc[4]);
+  HErr = int(Sc[5]);
+  if (C.V5)
+    C.TotSymH = Sc[6];
   if (HErr)
   {
     C.Err = HErr == 2 ? "scratch overflow" : "more than 32 bit planes in a unit (not supported yet)";
@@ -5860,7 +5998,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   }
   cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.TotalBytes - Hd.TableOffset, S);
   uint32_t* Tab = (uint32_t*)(C.DOut + Hd.TableOffset);
-  KTopTable<<<1, 1, 0, S>>>(C.DSegLen, NSeg, C.DTopTree, Tab, C.DTopBits);
+  KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, Tab, C.DTopBits);
   KSegTables<<<(NSeg + 127) / 128, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
   if (!C.V5)
     KMoveUnits<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
@@ -6004,7 +6142,10 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     return false;
 #endif
   }
-  KTopTableDec<<<1, 1, 0, S>>>(Tab, NSeg, C.DTopTree, C.DSegLen, C.DTopBits);
+  {
+    const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0;
+    KTopTableDec<<<1, 256, TopSm, S>>>(Tab, NSeg, TopSm ? nullptr : C.DTopTree, C.DSegLen, C.DTopBits);
+  }
   size_t TmpBytes = C.CubTmpBytes;
   cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
   KSegTablesDec<<<(NSeg + 127) / 128, 128, 0, S>>>(Tab, C.DTopBits, C.DSegOff, NU, NSeg, C.DExps, C.DTot);
