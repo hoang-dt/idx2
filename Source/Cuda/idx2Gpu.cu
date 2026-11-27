@@ -803,33 +803,38 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   const bool Mine = X < A.Nx && Y < A.Ny;
   Real* Rg = Ring + Tid;
   const int64_t Plane = int64_t(A.Nx) * A.Ny;
+  Real* const OutCol = Out + (int64_t(Y) * A.Nx + X); // this thread's column
   auto Emit = [&](int O) {
     if (Mine)
-      Out[O * Plane + int64_t(Y) * A.Nx + X] = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
+      OutCol[O * Plane] = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
   };
   constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
-  int64_t Off[PF];
+  const Ti* Ip[PF]; // the next batch's first slice, per prefetch slot (advanced by NB slices per batch)
   int SmI[PF];
   Real Pf[NB][PF];
+  const int64_t BIsz = int64_t(NB) * A.Isz;
   auto Prefetch = [&](int K0) {
 #pragma unroll
     for (int Bs = 0; Bs < NB; ++Bs)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
         if (SmI[J] >= 0 && K0 + Bs < A.Nz)
-          Pf[Bs][J] = AddOff<Real, Ti>(In[Off[J] + int64_t(K0 + Bs) * A.Isz], -A.Off);
+          Pf[Bs][J] = AddOff<Real, Ti>(Ip[J][Bs * A.Isz], -A.Off);
+#pragma unroll
+    for (int J = 0; J < PF; ++J)
+      Ip[J] += BIsz;
   };
 #pragma unroll
   for (int J = 0; J < PF; ++J)
   {
     int Idx = Tid + J * NT;
     SmI[J] = -1;
-    Off[J] = 0;
+    Ip[J] = In;
     if (Idx < Wx * Wy)
     {
       int Iy = Idx / Wx, Ix = Idx % Wx;
       SmI[J] = Iy * Ld + Ix;
-      Off[J] = int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy;
+      Ip[J] = In + (int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy);
     }
   }
   Prefetch(0);
