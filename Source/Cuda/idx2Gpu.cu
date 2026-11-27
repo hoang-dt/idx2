@@ -6610,7 +6610,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   { // float transform (of the centred data) unless the tolerance is small relative to the standard deviation
     // (measured: float costs <= 0.03 dB at tol >= std 2^-15 for float data; float64 inputs lose sooner: 2^-12)
     static const int ShiftEnv = getenv("IDX2GPU_F32_SHIFT") ? atoi(getenv("IDX2GPU_F32_SHIFT")) : 0;
-    const int Shift = ShiftEnv ? ShiftEnv : (D.F64Input ? 12 : 15);
+    const int Shift = ShiftEnv ? ShiftEnv : (D.F64Input ? 14 : 17); // (decode speed for <= ~2% at equal PSNR)
     Hd.F32Transform = (Tolerance >= std::ldexp(C.Std, -Shift)) ? 1 : 0;
   }
   Hd.SepAxes = C.PlanSep;
