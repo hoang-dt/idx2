@@ -28,6 +28,7 @@ struct tree_desc
   int64_t LeafPosBase;         // offset of the packed leaf positions (x | y << 10 | z << 20)
   int VBase[MaxDepth + 1];     // v5: offset of each depth in the per-unit node planes (VBase[Height]: the leaves)
   int VStride;                 // v5: bytes of a unit's node planes
+  int64_t InvBase;             // v5: offset of the raster -> leaf table (x fastest over D)
 };
 
 /* A subband of a brick on some level: From/Strd/Dims of its grid inside the brick */
