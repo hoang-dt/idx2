@@ -200,8 +200,12 @@ decompress = process; best of 5 after a warm-up.
         pair) and a separate template instance; skipped on 3D-lifted levels when the previous Compress found > 90%
         of the level's units non-empty (KEncode5 counts them; IDX2GPU_UMAXGATE). tol/std does not predict the
         fraction (Miranda 51% at 2^-15.5, Hurricane 57% at 2^-4.9).
-  - [ ] G11e. KLift3F writes the dense unit-major layout + a compact low pass (mirror of the decoder's slots): KEncode5
-        reads units contiguously, the next level reads a compact low pass (Nyx level 1: 220 -> ~145 us as decoded).
+  - [x] G11e. dense unit-major coefficients (mirror of the decoder's KRecon layout) for XY levels: KLift2D forward writes
+        the detail units contiguously (DDenseL[L]) and the low pass compact (Levels[L]); KEncode5 gathers with unit-major
+        strides; the next level reads the compact low pass. Byte-identical. SCALE 1e-4 6.08 -> 5.74 ms, 1e-6 +3%,
+        Hurricane 1e-4 +3%. Not done for KLift3F (3D levels): per-emit dense addressing + registers (the decoder's slots
+        needed launch_bounds(512, 2) and spilled) would likely cost what KEncode5 gains (~10%).
+  - [x] KEncode5 max |v| of a unit reduced in float (exact) with one barrier: -0.5% (noise), byte-identical, kept.
   - [x] G11f. container: stored tails moved in place right after the tables (layout: tables, tails, model, symbols; the
         header has every offset, so old streams still decode); word-wise move (KUnitEnds zeroes each unit's end words,
         interior words stored). No 90 MB D2D copy / memset at high rates (Nyx 1e-6 6.97 -> 6.69 ms); sizes +-8 bytes

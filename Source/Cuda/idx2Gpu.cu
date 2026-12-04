@@ -756,6 +756,9 @@ struct lift3_args
                                    // pattern (steps 0..3 at K - 1 .. K - 4, emit K - 4, K - 3), the others nothing
   float OffF = 0;                  // float(Off) (AddOffF)
   uint32_t* UMax = nullptr;        // forward: max |coefficient| per unit (float bits, atomicMax), unit map in Dn
+  void* DnW = nullptr;             // forward (XY levels): detail coefficients unit-major (map in Dn), low pass to LowW
+  void* LowW = nullptr;            // ... compact low pass, LwX x LwY per slice
+  int LwX = 0, LwY = 0;
 };
 
 template <typename Real> __device__ __forceinline__ float
@@ -1331,12 +1334,32 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
       const Real* Ts = T + ((Oy + Jy) * Ld + Ox + Jx);
       To* Dst = Out + (K0 * OPlane + int64_t(Y0 + Jy - A.OutY0) * A.Nx + X0 + Jx);
       float Mi = 0.f;
+      int64_t Ps = OPlane; // slice stride of the destination
+      if (Fwd && A.DnW)
+      { // unit-major detail coefficients / compact low pass (z is not lifted here: the batch is in one brick row)
+        const int X = X0 + Jx, Y = Y0 + Jy;
+        const int Qx = X & ((1 << A.Dn.Lb[0]) - 1), Qy = Y & ((1 << A.Dn.Lb[1]) - 1);
+        const int Code = (Sx ? (Qx & 1) : 0) | (Sy ? (Qy & 1) << 1 : 0);
+        if (Code == 0)
+        {
+          Ps = int64_t(A.LwX) * A.LwY;
+          Dst = (To*)A.LowW + (int64_t(K0) * Ps + int64_t(Y >> Sy) * A.LwX + (X >> Sx));
+        }
+        else
+        {
+          const int Bk = (X >> A.Dn.Lb[0]) + A.Dn.NBx * ((Y >> A.Dn.Lb[1]) + A.Dn.NBy * (K0 >> A.Dn.Lb[2]));
+          const int R = (Sx ? Qx >> 1 : Qx) + ((Sy ? Qy >> 1 : Qy) << A.Dn.Ls[0]) +
+                        ((K0 & ((1 << A.Dn.Lb[2]) - 1)) << (A.Dn.Ls[0] + A.Dn.Ls[1]));
+          Ps = int64_t(1) << (A.Dn.Ls[0] + A.Dn.Ls[1]);
+          Dst = (To*)A.DnW + ((A.Dn.SubOff[Code] + Bk) * int64_t(A.Dn.NL) + R);
+        }
+      }
 #pragma unroll
       for (int Bs = 0; Bs < NB; ++Bs)
         if (Bs < Nb)
         {
           const Real V = Ts[Bs * SS];
-          Dst[Bs * OPlane] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
+          Dst[Bs * Ps] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
           if (Fwd)
             Mi = fmaxf(Mi, AbsF(V));
         }
@@ -3664,13 +3687,14 @@ KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uin
 /* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits) */
 template <typename Real> __global__ void __launch_bounds__(256, 4)
 KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
-         uint32_t* Cnt, uint32_t* CntW, int SigBytes, const int* List, const int* ListCnt)
-{ // List: the blocks (Bk * NSub + Sub) to code (the others are empty, written by KListEnc); block i codes List[i] // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
+         uint32_t* Cnt, uint32_t* CntW, int SigBytes, const int* List, const int* ListCnt, const Real* Dense, int DenseFirst)
+{ // Dense: the level's detail coefficients unit-major (raster over the subband grid), unit u at (u - DenseFirst) * leaves // List: the blocks (Bk * NSub + Sub) to code (the others are empty, written by KListEnc); block i codes List[i] // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
   extern __shared__ unsigned char SmemRaw[];
   int8_t* Sig = (int8_t*)SmemRaw;
   Real* Vs = (Real*)(SmemRaw + SigBytes);
   __shared__ int Buf[96], Buf2[96];
   __shared__ double WarpMax[32];
+  __shared__ float WarpMaxF[32];
   __shared__ int Root;
   __shared__ int SFr, SMxd; // frames (significant internal nodes) and the largest d count of a frame
   const int WFr = Tb.BalFr, WSy = Tb.BalSy;    // warp-partition weight: frames (WFr + max d) + WSy symbols
@@ -3692,6 +3716,14 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   UnitGeo(Tb, La, Bk, Sub, &G);
   const tree_desc& T = *G.T;
   const int NLeaves = T.NLeaves, H = T.Height;
+  if (Dense)
+  { // contiguous unit: the same gather with unit-major strides
+    A = Dense;
+    G.Base = int64_t(G.Unit - DenseFirst) * NLeaves;
+    G.Sx = 1;
+    G.Sy = T.D[0];
+    G.Sz = int64_t(T.D[0]) * T.D[1];
+  }
   constexpr bool FM = sizeof(Real) == 4;
   constexpr bool DF = std::is_same<Real, df64>::value;
   { /* gather in raster order of the subband grid (neighbouring lanes, neighbouring addresses), by leaf index */
@@ -3779,24 +3811,33 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
       Valid |= 1u << K;
     }
   }
-  if (FM)
-    MaxAbs = MaxF;
   if constexpr (DF)
     MaxAbs = double(MaxD);
-  for (int D = 16; D > 0; D >>= 1)
-    MaxAbs = fmax(MaxAbs, __shfl_xor_sync(0xFFFFFFFFu, MaxAbs, D));
-  if ((Tid & 31) == 0)
-    WarpMax[Warp] = MaxAbs;
-  __syncthreads();
-  if (Tid == 0)
+  if (FM)
+  { // float maxima (exact: the max of floats is one of them, as double(max) = max of the doubles), every thread
+    // reduces the warps' maxima itself (one barrier)
+    for (int D = 16; D > 0; D >>= 1)
+      MaxF = fmaxf(MaxF, __shfl_xor_sync(0xFFFFFFFFu, MaxF, D));
+    if ((Tid & 31) == 0)
+      WarpMaxF[Warp] = MaxF;
+    __syncthreads();
+    float M = 0.f;
+    for (int W = 0; W < BS / 32; ++W)
+      M = fmaxf(M, WarpMaxF[W]);
+    MaxAbs = M;
+  }
+  else
   {
+    for (int D = 16; D > 0; D >>= 1)
+      MaxAbs = fmax(MaxAbs, __shfl_xor_sync(0xFFFFFFFFu, MaxAbs, D));
+    if ((Tid & 31) == 0)
+      WarpMax[Warp] = MaxAbs;
+    __syncthreads();
     double M = 0;
     for (int W = 0; W < BS / 32; ++W)
       M = fmax(M, WarpMax[W]);
-    WarpMax[0] = M;
+    MaxAbs = M;
   }
-  __syncthreads();
-  MaxAbs = WarpMax[0];
   int TopAbs = -100000;
   if (MaxAbs > 0)
   {
@@ -5481,6 +5522,14 @@ struct codec_impl
       const size_t Sm2 = sizeof(Real) * size_t(NB2) * (TY2 + 8) * (TX2 + 9);
       CK(cudaFuncSetAttribute(KLift2D<Ti, Real, Real, TX2, TY2, NB2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm2)));
       dim3 G2((LD[0] + TX2 - 1) / TX2, (LD[1] + TY2 - 1) / TY2, (LD[2] + NB2 - 1) / NB2);
+      if (DenseArm)
+      { // unit-major detail coefficients and a compact low pass (the next level's input)
+        A.Dn = DenseDn;
+        A.DnW = DenseW;
+        A.LowW = DenseLow;
+        A.LwX = (A.Axes & 1) ? (LD[0] + 1) / 2 : LD[0];
+        A.LwY = (A.Axes & 2) ? (LD[1] + 1) / 2 : LD[1];
+      }
       if (FBandRows)
       { // the tile rows of output rows [FBandY0, FBandY0 + FBandRows) (In: the band's input, global rows)
         A.TileY0 = FBandY0 / TY2;
@@ -5507,6 +5556,35 @@ struct codec_impl
   }
   int BandY0 = 0, BandRows = 0; // XY inverse of a band of rows (multiple of 32) into a band buffer (0: whole level)
   int FBandY0 = 0, FBandRows = 0; // XY forward of a band of output rows (multiple of 32) from a band buffer
+  /* encoder, XY levels: KLift2D writes the detail coefficients unit-major (DDenseL[L], as the decoder's KRecon) and the
+  low pass compact (Levels[L]): KEncode5 reads units contiguously, the next level reads a compact low pass */
+  bool DenseArm = false;
+  dense_desc DenseDn = {};
+  void* DenseW = nullptr;
+  void* DenseLow = nullptr;
+  bool LvEncDense[MaxLevels] = {};
+  int EncDenseFirst[MaxLevels] = {};
+  template <typename Real> bool EncDenseLevel(int L)
+  {
+    static const bool On = !(getenv("IDX2GPU_EDENSE") && atoi(getenv("IDX2GPU_EDENSE")) == 0);
+    const plan_desc& D = Plan.Desc;
+    int First = 0;
+    if (!On || !V5 || (D.Axes & 4) || !DenseLevel(L, &DenseDn, &First, true))
+      return false;
+    const level_args La = LevelArgs(L);
+    const size_t Need = size_t(DenseDn.NL) * size_t(La.NB.x * La.NB.y * La.NB.z) * La.NSub * sizeof(Real);
+    if (Need > DenseBytesL[L])
+    {
+      cudaFree(DDenseL[L]);
+      DenseBytesL[L] = Need;
+      CK(cudaMalloc(&DDenseL[L], Need));
+    }
+    DenseW = DDenseL[L];
+    DenseLow = Levels[L];
+    EncDenseFirst[L] = First;
+    DenseArm = true;
+    return true;
+  }
 
   /* encoder, separable z on an XY level 0 (mirror of the decoder's bands): per band of rows, the z forward of the band
   (with the XY lifting's halo rows) into an L2-sized buffer, then the XY forward of the band's tile rows from it; the
@@ -5789,11 +5867,13 @@ struct codec_impl
     int64_t Isx = 1, Isy = D.Levels[0].D[0], Isz = int64_t(D.Levels[0].D[0]) * D.Levels[0].D[1];
     static const bool OvlEnv = !(getenv("IDX2GPU_ENCOVL") && atoi(getenv("IDX2GPU_ENCOVL")) == 0);
     const bool Ovl = OvlEnv && V5 && OvlInit();
+    bool PrevCompact = false; // Src holds the finer level's compact low pass
     for (int L = 0; L < D.NLevels; ++L)
     {
       const level_desc& Lv = D.Levels[L];
       Real* A = (Real*)Levels[L];
       LvUMax[L] = false;
+      LvEncDense[L] = false;
       static const bool SmallXY = !(getenv("IDX2GPU_SMALLXY") && atoi(getenv("IDX2GPU_SMALLXY")) == 0);
       if (SmallXY && L > 0 && L + 1 < D.NLevels && SmallLevel(L) && Lv.Passes == 1)
       { // small 3D level: XY tiles over every slice (strided read of the finer level's low pass), then Z per axis
@@ -5804,11 +5884,13 @@ struct codec_impl
       else if (L + 1 < D.NLevels && !SmallLevel(L))
       {
         LvUMax[L] = UMaxLevel(L, S);
+        LvEncDense[L] = EncDenseLevel<Real>(L);
         if (L == 0 && BandR)
         {
           const bool Ok0 = D.F64Input ? EncodeBands<double, Real>((const double*)DIn, A, S, C0, BandR)
                                       : EncodeBands<float, Real>((const float*)DIn, A, S, C0, BandR);
           UMaxArm = false;
+          DenseArm = false;
           if (!Ok0)
             return false;
         }
@@ -5816,6 +5898,7 @@ struct codec_impl
                 : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
                                : Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S);
         UMaxArm = false;
+        DenseArm = false;
         if (!Ok)
           return false;
       }
@@ -5834,8 +5917,13 @@ struct codec_impl
         {
           const level_desc& Pv = D.Levels[L - 1];
           int3 Sd = make_int3((D.Axes & 1) ? 2 : 1, (D.Axes & 2) ? 2 : 1, (D.Axes & 4) ? 2 : 1);
-          KExtractLowPass<Real><<<1024, 256, 0, S>>>((const Real*)Src, make_int3(Pv.D[0], Pv.D[1], Pv.D[2]), A,
-                                                      make_int3(Lv.D[0], Lv.D[1], Lv.D[2]), Sd);
+          int3 Pd = make_int3(Pv.D[0], Pv.D[1], Pv.D[2]);
+          if (PrevCompact)
+          { // the finer level left its low pass compact: a copy
+            Sd = make_int3(1, 1, 1);
+            Pd = make_int3(Lv.D[0], Lv.D[1], Lv.D[2]);
+          }
+          KExtractLowPass<Real><<<1024, 256, 0, S>>>((const Real*)Src, Pd, A, make_int3(Lv.D[0], Lv.D[1], Lv.D[2]), Sd);
         }
         if (!LiftLevel(A, Lv.D, Lv.Passes, D.Axes, true, S))
           return false;
@@ -5849,9 +5937,21 @@ struct codec_impl
         return false;
       Src = A;
       SrcKind = 3;
-      Isx = (D.Axes & 1) ? 2 : 1;
-      Isy = int64_t(Lv.D[0]) * ((D.Axes & 2) ? 2 : 1);
-      Isz = int64_t(Lv.D[0]) * Lv.D[1] * ((D.Axes & 4) ? 2 : 1);
+      if (LvEncDense[L])
+      { // the compact low pass (in Levels[L])
+        const int Lx = (D.Axes & 1) ? (Lv.D[0] + 1) / 2 : Lv.D[0], Ly = (D.Axes & 2) ? (Lv.D[1] + 1) / 2 : Lv.D[1];
+        Isx = 1;
+        Isy = Lx;
+        Isz = int64_t(Lx) * Ly;
+        PrevCompact = true;
+      }
+      else
+      {
+        Isx = (D.Axes & 1) ? 2 : 1;
+        Isy = int64_t(Lv.D[0]) * ((D.Axes & 2) ? 2 : 1);
+        Isz = int64_t(Lv.D[0]) * Lv.D[1] * ((D.Axes & 4) ? 2 : 1);
+        PrevCompact = false;
+      }
     }
     if (Ovl)
     {
@@ -6074,7 +6174,8 @@ struct codec_impl
       enc_out Eo = EncOut;
       Eo.NonEmpty = DNonEmpty + L;
       KEncode5<Real><<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
-        (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt);
+        (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt,
+        LvEncDense[L] ? (const Real*)DDenseL[L] : nullptr, EncDenseFirst[L]);
       CK(cudaGetLastError());
       return true;
     }
