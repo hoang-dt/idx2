@@ -155,6 +155,17 @@ AddOff(Ti V, double Off)
   return To(V + Ti(Off));
 }
 
+/* AddOff with OffF = float(Off) converted on the host: for float + float the compiler otherwise rematerializes the FP64
+conversion float(Off) from the constant bank next to every use (KLift3F: 28% FP64-pipe activity) */
+template <typename To, typename Ti> __device__ __forceinline__ To
+AddOffF(Ti V, double Off, float OffF)
+{
+  if constexpr (sizeof(To) == 4 && sizeof(Ti) == 4)
+    return To(V + OffF);
+  else
+    return AddOff<To, Ti>(V, Off);
+}
+
 
 
 /* ------------------------------------------------------------------------------------------------
@@ -738,6 +749,7 @@ struct lift3_args
   int TileY0 = 0, OutY0 = 0, OutNy = 0; // KLift2D: first tile row; output row y -> y - OutY0 in planes of OutNy rows
   int ZKa = 0, ZKb = -1, ZPar = 0; // Z schedule steady range [ZKa, ZKb]: groups K of parity ZPar run the fixed
                                    // pattern (steps 0..3 at K - 1 .. K - 4, emit K - 4, K - 3), the others nothing
+  float OffF = 0;                  // float(Off) (AddOffF)
 };
 
 /* Z lifting after sample K entered the ring: the steady pattern in straight-line code, the table elsewhere (same ops,
@@ -884,7 +896,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
         if (SmI[J] >= 0 && K0 + Bs < A.Nz)
-          Pf[Bs][J] = AddOff<Real, Ti>(Ip[J][Bs * A.Isz], -A.Off);
+          Pf[Bs][J] = AddOffF<Real, Ti>(Ip[J][Bs * A.Isz], -A.Off, -A.OffF);
 #pragma unroll
     for (int J = 0; J < PF; ++J)
       Ip[J] += BIsz;
@@ -1170,7 +1182,7 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
 #pragma unroll
         for (int Bs = 0; Bs < NB; ++Bs)
           if (Bs < Nb)
-            Td[Bs * SS] = AddOff<Real, Ti>(Src[Bs * A.Isz], -A.Off);
+            Td[Bs * SS] = AddOffF<Real, Ti>(Src[Bs * A.Isz], -A.Off, -A.OffF);
       }
       else
       {
@@ -2730,8 +2742,8 @@ PackedKey(uint32_t P)
 }
 
 /* encoder: histogram of (context, symbol) (warp-aggregated shared-memory counts) */
-__global__ void __launch_bounds__(256)
-KHist(const uint16_t* Pk, const uint64_t* Tot, unsigned* Hist)
+__global__ void __launch_bounds__(1024)
+KHist(const uint16_t* Pk, const uint64_t* Tot, unsigned* Hist, int HistAgg)
 {
   extern __shared__ unsigned Hs[]; // [HistN]
   for (int I = threadIdx.x; I < HistN; I += blockDim.x)
@@ -2745,11 +2757,43 @@ KHist(const uint16_t* Pk, const uint64_t* Tot, unsigned* Hist)
     { // 8 symbols: one 128-bit load
       const uint4 Q = *(const uint4*)(Pk + I);
       const uint32_t W[4] = { Q.x, Q.y, Q.z, Q.w };
-#pragma unroll
-      for (int K = 0; K < 4; ++K)
+      if (HistAgg == 0)
       {
-        atomicAdd(&Hs[PackedKey(W[K] & 0xFFFFu)], 1u);
-        atomicAdd(&Hs[PackedKey(W[K] >> 16)], 1u);
+#pragma unroll
+        for (int K = 0; K < 4; ++K)
+        {
+          atomicAdd(&Hs[PackedKey(W[K] & 0xFFFFu)], 1u);
+          atomicAdd(&Hs[PackedKey(W[K] >> 16)], 1u);
+        }
+      }
+      else if (HistAgg == 1)
+      { // runs of equal keys within the thread's 8 symbols: one atomic per run (hot keys contend otherwise)
+        uint32_t Cur = W[0] & 0xFFFFu, Cn = 0;
+#pragma unroll
+        for (int K = 0; K < 8; ++K)
+        {
+          const uint32_t P = (W[K >> 1] >> (16 * (K & 1))) & 0xFFFFu;
+          if (P != Cur)
+          {
+            atomicAdd(&Hs[PackedKey(Cur)], Cn);
+            Cur = P;
+            Cn = 0;
+          }
+          ++Cn;
+        }
+        atomicAdd(&Hs[PackedKey(Cur)], Cn);
+      }
+      else
+      { // equal keys of the warp aggregated (one atomic per distinct key and symbol slot)
+        const unsigned Am = __activemask();
+#pragma unroll
+        for (int K = 0; K < 8; ++K)
+        {
+          const uint32_t P = (W[K >> 1] >> (16 * (K & 1))) & 0xFFFFu;
+          const unsigned Mm = __match_any_sync(Am, P);
+          if ((threadIdx.x & 31) == __ffs(Mm) - 1)
+            atomicAdd(&Hs[PackedKey(P)], unsigned(__popc(Mm)));
+        }
       }
     }
     else
@@ -3386,8 +3430,9 @@ KClearLP(bfs_args B)
     P[I] = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
-/* rANS encoder, one warp per warp of KBfs: its recorded steps backwards (words backwards into Words[S0 ..)) */
-__global__ void __launch_bounds__(128)
+/* rANS encoder, one warp per warp of KBfs: its recorded steps backwards (words backwards into Words[S0 ..)); chunks
+of CS steps staged in shared memory (CS * 256 bytes per warp: 16 steps let 2272 warps run in one wave) */
+template <int CS> __global__ void __launch_bounds__(128)
 KRansEnc(bfs_args B, const uint2* STab, uint16_t* Words, uint32_t* NWords, uint32_t* States)
 {
   const int Lane = threadIdx.x & 31;
@@ -3402,11 +3447,11 @@ KRansEnc(bfs_args B, const uint2* STab, uint16_t* Words, uint32_t* NWords, uint3
   const long long C0 = clock64();
   uint32_t X = 0x80000000u | GetRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
   const int NSt = int(B.NSteps[Wp]);
-  __shared__ uint2 SbAll[4][1024]; // a chunk of 32 steps: <= 1024 symbols
+  __shared__ uint2 SbAll[4][CS * 32]; // a chunk of CS steps: <= CS * 32 symbols
   uint2* Sb = SbAll[threadIdx.x >> 5];
-  for (int K1 = NSt; K1 > 0; K1 -= 32)
+  for (int K1 = NSt; K1 > 0; K1 -= CS)
   {
-    const int K0 = max(0, K1 - 32), Nk = K1 - K0;
+    const int K0 = max(0, K1 - CS), Nk = K1 - K0;
     const unsigned Mj = Lane < Nk ? B.StepMask[S0 + K0 + Lane] : 0u; // lane j: the mask of step K0 + j
     int Tc;
     const int Ex = WarpExcl(__popc(Mj), &Tc);
@@ -5191,6 +5236,7 @@ struct codec_impl
     constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
     static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
     lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, Isx, Isy, Isz, 0, 0, 0, nullptr, nullptr, Off };
+    A.OffF = float(Off);
     if (LD[2] >= 2)
     {
       auto Z = ZOff.at({ LD[2], 1 });
@@ -5235,6 +5281,7 @@ struct codec_impl
       constexpr int TX2 = 32, TY2 = 32, NB2 = sizeof(Real) == 4 ? 4 : 2;
       static const int AxMask3 = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7;
       lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask3, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr, Off };
+      A.OffF = float(Off);
       if (UseDn)
         A.Dn = CurDn;
       const size_t Sm2 = sizeof(Real) * size_t(NB2) * (TY2 + 8) * (TX2 + 9);
@@ -5256,6 +5303,7 @@ struct codec_impl
       constexpr int TX = 32, TY = 16, NB = sizeof(Real) == 4 ? 4 : 2;
       static const int AxMask2 = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7;
       lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask2, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr, Off };
+      A.OffF = float(Off);
       if (UseDn)
         A.Dn = CurDn;
       if (LD[2] >= 2)
@@ -5280,6 +5328,7 @@ struct codec_impl
     constexpr int TX = 32, TY = sizeof(Real) == 4 ? 16 : 8, NB = sizeof(Real) == 4 ? 4 : 1;
     static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
     lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, 0, 0, 0, LL[0], LL[1], LL[2], nullptr, nullptr, Off };
+    A.OffF = float(Off);
     if (LD[2] >= 2)
     {
       auto Z = ZOff.at({ LD[2], 0 });
@@ -6257,7 +6306,19 @@ struct codec_impl
       else
         KRecord<<<unsigned(NW), 256, TS, S>>>(Ba);
       CK(cudaFuncSetAttribute(KHist, cudaFuncAttributeMaxDynamicSharedMemorySize, HistN * 4));
-      KHist<<<256, 256, HistN * 4, S>>>(DCtxB, DTotSym, DHist);
+      static int NSMh = 0;
+      if (!NSMh)
+      {
+        int Dev = 0;
+        cudaGetDevice(&Dev);
+        cudaDeviceGetAttribute(&NSMh, cudaDevAttrMultiProcessorCount, Dev);
+      }
+      static const int HistB = getenv("IDX2GPU_HISTB") ? atoi(getenv("IDX2GPU_HISTB")) : 1024;
+      static const int HistAgg = getenv("IDX2GPU_HISTAGG") ? atoi(getenv("IDX2GPU_HISTAGG")) : 0;
+      if (HistB == 256)
+        KHist<<<256, 256, HistN * 4, S>>>(DCtxB, DTotSym, DHist, HistAgg);
+      else // one block of 32 warps per SM: one wave (80 KB of shared memory: one block per SM)
+        KHist<<<unsigned(NSMh), 1024, HistN * 4, S>>>(DCtxB, DTotSym, DHist, HistAgg);
       CK(cudaGetLastError());
     }
     if (getenv("IDX2GPU_TIMING") && NW)
@@ -6309,7 +6370,11 @@ struct codec_impl
     {
       bfs_args Ba = BfsArgs();
       Ba.Carry = Payload;
-      KRansEnc<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
+      static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 16;
+      if (RCs == 32)
+        KRansEnc<32><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
+      else
+        KRansEnc<16><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       CK(cudaGetLastError());
       CK(cudaMemcpyAsync(Pn, DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
       CK(cudaMemcpyAsync(Pn + size_t(NW) * 4, DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));

@@ -175,6 +175,24 @@ decompress = process; best of 5 after a warm-up.
         DRAM, and the 3D lifting kernels are issue-bound (KLift3J ~1.7 ms on Nyx vs a 0.6 ms memory floor). Beating lrz
         (one pass) needs reconstruction fused into the lifting (halo units) or a stream layout that the lifting reads
         directly; Hurricane/SCALE also need the z transform fused with the XY level-0 inverse.
+- [~] G11. Encoder speed: port the decoder's G10 ideas to compression without regressing anything (branch gpu-enc2;
+  A/B: bench/gpu/encab.sh, kernel breakdown: bench/gpu/etrace.sh, FP64 ops per kernel: bench/gpu/f2f.sh).
+  Baseline (v14) encode time split: Nyx 1e-2 3.7 ms = KLift3F 2.0 + KEncode5 0.89 + level-1 per-axis 0.6; Nyx 1e-6
+  7.6 ms adds rANS stage 3.3 ms (KRansEnc 1.2, KRecord 0.93, KHist 0.46, D2D copies 0.32, KMoveUnits 0.19); SCALE 1e-2
+  5.3 ms = KLift2D 2.2 + KSepAll 1.55 + KEncode5 1.25.
+  - [~] G11a. KLift3F float(Off) rematerialized per element as F2F.F32.F64 (FP64 pipe 28%, IPC 1.35 vs KLift3J 2.39):
+        offset converted on the host (AddOffF); same for KLift2D/KLift3J/KLift3I.
+  - [ ] G11b. rANS encoder grid waves (decoder lesson): KRansEnc 32 KB smem per 4-warp block = 3 blocks/SM -> 2272
+        warps take 1.33 waves; KHist 256 blocks of 8 warps with 80 KB smem = 1.8 waves. Fix: 16-step staging (one
+        wave), KHist one block of 32 warps per SM.
+  - [ ] G11c. separable z in L2-sized bands (mirror of SepAllBand): z forward of a band of rows (+ halo rows) into the
+        band buffer, then KLift2D forward from it (SCALE/Hurricane: saves a write + read of the volume).
+  - [ ] G11d. non-empty units only in KEncode5 (mirror of the KRecon list): per-unit max |coefficient| from the
+        lifting -> units surely below the cut are skipped (outputs zeroed by memset); low rates.
+  - [ ] G11e. KLift3F writes the dense unit-major layout + a compact low pass (mirror of the decoder's slots): KEncode5
+        reads units contiguously, the next level reads a compact low pass (Nyx level 1: 220 -> ~145 us as decoded).
+  - [ ] G11f. container: tails written in place (no 100 MB D2D copy at high rates, fewer memsets).
+  - [ ] G11g. KLift (per-axis kernel): 64-bit div/mod per element -> per-line bases (as KSepAll); helps both sides.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).
