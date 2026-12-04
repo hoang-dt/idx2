@@ -115,3 +115,21 @@ IDX2GPU_WARPSTAT=<csv>.
   when the last Compress found more non-empty units), IDX2GPU_UMAXSTAT=1 (print the coded fraction), IDX2GPU_EBANDMB
   (40) / IDX2GPU_EBANDL2X (3: bands only if level 0 > 3x L2), IDX2GPU_EDENSE=0 (XY levels in the level array),
   IDX2GPU_RANSCS (116 = pipelined KRansEncP<16>; 16, 32: KRansEnc), IDX2GPU_HISTB/HISTAGG (KHist variants).
+- G12 encoder (gpu-enc3): the symbol stage is KEncode5 frame counts (NFu, depth-major) -> cub scan (GS) -> KRecordV
+  (8-byte record per frame + shared-memory histogram, units grabbed one at a time by an atomic counter) -> KNormFreq ->
+  KRansEncR (streams a warp's records backwards) -> KTailModel (segment offsets, model region, header sizes on the
+  device) -> KRansGather. Knobs: IDX2GPU_RANSV=0 (KRecord/KHist/KRansEncP), IDX2GPU_DEVTAIL=0 (host tail),
+  IDX2GPU_PREREC=0 (records after the scalars sync), IDX2GPU_L2DW=0 (KLift2D instead of KLift2DW), IDX2GPU_BAND2=0
+  (bands on one stream), IDX2GPU_HOSTT=1 (host phases of the symbol stage), IDX2GPU_STUDY=<file> (leaf statistics).
+- Byte identity is the check for pure speed changes: `bench/gpu/streq.sh "<envA>" "<envB>" [fields]` (20 streams,
+  EB colon-separated); same binary A/B with env toggles: `bench/gpu/envab.sh "<envA>" "<envB>" [rounds]`; vs master:
+  `encab.sh` with A=bin/idx2GpuBench.master (built from a `git archive master` tree by Z:\idx2bench\buildbase.sh).
+- RD of two configurations at equal PSNR: `bench/gpu/rdpair.sh <out> "<envA>" "<envB>"` + a log-bytes vs PSNR
+  interpolation (float transform at 1e-6: SCALE +4.6%, Hurricane +7.9% and cannot reach df64's 135 dB).
+- Host costs matter at small fields: cudaLaunchKernel ~3.5-4 us of host time each, pageable cudaMemcpyAsync blocks
+  ~5-30 us, every host sync leaves the GPU idle until the host re-launches. Find them with `gpu_trace.sh` (GPU gaps)
+  and `bench/gpu/apitrace2.sh <field> <tol>` (host API calls of the last Compress with kernel names). Use Pin()/PinUp()
+  pinned staging; enqueue independent work before a wait and wait on an event, not the stream.
+- Instruction count per element is the usual hidden cost of tile kernels (KLift2D ~134, KSepAll ~215 per output):
+  `hotk.sh` then `byinst.sh` lists instructions per source line. Fewer instructions only help if occupancy holds:
+  KSepAll per-line variants (shared or registers) lost to the barrier-heavy original at 8 warps/SM.
