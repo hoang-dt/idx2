@@ -3657,6 +3657,100 @@ KRansEnc(bfs_args B, const uint2* STab, uint16_t* Words, uint32_t* NWords, uint3
   }
 }
 
+/* KRansEnc with the loads software-pipelined: while a chunk is encoded, the next chunk's symbols (contexts, from DRAM)
+are in flight to registers and the chunk after it has its step masks loading; only the table lookups (L2) of the
+current chunk wait. Same steps, same words as KRansEnc. */
+template <int CS> __global__ void __launch_bounds__(128)
+KRansEncP(bfs_args B, const uint2* STab, uint16_t* Words, uint32_t* NWords, uint32_t* States)
+{
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= B.NW)
+    return;
+  const uint64_t S0 = ChainSym(B.Base, B.Tot, B.NU, B.WarpU[Wp]), S1 = ChainSym(B.Base, B.Tot, B.NU, B.WarpU[Wp + 1]);
+  uint16_t* W = Words + S0;
+  int Ptr = int(S1 - S0);
+  const long long C0 = clock64();
+  uint32_t X = 0x80000000u | GetRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
+  const int NSt = int(B.NSteps[Wp]);
+  __shared__ uint2 SbAll[4][CS * 32];
+  uint2* Sb = SbAll[threadIdx.x >> 5];
+  auto Lo = [&](int K1x) { return max(0, K1x - CS); };
+  auto LoadMask = [&](int K1x) -> unsigned { // lane j: the mask of step Lo(K1x) + j of the chunk ending at K1x
+    const int K0x = Lo(K1x);
+    return (K1x > 0 && Lane < K1x - K0x) ? B.StepMask[S0 + K0x + Lane] : 0u;
+  };
+  unsigned Mj = LoadMask(NSt);
+  int Tc;
+  int Ex = WarpExcl(__popc(Mj), &Tc);
+  uint64_t Pc = S1 - uint64_t(Tc);
+  uint32_t Cx[CS]; // the current chunk's packed contexts, symbol Lane + 32 i
+#pragma unroll
+  for (int I = 0; I < CS; ++I)
+    Cx[I] = Lane + 32 * I < Tc ? uint32_t(B.Ctx[Pc + Lane + 32 * I]) : 0u;
+  unsigned MjN = LoadMask(Lo(NSt));
+  for (int K1 = NSt; K1 > 0;)
+  {
+    const int K0 = Lo(K1), Nk = K1 - K0;
+#pragma unroll
+    for (int I = 0; I < CS; ++I)
+      if (Lane + 32 * I < Tc)
+        Sb[Lane + 32 * I] = __ldg(&STab[PackedKey(Cx[I])]);
+    // the next chunk: its symbols' contexts into registers, the masks of the one after it
+    int TcN;
+    const int ExN = WarpExcl(__popc(MjN), &TcN);
+    const uint64_t PcN = Pc - uint64_t(TcN);
+#pragma unroll
+    for (int I = 0; I < CS; ++I)
+      Cx[I] = Lane + 32 * I < TcN ? uint32_t(B.Ctx[PcN + Lane + 32 * I]) : 0u;
+    const unsigned MjNN = LoadMask(Lo(K0));
+    __syncwarp();
+    for (int J = Nk - 1; J >= 0; --J)
+    {
+      const unsigned M = __shfl_sync(0xFFFFFFFFu, Mj, J);
+      const int Off = __shfl_sync(0xFFFFFFFFu, Ex, J);
+      const bool Act = (M >> Lane) & 1;
+      uint2 E = make_uint2(0, 0);
+      if (Act)
+        E = Sb[Off + __popc(M & LtM)];
+      const uint32_t F = (E.y >> 12) & 0x1FFFu;
+      const bool Emit = Act && uint64_t(X) >= (uint64_t(F) << (32 - RansQ));
+      const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+      Ptr -= __popc(Bm);
+      if (Emit)
+      {
+        W[Ptr + __popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+        X >>= 16;
+      }
+      if (Act)
+      { // x' = (x / f) * 2^12 + x % f + c = x + c + q (2^12 - f)
+        const int L = int(E.y >> 25);
+        const uint32_t T = __umulhi(E.x, X);
+        const uint32_t Q = (T + ((X - T) >> min(L, 1))) >> max(L - 1, 0);
+        X = X + (E.y & 0xFFFu) + Q * ((1u << RansQ) - F);
+      }
+    }
+    __syncwarp();
+    K1 = K0;
+    Mj = MjN;
+    Ex = ExN;
+    Tc = TcN;
+    Pc = PcN;
+    MjN = MjNN;
+  }
+  States[int64_t(Wp) * 32 + Lane] = X;
+  int SbT;
+  WarpExcl(31 - __clz(X), &SbT); // stored state bits (the top bit is implied)
+  if (Lane == 0)
+  {
+    NWords[Wp] = uint32_t(S1 - S0) - uint32_t(Ptr); // the words are at W[Ptr ..]
+    B.NSteps[Wp] = uint32_t(SbT);                    // (no longer needed: reused for the state bits)
+    if (B.Dbg)
+      B.Dbg[int64_t(Wp) * 3 + 1] = (unsigned long long)(clock64() - C0);
+  }
+}
+
 /* gather the warps' segments (32 states, then the words padded to 4 bytes) into the symbol region */
 __global__ void
 KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uint32_t* States, const uint64_t* SegOff,
@@ -6912,9 +7006,13 @@ struct codec_impl
     {
       bfs_args Ba = BfsArgs();
       Ba.Carry = Payload;
-      static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 16;
+      static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
       if (RCs == 32)
         KRansEnc<32><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
+      else if (RCs == 116)
+        KRansEncP<16><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
+      else if (RCs == 108)
+        KRansEncP<8><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       else
         KRansEnc<16><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       CK(cudaGetLastError());

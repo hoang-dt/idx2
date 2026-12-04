@@ -206,6 +206,12 @@ decompress = process; best of 5 after a warm-up.
         Hurricane 1e-4 +3%. Not done for KLift3F (3D levels): per-emit dense addressing + registers (the decoder's slots
         needed launch_bounds(512, 2) and spilled) would likely cost what KEncode5 gains (~10%).
   - [x] KEncode5 max |v| of a unit reduced in float (exact) with one barrier: -0.5% (noise), byte-identical, kept.
+  - [-] KLift3F prefetch: 54% of its stall samples are on the input loads (the offset add right after each load waits
+        for DRAM at the prefetch). Deferring the add to the tile store: KLift3F 2.0 -> 2.4 ms (under the 64-register cap
+        the compiler then sinks the loads to their use: no prefetch at all). Reverted.
+  - [x] KRansEncP: software-pipelined loads (the next chunk's contexts in registers, the masks of the one after it in
+        flight while the current chunk is encoded; only the L2 table lookups wait): KRansEnc -15% (Nyx 1e-6 821 -> 699
+        us, SCALE 1e-4 340 -> 289), 74 registers (one wave still fits). 8-step chunks: slower (756 us).
   - [x] G11f. container: stored tails moved in place right after the tables (layout: tables, tails, model, symbols; the
         header has every offset, so old streams still decode); word-wise move (KUnitEnds zeroes each unit's end words,
         interior words stored). No 90 MB D2D copy / memset at high rates (Nyx 1e-6 6.97 -> 6.69 ms); sizes +-8 bytes
