@@ -4323,8 +4323,10 @@ words, state words][the tables, serialized by the host into Tab]), the zero padd
 __global__ void __launch_bounds__(1024)
 KTailModel(const uint32_t* Nw, const uint32_t* Sb, const int* Cu, int NW, const uint8_t* Tab, int TabBytes, uint8_t* Out,
            uint64_t ModelOffset, uint64_t OutCap, uint64_t* SegOff, uint64_t* Tail, int HTotal, int HModelB, int HSymOff,
-           int HSymB)
-{
+           int HSymB, const int* TabBytesD = nullptr, volatile uint64_t* TailH = nullptr)
+{ // TabBytesD: the table size from KTables (-1: overflow); TailH: Tail also in mapped pinned memory
+  if (TabBytesD)
+    TabBytes = max(0, *TabBytesD);
   __shared__ int Buf[96];
   __shared__ uint64_t SScal[4];
   const int Tid = threadIdx.x, NT = blockDim.x;
@@ -4356,7 +4358,7 @@ KTailModel(const uint32_t* Nw, const uint32_t* Sb, const int* Cu, int NW, const 
   const uint64_t ModelB = 4 + uint64_t(TotA) + uint64_t(TotB) + uint64_t(TabBytes);
   const uint64_t SymOff = (ModelOffset + ModelB + 15) / 16 * 16, SymB = uint64_t(TotSeg) * 4;
   const uint64_t Total = (SymOff + SymB + 7) / 8 * 8;
-  const bool Over = Total > OutCap;
+  const bool Over = Total > OutCap || (TabBytesD && *TabBytesD < 0);
   if (Tid == 0)
   {
     SScal[0] = Total;
@@ -4365,6 +4367,15 @@ KTailModel(const uint32_t* Nw, const uint32_t* Sb, const int* Cu, int NW, const 
     Tail[2] = SymOff;
     Tail[3] = SymB;
     Tail[4] = Over ? 1 : 0;
+    if (TailH)
+    {
+      TailH[0] = Total;
+      TailH[1] = ModelB;
+      TailH[2] = SymOff;
+      TailH[3] = SymB;
+      TailH[4] = Over ? 1 : 0;
+      __threadfence_system();
+    }
   }
   if (Over)
     return;
@@ -5542,12 +5553,9 @@ BsbinLen(uint32_t V, uint32_t R)
 
 /* the top-level tree (segment bit lengths) = BicPut, one block: sums level by level, code lengths, block prefix, all
 codes written at once (Out zeroed); Out == nullptr: count only. The tree is in shared memory when it fits. */
-__global__ void __launch_bounds__(1024)
-KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint64_t* TopBits)
+__device__ __forceinline__ void
+TopTableBody(const uint32_t* SegLen, int NSeg, uint32_t* T, uint32_t* Out, uint64_t* TopBits, int* Sc)
 {
-  extern __shared__ uint32_t TSm[];
-  __shared__ int Sc[32];
-  uint32_t* T = Tree ? Tree : TSm;
   const int N = NSeg;
   if (N <= 0)
   {
@@ -5603,6 +5611,321 @@ KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint6
   }
   if (threadIdx.x == 0)
     *TopBits = uint64_t(Tot);
+}
+
+__global__ void __launch_bounds__(1024)
+KTopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint32_t* Out, uint64_t* TopBits)
+{
+  extern __shared__ uint32_t TSm[];
+  __shared__ int Sc[32];
+  TopTableBody(SegLen, NSeg, Tree ? Tree : TSm, Out, TopBits, Sc);
+}
+
+/* ---- the encoder's container counts in three launches (were KUnitTotals, KSegTablesW, KTopTable, four cub scans,
+two KPassTot, KScalars: ~14 tiny launches on the critical path) ---- */
+
+/* a warp per segment: the units' totals (KUnitTotals), the segment's table bits (KSegTablesW, count), the segment's sums
+of the unit totals, symbol counts, step estimates (SegSum[0 / NSeg / 2 NSeg + Sg]) */
+__global__ void __launch_bounds__(128)
+KSegCount(const uint32_t* Sizes, const uint8_t* Exps, const uint32_t* Cnt, const uint32_t* CntW, int NU, int NSeg,
+          uint32_t* Tot, uint32_t* SegLen, uint64_t* SegSum)
+{
+  __shared__ uint32_t TAll[4][2 * SegUnits];
+  const int Lane = threadIdx.x & 31;
+  const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (Sg >= NSeg)
+    return;
+  uint32_t* T = TAll[threadIdx.x >> 5];
+  const int U0 = Sg * SegUnits, N = min(SegUnits, NU - U0);
+  uint32_t E[2], Tt[2];
+  uint64_t STot = 0, SCnt = 0, SCntW = 0;
+#pragma unroll
+  for (int J = 0; J < 2; ++J)
+  {
+    const int I = Lane + 32 * J;
+    E[J] = I < N ? Exps[U0 + I] : 0u;
+    uint32_t Tv = 0;
+    if (I < N)
+    {
+      for (int Pl = 0; Pl < int(E[J]); ++Pl)
+        Tv += Sizes[int64_t(U0 + I) * MaxNP + Pl];
+      Tot[U0 + I] = Tv;
+      T[N - 1 + I] = E[J] + 1;
+      SCnt += Cnt[U0 + I];
+      SCntW += CntW[U0 + I];
+    }
+    Tt[J] = Tv;
+    STot += Tv;
+  }
+  const int B1 = WarpBicPut(T, N, nullptr, 0);
+  const unsigned M0 = __ballot_sync(0xFFFFFFFFu, E[0] != 0), M1 = __ballot_sync(0xFFFFFFFFu, E[1] != 0);
+  const int M = __popc(M0) + __popc(M1);
+  const unsigned LtM = (1u << Lane) - 1u;
+  if (E[0])
+    T[M - 1 + __popc(M0 & LtM)] = Tt[0] + 1;
+  if (E[1])
+    T[M - 1 + __popc(M0) + __popc(M1 & LtM)] = Tt[1] + 1;
+  const int B2 = WarpBicPut(T, M, nullptr, 0);
+  for (int D = 16; D > 0; D >>= 1)
+  {
+    STot += __shfl_xor_sync(0xFFFFFFFFu, STot, D);
+    SCnt += __shfl_xor_sync(0xFFFFFFFFu, SCnt, D);
+    SCntW += __shfl_xor_sync(0xFFFFFFFFu, SCntW, D);
+  }
+  if (Lane == 0)
+  {
+    SegLen[Sg] = uint32_t(B1 + B2);
+    SegSum[Sg] = STot;
+    SegSum[NSeg + Sg] = SCnt;
+    SegSum[2 * NSeg + Sg] = SCntW;
+  }
+}
+
+/* block exclusive scan of 64-bit values (blockDim a multiple of 32, <= 1024); Sm: 32 entries */
+__device__ __forceinline__ uint64_t
+BlockExcl64(uint64_t V, uint64_t* Tot, uint64_t* Sm)
+{
+  const int Lane = threadIdx.x & 31, W = threadIdx.x >> 5, NW = (blockDim.x + 31) >> 5;
+  uint64_t X = V;
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    const uint64_t Y = __shfl_up_sync(0xFFFFFFFFu, X, D);
+    if (Lane >= D)
+      X += Y;
+  }
+  if (Lane == 31)
+    Sm[W] = X;
+  __syncthreads();
+  if (W == 0)
+  {
+    uint64_t S = Lane < NW ? Sm[Lane] : 0;
+    for (int D = 1; D < 32; D <<= 1)
+    {
+      const uint64_t Y = __shfl_up_sync(0xFFFFFFFFu, S, D);
+      if (Lane >= D)
+        S += Y;
+    }
+    Sm[Lane] = S;
+  }
+  __syncthreads();
+  const uint64_t Base = W ? Sm[W - 1] : 0;
+  *Tot = Sm[NW - 1];
+  __syncthreads();
+  return Base + X - V;
+}
+
+/* exclusive scan of N values into Out (one block); returns the total */
+template <typename T> __device__ __forceinline__ uint64_t
+BlockScanArr(const T* A, int N, uint64_t* Out, uint64_t* Sm)
+{
+  uint64_t Carry = 0;
+  for (int I0 = 0; I0 < N; I0 += blockDim.x)
+  {
+    const int I = I0 + threadIdx.x;
+    const uint64_t V = I < N ? uint64_t(A[I]) : 0;
+    uint64_t Tt;
+    const uint64_t E = BlockExcl64(V, &Tt, Sm);
+    if (I < N)
+      Out[I] = Carry + E;
+    Carry += Tt;
+  }
+  return Carry;
+}
+
+/* one block: the top table's bits (KTopTable, count), the segment offsets, the segment bases of the unit totals,
+symbol counts, step estimates (SegBase as SegSum), the totals (TotSym, BaseWTot) and the container scalars (KScalars) */
+__global__ void __launch_bounds__(1024)
+KTailTop(const uint32_t* SegLen, int NSeg, uint32_t* Tree, const uint64_t* SegSum, const uint32_t* Tot, int NU,
+         const int* Err, uint64_t* SegOff, uint64_t* SegBase, uint64_t* TopBits, uint64_t* TotSym, uint64_t* BaseWTot,
+         volatile uint64_t* Scal, const uint32_t* NonEmpty, volatile uint32_t* NonEmptyH)
+{ // Scal, NonEmptyH: mapped pinned memory (the host reads them after an event)
+  extern __shared__ uint32_t TSm[];
+  __shared__ int Sc[32];
+  __shared__ uint64_t Sm64[32];
+  TopTableBody(SegLen, NSeg, Tree ? Tree : TSm, nullptr, TopBits, Sc);
+  __syncthreads();
+  const uint64_t TSeg = BlockScanArr(SegLen, NSeg, SegOff, Sm64);
+  const uint64_t TTot = BlockScanArr(SegSum, NSeg, SegBase, Sm64);
+  const uint64_t TCnt = BlockScanArr(SegSum + NSeg, NSeg, SegBase + NSeg, Sm64);
+  const uint64_t TCntW = BlockScanArr(SegSum + 2 * NSeg, NSeg, SegBase + 2 * NSeg, Sm64);
+  if (threadIdx.x == 0)
+  {
+    *TotSym = TCnt;
+    *BaseWTot = TCntW;
+    const uint32_t LastTot = NU ? Tot[NU - 1] : 0u, LastSeg = NSeg ? SegLen[NSeg - 1] : 0u;
+    Scal[0] = *TopBits;
+    Scal[1] = TSeg - LastSeg;  // SegOff[NSeg - 1]
+    Scal[2] = TTot - LastTot;  // UnitOff[NU - 1]
+    Scal[3] = LastSeg;
+    Scal[4] = LastTot;
+    Scal[5] = uint64_t(*Err);
+    Scal[6] = TCnt;
+  }
+  if (NonEmpty && threadIdx.x < MaxLevels)
+    NonEmptyH[threadIdx.x] = NonEmpty[threadIdx.x];
+  __threadfence_system();
+}
+
+/* the model's frequency tables serialized on the device (the host's fast_bits writer: LSB-first codes; per context:
+a presence bit; d contexts: Gamma(f + 1) per symbol; mask contexts: Gamma(nonzero count), then per nonzero symbol
+Gamma(gap to the previous one), Gamma(f); d contexts of plane 0 are skipped). One block of 1024 threads: a warp per
+context, a block scan of the context lengths, codes or-ed into zeroed words. Out: TabCap words; *Bytes: the size. */
+__device__ __forceinline__ int
+GammaLen(uint32_t V)
+{
+  return 2 * (31 - __clz(V)) + 1;
+}
+
+__device__ __forceinline__ void
+OrBits(uint32_t* W, uint64_t P, uint32_t Code, int Len)
+{ // Len <= 32
+  const uint32_t I = uint32_t(P >> 5), O = uint32_t(P & 31);
+  atomicOr(&W[I], Code << O);
+  if (O + Len > 32)
+    atomicOr(&W[I + 1], Code >> (32 - O));
+}
+
+__device__ __forceinline__ uint32_t
+GammaCode(uint32_t V)
+{ // (V & (2^N - 1)) << (N + 1) | 2^N, 2N + 1 bits
+  const int N = 31 - __clz(V);
+  return ((V & ((1u << N) - 1u)) << (N + 1)) | (1u << N);
+}
+
+__global__ void __launch_bounds__(1024)
+KTables(const uint16_t* Cum, const uint8_t* Pres, uint32_t* Out, int TabCapWords, int* Bytes)
+{
+  constexpr int NC = NDCtx + NMCtx;
+  __shared__ uint32_t Len[NC];
+  __shared__ uint64_t Off[NC];
+  __shared__ uint64_t Sm64[32];
+  const int Lane = threadIdx.x & 31, W = threadIdx.x >> 5, NWp = blockDim.x >> 5;
+  /* one context by one warp: Mode 0 lengths only, 1 write at Off[Cx] */
+  auto Ctx = [&](int Cx, bool Write) -> uint32_t {
+    const bool Dc = Cx < NDCtx;
+    if (Dc && (Cx & 31) == 0)
+      return 0;
+    const uint64_t P0 = Write ? Off[Cx] : 0;
+    if (!Pres[Cx])
+      return 1; // a zero bit (the words are zeroed)
+    if (Write && Lane == 0)
+      OrBits(Out, P0, 1u, 1);
+    const uint16_t* Cm = Cum + (Dc ? size_t(Cx) * DStride : CumMBase + size_t(Cx - NDCtx) * MStride);
+    uint64_t Pos = 1;
+    if (Dc)
+    {
+      const int N = (Cx & 31) + 1;
+      const uint32_t V = Lane < N ? uint32_t(Cm[Lane + 1] - Cm[Lane]) + 1u : 1u;
+      const int L = Lane < N ? GammaLen(V) : 0;
+      int Tl;
+      const int Ex = WarpExcl(L, &Tl);
+      if (Write && L)
+        OrBits(Out, P0 + Pos + uint64_t(Ex), GammaCode(V), L);
+      return uint32_t(Pos + Tl);
+    }
+    uint32_t M[8];
+    int Nz = 0;
+#pragma unroll
+    for (int K = 0; K < 8; ++K)
+    {
+      const int Sy = 32 * K + Lane;
+      M[K] = __ballot_sync(0xFFFFFFFFu, Cm[Sy + 1] != Cm[Sy]);
+      Nz += __popc(M[K]);
+    }
+    const int Lz = GammaLen(uint32_t(Nz));
+    if (Write && Lane == 0)
+      OrBits(Out, P0 + Pos, GammaCode(uint32_t(Nz)), Lz);
+    Pos += uint64_t(Lz);
+    int Prev = -1; // the last nonzero symbol of the previous groups
+#pragma unroll
+    for (int K = 0; K < 8; ++K)
+    {
+      const int Sy = 32 * K + Lane;
+      const bool On = (M[K] >> Lane) & 1u;
+      const uint32_t Below = M[K] & ((1u << Lane) - 1u);
+      const int Pv = Below ? 32 * K + (31 - __clz(Below)) : Prev;
+      const uint32_t Gp = uint32_t(Sy - Pv), F = uint32_t(Cm[Sy + 1] - Cm[Sy]);
+      const int L1 = On ? GammaLen(Gp) : 0, L2 = On ? GammaLen(F) : 0;
+      int Tl;
+      const int Ex = WarpExcl(L1 + L2, &Tl);
+      if (Write && On)
+      {
+        OrBits(Out, P0 + Pos + uint64_t(Ex), GammaCode(Gp), L1);
+        OrBits(Out, P0 + Pos + uint64_t(Ex + L1), GammaCode(F), L2);
+      }
+      Pos += uint64_t(Tl);
+      if (M[K])
+        Prev = 32 * K + (31 - __clz(M[K]));
+    }
+    return uint32_t(Pos);
+  };
+  for (int Cx = W; Cx < NC; Cx += NWp)
+  {
+    const uint32_t L = Ctx(Cx, false);
+    if (Lane == 0)
+      Len[Cx] = L;
+  }
+  __syncthreads();
+  uint64_t Total = 0;
+  {
+    uint64_t Carry = 0;
+    for (int I0 = 0; I0 < NC; I0 += blockDim.x)
+    {
+      const int I = I0 + threadIdx.x;
+      const uint64_t V = I < NC ? uint64_t(Len[I]) : 0;
+      uint64_t Tt;
+      const uint64_t E = BlockExcl64(V, &Tt, Sm64);
+      if (I < NC)
+        Off[I] = Carry + E;
+      Carry += Tt;
+    }
+    Total = Carry;
+  }
+  const uint64_t NeedW = (Total + 31) / 32 + 1;
+  const int NWords = NeedW < uint64_t(TabCapWords) ? int(NeedW) : TabCapWords;
+  for (int I = threadIdx.x; I < NWords; I += blockDim.x)
+    Out[I] = 0;
+  __syncthreads();
+  if ((Total + 31) / 32 + 1 <= uint64_t(TabCapWords))
+    for (int Cx = W; Cx < NC; Cx += NWp)
+      Ctx(Cx, true);
+  if (threadIdx.x == 0)
+    *Bytes = (Total + 31) / 32 + 1 <= uint64_t(TabCapWords) ? int((Total + 7) / 8) : -1;
+}
+
+/* a warp per segment: the units' exclusive offsets of the totals, symbol counts, step estimates */
+__global__ void __launch_bounds__(128)
+KUnitOffsets(const uint32_t* Tot, const uint32_t* Cnt, const uint32_t* CntW, int NU, int NSeg, const uint64_t* SegBase,
+             uint64_t* UnitOff, uint64_t* Base, uint64_t* BaseW)
+{
+  const int Lane = threadIdx.x & 31;
+  const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (Sg >= NSeg)
+    return;
+  const int U0 = Sg * SegUnits, N = min(SegUnits, NU - U0);
+  const uint32_t* Src[3] = { Tot, Cnt, CntW };
+  uint64_t* Dst[3] = { UnitOff, Base, BaseW };
+#pragma unroll
+  for (int A = 0; A < 3; ++A)
+  {
+    uint64_t Carry = SegBase[int64_t(A) * NSeg + Sg];
+#pragma unroll
+    for (int J = 0; J < 2; ++J)
+    {
+      const int I = Lane + 32 * J;
+      const uint64_t V = I < N ? uint64_t(Src[A][U0 + I]) : 0;
+      uint64_t X = V;
+      for (int D = 1; D < 32; D <<= 1)
+      {
+        const uint64_t Y = __shfl_up_sync(0xFFFFFFFFu, X, D);
+        if (Lane >= D)
+          X += Y;
+      }
+      if (I < N)
+        Dst[A][U0 + I] = Carry + X - V;
+      Carry += __shfl_sync(0xFFFFFFFFu, X, 31);
+    }
+  }
 }
 
 /* decoder: sequential (truncated binary codes), one thread, the tree in shared memory when it fits */
@@ -5796,18 +6119,30 @@ KMinMax(const T* X, int64_t N, double* Out, int Every)
   // a sample: one chunk of blockDim elements out of every Every chunks (the statistics only centre the data and choose
   // the transform precision); Out[.. + 4] counts the samples
   int64_t Cnt = 0;
-  for (int64_t C = blockIdx.x; C * Every * blockDim.x < N; C += gridDim.x)
-  {
-    const int64_t I = (C * Every) * blockDim.x + threadIdx.x;
-    if (I >= N)
-      continue;
-    const T V = X[I];
-    Lo = V < Lo ? V : Lo;
-    Hi = V > Hi ? V : Hi;
-    const T Dv = V - X0;
-    Sm += Dv;
-    Sq += Dv * Dv;
-    ++Cnt;
+  const int64_t Step = int64_t(Every) * blockDim.x; // elements between consecutive chunks
+  for (int64_t C = blockIdx.x; C * Step < N; C += 4 * int64_t(gridDim.x))
+  { // 4 chunks' loads in flight, accumulated in the order of the chunks (as one at a time)
+    T Vv[4];
+    bool Ok[4];
+#pragma unroll
+    for (int J = 0; J < 4; ++J)
+    {
+      const int64_t Cj = C + J * int64_t(gridDim.x), I = Cj * Step + threadIdx.x;
+      Ok[J] = Cj * Step < N && I < N;
+      Vv[J] = Ok[J] ? X[I] : T(0);
+    }
+#pragma unroll
+    for (int J = 0; J < 4; ++J)
+      if (Ok[J])
+      {
+        const T V = Vv[J];
+        Lo = V < Lo ? V : Lo;
+        Hi = V > Hi ? V : Hi;
+        const T Dv = V - X0;
+        Sm += Dv;
+        Sq += Dv * Dv;
+        ++Cnt;
+      }
   }
   typedef cub::BlockReduce<double, 256> reduce_t;
   __shared__ typename reduce_t::TempStorage T1, T2, T3, T4;
@@ -5959,10 +6294,12 @@ struct codec_impl
     if (HPinUp)
       cudaFreeHost(HPinUp);
     cudaFree(DTabStage);
+    cudaFree(DTabBytes);
     cudaFree(DTail);
     cudaFree(DScal);
     cudaFree(DList);
     cudaFree(DListCnt);
+    cudaFree(DSegSum);
     cudaFree(DBandCnt);
     for (int L = 0; L < MaxLevels; ++L)
       cudaFree(DDenseL[L]);
@@ -5973,6 +6310,11 @@ struct codec_impl
       cudaEventDestroy(EvModel);
     if (EvScal)
       cudaEventDestroy(EvScal);
+    if (EvTab)
+    {
+      cudaEventDestroy(EvTab);
+      cudaEventDestroy(EvTab0);
+    }
     if (SEnc)
     {
       for (int L = 0; L < MaxLevels; ++L)
@@ -5988,6 +6330,8 @@ struct codec_impl
     }
   }
   uint64_t* DScal = nullptr; // KScalars output
+  uint64_t* DSegSum = nullptr; // KSegCount: per-segment sums [3 NSeg], then KTailTop's segment bases [3 NSeg]
+  int SegSumCap = 0;
   /* encoder: second stream for the per-level coder (overlaps the next level's lifting) */
   cudaStream_t SEnc = nullptr;
   cudaEvent_t EvLev[MaxLevels] = {}, EvJoin = nullptr;
@@ -6047,7 +6391,10 @@ struct codec_impl
   size_t PinUpCap = 0;
   uint8_t* PinUpModel = nullptr; // the model bytes (in HPinUp)
   bool DevTail = false;           // v5 in place: KTailModel ends the Compress (sizes read once at the end)
-  uint8_t* DTabStage = nullptr;   // the serialized tables (host -> device)
+  uint8_t* DTabStage = nullptr;   // the serialized tables (host -> device, or KTables)
+  int* DTabBytes = nullptr;       // KTables: their size
+  cudaEvent_t EvTab = nullptr, EvTab0 = nullptr; // KTables on SEnc: done; its inputs ready
+  bool DevTab = false;            // this Compress: the tables by KTables (no model read back)
   size_t TabStageCap = 0;
   int TabBytesH = 0;
   uint64_t* DTail = nullptr;      // KTailModel: total, model bytes, symbol offset, symbol bytes, overflow
@@ -8041,12 +8388,50 @@ struct codec_impl
   cudaEvent_t EvScal = nullptr; // Compress: the container scalars are read
   bool PreRec = false;        // RecordPre ran (EncodeSymbols skips the records, the histogram and the model read)
   uint8_t* PreRecPnC = nullptr; // the model tables (pinned, read by RecordPre)
+  bool LaunchTables(cudaStream_t S)
+  {
+    constexpr size_t Cap = 160 * 1024; // > the largest table (~92 KB: every context present, every symbol coded)
+    if (TabStageCap < Cap)
+    {
+      cudaFree(DTabStage);
+      TabStageCap = Cap;
+      CK(cudaMalloc(&DTabStage, TabStageCap));
+    }
+    if (!DTabBytes)
+      CK(cudaMalloc(&DTabBytes, 4));
+    cudaStream_t ST = S;
+    if (SEnc)
+    { // one block: on the coder stream, off the critical path (joined by Compress before KTailModel)
+      if (!EvTab)
+      {
+        CK(cudaEventCreateWithFlags(&EvTab, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&EvTab0, cudaEventDisableTiming));
+      }
+      CK(cudaEventRecord(EvTab0, S));
+      CK(cudaStreamWaitEvent(SEnc, EvTab0, 0));
+      ST = SEnc;
+    }
+    KTables<<<1, 1024, 0, ST>>>(DCum, DPres, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
+    CK(cudaGetLastError());
+    if (SEnc)
+      CK(cudaEventRecord(EvTab, SEnc));
+    return true;
+  }
   bool RecordPre(cudaStream_t S)
   {
     CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
     if (!LaunchRecordV(S))
       return false;
     KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, DETab);
+    static const bool DevT = !(getenv("IDX2GPU_DEVTAB") && atoi(getenv("IDX2GPU_DEVTAB")) == 0);
+    DevTab = DevT;
+    if (DevTab)
+    { // the tables serialized on the device: nothing read back, no host wait for the model
+      if (!LaunchTables(S))
+        return false;
+      PreRec = true;
+      return true;
+    }
     uint8_t* Pn = Pin(4096 + size_t(NCum) * 2 + NDCtx + NMCtx);
     if (!Pn)
       return false;
@@ -8186,6 +8571,7 @@ struct codec_impl
     uint8_t* PnC = PreRec ? PreRecPnC : Pn + size_t(NW) * 12 + 4;
     if (!PreRec)
     {
+      DevTab = false;
       KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, RansV ? DETab : nullptr);
       CK(cudaMemcpyAsync(PnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
       CK(cudaMemcpyAsync(PnC + size_t(NCum) * 2, DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
@@ -8223,6 +8609,13 @@ struct codec_impl
       }
     }
     static const bool HostT = getenv("IDX2GPU_HOSTT") != nullptr; // debug: host times of the symbol stage
+    if (DevTab && Dev)
+    { // KTables serialized them (RecordPre); KTailModel reads their size on the device
+      TabBytesH = 0;
+      PinUpModel = nullptr;
+      return PinUp(1024) != nullptr; // (Compress stages the header there)
+    }
+    DevTab = false;
     const double Ht0 = HostT ? NowS() : 0;
     CK(cudaEventSynchronize(EvModel)); // the model tables (the rANS pass is still running)
     const double Ht1 = HostT ? NowS() : 0;
@@ -8822,28 +9215,53 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     }
   }
   /* table sizes (count passes), payload offsets */
-  KUnitTotals<<<(NU + 255) / 256, 256, 0, S>>>(C.DSizes, C.DExps, NU, C.DTot);
-  KSegTablesW<<<(NSeg + 3) / 4, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, nullptr, nullptr, nullptr, C.DSegLen);
   const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0; // tree in shared memory
   uint32_t* TopTree = TopSm ? nullptr : C.DTopTree;
-  KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, nullptr, C.DTopBits);
-  size_t TmpBytes = C.CubTmpBytes;
-  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
-  TmpBytes = C.CubTmpBytes;
-  cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DTot, C.DUnitOff, cuda::std::plus<>{}, uint64_t(0), NU, S);
   uint64_t Last[3];
   uint32_t LastLen[2];
   int HErr = 0;
-  if (C.V5)
-    C.CountSymbols(S);
   if (!C.DScal && cudaMalloc(&C.DScal, 64) != cudaSuccess)
     return 0;
-  KScalars<<<1, 32, 0, S>>>(C.DTopBits, C.DSegOff + NSeg - 1, C.DUnitOff + NU - 1, C.DSegLen + NSeg - 1, C.DTot + NU - 1,
-                            C.DError, C.V5 ? C.DTotSym : nullptr, C.DScal);
+  static const bool TailF = !(getenv("IDX2GPU_TAILF") && atoi(getenv("IDX2GPU_TAILF")) == 0);
   uint64_t* Sc = (uint64_t*)C.Pin(4096 + size_t(NCum) * 2 + NDCtx + NMCtx); // (RecordPre's model area follows)
-  cudaMemcpyAsync(Sc, C.DScal, 7 * 8, cudaMemcpyDeviceToHost, S);
-  if (C.V5 && C.DNonEmpty)
-    cudaMemcpyAsync(Sc + 8, C.DNonEmpty, MaxLevels * 4, cudaMemcpyDeviceToHost, S);
+  if (!Sc)
+    return 0;
+  if (C.V5 && TailF)
+  { // three launches (KSegCount, KTailTop, KUnitOffsets); the scalars written straight to pinned memory
+    if (NSeg > C.SegSumCap)
+    {
+      cudaFree(C.DSegSum);
+      C.SegSumCap = NSeg;
+      CK(cudaMalloc(&C.DSegSum, size_t(C.SegSumCap) * 6 * 8));
+    }
+    uint64_t* SegBase = C.DSegSum + 3 * size_t(NSeg);
+    KSegCount<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(C.DSizes, C.DExps, C.DCnt, C.DCnt + NU, NU, NSeg, C.DTot, C.DSegLen,
+                                                        C.DSegSum);
+    KTailTop<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, C.DSegSum, C.DTot, NU, C.DError, C.DSegOff, SegBase,
+                                    C.DTopBits, C.DTotSym, C.DBaseW + NU, Sc, C.DNonEmpty, (uint32_t*)(Sc + 8));
+    KUnitOffsets<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(C.DTot, C.DCnt, C.DCnt + NU, NU, NSeg, SegBase, C.DUnitOff,
+                                                           C.DBase, C.DBaseW);
+  }
+  else
+  {
+    KUnitTotals<<<(NU + 255) / 256, 256, 0, S>>>(C.DSizes, C.DExps, NU, C.DTot);
+    KSegTablesW<<<(NSeg + 3) / 4, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, nullptr, nullptr, nullptr, C.DSegLen);
+    KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, nullptr, C.DTopBits);
+    size_t TmpBytes = C.CubTmpBytes;
+    cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DSegLen, C.DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
+    TmpBytes = C.CubTmpBytes;
+    cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DTot, C.DUnitOff, cuda::std::plus<>{}, uint64_t(0), NU, S);
+    if (C.V5)
+      C.CountSymbols(S);
+    KScalars<<<1, 32, 0, S>>>(C.DTopBits, C.DSegOff + NSeg - 1, C.DUnitOff + NU - 1, C.DSegLen + NSeg - 1, C.DTot + NU - 1,
+                              C.DError, C.V5 ? C.DTotSym : nullptr, C.DScal);
+  }
+  if (!(C.V5 && TailF))
+  {
+    cudaMemcpyAsync(Sc, C.DScal, 7 * 8, cudaMemcpyDeviceToHost, S);
+    if (C.V5 && C.DNonEmpty)
+      cudaMemcpyAsync(Sc + 8, C.DNonEmpty, MaxLevels * 4, cudaMemcpyDeviceToHost, S);
+  }
   { /* v5 in place: the records, the histogram and the model are enqueued before the scalars are waited for (they do not
     depend on them), so the GPU keeps working while the host sets the rest up */
     static const bool PreR = !(getenv("IDX2GPU_PREREC") && atoi(getenv("IDX2GPU_PREREC")) == 0) &&
@@ -8995,13 +9413,14 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       if (!C.DTail)
         CK(cudaMalloc(&C.DTail, 8 * 8));
       const int NW = C.NChains;
+      uint64_t* Tl = (uint64_t*)C.Pin(64); // (KTailModel writes the sizes there too: mapped pinned memory)
+      if (C.DevTab && C.EvTab)
+        CK(cudaStreamWaitEvent(S, C.EvTab, 0)); // KTables (on SEnc)
       KTailModel<<<1, 1024, 0, S>>>(C.DNWords, C.DNSteps, C.DChainU, NW, C.DTabStage, C.TabBytesH, C.DOut, Hd.ModelOffset,
                                     C.OutCap, C.DSegOffB, C.DTail, int(offsetof(stream_header, TotalBytes)),
                                     int(offsetof(stream_header, ModelBytes)), int(offsetof(stream_header, SymOffset)),
-                                    int(offsetof(stream_header, SymBytes)));
+                                    int(offsetof(stream_header, SymBytes)), C.DevTab ? C.DTabBytes : nullptr, Tl);
       C.GatherSymbols(C.DOut, S, C.DTail);
-      uint64_t* Tl = (uint64_t*)C.Pin(64);
-      cudaMemcpyAsync(Tl, C.DTail, 5 * 8, cudaMemcpyDeviceToHost, S);
       cudaStreamSynchronize(S);
       if (Tl[4])
       {
