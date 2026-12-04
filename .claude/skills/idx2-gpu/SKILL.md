@@ -29,8 +29,22 @@ Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scr
   source line) then `src/bench/gpu/byinst.sh` (same, sorted by executed instructions).
 - rANS warp balance: `wstat.sh <field> <tol> <stepbal>` -> results/wstat_*.csv (per warp steps, symbols, units,
   frames, encoder and decoder cycles from clock64; fit a cost model with numpy lstsq).
+- Encoder round tools (run from Windows: a wrapper doing `sshpass ... ssh duongh@marie "bash -c 'true; bash
+  /home/scratch.duongh_ent/idx2bench/src/bench/gpu/<script> <args>'"`): `bld.sh [save]` (incremental build-gpu; save =
+  keep the binary as bin/idx2GpuBench.base), `encab.sh [rounds] [fields]` (A/B baseline binary vs build-gpu: bytes,
+  PSNR, median enc/dec GB/s, B/A; alternates the run order per round: the 2nd run of a pair is often ~1-3% slower;
+  env EB, REPS), `etrace.sh nyx:1e-2,scale:1e-4` (encoder GPU time per kernel + span), `dtrace2.sh <cases>`
+  (decoder kernel times, baseline vs current), `envk.sh <cases> <kernels,comma> VAR=a VAR=b` (etrace per env setting),
+  `envrun.sh VAR=v,VAR2=w <script> <args>`, `stall.sh <kernel> <skip> <field> <tol>` (ncu: duration, IPC, waves,
+  block limits, stall reasons, DRAM bytes), `f2f.sh <names,comma>` (FP64-pipe SASS instructions per kernel),
+  `sass.sh <mangled part> <OPS,comma>` (SASS op counts), `umaxstat.sh` (coded-unit fraction per field/tol).
+  Arguments go through csh: no `|` or quotes in them (use commas).
 
 ## Stream v5 (default; Source/Cuda/idx2Gpu.cu "Version 5")
+Encoder per level: Lift3F (KLift3F 3D / KLift2D XY, XY levels write units dense + a compact low pass, both record
+per-unit max |coefficient| into DUMax) -> KListEnc (units that may be non-empty) -> KEncode5 on the list (second
+stream, overlapping the next level). SCALE-size separable-z volumes: EncodeBands (z forward of a band of rows into an
+L2-sized buffer, then KLift2D from it).
 KEncode5 (per unit: node planes -> DV, raw tails, symbol counts, warp-partition cost) -> EncodeSymbols (KChains cuts
 the warps on the cost prefix, KRecord records the steps with a block per warp, KHist, KNormFreq builds the model on the
 device, KRansEnc backwards with exact reciprocal division; the host serializes the tables while it runs; KRansGather). Decoder: ParseModel (host) -> KClearLP -> KBfs<true> (32 rANS
@@ -87,3 +101,17 @@ IDX2GPU_WARPSTAT=<csv>.
 - 64-bit div/mod per element (line index -> address) made KSepAll ALU-bound: precompute per-line bases.
 - Patching this file from Git Bash: python heredocs turn a backslash-n inside C strings into real newlines. Write patch
   scripts with the Write tool and use raw strings (r'''...''') for code containing escapes.
+- `float(double kernel param)` next to a per-element use: nvcc rematerializes the F2F.F32.F64 from the constant bank
+  at every use under register pressure (FP64 pipe). Pass the float value as its own param (lift3_args::OffF, AddOffF).
+- Register-prefetch loops: the arithmetic placed right after a load forces the wait there, but moving it to the use
+  lets nvcc sink the loads (64-register cap) and the prefetch disappears (KLift3F 2.0 -> 2.4 ms). Measure both.
+- Optional per-element work in a hot kernel (KLift3F's per-unit maxima): even disabled at runtime it changed the
+  codegen (+14% instructions); make it a template instance and inline it in the steady Z pattern (not in Emit).
+- Grids with large static shared memory per warp: check waves (ncu "Waves Per SM", stall.sh). KRansEnc's 32 KB per
+  4-warp block ran 2272 warps in 1.33 waves (16-step staging: one wave). KHist is DRAM-bound: more warps don't help.
+- Stream v5 region order is free: the decoder only uses the header offsets (ModelOffset, SymOffset, PayloadOffset).
+  The encoder writes the stored tails in place after the tables (IDX2GPU_INPLACE=0: old order + payload copy).
+- Encoder knobs: IDX2GPU_UMAX=0 (no per-unit maxima / KListEnc), IDX2GPU_UMAXGATE (0.9: skip the maxima on 3D levels
+  when the last Compress found more non-empty units), IDX2GPU_UMAXSTAT=1 (print the coded fraction), IDX2GPU_EBANDMB
+  (40) / IDX2GPU_EBANDL2X (3: bands only if level 0 > 3x L2), IDX2GPU_EDENSE=0 (XY levels in the level array),
+  IDX2GPU_RANSCS (116 = pipelined KRansEncP<16>; 16, 32: KRansEnc), IDX2GPU_HISTB/HISTAGG (KHist variants).

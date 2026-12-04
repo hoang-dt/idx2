@@ -10,7 +10,7 @@ BB=$S/src/build-gpu/Source/Cuda/idx2GpuBench
 BA=${A:-$S/bin/idx2GpuBench.base}
 if [ "$1" = save ]; then mkdir -p $S/bin; cp $BB $BA; echo "saved $BA"; exit; fi
 R=${1:-3}; FL=${2:-"nyx hurricane scale miranda"}
-EB=${EB:-"1e-2 1e-4 1e-6"}
+EB=$(echo ${EB:-1e-2:1e-4:1e-6} | tr : " ") # tolerances, colon-separated
 O=/tmp/idx2bench/encab; mkdir -p $O; rm -f $O/*.jsonl
 for F in $FL; do
   case $F in
