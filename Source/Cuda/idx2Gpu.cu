@@ -5742,8 +5742,8 @@ two KPassTot, KScalars: ~14 tiny launches on the critical path) ---- */
 of the unit totals, symbol counts, step estimates (SegSum[0 / NSeg / 2 NSeg + Sg]) */
 __global__ void __launch_bounds__(128)
 KSegCount(const uint32_t* Sizes, const uint8_t* Exps, const uint32_t* Cnt, const uint32_t* CntW, int NU, int NSeg,
-          uint32_t* Tot, uint32_t* SegLen, uint64_t* SegSum)
-{
+          uint32_t* Tot, uint32_t* SegLen, uint64_t* SegSum, const uint32_t* NFu, int NFuDepths)
+{ // NFu (depth-major, stride NU): the segment's frame sums per depth in SegSum[(3 + D) NSeg + Sg]
   __shared__ uint32_t TAll[4][2 * SegUnits];
   const int Lane = threadIdx.x & 31;
   const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -5792,6 +5792,20 @@ KSegCount(const uint32_t* Sizes, const uint8_t* Exps, const uint32_t* Cnt, const
     SegSum[Sg] = STot;
     SegSum[NSeg + Sg] = SCnt;
     SegSum[2 * NSeg + Sg] = SCntW;
+  }
+  for (int D = 0; D < NFuDepths; ++D)
+  {
+    uint32_t F = 0;
+#pragma unroll
+    for (int J = 0; J < 2; ++J)
+    {
+      const int I = Lane + 32 * J;
+      if (I < N)
+        F += NFu[int64_t(D) * NU + U0 + I];
+    }
+    F = __reduce_add_sync(0xFFFFFFFFu, F);
+    if (Lane == 0)
+      SegSum[int64_t(3 + D) * NSeg + Sg] = F;
   }
 }
 
@@ -5851,8 +5865,9 @@ symbol counts, step estimates (SegBase as SegSum), the totals (TotSym, BaseWTot)
 __global__ void __launch_bounds__(1024)
 KTailTop(const uint32_t* SegLen, int NSeg, uint32_t* Tree, const uint64_t* SegSum, const uint32_t* Tot, int NU,
          const int* Err, uint64_t* SegOff, uint64_t* SegBase, uint64_t* TopBits, uint64_t* TotSym, uint64_t* BaseWTot,
-         volatile uint64_t* Scal, const uint32_t* NonEmpty, volatile uint32_t* NonEmptyH)
-{ // Scal, NonEmptyH: mapped pinned memory (the host reads them after an event)
+         volatile uint64_t* Scal, const uint32_t* NonEmpty, volatile uint32_t* NonEmptyH, int NFuDepths, uint32_t* GS)
+{ // Scal, NonEmptyH: mapped pinned memory (the host reads them after an event); GS[NU NFuDepths]: the frame total
+  // (the depth-major frame offsets: segment bases of every depth, carried across depths)
   extern __shared__ uint32_t TSm[];
   __shared__ int Sc[32];
   __shared__ uint64_t Sm64[32];
@@ -5862,6 +5877,17 @@ KTailTop(const uint32_t* SegLen, int NSeg, uint32_t* Tree, const uint64_t* SegSu
   const uint64_t TTot = BlockScanArr(SegSum, NSeg, SegBase, Sm64);
   const uint64_t TCnt = BlockScanArr(SegSum + NSeg, NSeg, SegBase + NSeg, Sm64);
   const uint64_t TCntW = BlockScanArr(SegSum + 2 * NSeg, NSeg, SegBase + 2 * NSeg, Sm64);
+  uint64_t FCarry = 0;
+  for (int D = 0; D < NFuDepths; ++D)
+  {
+    uint64_t* Sb = SegBase + int64_t(3 + D) * NSeg;
+    const uint64_t T = BlockScanArr(SegSum + int64_t(3 + D) * NSeg, NSeg, Sb, Sm64);
+    for (int I = threadIdx.x; I < NSeg; I += blockDim.x)
+      Sb[I] += FCarry;
+    FCarry += T;
+  }
+  if (GS && threadIdx.x == 0)
+    GS[int64_t(NU) * NFuDepths] = uint32_t(FCarry);
   if (threadIdx.x == 0)
   {
     *TotSym = TCnt;
@@ -6010,8 +6036,8 @@ KTables(const uint16_t* Cum, const uint8_t* Pres, uint32_t* Out, int TabCapWords
 /* a warp per segment: the units' exclusive offsets of the totals, symbol counts, step estimates */
 __global__ void __launch_bounds__(128)
 KUnitOffsets(const uint32_t* Tot, const uint32_t* Cnt, const uint32_t* CntW, int NU, int NSeg, const uint64_t* SegBase,
-             uint64_t* UnitOff, uint64_t* Base, uint64_t* BaseW)
-{
+             uint64_t* UnitOff, uint64_t* Base, uint64_t* BaseW, const uint32_t* NFu, int NFuDepths, uint32_t* GS)
+{ // GS[D NU + U]: the exclusive depth-major prefix of NFu (KRecordV's record offsets)
   const int Lane = threadIdx.x & 31;
   const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
   if (Sg >= NSeg)
@@ -6040,6 +6066,27 @@ KUnitOffsets(const uint32_t* Tot, const uint32_t* Cnt, const uint32_t* CntW, int
       Carry += __shfl_sync(0xFFFFFFFFu, X, 31);
     }
   }
+  if (GS)
+    for (int D = 0; D < NFuDepths; ++D)
+    {
+      uint32_t Carry = uint32_t(SegBase[int64_t(3 + D) * NSeg + Sg]);
+#pragma unroll
+      for (int J = 0; J < 2; ++J)
+      {
+        const int I = Lane + 32 * J;
+        const uint32_t V = I < N ? NFu[int64_t(D) * NU + U0 + I] : 0u;
+        uint32_t X = V;
+        for (int Dd = 1; Dd < 32; Dd <<= 1)
+        {
+          const uint32_t Y = __shfl_up_sync(0xFFFFFFFFu, X, Dd);
+          if (Lane >= Dd)
+            X += Y;
+        }
+        if (I < N)
+          GS[int64_t(D) * NU + U0 + I] = Carry + X - V;
+        Carry += __shfl_sync(0xFFFFFFFFu, X, 31);
+      }
+    }
 }
 
 /* decoder: sequential (truncated binary codes), one thread, the tree in shared memory when it fits */
@@ -6223,10 +6270,32 @@ KMoveUnits2(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* T
   }
 }
 
+/* the encoder's state resets in one launch (were 4 memsets): cursor, error flag, non-empty counts, frame counts */
+__global__ void
+KReset(uint64_t* Cursor, int* Err, uint32_t* NonEmpty, int NNe, uint32_t* NFu, int64_t NNFu, unsigned* Hist, int NHist,
+       int* RecCtr)
+{ // (also KRecordV's histogram and unit counter)
+  const int64_t I = blockIdx.x * int64_t(blockDim.x) + threadIdx.x;
+  if (I == 0)
+  {
+    *Cursor = 0;
+    *Err = 0;
+    if (RecCtr)
+      *RecCtr = 0;
+  }
+  if (Hist)
+    for (int64_t J = I; J < NHist; J += int64_t(gridDim.x) * blockDim.x)
+      Hist[J] = 0;
+  if (I < NNe)
+    NonEmpty[I] = 0;
+  for (int64_t J = I; J < NNFu; J += int64_t(gridDim.x) * blockDim.x)
+    NFu[J] = 0;
+}
+
 /* per block: min, max, sum (in the input type per thread; the sum only centres the data) */
 template <typename T> __global__ void
 KMinMax(const T* X, int64_t N, double* Out, int Every)
-{
+{ // Out[5 gridDim]: the first sample (as T), for one read of everything
   T Lo = X[0], Hi = X[0];
   T Sm = 0, Sq = 0;
   const T X0 = X[0]; // sums of (x - x0): no cancellation for offset data
@@ -6273,6 +6342,8 @@ KMinMax(const T* X, int64_t N, double* Out, int Every)
     Out[5 * blockIdx.x + 2] = U;
     Out[5 * blockIdx.x + 3] = Q;
     Out[5 * blockIdx.x + 4] = Nc;
+    if (blockIdx.x == 0)
+      *(T*)(Out + 5 * gridDim.x) = X0;
   }
 }
 
@@ -6704,7 +6775,7 @@ struct codec_impl
     CK(cudaMalloc(&DSegOff, size_t(NSeg) * 8));
     CK(cudaMalloc(&DTopTree, size_t(2 * NSeg) * 4));
     CK(cudaMalloc(&DTopBits, 8));
-    CK(cudaMalloc(&DMinMax, 5 * 1024 * 8));
+    CK(cudaMalloc(&DMinMax, 5 * 1024 * 8 + 8)); // (then the first sample)
     size_t T1 = 0, T2 = 0;
     cub::DeviceScan::ExclusiveScan(nullptr, T1, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), int(D.NUnits));
     cub::DeviceScan::ExclusiveScan(nullptr, T2, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), NSeg);
@@ -8455,6 +8526,20 @@ struct codec_impl
 
   /* the records and the histogram (KRecordV): independent of the rANS warps, so Compress may enqueue them (and the
   model) before it reads the container scalars */
+  bool EnsureRec()
+  { // KRecordV's buffers (NFuDepths known: PreSetup)
+    if (DGS)
+      return true;
+    const int NU = Plan.Desc.NUnits;
+    size_t Cap = 0;
+    for (const chunk_desc& Cd : Plan.Chunks)
+      Cap += size_t(Cd.NUnits) * Plan.Trees[Plan.Subbands[Cd.Sub].Tree].NodeBase[Plan.Trees[Plan.Subbands[Cd.Sub].Tree].Height];
+    RecCap = Cap + 32;
+    CK(cudaMalloc(&DGS, (size_t(std::max(NU, 1)) * NFuDepths + 1) * 4));
+    CK(cudaMalloc(&DRec, RecCap * 8));
+    CK(cudaMalloc(&DRecCtr, 4));
+    return true;
+  }
   bool LaunchRecordV(cudaStream_t S)
   {
     const int NU = Plan.Desc.NUnits;
@@ -8466,16 +8551,9 @@ struct codec_impl
       cudaGetDevice(&Dev);
       cudaDeviceGetAttribute(&NSMv, cudaDevAttrMultiProcessorCount, Dev);
     }
-    if (!DGS)
-    {
-      size_t Cap = 0;
-      for (const chunk_desc& Cd : Plan.Chunks)
-        Cap += size_t(Cd.NUnits) * Plan.Trees[Plan.Subbands[Cd.Sub].Tree].NodeBase[Plan.Trees[Plan.Subbands[Cd.Sub].Tree].Height];
-      RecCap = Cap + 32;
-      CK(cudaMalloc(&DGS, (size_t(std::max(NU, 1)) * NFuDepths + 1) * 4));
-      CK(cudaMalloc(&DRec, RecCap * 8));
-      CK(cudaMalloc(&DRecCtr, 4));
-    }
+    if (!EnsureRec())
+      return false;
+    if (!GSReady)
     { // every unit's first record of each depth: GS[0] = 0, GS[i + 1] = the inclusive sum of NFu (depth-major)
       const int Nn = NU * NFuDepths;
       size_t Need = 0;
@@ -8490,7 +8568,9 @@ struct codec_impl
       CK(cudaMemsetAsync(DGS, 0, 4, S));
       cub::DeviceScan::InclusiveSum(DCubTmp, Tb, DNFu, DGS + 1, Nn, S);
     }
-    CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+    GSReady = false;
+    if (!RecZeroed)
+      CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
     const size_t Sm = HistN * 4 + TS;
     CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
@@ -8533,7 +8613,8 @@ struct codec_impl
   }
   bool RecordPre(cudaStream_t S)
   {
-    CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
+    if (!RecZeroed)
+      CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
     if (!LaunchRecordV(S))
       return false;
     KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, DETab);
@@ -8973,14 +9054,14 @@ struct codec_impl
 
   /* the encoder's state resets (independent of the value range): enqueued by Compress before it waits for KMinMax */
   bool PreSetDone = false;
+  bool RecZeroed = false; // this Compress: KReset zeroed DHist and DRecCtr
+  bool GSReady = false;   // this Compress: the fused tail computed DGS
+  bool V5Rec = true;      // (DHist exists: SetupV5)
   void PreSetup(cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
-    cudaMemsetAsync(DCursor, 0, 8, S);
-    cudaMemsetAsync(DError, 0, 4, S);
     if (!DNonEmpty)
       cudaMalloc(&DNonEmpty, MaxLevels * 4);
-    cudaMemsetAsync(DNonEmpty, 0, MaxLevels * 4, S);
     if (!DNFu)
     { // per-unit frame counts by depth (zero for the units KEncode5 leaves empty)
       NFuDepths = 1;
@@ -8988,7 +9069,11 @@ struct codec_impl
         NFuDepths = std::max(NFuDepths, T.Height);
       cudaMalloc(&DNFu, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4);
     }
-    cudaMemsetAsync(DNFu, 0, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4, S);
+    const int64_t NN = int64_t(std::max(D.NUnits, 1)) * NFuDepths;
+    const bool RecZ = V5Rec && EnsureRec(); // KRecordV's histogram and counter zeroed here
+    KReset<<<unsigned(std::min<int64_t>(512, (std::max<int64_t>(NN, HistN) + 255) / 256)), 256, 0, S>>>(
+      DCursor, DError, DNonEmpty, MaxLevels, DNFu, NN, RecZ ? DHist : nullptr, HistN, RecZ ? DRecCtr : nullptr);
+    RecZeroed = RecZ;
     PreSetDone = true;
   }
   template <typename Real> bool EncodeT(const void* DIn, double Tol, cudaStream_t S)
@@ -9223,6 +9308,9 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     // a sample of 1 chunk of 256 values in 64 (16: 2x the kernel time on Nyx, the same centre and precision choice to
     // ~0.01%; the streams differ by ~0.0005%)
     static const int Every = getenv("IDX2GPU_STATS_EVERY") ? atoi(getenv("IDX2GPU_STATS_EVERY")) : 64;
+    C.RecZeroed = C.GSReady = false; // (set again by this Compress's PreSetup / fused tail)
+    if (C.Fused && C.DCursor)
+      C.PreSetup(S); // (before: the host's wait for the statistics then ends with them)
     if (D.F64Input)
       KMinMax<double><<<NB, 256, 0, S>>>((const double*)DIn, NVals, C.DMinMax, Every);
     else
@@ -9232,10 +9320,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     double* H = (double*)C.Pin(size_t(5 * NB) * 8 + 64);
     if (!H)
       return 0;
-    cudaMemcpyAsync(H, C.DMinMax, 5 * NB * 8, cudaMemcpyDeviceToHost, S);
-    cudaMemcpyAsync(H + 5 * NB, DIn, D.F64Input ? 8 : 4, cudaMemcpyDeviceToHost, S);
-    if (C.Fused)
-      C.PreSetup(S);
+    cudaMemcpyAsync(H, C.DMinMax, 5 * NB * 8 + 8, cudaMemcpyDeviceToHost, S); // (with the first sample)
     cudaStreamSynchronize(S);
     double X0 = 0;
     if (D.F64Input)
@@ -9344,19 +9429,23 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     return 0;
   if (C.V5 && TailF)
   { // three launches (KSegCount, KTailTop, KUnitOffsets); the scalars written straight to pinned memory
-    if (NSeg > C.SegSumCap)
+    const int NA = 3 + C.NFuDepths; // per-segment arrays: totals, symbols, step estimates, frames per depth
+    if (NSeg * NA > C.SegSumCap)
     {
       cudaFree(C.DSegSum);
-      C.SegSumCap = NSeg;
-      CK(cudaMalloc(&C.DSegSum, size_t(C.SegSumCap) * 6 * 8));
+      C.SegSumCap = NSeg * NA;
+      CK(cudaMalloc(&C.DSegSum, size_t(C.SegSumCap) * 2 * 8));
     }
-    uint64_t* SegBase = C.DSegSum + 3 * size_t(NSeg);
+    uint64_t* SegBase = C.DSegSum + size_t(NA) * NSeg;
+    uint32_t* GS = (C.DNFu && C.EnsureRec()) ? C.DGS : nullptr; // (KRecordV's offsets)
     KSegCount<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(C.DSizes, C.DExps, C.DCnt, C.DCnt + NU, NU, NSeg, C.DTot, C.DSegLen,
-                                                        C.DSegSum);
+                                                        C.DSegSum, C.DNFu, GS ? C.NFuDepths : 0);
     KTailTop<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, C.DSegSum, C.DTot, NU, C.DError, C.DSegOff, SegBase,
-                                    C.DTopBits, C.DTotSym, C.DBaseW + NU, Sc, C.DNonEmpty, (uint32_t*)(Sc + 8));
+                                    C.DTopBits, C.DTotSym, C.DBaseW + NU, Sc, C.DNonEmpty, (uint32_t*)(Sc + 8),
+                                    GS ? C.NFuDepths : 0, GS);
     KUnitOffsets<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(C.DTot, C.DCnt, C.DCnt + NU, NU, NSeg, SegBase, C.DUnitOff,
-                                                           C.DBase, C.DBaseW);
+                                                           C.DBase, C.DBaseW, C.DNFu, GS ? C.NFuDepths : 0, GS);
+    C.GSReady = GS != nullptr;
   }
   else
   {
