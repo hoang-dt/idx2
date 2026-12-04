@@ -175,11 +175,20 @@ decompress = process; best of 5 after a warm-up.
         DRAM, and the 3D lifting kernels are issue-bound (KLift3J ~1.7 ms on Nyx vs a 0.6 ms memory floor). Beating lrz
         (one pass) needs reconstruction fused into the lifting (halo units) or a stream layout that the lifting reads
         directly; Hurricane/SCALE also need the z transform fused with the XY level-0 inverse.
-- [~] G11. Encoder speed: port the decoder's G10 ideas to compression without regressing anything (branch gpu-enc2;
+- [x] G11. Encoder speed: port the decoder's G10 ideas to compression without regressing anything (branch gpu-enc2;
   A/B: bench/gpu/encab.sh, kernel breakdown: bench/gpu/etrace.sh, FP64 ops per kernel: bench/gpu/f2f.sh).
   Baseline (v14) encode time split: Nyx 1e-2 3.7 ms = KLift3F 2.0 + KEncode5 0.89 + level-1 per-axis 0.6; Nyx 1e-6
   7.6 ms adds rANS stage 3.3 ms (KRansEnc 1.2, KRecord 0.93, KHist 0.46, D2D copies 0.32, KMoveUnits 0.19); SCALE 1e-2
   5.3 ms = KLift2D 2.2 + KSepAll 1.55 + KEncode5 1.25.
+  Result (sweep gpu_idx2_v15 vs v14, 36 points): encode x1.117 geomean (x1.03 .. x1.32; Nyx 85-177, SCALE 48-143,
+  Hurricane 43-96, Miranda 80-194 GB/s), decode x1.003 (KLift and in-place payload help, nothing slower beyond noise:
+  the interleaved A/Bs of every point are >= +3.5% encode). Sizes identical except +-8 bytes of region padding, PSNR
+  identical. Compression is faster than cuSZ hicr (best ratio) at every point except Hurricane and SCALE at 1e-6 (43 and
+  48 vs 52 GB/s, the double-float transform), and faster than cuSZ spl on Nyx/SCALE down to ~1e-5; cuSZ lrz (113-350)
+  stays faster.
+  Ideas left: KLift3F dense output (3D levels; costs registers), low-rate tail (~200 us of small kernels and 4 host
+  syncs per Compress: 20% of Hurricane 1e-2), more rANS warps at low rates (format/ratio trade-off), df64 lifting
+  without the multiply's renormalization (changes bytes).
   - [x] G11a. KLift3F float(Off) rematerialized per element as F2F.F32.F64 (FP64 pipe 28%, IPC 1.35 vs KLift3J 2.39):
         offset converted on the host (AddOffF) in the forward kernels. No measurable gain (KLift3F is bound by load
         latency + barriers, not FP64); kept as a cleanup. In the inverse kernels it read ~2% slower (reverted there).
@@ -209,6 +218,17 @@ decompress = process; best of 5 after a warm-up.
   - [-] KLift3F prefetch: 54% of its stall samples are on the input loads (the offset add right after each load waits
         for DRAM at the prefetch). Deferring the add to the tile store: KLift3F 2.0 -> 2.4 ms (under the 64-register cap
         the compiler then sinks the loads to their use: no prefetch at all). Reverted.
+  - [-] KSepAll with a warp per line in registers (lane l: positions 4l..4l+3, lattice neighbours by shuffles, end
+        extensions by broadcasts; bit-identical once a block barrier was added before the store): 1.6x slower (SCALE
+        1e-2 KSepAll 1.82 -> 2.85 ms): per step a warp pays the shuffles/broadcasts for one line, the shared-memory
+        version spreads each step over 32 lines. Its mere presence also slowed the shared-memory path (1.55 -> 1.82
+        ms, codegen). Reverted.
+  - [-] df64 lifting: already FMA-based (~30 FP32 ops per step, compute-bound: KLift2D<df64> IPC 2.45); skipping the
+        mul's renormalization would save ~10% but change the bytes. Not done.
+  - [-] KLift3F X/Y register lifting with two lanes per line (segments [0, W/2+4) and [W/2-4, W), same operations per
+        kept position; the X phase uses 96 of 512 threads, ~20% of the stall samples are barriers): registers 64 -> 98-128
+        (one block/SM) or spills when capped (280-312 B stack): Nyx KLift3F 2.0 -> 2.3-2.8 ms. Reverted.
+  - [-] KRansEncP step loop unrolled 4: no change (the low-rate cost is the slowest chain's latency, few warps).
   - [x] KEncode5<df64>: magnitudes quantized in the gather (32 bits + sign bits by leaf, clamped to the top plane later)
         instead of 8-byte values in shared memory: 4 blocks/SM instead of 2. Byte-identical. SCALE 1e-6 KEncode5 3.5 ->
         2.34 ms (encode 13.0 -> 11.8 ms), Hurricane 0.73 -> 0.55, Miranda 0.49 -> 0.41 ms.
@@ -247,6 +267,9 @@ decompress = process; best of 5 after a warm-up.
 
 - v14 (gpu_idx2_v14, G10 decode): Nyx 75-148 / 93-201, SCALE 40-108 / 51-179, Hurricane 38-89 / 45-106, Miranda 81-168 / 83-219.
 
+- v15 (gpu_idx2_v15, G11 encode): Nyx 85-177 / 96-208, SCALE 48-143 / 50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225.
+  vs cuSZ hicr compression (52-78): faster everywhere except Hurricane 1e-6 (43 vs 52) and SCALE 1e-6 (48 vs 52).
+
 - v12 (gpu_idx2_v12, G9): Nyx 75-145 / 79-179, SCALE 40-105 / 42-118, Hurricane 38-82 / 41-85, Miranda 81-168 / 88-210.
 
 - v10 (gpu_idx2_v10, v5 stream): Nyx 49-99 / 73-140, SCALE 28-79 / 32-99, Hurricane 22-45 / 29-70, Miranda
@@ -256,8 +279,8 @@ decompress = process; best of 5 after a warm-up.
 GPU idx2 v1.1 (branch gpu-codec): same transform and quantizer as the CPU version. Stream v5: per-unit exponent tables
 (BIC), each tree node's significance plane coded directly (split masks + plane deltas, static-context rANS, 32 chains per
 warp decoded breadth-first), raw leaf tails. Rate-distortion: 1-3.5% fewer bits than the CPU v1.1 files (BD), 56-94%
-fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 75-148 / 93-201, SCALE 40-108 /
-51-179, Hurricane 38-89 / 45-106, Miranda 81-170 / 83-219 (cuSZ lrz decompress 150-234: still faster) (cuSZ hicr 52-78 / 49-94); high-precision transform in
+fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 85-177 / 96-208, SCALE 48-143 /
+50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225 (cuSZ lrz 113-350 / 150-234: still faster) (cuSZ hicr 52-78 / 49-94); high-precision transform in
 double-float on GPUs with slow FP64. v4 streams still decode
 (IDX2GPU_V4=1 encodes them). Remaining gaps: Hurricane/SCALE at 3e-6 and 1e-6 (extended-precision transform);
 the 3D lifting kernels are issue-bound.
