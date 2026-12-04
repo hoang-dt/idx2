@@ -5835,6 +5835,8 @@ struct codec_impl
     cudaFree(DNonEmpty);
     if (EvModel)
       cudaEventDestroy(EvModel);
+    if (EvScal)
+      cudaEventDestroy(EvScal);
     if (SEnc)
     {
       for (int L = 0; L < MaxLevels; ++L)
@@ -7727,6 +7729,73 @@ struct codec_impl
     return NU ? int(std::min<double>(std::max(1.0, std::floor(Nw0 + 0.5)), double(NU))) : 0;
   }
 
+  /* the records and the histogram (KRecordV): independent of the rANS warps, so Compress may enqueue them (and the
+  model) before it reads the container scalars */
+  bool LaunchRecordV(cudaStream_t S)
+  {
+    const int NU = Plan.Desc.NUnits;
+    const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
+    static int NSMv = 0;
+    if (!NSMv)
+    {
+      int Dev = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&NSMv, cudaDevAttrMultiProcessorCount, Dev);
+    }
+    if (!DGS)
+    {
+      size_t Cap = 0;
+      for (const chunk_desc& Cd : Plan.Chunks)
+        Cap += size_t(Cd.NUnits) * Plan.Trees[Plan.Subbands[Cd.Sub].Tree].NodeBase[Plan.Trees[Plan.Subbands[Cd.Sub].Tree].Height];
+      RecCap = Cap + 32;
+      CK(cudaMalloc(&DGS, (size_t(std::max(NU, 1)) * NFuDepths + 1) * 4));
+      CK(cudaMalloc(&DRec, RecCap * 8));
+      CK(cudaMalloc(&DRecCtr, 4));
+    }
+    { // every unit's first record of each depth: GS[0] = 0, GS[i + 1] = the inclusive sum of NFu (depth-major)
+      const int Nn = NU * NFuDepths;
+      size_t Need = 0;
+      cub::DeviceScan::InclusiveSum(nullptr, Need, DNFu, DGS + 1, Nn);
+      if (Need > CubTmpBytes)
+      {
+        cudaFree(DCubTmp);
+        CubTmpBytes = Need;
+        CK(cudaMalloc(&DCubTmp, CubTmpBytes));
+      }
+      size_t Tb = CubTmpBytes;
+      CK(cudaMemsetAsync(DGS, 0, 4, S));
+      cub::DeviceScan::InclusiveSum(DCubTmp, Tb, DNFu, DGS + 1, Nn, S);
+    }
+    CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+    const size_t Sm = HistN * 4 + TS;
+    CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
+    const int Batch = 1; // (32 units per grab: one warp got 32 dense coarse units, 0.6 ms at 1e-2)
+    KRecordV<<<unsigned(NSMv), 1024, Sm, S>>>(BfsArgs(), DHist, DGS, DRec, DRecCtr, Batch, NoHist);
+    CK(cudaGetLastError());
+    return true;
+  }
+  cudaEvent_t EvScal = nullptr; // Compress: the container scalars are read
+  bool PreRec = false;        // RecordPre ran (EncodeSymbols skips the records, the histogram and the model read)
+  uint8_t* PreRecPnC = nullptr; // the model tables (pinned, read by RecordPre)
+  bool RecordPre(cudaStream_t S)
+  {
+    CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
+    if (!LaunchRecordV(S))
+      return false;
+    KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, DETab);
+    uint8_t* Pn = Pin(4096 + size_t(NCum) * 2 + NDCtx + NMCtx);
+    if (!Pn)
+      return false;
+    PreRecPnC = Pn + 4096; // (the container scalars use the first bytes)
+    CK(cudaMemcpyAsync(PreRecPnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
+    CK(cudaMemcpyAsync(PreRecPnC + size_t(NCum) * 2, DPres, NDCtx + NMCtx, cudaMemcpyDeviceToHost, S));
+    if (!EvModel)
+      CK(cudaEventCreateWithFlags(&EvModel, cudaEventDisableTiming));
+    CK(cudaEventRecord(EvModel, S));
+    PreRec = true;
+    return true;
+  }
   bool EncodeSymbols(cudaStream_t S, uint32_t* Payload)
   {
     const int NU = Plan.Desc.NUnits;
@@ -7743,7 +7812,8 @@ struct codec_impl
       CK(cudaMalloc(&DWarpStat, (size_t(NW) + 1) * 3 * 8));
       CK(cudaMemset(DWarpStat, 0, (size_t(NW) + 1) * 3 * 8));
     }
-    CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
+    if (!PreRec)
+      CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
     static const char* StudyF = getenv("IDX2GPU_STUDY");
     constexpr size_t StudyN = 8 * 32 * 4 + 8 * 32 * 256;
     if (StudyF)
@@ -7773,37 +7843,8 @@ struct codec_impl
       }
       if (RansV)
       { // the frames from the node planes: lists per (warp, depth), records, histogram (no recorded symbols)
-        if (!DGS)
-        {
-          size_t Cap = 0;
-          for (const chunk_desc& Cd : Plan.Chunks)
-            Cap += size_t(Cd.NUnits) * Plan.Trees[Plan.Subbands[Cd.Sub].Tree].NodeBase[Plan.Trees[Plan.Subbands[Cd.Sub].Tree].Height];
-          RecCap = Cap + 32;
-          CK(cudaMalloc(&DGS, (size_t(std::max(NU, 1)) * NFuDepths + 1) * 4));
-          CK(cudaMalloc(&DRec, RecCap * 8));
-          CK(cudaMalloc(&DRecCtr, 4));
-        }
-        { // every unit's first record of each depth: GS[0] = 0, GS[i + 1] = the inclusive sum of NFu (depth-major)
-          const int Nn = NU * NFuDepths;
-          size_t Need = 0;
-          cub::DeviceScan::InclusiveSum(nullptr, Need, DNFu, DGS + 1, Nn);
-          if (Need > CubTmpBytes)
-          {
-            cudaFree(DCubTmp);
-            CubTmpBytes = Need;
-            CK(cudaMalloc(&DCubTmp, CubTmpBytes));
-          }
-          size_t Tb = CubTmpBytes;
-          CK(cudaMemsetAsync(DGS, 0, 4, S));
-          cub::DeviceScan::InclusiveSum(DCubTmp, Tb, DNFu, DGS + 1, Nn, S);
-        }
-        CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
-        const size_t Sm = HistN * 4 + TS;
-        CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
-        static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
-        const int Batch = 1; // (32 units per grab: one warp got 32 dense coarse units, 0.6 ms at 1e-2)
-        KRecordV<<<unsigned(NSMv), 1024, Sm, S>>>(Ba, DHist, DGS, DRec, DRecCtr, Batch, NoHist);
-        CK(cudaGetLastError());
+        if (!PreRec && !LaunchRecordV(S))
+          return false;
       }
       else if (OldRec)
         KBfs<false><<<unsigned((NW + 3) / 4), 128, TS, S>>>(Ba);
@@ -7873,19 +7914,23 @@ struct codec_impl
         HWarpStat[K * 3 + 2] = Wu[K + 1] - Wu[K];
       }
     }
-    KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, RansV ? DETab : nullptr);
     HCum.resize(NCum);
     HPres.resize(NDCtx + NMCtx);
     const size_t PinB = size_t(NW) * 12 + 4 + size_t(NCum) * 2 + HPres.size();
-    uint8_t* Pn = Pin(PinB);
+    uint8_t* Pn = PreRec ? HPin : Pin(PinB);
     if (!Pn)
       return false;
-    uint8_t* PnC = Pn + size_t(NW) * 12 + 4;
-    CK(cudaMemcpyAsync(PnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
-    CK(cudaMemcpyAsync(PnC + size_t(NCum) * 2, DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
-    if (!EvModel)
-      CK(cudaEventCreateWithFlags(&EvModel, cudaEventDisableTiming));
-    CK(cudaEventRecord(EvModel, S));
+    uint8_t* PnC = PreRec ? PreRecPnC : Pn + size_t(NW) * 12 + 4;
+    if (!PreRec)
+    {
+      KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, RansV ? DETab : nullptr);
+      CK(cudaMemcpyAsync(PnC, DCum, size_t(NCum) * 2, cudaMemcpyDeviceToHost, S));
+      CK(cudaMemcpyAsync(PnC + size_t(NCum) * 2, DPres, HPres.size(), cudaMemcpyDeviceToHost, S));
+      if (!EvModel)
+        CK(cudaEventCreateWithFlags(&EvModel, cudaEventDisableTiming));
+      CK(cudaEventRecord(EvModel, S));
+    }
+    PreRec = false;
     std::vector<uint32_t> Nw(std::max(1, NW)), Sb(std::max(1, NW));
     const bool Dev = DevTail; // the end of the Compress on the device (KTailModel): no wait for the rANS pass
     std::vector<int> Cu(NW + 1);
@@ -8156,6 +8201,26 @@ struct codec_impl
     return true;
   }
 
+  /* the encoder's state resets (independent of the value range): enqueued by Compress before it waits for KMinMax */
+  bool PreSetDone = false;
+  void PreSetup(cudaStream_t S)
+  {
+    const plan_desc& D = Plan.Desc;
+    cudaMemsetAsync(DCursor, 0, 8, S);
+    cudaMemsetAsync(DError, 0, 4, S);
+    if (!DNonEmpty)
+      cudaMalloc(&DNonEmpty, MaxLevels * 4);
+    cudaMemsetAsync(DNonEmpty, 0, MaxLevels * 4, S);
+    if (!DNFu)
+    { // per-unit frame counts by depth (zero for the units KEncode5 leaves empty)
+      NFuDepths = 1;
+      for (const tree_desc& T : Plan.Trees)
+        NFuDepths = std::max(NFuDepths, T.Height);
+      cudaMalloc(&DNFu, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4);
+    }
+    cudaMemsetAsync(DNFu, 0, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4, S);
+    PreSetDone = true;
+  }
   template <typename Real> bool EncodeT(const void* DIn, double Tol, cudaStream_t S)
   {
     const plan_desc& D = Plan.Desc;
@@ -8163,19 +8228,9 @@ struct codec_impl
     V5 = Fused && !(getenv("IDX2GPU_V4") && atoi(getenv("IDX2GPU_V4")));
     if (Fused)
     {
-      CK(cudaMemsetAsync(DCursor, 0, 8, S));
-      CK(cudaMemsetAsync(DError, 0, 4, S));
-      if (!DNonEmpty)
-        CK(cudaMalloc(&DNonEmpty, MaxLevels * 4));
-      CK(cudaMemsetAsync(DNonEmpty, 0, MaxLevels * 4, S));
-      if (!DNFu)
-      { // per-unit frame counts by depth (zero for the units KEncode5 leaves empty)
-        NFuDepths = 1;
-        for (const tree_desc& T : Plan.Trees)
-          NFuDepths = std::max(NFuDepths, T.Height);
-        CK(cudaMalloc(&DNFu, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4));
-      }
-      CK(cudaMemsetAsync(DNFu, 0, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4, S));
+      if (!PreSetDone)
+        PreSetup(S);
+      PreSetDone = false;
       EncOut.Exps = DExps;
       EncOut.Sizes = DSizes;
       EncOut.UnitBase = DUnitBase;
@@ -8400,19 +8455,25 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       KMinMax<double><<<NB, 256, 0, S>>>((const double*)DIn, NVals, C.DMinMax, Every);
     else
       KMinMax<float><<<NB, 256, 0, S>>>((const float*)DIn, NVals, C.DMinMax, Every);
-    std::vector<double> H(5 * NB);
+    /* the partials and the first sample in one pinned read (pageable reads blocked ~30 us); the encoder's resets are
+    enqueued first so that they run while the host waits */
+    double* H = (double*)C.Pin(size_t(5 * NB) * 8 + 64);
+    if (!H)
+      return 0;
+    cudaMemcpyAsync(H, C.DMinMax, 5 * NB * 8, cudaMemcpyDeviceToHost, S);
+    cudaMemcpyAsync(H + 5 * NB, DIn, D.F64Input ? 8 : 4, cudaMemcpyDeviceToHost, S);
+    if (C.Fused)
+      C.PreSetup(S);
+    cudaStreamSynchronize(S);
     double X0 = 0;
-    cudaMemcpyAsync(H.data(), C.DMinMax, 5 * NB * 8, cudaMemcpyDeviceToHost, S);
     if (D.F64Input)
-      cudaMemcpyAsync(&X0, DIn, 8, cudaMemcpyDeviceToHost, S);
+      memcpy(&X0, H + 5 * NB, 8);
     else
     {
-      static float X0f;
-      cudaMemcpyAsync(&X0f, DIn, 4, cudaMemcpyDeviceToHost, S);
-      cudaStreamSynchronize(S);
+      float X0f;
+      memcpy(&X0f, H + 5 * NB, 4);
       X0 = X0f;
     }
-    cudaStreamSynchronize(S);
     double Lo = H[0], Hi = H[1], Sum = 0, Sq = 0, Ns = 0;
     for (int B = 0; B < NB; ++B)
     {
@@ -8516,11 +8577,28 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     return 0;
   KScalars<<<1, 32, 0, S>>>(C.DTopBits, C.DSegOff + NSeg - 1, C.DUnitOff + NU - 1, C.DSegLen + NSeg - 1, C.DTot + NU - 1,
                             C.DError, C.V5 ? C.DTotSym : nullptr, C.DScal);
-  uint64_t* Sc = (uint64_t*)C.Pin(64 + MaxLevels * 4);
+  uint64_t* Sc = (uint64_t*)C.Pin(4096 + size_t(NCum) * 2 + NDCtx + NMCtx); // (RecordPre's model area follows)
   cudaMemcpyAsync(Sc, C.DScal, 7 * 8, cudaMemcpyDeviceToHost, S);
   if (C.V5 && C.DNonEmpty)
     cudaMemcpyAsync(Sc + 8, C.DNonEmpty, MaxLevels * 4, cudaMemcpyDeviceToHost, S);
-  cudaStreamSynchronize(S);
+  { /* v5 in place: the records, the histogram and the model are enqueued before the scalars are waited for (they do not
+    depend on them), so the GPU keeps working while the host sets the rest up */
+    static const bool PreR = !(getenv("IDX2GPU_PREREC") && atoi(getenv("IDX2GPU_PREREC")) == 0) &&
+                             !(getenv("IDX2GPU_RANSV") && atoi(getenv("IDX2GPU_RANSV")) == 0) &&
+                             !(getenv("IDX2GPU_INPLACE") && atoi(getenv("IDX2GPU_INPLACE")) == 0) &&
+                             !(getenv("IDX2GPU_DEVTAIL") && atoi(getenv("IDX2GPU_DEVTAIL")) == 0);
+    if (C.V5 && PreR)
+    {
+      if (!C.EvScal)
+        cudaEventCreateWithFlags(&C.EvScal, cudaEventDisableTiming);
+      cudaEventRecord(C.EvScal, S);
+      if (!C.RecordPre(S))
+        return 0;
+      cudaEventSynchronize(C.EvScal);
+    }
+    else
+      cudaStreamSynchronize(S);
+  }
   if (C.V5 && C.DNonEmpty)
   { // the levels' non-empty fractions (the next Compress decides on the per-unit maxima with them)
     const uint32_t* Ne = (const uint32_t*)(Sc + 8);
