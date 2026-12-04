@@ -920,8 +920,11 @@ SlotGet(coef_slot<Real>& S, const lift3_args& A, const Real* C, const Real* Low,
   return P ? P[(Sz ? Qz >> 1 : Qz) << (D.Ls[0] + D.Ls[1])] : Real(0);
 }
 
-/* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting */
-template <typename Ti, typename Real, int TX, int TY, int NB, bool UM = false> __global__ void __launch_bounds__(TX * TY)
+/* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting. DN: the
+detail coefficients unit-major instead (A.DnW, map in A.Dn, as KLift2D's), the low pass compact to A.LowW (LwX x LwY
+per z pair) */
+template <typename Ti, typename Real, int TX, int TY, int NB, bool UM = false, bool DN = false> __global__ void
+__launch_bounds__(TX * TY)
 KLift3F(const Ti* In, Real* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
@@ -950,11 +953,43 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   Real* const OutCol = Out + (int64_t(Y) * A.Nx + X); // this thread's column
   float Mx0 = 0.f, Mx1 = 0.f; // UMax: this column's max |coefficient| in the current z brick (even, odd z)
   const int Bzm = (1 << A.Dn.Lb[2]) - 1;
+  Real* D0 = nullptr; // DN: this column's destination at even z (detail unit or compact low pass), odd z
+  Real* D1 = nullptr;
+  int64_t DzStep = 0, LPl = 0; // DN: one brick row along z; a compact low-pass plane
+  int LsXY = 0, Lb2 = 0;
+  bool LowCol = false; // DN: even z of this column is low pass
+  if constexpr (DN)
+  {
+    const dense_desc& D = A.Dn;
+    const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0;
+    const int Qx = X & ((1 << D.Lb[0]) - 1), Qy = Y & ((1 << D.Lb[1]) - 1);
+    const int CodeXY = (Sx ? (Qx & 1) : 0) | (Sy ? (Qy & 1) << 1 : 0);
+    const int Bxy = (X >> D.Lb[0]) + D.NBx * (Y >> D.Lb[1]);
+    const int Rxy = (Sx ? Qx >> 1 : Qx) + ((Sy ? Qy >> 1 : Qy) << D.Ls[0]);
+    LsXY = D.Ls[0] + D.Ls[1];
+    Lb2 = D.Lb[2];
+    DzStep = int64_t(D.NBx) * D.NBy * D.NL;
+    LPl = int64_t(A.LwX) * A.LwY;
+    LowCol = CodeXY == 0;
+    D1 = (Real*)A.DnW + ((D.SubOff[CodeXY | 4] + Bxy) * D.NL + Rxy);
+    D0 = LowCol ? (Real*)A.LowW + (int64_t(Y >> Sy) * A.LwX + (X >> Sx)) : (Real*)A.DnW + ((D.SubOff[CodeXY] + Bxy) * D.NL + Rxy);
+  }
+  auto Store = [&](int O, Real V) {
+    if constexpr (DN)
+    {
+      if (!(O & 1) && LowCol)
+        D0[int64_t(O >> 1) * LPl] = V;
+      else
+        ((O & 1) ? D1 : D0)[int64_t(O >> Lb2) * DzStep + (((O & Bzm) >> 1) << LsXY)] = V;
+    }
+    else
+      OutCol[O * Plane] = V;
+  };
   auto Emit = [&](int O) {
     if (Mine)
     {
       const Real V = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
-      OutCol[O * Plane] = V;
+      Store(O, V);
       if (UM)
       {
         if (O & 1)
@@ -1047,8 +1082,8 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
             const Real V2 = ZAt(Rg, NT, K - 3) * (A.ZPar ? Real(1.0 / K97) : Real(K97));
             if (Mine)
             {
-              OutCol[(K - 4) * Plane] = V1;
-              OutCol[(K - 3) * Plane] = V2;
+              Store(K - 4, V1);
+              Store(K - 3, V2);
             }
             if (A.ZPar)
             {
@@ -1077,7 +1112,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
         else
           ZStep(A, K, Cz, Rg, NT, Emit);
       }
-      else if (Mine)
+      else if (Mine && !DN) // (DN: z is lifted)
         Out[K * Plane + int64_t(Y) * A.Nx + X] = V[Bs];
     }
   }
@@ -4473,6 +4508,38 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
       df64 WxyD = df64(0.f);
       if constexpr (DF)
         WxyD = G.Wxd[X * G.Stx] * G.Wyd[Y * G.Sty];
+      if constexpr (FM)
+      { // every load of the thread issued before the first use (one DRAM latency instead of LPT / 4)
+        {
+          float Raw[LPT];
+          uint32_t Iv[LPT / 2];
+#pragma unroll
+          for (int K = 0; K < LPT; ++K)
+          {
+            const int R = Tid + K * BS, Z = (Tid >> Lxy) + K * Dz;
+            Raw[K] = 0.f;
+            if (R < NLeaves && XYIn && (G.Full || Z < G.SbV[2]))
+              Raw[K] = float(A[Axy + Z * G.Sz]);
+          }
+#pragma unroll
+          for (int K = 0; K < LPT; K += 2)
+          {
+            const int R = Tid + K * BS;
+            Iv[K / 2] = (R < NLeaves ? uint32_t(__ldg(&Inv[R])) : 0u) | (R + BS < NLeaves ? uint32_t(__ldg(&Inv[R + BS])) << 16 : 0u);
+          }
+#pragma unroll
+          for (int K = 0; K < LPT; ++K)
+          {
+            const int R = Tid + K * BS, Z = (Tid >> Lxy) + K * Dz;
+            if (R < NLeaves)
+            {
+              const float W = XYIn && (G.Full || Z < G.SbV[2]) ? Wxyf * __ldg(&G.Wzf[Z * G.Stz]) : 0.f;
+              PutV(int((Iv[K / 2] >> (16 * (K & 1))) & 0xFFFFu), Real(W * Raw[K]));
+            }
+          }
+          goto Gathered;
+        }
+      }
 #pragma unroll 4
       for (int R = Tid, Z = Tid >> Lxy; R < NLeaves; R += BS, Z += Dz)
       {
@@ -4513,6 +4580,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
       PutV(__ldg(&Inv[R]), V);
     }
   }
+Gathered:
   __syncthreads();
   float Vf[LPT];
   uint32_t Valid = 0;
@@ -6372,6 +6440,26 @@ struct codec_impl
     }
     const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
+    if (DenseArm && (A.Axes & 4) && LD[2] >= 2)
+    { // unit-major detail coefficients and a compact low pass (z pairs)
+      A.Dn = DenseDn;
+      A.DnW = DenseW;
+      A.LowW = DenseLow;
+      A.LwX = (A.Axes & 1) ? (LD[0] + 1) / 2 : LD[0];
+      A.LwY = (A.Axes & 2) ? (LD[1] + 1) / 2 : LD[1];
+      if (A.UMax)
+      {
+        CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+        KLift3F<Ti, Real, TX, TY, NB, true, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+      }
+      else
+      {
+        CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+        KLift3F<Ti, Real, TX, TY, NB, false, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+      }
+      CK(cudaGetLastError());
+      return true;
+    }
     if (A.UMax)
     { // (the per-unit maxima cost ~5% of the kernel: a separate instance)
       CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
@@ -6398,9 +6486,10 @@ struct codec_impl
   template <typename Real> bool EncDenseLevel(int L)
   {
     static const bool On = !(getenv("IDX2GPU_EDENSE") && atoi(getenv("IDX2GPU_EDENSE")) == 0);
+    static const bool On3 = !(getenv("IDX2GPU_EDENSE3") && atoi(getenv("IDX2GPU_EDENSE3")) == 0); // 3D levels (KLift3F)
     const plan_desc& D = Plan.Desc;
     int First = 0;
-    if (!On || !V5 || (D.Axes & 4) || !DenseLevel(L, &DenseDn, &First, true))
+    if (!On || !V5 || ((D.Axes & 4) && (!On3 || D.Levels[L].D[2] < 2)) || !DenseLevel(L, &DenseDn, &First, true))
       return false;
     const level_args La = LevelArgs(L);
     const size_t Need = size_t(DenseDn.NL) * size_t(La.NB.x * La.NB.y * La.NB.z) * La.NSub * sizeof(Real);
