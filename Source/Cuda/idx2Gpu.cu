@@ -5186,6 +5186,42 @@ KListEnc(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMax
     List[Base + __popc(M & ((1u << (threadIdx.x & 31)) - 1u))] = B;
 }
 
+/* KListEnc for the units of brick rows [By0, By0 + NByB) (every subband, x, z brick) */
+__global__ void
+KListBand(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMax, float Thr, int By0, int NByB, int* List,
+          int* ListCnt, uint32_t* Cnt, uint32_t* CntW, uint8_t* Exps)
+{
+  const int NBlk = La.NSub * La.NB.x * NByB * La.NB.z;
+  const int J = blockIdx.x * blockDim.x + threadIdx.x;
+  bool On = false;
+  int B = 0;
+  if (J < NBlk)
+  {
+    const int Sub = J % La.NSub;
+    int R = J / La.NSub;
+    const int Bx = R % La.NB.x;
+    R /= La.NB.x;
+    const int By = By0 + R % NByB, Bz = R / NByB;
+    const int Bk = Bx + La.NB.x * (By + La.NB.y * Bz), C = La.ChunkBegin + Sub;
+    B = Bk * La.NSub + Sub;
+    const int U = Tb.Chunks[C].UnitBase + Bk;
+    On = !(__uint_as_float(UMax[U]) * WMax[C] < Thr);
+    if (!On)
+    {
+      Cnt[U] = 0;
+      CntW[U] = 0;
+      Exps[U] = 0;
+    }
+  }
+  const unsigned M = __ballot_sync(0xFFFFFFFFu, On);
+  int Base = 0;
+  if ((threadIdx.x & 31) == 0 && M)
+    Base = atomicAdd(ListCnt, __popc(M));
+  Base = __shfl_sync(0xFFFFFFFFu, Base, 0);
+  if (On)
+    List[Base + __popc(M & ((1u << (threadIdx.x & 31)) - 1u))] = B;
+}
+
 /* the blocks (Bk * NSub + Sub) of a level whose unit is not empty */
 __global__ void
 KListUnits(coder_tables Tb, level_args La, const uint8_t* Exps, int NBlocks, int* List, int* Cnt)
@@ -5927,6 +5963,7 @@ struct codec_impl
     cudaFree(DScal);
     cudaFree(DList);
     cudaFree(DListCnt);
+    cudaFree(DBandCnt);
     for (int L = 0; L < MaxLevels; ++L)
       cudaFree(DDenseL[L]);
     cudaFree(DUMax);
@@ -6603,10 +6640,14 @@ struct codec_impl
     const int Hy = (D.Axes & 2) && Ny >= 2 ? 4 : 0;
     bool Ok = true;
     cudaStream_t SZ = Two ? SBand : S; // the z transforms
+    const bool BE = BandEnc && Two && BandEncOk<Real>(0, Rows); // level 0 coded per band on SEnc
+    const int NBands = (Ny + Rows - 1) / Rows;
     if (Two)
-    { // SBand starts after everything enqueued on S so far
+    { // SBand (and SEnc) start after everything enqueued on S so far
       CK(cudaEventRecord(EvBand[4], S));
       CK(cudaStreamWaitEvent(SBand, EvBand[4], 0));
+      if (BE)
+        CK(cudaStreamWaitEvent(SEnc, EvBand[4], 0));
     }
     int Band = 0;
     for (int Y0 = 0; Y0 < Ny && Ok; Y0 += Rows, ++Band)
@@ -6639,7 +6680,14 @@ struct codec_impl
       FBandRows = 0;
       if (Two)
         CK(cudaEventRecord(EvBand[2 + Bf], S));
+      if (BE && Ok)
+      { // the band's units: complete (coefficients, maxima)
+        CK(cudaStreamWaitEvent(SEnc, EvBand[2 + Bf], 0));
+        Ok = EncodeBandUnits<Real>(0, Y0, Nr, Band, NBands, SEnc);
+      }
     }
+    if (BE)
+      LvEncDone[0] = Ok;
     if (Persist)
     {
       cudaStreamAttrValue Av = {};
@@ -6881,8 +6929,11 @@ struct codec_impl
         LvEncDense[L] = EncDenseLevel<Real>(L);
         if (L == 0 && BandR)
         {
+          static const bool BandE = !(getenv("IDX2GPU_BANDENC") && atoi(getenv("IDX2GPU_BANDENC")) == 0);
+          BandEnc = BandE && Ovl;
           const bool Ok0 = D.F64Input ? EncodeBands<double, Real>((const double*)DIn, A, S, C0, BandR)
                                       : EncodeBands<float, Real>((const float*)DIn, A, S, C0, BandR);
+          BandEnc = false;
           UMaxArm = false;
           DenseArm = false;
           if (!Ok0)
@@ -7126,8 +7177,81 @@ struct codec_impl
     return true;
   }
 
+  /* level 0 coded band by band inside EncodeBands (stream SEnc, after the band's XY lifting: its units and maxima are
+  complete, the coefficients still in L2); EncodeLevel(0) then does nothing */
+  bool BandEnc = false;   // armed by EncodeFused for EncodeBands
+  bool LvEncDone[MaxLevels] = {};
+  int* DBandCnt = nullptr; // per band: list counts
+  int BandCntCap = 0;
+  int BandListOff = 0;     // next band's list segment
+  template <typename Real> bool BandEncOk(int L, int Rows) const
+  { // per-band coding applies: UMax list, dense coefficients, bands of whole brick rows
+    const level_args La = LevelArgs(L);
+    const double Rd = Plan.Desc.Rounding64 / 64.0;
+    const double Thr = 0.999 * (1.0 - Rd) * std::ldexp(1.0, Hdr.Cut);
+    return std::is_same<Real, float>::value && V5 && SEnc && LvUMax[L] && LvEncDense[L] && Thr > 1e-30 && Thr < 1e30 &&
+           La.BD.y > 0 && Rows % La.BD.y == 0; // (df64: slower, 3.8% at SCALE 1e-6)
+  }
+  template <typename Real> bool EncodeBandUnits(int L, int Y0, int Nr, int Band, int NBands, cudaStream_t SE)
+  {
+    const level_args La = LevelArgs(L);
+    int BS;
+    size_t Smem;
+    CoderLaunch(L, &BS, &Smem);
+    const int NBk = La.NB.x * La.NB.y * La.NB.z, NBl = NBk * La.NSub;
+    const int SigBytes = (Plan.Desc.MaxNodes + 16 + 15) / 16 * 16;
+    size_t SmE = size_t(SigBytes) + sizeof(Real) * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32);
+    if (std::is_same<Real, df64>::value && Hdr.Cut > -120 && Hdr.Cut < 120) // KEncode5's QG layout
+      SmE = size_t(SigBytes) + 4 * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32) +
+            4 * (size_t(Plan.Desc.MaxLeaves) / 32 + 1);
+    const double Rd = Plan.Desc.Rounding64 / 64.0;
+    const double Thr = 0.999 * (1.0 - Rd) * std::ldexp(1.0, Hdr.Cut);
+    if (Band == 0)
+    {
+      CK(cudaFuncSetAttribute(KEncode5<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      if (!DList)
+      {
+        CK(cudaMalloc(&DList, size_t(std::max(1, Plan.Desc.NUnits)) * 4));
+        CK(cudaMalloc(&DListCnt, MaxLevels * 4));
+      }
+      if (NBands > BandCntCap)
+      {
+        cudaFree(DBandCnt);
+        BandCntCap = NBands;
+        CK(cudaMalloc(&DBandCnt, size_t(BandCntCap) * 4));
+      }
+      CK(cudaMemsetAsync(DBandCnt, 0, size_t(NBands) * 4, SE));
+      CK(cudaMemsetAsync(EncOut.Sizes + int64_t(UMaxFirst[L]) * MaxNP, 0, size_t(NBl) * MaxNP * 4, SE));
+      BandListOff = 0;
+    }
+    const int By0 = Y0 / La.BD.y, By1 = std::min(La.NB.y, (Y0 + Nr + La.BD.y - 1) / La.BD.y);
+    const int NByB = By1 - By0;
+    if (NByB <= 0)
+      return true;
+    const int NBlk = La.NSub * La.NB.x * NByB * La.NB.z;
+    int* List = DList + UMaxFirst[L] + BandListOff;
+    BandListOff += NBlk;
+    KListBand<<<unsigned((NBlk + 255) / 256), 256, 0, SE>>>(Tables(), La, DUMax, DWMax, float(Thr), By0, NByB, List,
+                                                             DBandCnt + Band, DCnt, DCnt + Plan.Desc.NUnits, EncOut.Exps);
+    enc_out Eo = EncOut;
+    Eo.NonEmpty = DNonEmpty + L;
+    Eo.NFu = DNFu;
+    Eo.NFuStride = Plan.Desc.NUnits;
+    Eo.NFuDepths = NFuDepths;
+    KEncode5<Real><<<unsigned(NBlk), BS, SmE, SE>>>(
+      (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List,
+      DBandCnt + Band, (const Real*)DDenseL[L], EncDenseFirst[L]);
+    CK(cudaGetLastError());
+    return true;
+  }
+
   template <typename Real> bool EncodeLevel(int L, cudaStream_t S)
   {
+    if (LvEncDone[L])
+    {
+      LvEncDone[L] = false;
+      return true;
+    }
     level_args La = LevelArgs(L);
     int BS;
     size_t Smem;
