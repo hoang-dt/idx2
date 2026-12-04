@@ -2911,6 +2911,12 @@ KDecode(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_i
 }
 
 
+static inline double
+NowS()
+{
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 /* ------------------------------------------------------------------------------------------------
 Version 5: exponent-first coding. Every node of a unit's tree has a plane V (-1: never significant; the root:
 the unit's top plane; a leaf: the MSB of its magnitude). A unit is coded depth-first from the root: for each
@@ -5707,6 +5713,8 @@ struct codec_impl
     Free();
     if (HPin)
       cudaFreeHost(HPin);
+    if (HPinUp)
+      cudaFreeHost(HPinUp);
     cudaFree(DScal);
     cudaFree(DList);
     cudaFree(DListCnt);
@@ -5784,6 +5792,26 @@ struct codec_impl
 #endif
     }
     return Df64 == 1;
+  }
+  /* pinned staging for the encoder's small uploads (warp offsets, model, header): pageable host-to-device copies
+  block the host ~5-10 us each */
+  uint8_t* HPinUp = nullptr;
+  size_t PinUpCap = 0;
+  uint8_t* PinUpModel = nullptr; // the model bytes (in HPinUp)
+  uint8_t* PinUp(size_t Bytes)
+  {
+    if (Bytes > PinUpCap)
+    {
+      if (HPinUp)
+        cudaFreeHost(HPinUp);
+      PinUpCap = std::max<size_t>(Bytes, 1 << 20);
+      if (cudaMallocHost(&HPinUp, PinUpCap) != cudaSuccess)
+      {
+        HPinUp = nullptr;
+        PinUpCap = 0;
+      }
+    }
+    return HPinUp;
   }
   /* pinned staging for small device-to-host reads (pageable copies serialize at ~7 us each) */
   uint8_t* HPin = nullptr;
@@ -7285,6 +7313,47 @@ struct codec_impl
     F[Big] = uint16_t(F[Big] + ((1 << RansQ) - Sum));
   }
 
+  /* the same LSB-first stream as bit_writer through a 64-bit accumulator (one write per gamma code): the encoder's
+  tables (bit_writer took 60-85 us per Compress, on the critical path at high tolerances) */
+  struct fast_bits
+  {
+    std::vector<uint64_t> W;
+    uint64_t Acc = 0;
+    int NA = 0;
+    size_t NW = 0;
+    void Init(size_t MaxWords)
+    {
+      if (W.size() < MaxWords)
+        W.resize(MaxWords);
+      NW = 0;
+      Acc = 0;
+      NA = 0;
+    }
+    void Put(uint64_t V, int N) // N <= 40
+    {
+      Acc |= V << NA;
+      NA += N;
+      if (NA >= 64)
+      {
+        W[NW++] = Acc;
+        NA -= 64;
+        Acc = V >> (N - NA);
+      }
+    }
+    void Gamma(uint32_t V) // V >= 1: N zeros, a one, the N bits below the top one
+    {
+      const int N = 31 - __builtin_clz(V);
+      Put((uint64_t(V & ((1u << N) - 1u)) << (N + 1)) | (uint64_t(1) << N), 2 * N + 1);
+    }
+    size_t Bytes() const { return (NW * 64 + size_t(NA) + 7) / 8; }
+    const uint8_t* Data()
+    {
+      if (NA)
+        W[NW] = Acc; // (the partial word, not counted in NW)
+      return (const uint8_t*)W.data();
+    }
+  };
+  fast_bits FBw;
   struct bit_writer
   { // LSB first
     std::vector<uint64_t> W;
@@ -7726,25 +7795,50 @@ struct codec_impl
       CK(cudaMemcpyAsync(Pn + size_t(NW) * 4, DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
       CK(cudaMemcpyAsync(Pn + size_t(NW) * 8, DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
     }
+    static const bool HostT = getenv("IDX2GPU_HOSTT") != nullptr; // debug: host times of the symbol stage
+    const double Ht0 = HostT ? NowS() : 0;
     CK(cudaEventSynchronize(EvModel)); // the model tables (the rANS pass is still running)
+    const double Ht1 = HostT ? NowS() : 0;
     memcpy(HCum.data(), PnC, size_t(NCum) * 2);
     memcpy(HPres.data(), PnC + size_t(NCum) * 2, HPres.size());
-    /* the tables (frequencies from the cumulative tables) */
-    bit_writer Bw;
+    /* the tables (frequencies from the cumulative tables; PutTable's format) */
+    fast_bits& Bw = FBw;
+    Bw.Init(size_t(NDCtx + NMCtx) * 256 + 64);
     for (int Cx = 0; Cx < NDCtx + NMCtx; ++Cx)
     {
       const bool Dc = Cx < NDCtx;
       if (Dc && (Cx & 31) == 0) // d contexts of plane 0 are never coded
         continue;
+      if (!HPres[Cx])
+      {
+        Bw.Put(0, 1);
+        continue;
+      }
+      Bw.Put(1, 1);
       const int N = Dc ? (Cx & 31) + 1 : 256;
       const uint16_t* Cm = &HCum[Dc ? size_t(Cx) * DStride : CumMBase + size_t(Cx - NDCtx) * MStride];
-      uint16_t F[256] = {};
-      if (HPres[Cx])
+      if (Dc)
         for (int Sy = 0; Sy < N; ++Sy)
-          F[Sy] = uint16_t(Cm[Sy + 1] - Cm[Sy]);
-      PutTable(Bw, F, N, !Dc);
+          Bw.Gamma(uint32_t(Cm[Sy + 1] - Cm[Sy]) + 1u);
+      else
+      {
+        int Nz = 0;
+        for (int Sy = 0; Sy < N; ++Sy)
+          Nz += Cm[Sy + 1] != Cm[Sy];
+        Bw.Gamma(uint32_t(Nz));
+        int Prev = -1;
+        for (int Sy = 0; Sy < N; ++Sy)
+          if (Cm[Sy + 1] != Cm[Sy])
+          {
+            Bw.Gamma(uint32_t(Sy - Prev));
+            Bw.Gamma(uint32_t(Cm[Sy + 1] - Cm[Sy]));
+            Prev = Sy;
+          }
+      }
     }
+    const double Ht2 = HostT ? NowS() : 0;
     CK(cudaStreamSynchronize(S));
+    const double Ht3 = HostT ? NowS() : 0;
     if (NW)
     {
       memcpy(Nw.data(), Pn, size_t(NW) * 4);
@@ -7761,10 +7855,9 @@ struct codec_impl
     }
     Off[NW] = O;
     SymBytes = O;
-    if (NW)
-      CK(cudaMemcpyAsync(DSegOffB, Off.data(), size_t(NW + 1) * 8, cudaMemcpyHostToDevice, S));
     /* model region: [u32 warps][varint: first-unit deltas of warps 1 ..][varint per warp: words, state words][tables] */
     Model.clear();
+    Model.reserve(size_t(NW) * 15 + Bw.Bytes() + 64);
     auto PutU32 = [&](uint32_t V) {
       for (int B = 0; B < 4; ++B)
         Model.push_back(uint8_t(V >> (8 * B)));
@@ -7785,7 +7878,24 @@ struct codec_impl
       PutVar(Nw[K]);
       PutVar((Sb[K] + 31) / 32);
     }
-    Model.insert(Model.end(), Bw.Data(), Bw.Data() + Bw.Bytes());
+    {
+      const uint8_t* Td = Bw.Data();
+      Model.insert(Model.end(), Td, Td + Bw.Bytes());
+    }
+    { // uploads from pinned memory: the warp offsets now, the model and the header by Compress
+      const size_t OffB = size_t(NW + 1) * 8, ModB = (Model.size() + 15) / 16 * 16;
+      uint8_t* Up = PinUp(OffB + ModB + 1024);
+      if (!Up)
+        return false;
+      memcpy(Up, Off.data(), OffB);
+      memcpy(Up + OffB, Model.data(), Model.size());
+      PinUpModel = Up + OffB;
+      if (NW)
+        CK(cudaMemcpyAsync(DSegOffB, Up, OffB, cudaMemcpyHostToDevice, S));
+    }
+    if (HostT)
+      fprintf(stderr, "symbols host: model wait %.1f us, tables %.1f us, rANS wait %.1f us, offsets+model %.1f us\n",
+              (Ht1 - Ht0) * 1e6, (Ht2 - Ht1) * 1e6, (Ht3 - Ht2) * 1e6, (NowS() - Ht3) * 1e6);
     return true;
   }
 
@@ -8383,7 +8493,8 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     if (RawBytes > Carried && !InPlace)
       cudaMemcpyAsync(PayDst, C.DRaw + Carried, RawBytes - Carried, cudaMemcpyDeviceToDevice, S);
     if (Hd.ModelBytes)
-      cudaMemcpyAsync(C.DOut + Hd.ModelOffset, C.Model.data(), Hd.ModelBytes, cudaMemcpyHostToDevice, S);
+      cudaMemcpyAsync(C.DOut + Hd.ModelOffset, C.PinUpModel ? C.PinUpModel : C.Model.data(), Hd.ModelBytes,
+                      cudaMemcpyHostToDevice, S);
     C.GatherSymbols(C.DOut + Hd.SymOffset, S);
   }
 #if IDX2_GPU_NVCOMP
@@ -8434,8 +8545,16 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     KAnsGather<<<NC, 256, 0, S>>>(POut, OutSz, C.DAnsOff, C.DOut + Hd.PayloadOffset, (uint32_t*)(C.DOut + Hd.PayloadOffset));
   }
 #endif
-  cudaMemcpyAsync(C.DOut, &Hd, sizeof(stream_header), cudaMemcpyHostToDevice, S);
+  if (C.V5 && C.PinUpModel)
+  { // the header from the pinned upload buffer (after the model bytes)
+    uint8_t* Hp = C.PinUpModel + (Hd.ModelBytes + 15) / 16 * 16;
+    memcpy(Hp, &Hd, sizeof(stream_header));
+    cudaMemcpyAsync(C.DOut, Hp, sizeof(stream_header), cudaMemcpyHostToDevice, S);
+  }
+  else
+    cudaMemcpyAsync(C.DOut, &Hd, sizeof(stream_header), cudaMemcpyHostToDevice, S);
   cudaStreamSynchronize(S);
+  C.PinUpModel = nullptr;
   cudaError_t E = cudaGetLastError();
   if (E != cudaSuccess)
   {
