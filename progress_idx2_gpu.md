@@ -306,7 +306,25 @@ decompress = process; best of 5 after a warm-up.
     - [-] KLift3F next batch by cp.async straight into the tile (issued after the X/Y lifting has read it, centring
           as a pass over the thread's own samples): 2.39 ms (UMax instance) / unchanged (other); 16 bytes of stack.
           54% of KLift3F's stall samples are on the register prefetch's offset add (it waits for DRAM right there).
-  - [ ] G12f. KEncode5 (Nyx 1.34 ms, DRAM 75%: reads 554 MB): fuse with the lifting or narrower input.
+  - [ ] G12f. KEncode5 (Nyx 1.26-1.34 ms, DRAM 75%: reads 554 MB; 37% of stalls on the coefficient gather): fuse with
+        the lifting or narrower input. Fusion is blocked by the unit shape (a 3D level-0 unit is a parity class of a
+        32^3 brick: needs the whole brick; a SCALE XY unit spans 32 z-slices).
+  - [x] G12g. Fixed costs per Compress (Hurricane 1e-2 was 1137 us of which ~200 us GPU idle: KMinMax round trip, 4 host
+        syncs, ~30 tiny kernels at ~4 us of host launch each). Same bytes throughout:
+        - pinned uploads (warp offsets, model, header); the model tables written through a 64-bit accumulator (the
+          bit_writer took 60-85 us per Compress, on the critical path when the rANS pass is short): 28-38 us;
+        - KTailModel: the end of Compress on the device (segment offsets, model region, header sizes; KRansGather
+          reads the symbol offset on the device and zeroes its own segment): no wait for the rANS pass;
+        - the KMinMax partials in one pinned read, the encoder's resets enqueued before it (transform starts at 53 us
+          instead of 71); KRecordV, KNormFreq and the model read enqueued before the container scalars are waited for.
+        Hurricane 1e-2 Compress 1137 -> ~1020 us. IDX2GPU_DEVTAIL=0, IDX2GPU_PREREC=0: previous paths.
+        Left: ~30 tiny kernels in the tail (~110 us: 4 cub scans + KPassTot x2, table passes, KUnitEnds/KMoveUnits2...).
+  - Checkpoint (sweep gpu_idx2_g12a, bytes identical to v15 at all 36 points), encode GB/s v15 -> now (best non-lrz
+    cuSZ, factor still needed): Nyx 1e-2 177 -> 178 (170, ok), 1e-3 152 -> 153 (169, 1.10), 1e-4 123 -> 128 (167,
+    1.30), 1e-5 97 -> 113 (162, 1.43), 1e-6 85 -> 105 (155, 1.48); SCALE 1e-2 143 -> 155 (148, ok), 1e-3 124 -> 133 (147,
+    1.10), 1e-4 100 -> 112 (143, 1.29), 1e-5 85 -> 101 (139, 1.38), 1e-6 48 -> 50 (126, 2.51); Hurricane 1e-2 96 -> 99
+    (112, 1.14), 1e-4 71 -> 79 (109, 1.38), 1e-5 65 -> 75 (106, 1.42), 1e-6 43 -> 47 (96, 2.03); Miranda 80-194 ->
+    87-199 (only lrz exists for f64).
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (error "more than 32 bit planes in a unit"). Rechecked at dd355e7: SCALE T 1e-6 works
