@@ -278,9 +278,27 @@ decompress = process; best of 5 after a warm-up.
         on SCALE) or by warp per unit (434 us): counting moved into KEncode5.
   - [ ] G12d. KRansEncR (Nyx 1e-6 0.58 ms, ~17 warps/SM, issue/latency bound ~50 SASS per step): smem word staging,
         fewer per-round instructions.
-  - [ ] G12e. Transform kernels at the DRAM floor: KLift3F (Nyx 2.0 vs ~1.3 ms), KLift2D (even with no lifting it
+  - [~] G12e. Transform kernels at the DRAM floor: KLift3F (Nyx 2.0 vs ~1.3 ms), KLift2D (even with no lifting it
         takes 1.67 ms for Nyx-size data: load -> sync -> compute -> store per short block, no overlap) and KSepAll +
         KLift2D bands on SCALE (3.1 ms for 2 x 565 MB of DRAM traffic; 84 short launches).
+        KLift2D executes ~134 instructions per output (divisions, 64-bit addressing, dense-layout and UMax math spread
+        over every line; the lifting itself ~10%); KSepAll ~215 per sample (index math, 20 barriers per block).
+    - [x] KLift2DW (XY levels, float, byte-identical; IDX2GPU_L2DW=0: old): a block = 120-column strip x 32-row tile of
+          one slice; window rows of 128 (one 16-byte load per lane), X lifted by a warp per row in registers (shuffles),
+          Y by a thread per column (40 values in registers), stores by warp rows (two 8-byte stores per lane: even x ->
+          one subband, odd x -> the other), UMax in 4 registers per lane flushed per brick row. Windows at a line end
+          are aligned to it so the polynomial extensions read fixed lanes / registers. 8.1M instructions per band launch
+          (KLift2D: 16.3M); SCALE bands 1.43 -> 1.31 ms. Still load-latency bound (30% occupancy: 20 KB of window per
+          4 warps). First version (stores fully unrolled over the 40 rows) thrashed the instruction cache (1.89 ms).
+    - [x] Bands double-buffered on two streams (SBand: the z transform of band b + 1 overlaps the XY lifting of band
+          b; IDX2GPU_BAND2=0: one stream): both kernels slow down ~20% when overlapped (SM issue shared), net -0.15 ms.
+          Larger bands (EBANDMB 60/80, 19-21 bands): no gain.
+    - [-] KLift2D forward with cp.async double buffering (persistent over z-batches): one block/SM with 4-slice
+          buffers (2.96 ms) or 2-slice batches (2.35 ms; +60% instructions: per-batch overhead doubles). Loads hidden,
+          but barrier/instruction bound.
+    - [-] Batching KLift2D's / KSepAll's loads before their shared stores: no change (the compiler already did).
+    - [-] KSepAll alternatives: a thread per line in shared memory (no barriers; 8 warps/SM: 2.23 ms vs 1.5), the
+          line in registers fully unrolled (199 registers, 8 warps/SM: 2.66 ms). Occupancy wins over instructions here.
   - [ ] G12f. KEncode5 (Nyx 1.34 ms, DRAM 75%: reads 554 MB): fuse with the lifting or narrower input.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.

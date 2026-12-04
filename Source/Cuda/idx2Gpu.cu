@@ -371,14 +371,31 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
     const int Q = P >> J;
     return ((Ext[J] + 1) >> 1) + (Q >> 1);
   };
-  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
+  constexpr int LB = 8; // loads in flight per thread before their shared-memory stores
+  for (int I0 = threadIdx.x; I0 < Nl * N; I0 += LB * blockDim.x)
   {
-    int Li, P;
-    if (XMajor) { Li = Idx / N; P = Idx % N; }
-    else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
-    else { Li = Idx % Nl; P = Idx / Nl; }
-    const int Q = Forward ? P : Mallat(P);
-    A[P * NLp + Li] = AddOff<Real, Ti>(In[LBase[Li] + int64_t(Q) * Sa], OffIn);
+    Ti Vl[LB];
+    int Sp[LB];
+#pragma unroll
+    for (int K = 0; K < LB; ++K)
+    {
+      const int Idx = I0 + K * blockDim.x;
+      Sp[K] = -1;
+      if (Idx < Nl * N)
+      {
+        int Li, P;
+        if (XMajor) { Li = Idx / N; P = Idx % N; }
+        else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
+        else { Li = Idx % Nl; P = Idx / Nl; }
+        const int Q = Forward ? P : Mallat(P);
+        Vl[K] = In[LBase[Li] + int64_t(Q) * Sa];
+        Sp[K] = P * NLp + Li;
+      }
+    }
+#pragma unroll
+    for (int K = 0; K < LB; ++K)
+      if (Sp[K] >= 0)
+        A[Sp[K]] = AddOff<Real, Ti>(Vl[K], OffIn);
   }
   __syncthreads();
   if (Forward)
@@ -1373,6 +1390,177 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
     }
     __syncthreads();
   }
+}
+
+/* XY levels, forward, float: a block = a strip of 120 columns x a tile of TY rows of one slice. Its window is 128
+columns (4-sample halos; a lane holds 4 consecutive samples: one 16-byte load) x TY + 8 rows. X: a warp per row in
+registers (neighbours by shuffles); Y: a thread per column, TY + 8 values in registers. Windows at a line end are
+aligned to it (they start at 0 / end at N): the polynomial extensions read fixed lanes / registers; the other halo
+samples are not updated (as RegLift). Same operations as KLift2D's RegLift / TileLift. Needs Nx % 4 == 0, Nx >= 256,
+16-byte aligned rows, the band's window [Yd0, Yd0 + TY + 8) inside its input rows. */
+__device__ __forceinline__ void
+XLiftRow(float4& Q, int Lane, bool Lx, bool Rx)
+{
+  float E0 = Q.x, E1 = Q.y, E2 = Q.z, E3 = Q.w; // positions 4 lane + 0..3 (E0 even)
+  auto Odd = [&](float C) {
+    const float N0 = __shfl_down_sync(0xFFFFFFFFu, E0, 1);
+    const float P2 = __shfl_up_sync(0xFFFFFFFFu, E2, 1);
+    E1 += C * (E0 + E2);
+    if (Lane < 31)
+      E3 += C * (E2 + N0);
+    else if (Rx) // position N - 1: right extension from N - 2, N - 4, N - 6
+      E3 += C * (E2 + (3.0f * E2 - 3.0f * E0 + P2));
+  };
+  auto Even = [&](float C) {
+    const float P3 = __shfl_up_sync(0xFFFFFFFFu, E3, 1);
+    const float N1 = __shfl_down_sync(0xFFFFFFFFu, E1, 1);
+    if (Lane > 0)
+      E0 += C * (P3 + E1);
+    else if (Lx) // position 0: left extension from 1, 3, 5
+      E0 += C * ((3.0f * E1 - 3.0f * E3 + N1) + E1);
+    E2 += C * (E1 + E3);
+  };
+  Odd(float(Alpha97));
+  Even(float(Beta97));
+  Odd(float(Gamma97));
+  Even(float(Delta97));
+  Q = make_float4(E0 * float(1.0 / K97), E1 * float(K97), E2 * float(1.0 / K97), E3 * float(K97));
+}
+
+/* a column of W values (row Yd0 + i in V[i], Yd0 of parity Py); Ty / By: the window starts / ends the line */
+template <int W, int Py> __device__ __forceinline__ void
+YLiftCol(float (&V)[W], bool Ty, bool By)
+{
+  auto Step = [&](int P, float C) {
+#pragma unroll
+    for (int I = P ^ Py; I < W; I += 2)
+    {
+      if (I == 0)
+      {
+        if (Ty)
+          V[0] += C * ((3.0f * V[1] - 3.0f * V[3] + V[5]) + V[1]);
+      }
+      else if (I == W - 1)
+      {
+        if (By)
+          V[W - 1] += C * (V[W - 2] + (3.0f * V[W - 2] - 3.0f * V[W - 4] + V[W - 6]));
+      }
+      else
+        V[I] += C * (V[I - 1] + V[I + 1]);
+    }
+  };
+  Step(1, float(Alpha97));
+  Step(0, float(Beta97));
+  Step(1, float(Gamma97));
+  Step(0, float(Delta97));
+#pragma unroll
+  for (int I = 0; I < W; ++I)
+    V[I] *= ((I ^ Py) & 1) ? float(K97) : float(1.0 / K97);
+}
+
+template <int TY> __global__ void __launch_bounds__(128)
+KLift2DW(const float* In, float* Out, lift3_args A, int B0, int B1)
+{
+  constexpr int W = TY + 8, RW = (W + 3) / 4; // window rows, rows per warp
+  __shared__ float4 Sm4[W * 32];
+  const float* Sm = (const float*)Sm4;
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5, Tid = threadIdx.x;
+  const int K = blockIdx.z;
+  const int Xo0 = blockIdx.x * 120, Xo1 = min(A.Nx, Xo0 + 120);
+  const int Xd0 = min(max(0, Xo0 - 4), A.Nx - 128);
+  const bool Lx = Xd0 == 0, Rx = Xd0 + 128 == A.Nx;
+  const int Yb = min(A.Ny, B1 + 4);
+  const int Yo0 = B0 + blockIdx.y * TY, Yo1 = min(B1, Yo0 + TY);
+  const int Yd0 = min(max(0, Yo0 - 4), Yb - W);
+  const bool Ty = Yd0 == 0, By = Yd0 + W == A.Ny;
+  /* X: rows Wi, Wi + 4, ... of the window */
+  const float* Src = In + (int64_t(K) * A.Isz + int64_t(Yd0) * A.Isy + Xd0 + 4 * Lane);
+  float4 Q[RW];
+#pragma unroll
+  for (int I = 0; I < RW; ++I)
+    if (Wi + 4 * I < W)
+      Q[I] = __ldg((const float4*)(Src + int64_t(Wi + 4 * I) * A.Isy));
+#pragma unroll
+  for (int I = 0; I < RW; ++I)
+    if (Wi + 4 * I < W)
+    {
+      if (A.Off != 0.0)
+        Q[I] = make_float4(Q[I].x - A.OffF, Q[I].y - A.OffF, Q[I].z - A.OffF, Q[I].w - A.OffF);
+      XLiftRow(Q[I], Lane, Lx, Rx);
+      Sm4[(Wi + 4 * I) * 32 + Lane] = Q[I];
+    }
+  __syncthreads();
+  /* Y: a thread per column (back into the window) */
+  {
+    float V[W];
+#pragma unroll
+    for (int I = 0; I < W; ++I)
+      V[I] = Sm[I * 128 + Tid];
+    if (Yd0 & 1)
+      YLiftCol<W, 1>(V, Ty, By);
+    else
+      YLiftCol<W, 0>(V, Ty, By);
+#pragma unroll
+    for (int I = 0; I < W; ++I)
+      ((float*)Sm4)[I * 128 + Tid] = V[I];
+  }
+  __syncthreads();
+  /* stores: a warp per row, a lane's 4 samples: even x (2) to one subband, odd x (2) to the other */
+  const int X0 = Xd0 + 4 * Lane;
+  if (X0 < Xo0 || X0 >= Xo1)
+    return;
+  const int Sx = (A.Axes & 1) ? 1 : 0, Sy = (A.Axes & 2) ? 1 : 0; // (both lifted here)
+  (void)Sx;
+  (void)Sy;
+  const int64_t OPlane = int64_t(A.Nx) * (A.OutNy ? A.OutNy : A.Ny);
+  const int Bwm = (1 << A.Dn.Lb[0]) - 1, Bhm = (1 << A.Dn.Lb[1]) - 1, Bzm = (1 << A.Dn.Lb[2]) - 1;
+  const int Qx = X0 & Bwm;
+  const int Bkx = (X0 >> A.Dn.Lb[0]) + A.Dn.NBx * A.Dn.NBy * (K >> A.Dn.Lb[2]);
+  const int Rz = (K & Bzm) << (A.Dn.Ls[0] + A.Dn.Ls[1]);
+  float Mx[4] = { 0.f, 0.f, 0.f, 0.f }; // UMax by code (x parity | y parity << 1) of the current brick row
+  int BrY = -1;
+  auto Flush = [&](int Yr) {
+    const int Bk = Bkx + A.Dn.NBx * Yr;
+#pragma unroll
+    for (int C = 1; C < 4; ++C)
+      if (Mx[C] > 0.f)
+        atomicMax(&A.UMax[A.Dn.SubU[C] + Bk], __float_as_uint(Mx[C]));
+  };
+  for (int Y = Yo0 + Wi; Y < Yo1; Y += 4)
+  {
+    const float4 Q = Sm4[(Y - Yd0) * 32 + Lane];
+    if (A.DnW)
+    {
+      const int Qy = Y & Bhm, Yp = Y & 1;
+      const int Br = Y >> A.Dn.Lb[1];
+      const int Bk = Bkx + A.Dn.NBx * Br;
+      const int Rr = (Qx >> 1) + ((Qy >> 1) << A.Dn.Ls[0]) + Rz;
+      float2* De;
+      if (Yp == 0)
+        De = (float2*)((float*)A.LowW + (int64_t(K) * (int64_t(A.LwX) * A.LwY) + int64_t(Y >> 1) * A.LwX + (X0 >> 1)));
+      else
+        De = (float2*)((float*)A.DnW + ((A.Dn.SubOff[2] + Bk) * int64_t(A.Dn.NL) + Rr));
+      float2* Do = (float2*)((float*)A.DnW + ((A.Dn.SubOff[1 | (Yp << 1)] + Bk) * int64_t(A.Dn.NL) + Rr));
+      *De = make_float2(Q.x, Q.z);
+      *Do = make_float2(Q.y, Q.w);
+      if (A.UMax)
+      {
+        if (Br != BrY)
+        {
+          if (BrY >= 0)
+            Flush(BrY);
+          Mx[0] = Mx[1] = Mx[2] = Mx[3] = 0.f;
+          BrY = Br;
+        }
+        Mx[Yp << 1] = fmaxf(Mx[Yp << 1], fmaxf(fabsf(Q.x), fabsf(Q.z)));
+        Mx[1 | (Yp << 1)] = fmaxf(Mx[1 | (Yp << 1)], fmaxf(fabsf(Q.y), fabsf(Q.w)));
+      }
+    }
+    else
+      *(float4*)(Out + (K * OPlane + int64_t(Y - A.OutY0) * A.Nx + X0)) = Q;
+  }
+  if (A.UMax && BrY >= 0)
+    Flush(BrY);
 }
 
 template <typename Real, int TX, int TY, int NB> static size_t
@@ -5536,11 +5724,33 @@ struct codec_impl
       cudaEventDestroy(EvJoin);
       cudaStreamDestroy(SEnc);
     }
+    if (SBand)
+    {
+      for (cudaEvent_t E : EvBand)
+        cudaEventDestroy(E);
+      cudaStreamDestroy(SBand);
+    }
   }
   uint64_t* DScal = nullptr; // KScalars output
   /* encoder: second stream for the per-level coder (overlaps the next level's lifting) */
   cudaStream_t SEnc = nullptr;
   cudaEvent_t EvLev[MaxLevels] = {}, EvJoin = nullptr;
+  /* encoder bands: the z transform of band b + 1 (stream SBand) overlaps the XY lifting of band b (two buffers) */
+  cudaStream_t SBand = nullptr;
+  cudaEvent_t EvBand[5] = {};
+  bool BandInit()
+  {
+    if (SBand)
+      return true;
+    if (cudaStreamCreateWithFlags(&SBand, cudaStreamNonBlocking) != cudaSuccess)
+    {
+      SBand = nullptr;
+      return false;
+    }
+    for (cudaEvent_t& E : EvBand)
+      cudaEventCreateWithFlags(&E, cudaEventDisableTiming);
+    return true;
+  }
   bool OvlInit()
   {
     if (SEnc)
@@ -5995,6 +6205,22 @@ struct codec_impl
         A.TileY0 = FBandY0 / TY2;
         G2.y = (std::min(FBandRows, LD[1] - FBandY0) + TY2 - 1) / TY2;
       }
+      static const bool Wrp = !(getenv("IDX2GPU_L2DW") && atoi(getenv("IDX2GPU_L2DW")) == 0);
+      if constexpr (std::is_same<Ti, float>::value && std::is_same<Real, float>::value)
+      {
+        constexpr int TYW = 32;
+        const int B0 = FBandRows ? FBandY0 : 0, B1 = FBandRows ? std::min(LD[1], FBandY0 + FBandRows) : LD[1];
+        const int Ya = FBandRows ? std::max(0, std::min(B0 - 4, LD[1] - 12)) : 0, Yb = std::min(LD[1], B1 + 4);
+        const bool Ok = Wrp && (A.Axes & 3) == 3 && A.Isx == 1 && A.Isy % 4 == 0 && A.Isz % 4 == 0 && LD[0] % 4 == 0 &&
+                        LD[0] >= 256 && Yb - Ya >= TYW + 8 && (uintptr_t(In) & 15) == 0 && LD[1] >= 2 * TYW;
+        if (Ok)
+        { // warp rows + thread columns in registers (no shared-memory lifting, no divisions)
+          dim3 GW((LD[0] + 119) / 120, (B1 - B0 + TYW - 1) / TYW, LD[2]);
+          KLift2DW<TYW><<<GW, 128, 0, S>>>((const float*)In, (float*)Out, A, B0, B1);
+          CK(cudaGetLastError());
+          return true;
+        }
+      }
       KLift2D<Ti, Real, Real, TX2, TY2, NB2, true><<<G2, 512, Sm2, S>>>(In, nullptr, Out, A);
       CK(cudaGetLastError());
       return true;
@@ -6071,7 +6297,9 @@ struct codec_impl
     }
     CK(cudaFuncSetAttribute(KSepAll<Ti, Real, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
     static const bool Persist = !(getenv("IDX2GPU_BANDL2") && atoi(getenv("IDX2GPU_BANDL2")) == 0);
-    const size_t Bb = size_t(BufRows) * Nx * Nz * sizeof(Real);
+    static const bool Two = !(getenv("IDX2GPU_BAND2") && atoi(getenv("IDX2GPU_BAND2")) == 0) && BandInit();
+    const size_t BufE = size_t(BufRows) * Nx * Nz; // elements of one band buffer
+    const size_t Bb = (Two ? 2 : 1) * BufE * sizeof(Real);
     if (Persist)
     { // keep the band buffer in L2 (persisting window)
       int Dev = 0, MaxP = 0;
@@ -6085,11 +6313,24 @@ struct codec_impl
       Av.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
       Av.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
       cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &Av);
+      if (Two)
+        cudaStreamSetAttribute(SBand, cudaStreamAttributeAccessPolicyWindow, &Av);
     }
     const int Hy = (D.Axes & 2) && Ny >= 2 ? 4 : 0;
     bool Ok = true;
-    for (int Y0 = 0; Y0 < Ny && Ok; Y0 += Rows)
+    cudaStream_t SZ = Two ? SBand : S; // the z transforms
+    if (Two)
+    { // SBand starts after everything enqueued on S so far
+      CK(cudaEventRecord(EvBand[4], S));
+      CK(cudaStreamWaitEvent(SBand, EvBand[4], 0));
+    }
+    int Band = 0;
+    for (int Y0 = 0; Y0 < Ny && Ok; Y0 += Rows, ++Band)
     {
+      const int Bf = Two ? (Band & 1) : 0;
+      Real* T0 = (Real*)Tmp0 + Bf * BufE;
+      if (Two && Band >= 2) // the buffer's previous band is lifted
+        CK(cudaStreamWaitEvent(SBand, EvBand[2 + Bf], 0));
       const int Nr = std::min(Rows, Ny - Y0);
       const int Ya = Hy ? std::max(0, std::min(Y0 - Hy, Ny - 12)) : Y0; // the rows the band's tiles read (halo, far-end rule)
       const int Yb = Hy ? std::min(Ny, Y0 + Nr + Hy) : Y0 + Nr;
@@ -6099,20 +6340,29 @@ struct codec_impl
         return false;
       }
       const int64_t NLines = int64_t(Nx) * (Yb - Ya);
-      KSepAll<Ti, Real, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, S>>>(
-        In + int64_t(Ya) * Nx, T0, N, int64_t(Nx) * Ny, Nx, 1, Nx, NLines, NL, D.SepPasses, 1, 0, C0, 0.0,
-        int64_t(Nx) * BufRows, 1, Nx, 0);
+      KSepAll<Ti, Real, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, SZ>>>(
+          In + int64_t(Ya) * Nx, T0, N, int64_t(Nx) * Ny, Nx, 1, Nx, NLines, NL, D.SepPasses, 1, 0, C0, 0.0,
+          int64_t(Nx) * BufRows, 1, Nx, 0);
       CK(cudaGetLastError());
+      if (Two)
+      {
+        CK(cudaEventRecord(EvBand[Bf], SBand));
+        CK(cudaStreamWaitEvent(S, EvBand[Bf], 0));
+      }
       FBandY0 = Y0;
       FBandRows = Rows;
       Ok = Lift3F<Real, Real>(T0 - int64_t(Ya) * Nx, 1, Nx, int64_t(Nx) * BufRows, Out, LD, D.Axes, S);
       FBandRows = 0;
+      if (Two)
+        CK(cudaEventRecord(EvBand[2 + Bf], S));
     }
     if (Persist)
     {
       cudaStreamAttrValue Av = {};
       Av.accessPolicyWindow.num_bytes = 0;
       cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &Av);
+      if (Two)
+        cudaStreamSetAttribute(SBand, cudaStreamAttributeAccessPolicyWindow, &Av);
       cudaCtxResetPersistingL2Cache();
     }
     return Ok;
