@@ -388,6 +388,20 @@ decompress = process; best of 5 after a warm-up.
     1.10), 1e-4 100 -> 112 (143, 1.29), 1e-5 85 -> 101 (139, 1.38), 1e-6 48 -> 50 (126, 2.51); Hurricane 1e-2 96 -> 99
     (112, 1.14), 1e-4 71 -> 79 (109, 1.38), 1e-5 65 -> 75 (106, 1.42), 1e-6 43 -> 47 (96, 2.03); Miranda 80-194 ->
     87-199 (only lrz exists for f64).
+  - [x] G12l. KRecordV per-warp queue of a depth's significant nodes, framed 32 at a time (Nyx 1e-4 233 -> 207 us;
+        unchanged at 1e-6: the dependent plane and child loads dominate; end to end within noise).
+  - Checkpoint g12d (sweep gpu_idx2_g12d; streams within +-0.01% of v15 after the 1/64 statistics sample): encode
+    vs v15 geomean 1.262 (vs g12c 1.018). Encode GB/s (best non-lrz cuSZ, factor still needed): Nyx 215.5 / 196.7 /
+    184.1 beat hitp at 1e-2 .. 1e-3, 3e-4 163.6 (1.03), 1e-4 153.2 (1.09), 3e-5 146.0 (1.13), 1e-5 131.5 (1.23), 3e-6
+    123.4 (1.29), 1e-6 117.7 (1.32); SCALE 171.2 / 156.8 / 147.7 beat 1e-2 .. 1e-3, 3e-4 133.5 (1.09), 1e-4 120.6
+    (1.19), 3e-5 115.7 (1.22), 1e-5 107.9 (1.29), 3e-6 102.7 (1.31), 1e-6 50.4 (2.51); Hurricane 1e-2 104.2 (1.08),
+    3e-3 95.5 (1.18), 1e-3 89.7 (1.24), 3e-4 87.9 (1.26), 1e-4 83.7 (1.31), 3e-5 .. 3e-6 (1.35), 1e-6 48.3 (1.99);
+    Miranda 274.5 .. 100.2 (only lrz exists for f64).
+  - Open (G12): KLift3F's XY halos + lifting (~0.38 ms on Nyx over the z-only DRAM floor; segment split and 8-slice
+    batches lost; a register Z ring for steady chunks would free 32 KB of shared memory per block), the band kernels
+    (KSepAll / KLift2DW reach ~420 GB/s on bands: latency bound), KEncode5 (~190 instructions per leaf, IPC 2.6,
+    DRAM 75% on Nyx), KRecordV's dependent loads, the 1e-6 points (df64 transform: 2-2.5x short; float at SCALE 1e-6
+    costs +4.6% bytes, inside the budget, but reaches only ~76 GB/s).
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (error "more than 32 bit planes in a unit"). Rechecked at dd355e7: SCALE T 1e-6 works
@@ -426,8 +440,11 @@ decompress = process; best of 5 after a warm-up.
 GPU idx2 v1.1 (branch gpu-codec): same transform and quantizer as the CPU version. Stream v5: per-unit exponent tables
 (BIC), each tree node's significance plane coded directly (split masks + plane deltas, static-context rANS, 32 chains per
 warp decoded breadth-first), raw leaf tails. Rate-distortion: 1-3.5% fewer bits than the CPU v1.1 files (BD), 56-94%
-fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 85-177 / 96-208, SCALE 48-143 /
-50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225 (cuSZ lrz 113-350 / 150-234: still faster) (cuSZ hicr 52-78 / 49-94); high-precision transform in
+fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s (v15): Nyx 85-177 / 96-208, SCALE 48-143 /
+50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225 (cuSZ lrz 113-350 / 150-234: still faster) (cuSZ hicr 52-78 / 49-94).
+G12 (gpu-enc3, checkpoint g12d): compress +26% geomean over v15 (Nyx 118-216, SCALE 50-171, Hurricane 48-104,
+Miranda 100-275 GB/s): faster than every non-lrz cuSZ pipeline on Nyx and SCALE at 1e-2 .. 1e-3; 1.03-1.32x short
+elsewhere at 3e-4 .. 3e-6, Hurricane 1.08-1.36x, the df64 1e-6 points 2-2.5x; high-precision transform in
 double-float on GPUs with slow FP64. v4 streams still decode
 (IDX2GPU_V4=1 encodes them). Remaining gaps: Hurricane/SCALE at 3e-6 and 1e-6 (extended-precision transform);
 the 3D lifting kernels are issue-bound.
