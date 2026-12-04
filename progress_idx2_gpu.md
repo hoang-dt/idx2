@@ -311,6 +311,14 @@ decompress = process; best of 5 after a warm-up.
     - [x] KLift3F prefetch raw (sizeof(Ti) == sizeof(Real)), centring at the shared-memory store a batch later (the
           offset add right after the load made the warp wait for DRAM there: 50% of stall samples): 1.68 -> 1.63 ms,
           encode Nyx +1.4-5%. The stalls are now barriers: the XY phase runs 96 (X) / 128 (Y) of 512 threads.
+    - [x] KLift3F cost split (IDX2GPU_LIFTAXES timing): z only (no halos) 1.24 ms = the DRAM floor for r+w; X + Z
+          1.28, Y + Z 1.25, X + Y + Z 1.62: the XY halos (40 x 24 window per 32 x 16 tile) and their lifting cost ~0.38 ms.
+    - [-] KLift3F XY lifting split into segments of 8 outputs (16 samples with halos per thread, 384 / 256 threads
+          instead of 96 / 128, reads before writes): 1.67 vs 1.65 ms (2 more barriers, 2x the lifting work, 24 bytes of
+          stack at 64 registers; 100 registers without the cap).
+    - [-] Coder stream at the lowest priority (transform blocks dispatched first): no change (GPU saturated).
+    - [-] Z ring of 8 (for 8-slice batches at 2 blocks/SM): zsched_test.py fails for every N >= 9 (position 0 held for
+          the left extension, plus the steady lag).
     - [-] KSepAll forward by warps in registers (lane: 4 consecutive samples, every pass with shuffles, polynomial
           extensions by broadcast shuffles; byte-identical): 1.74 -> 2.89 ms (1 line per warp at a time), 2.91 (4
           lines interleaved, 92 registers), 3.17 (2 lines, capped at 40 registers). The coarse passes keep all 32
