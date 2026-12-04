@@ -4250,13 +4250,121 @@ KRansEncR(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
   (void)S0;
 }
 
-/* gather the warps' segments (32 states, then the words padded to 4 bytes) into the symbol region */
+/* encoder, end of a v5 Compress on the device (no host round trip after the rANS pass): the warps' segment offsets
+(SegOff), the model region at ModelOffset ([u32 warps][varint: first-unit deltas of warps 1 ..][varint per warp:
+words, state words][the tables, serialized by the host into Tab]), the zero padding, the symbol offset and total size
+(Tail: total, model bytes, symbol offset, symbol bytes, overflow) patched into the header. One block. */
+__global__ void __launch_bounds__(1024)
+KTailModel(const uint32_t* Nw, const uint32_t* Sb, const int* Cu, int NW, const uint8_t* Tab, int TabBytes, uint8_t* Out,
+           uint64_t ModelOffset, uint64_t OutCap, uint64_t* SegOff, uint64_t* Tail, int HTotal, int HModelB, int HSymOff,
+           int HSymB)
+{
+  __shared__ int Buf[96];
+  __shared__ uint64_t SScal[4];
+  const int Tid = threadIdx.x, NT = blockDim.x;
+  const int Per = (NW + NT - 1) / NT, K0 = min(NW, Tid * Per), K1 = min(NW, K0 + Per);
+  auto VarLen = [](uint32_t V) { int L = 1; while (V >= 128) { V >>= 7; ++L; } return L; };
+  auto PutVar = [](uint8_t* P, uint32_t V) {
+    while (V >= 128)
+    {
+      *P++ = uint8_t(V | 128);
+      V >>= 7;
+    }
+    *P = uint8_t(V);
+  };
+  auto SegB = [&](int K) -> uint64_t { return 16 + uint64_t((Sb[K] + 31) / 32) * 4 + uint64_t((Nw[K] + 1) / 2) * 4; };
+  /* segment bytes (in 16-byte units) and the varint bytes of both lists, one scan of each pair */
+  int SegU = 0, LenA = 0, LenB = 0;
+  for (int K = K0; K < K1; ++K)
+  {
+    SegU += int(SegB(K) / 4); // (multiples of 4 bytes)
+    if (K >= 1)
+      LenA += VarLen(uint32_t(Cu[K] - Cu[K - 1]));
+    LenB += VarLen(Nw[K]) + VarLen((Sb[K] + 31) / 32);
+  }
+  int OffSeg, OffA, TotSeg, TotA;
+  BlockScan2(SegU, LenA, Buf, &OffSeg, &OffA, &TotSeg, &TotA);
+  int OffB, TotB, Dummy0, Dummy1;
+  __syncthreads();
+  BlockScan2(LenB, 0, Buf, &OffB, &Dummy0, &TotB, &Dummy1);
+  const uint64_t ModelB = 4 + uint64_t(TotA) + uint64_t(TotB) + uint64_t(TabBytes);
+  const uint64_t SymOff = (ModelOffset + ModelB + 15) / 16 * 16, SymB = uint64_t(TotSeg) * 4;
+  const uint64_t Total = (SymOff + SymB + 7) / 8 * 8;
+  const bool Over = Total > OutCap;
+  if (Tid == 0)
+  {
+    SScal[0] = Total;
+    Tail[0] = Total;
+    Tail[1] = ModelB;
+    Tail[2] = SymOff;
+    Tail[3] = SymB;
+    Tail[4] = Over ? 1 : 0;
+  }
+  if (Over)
+    return;
+  /* segment offsets */
+  uint64_t O = uint64_t(OffSeg) * 4;
+  for (int K = K0; K < K1; ++K)
+  {
+    SegOff[K] = O;
+    O += SegB(K);
+  }
+  if (Tid == NT - 1)
+    SegOff[NW] = SymB;
+  /* the model */
+  uint8_t* M = Out + ModelOffset;
+  if (Tid == 0)
+    *(uint32_t*)M = uint32_t(NW);
+  uint8_t* PA = M + 4 + OffA;
+  for (int K = K0; K < K1; ++K)
+    if (K >= 1)
+    {
+      const uint32_t V = uint32_t(Cu[K] - Cu[K - 1]);
+      PutVar(PA, V);
+      PA += VarLen(V);
+    }
+  uint8_t* PB = M + 4 + TotA + OffB;
+  for (int K = K0; K < K1; ++K)
+  {
+    PutVar(PB, Nw[K]);
+    PB += VarLen(Nw[K]);
+    const uint32_t S = (Sb[K] + 31) / 32;
+    PutVar(PB, S);
+    PB += VarLen(S);
+  }
+  uint8_t* PT = M + 4 + TotA + TotB;
+  for (int I = Tid; I < TabBytes; I += NT)
+    PT[I] = Tab[I];
+  for (uint64_t I = ModelOffset + ModelB + Tid; I < SymOff; I += NT) // padding
+    Out[I] = 0;
+  for (uint64_t I = SymOff + SymB + Tid; I < Total; I += NT)
+    Out[I] = 0;
+  if (Tid == 0)
+  { // the header's sizes
+    *(uint64_t*)(Out + HTotal) = Total;
+    *(uint64_t*)(Out + HModelB) = ModelB;
+    *(uint64_t*)(Out + HSymOff) = SymOff;
+    *(uint64_t*)(Out + HSymB) = SymB;
+  }
+}
+
+/* gather the warps' segments (32 states, then the words padded to 4 bytes) into the symbol region (SymOff: the
+region's offset in Dst, read on the device; each segment is zeroed first) */
 __global__ void
 KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uint32_t* States, const uint64_t* SegOff,
-            uint8_t* Dst)
+            uint8_t* Dst, const uint64_t* SymOff)
 {
   const int Wp = blockIdx.x;
-  uint32_t* D = (uint32_t*)(Dst + SegOff[Wp]); // zeroed
+  if (SymOff)
+  {
+    if (SymOff[4])
+      return; // overflow
+    Dst += SymOff[2];
+  }
+  uint32_t* D = (uint32_t*)(Dst + SegOff[Wp]);
+  for (uint64_t I = threadIdx.x; I < (SegOff[Wp + 1] - SegOff[Wp]) / 4; I += blockDim.x)
+    D[I] = 0;
+  __syncthreads();
   if (threadIdx.x < 32)
   {
     const int Lane = threadIdx.x;
@@ -5715,6 +5823,8 @@ struct codec_impl
       cudaFreeHost(HPin);
     if (HPinUp)
       cudaFreeHost(HPinUp);
+    cudaFree(DTabStage);
+    cudaFree(DTail);
     cudaFree(DScal);
     cudaFree(DList);
     cudaFree(DListCnt);
@@ -5798,6 +5908,11 @@ struct codec_impl
   uint8_t* HPinUp = nullptr;
   size_t PinUpCap = 0;
   uint8_t* PinUpModel = nullptr; // the model bytes (in HPinUp)
+  bool DevTail = false;           // v5 in place: KTailModel ends the Compress (sizes read once at the end)
+  uint8_t* DTabStage = nullptr;   // the serialized tables (host -> device)
+  size_t TabStageCap = 0;
+  int TabBytesH = 0;
+  uint64_t* DTail = nullptr;      // KTailModel: total, model bytes, symbol offset, symbol bytes, overflow
   uint8_t* PinUp(size_t Bytes)
   {
     if (Bytes > PinUpCap)
@@ -7772,6 +7887,7 @@ struct codec_impl
       CK(cudaEventCreateWithFlags(&EvModel, cudaEventDisableTiming));
     CK(cudaEventRecord(EvModel, S));
     std::vector<uint32_t> Nw(std::max(1, NW)), Sb(std::max(1, NW));
+    const bool Dev = DevTail; // the end of the Compress on the device (KTailModel): no wait for the rANS pass
     std::vector<int> Cu(NW + 1);
     if (NW)
     {
@@ -7791,9 +7907,12 @@ struct codec_impl
       else
         KRansEnc<16><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       CK(cudaGetLastError());
-      CK(cudaMemcpyAsync(Pn, DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
-      CK(cudaMemcpyAsync(Pn + size_t(NW) * 4, DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
-      CK(cudaMemcpyAsync(Pn + size_t(NW) * 8, DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
+      if (!Dev)
+      {
+        CK(cudaMemcpyAsync(Pn, DNWords, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
+        CK(cudaMemcpyAsync(Pn + size_t(NW) * 4, DNSteps, size_t(NW) * 4, cudaMemcpyDeviceToHost, S));
+        CK(cudaMemcpyAsync(Pn + size_t(NW) * 8, DChainU, size_t(NW + 1) * 4, cudaMemcpyDeviceToHost, S));
+      }
     }
     static const bool HostT = getenv("IDX2GPU_HOSTT") != nullptr; // debug: host times of the symbol stage
     const double Ht0 = HostT ? NowS() : 0;
@@ -7837,6 +7956,26 @@ struct codec_impl
       }
     }
     const double Ht2 = HostT ? NowS() : 0;
+    if (Dev)
+    { // the tables to the device; KTailModel assembles the model region
+      const size_t Tb = Bw.Bytes();
+      uint8_t* Up = PinUp(Tb + 64 + 1024); // (the header follows the tables)
+      if (!Up)
+        return false;
+      memcpy(Up, Bw.Data(), Tb);
+      if (Tb > TabStageCap)
+      {
+        cudaFree(DTabStage);
+        TabStageCap = std::max<size_t>(Tb, 1 << 18);
+        CK(cudaMalloc(&DTabStage, TabStageCap));
+      }
+      CK(cudaMemcpyAsync(DTabStage, Up, Tb, cudaMemcpyHostToDevice, S));
+      TabBytesH = int(Tb);
+      PinUpModel = nullptr;
+      if (HostT)
+        fprintf(stderr, "symbols host: model wait %.1f us, tables %.1f us (device tail)\n", (Ht1 - Ht0) * 1e6, (Ht2 - Ht1) * 1e6);
+      return true;
+    }
     CK(cudaStreamSynchronize(S));
     const double Ht3 = HostT ? NowS() : 0;
     if (NW)
@@ -7899,10 +8038,10 @@ struct codec_impl
     return true;
   }
 
-  void GatherSymbols(uint8_t* Dst, cudaStream_t S)
+  void GatherSymbols(uint8_t* Dst, cudaStream_t S, const uint64_t* SymOff = nullptr)
   {
     if (NChains)
-      KRansGather<<<unsigned(NChains), 256, 0, S>>>(BfsArgs(), DWordsB, DNWords, DStates, DSegOffB, Dst);
+      KRansGather<<<unsigned(NChains), 256, 0, S>>>(BfsArgs(), DWordsB, DNWords, DStates, DSegOffB, Dst, SymOff);
   }
 
   /* decoder: parse the model region (host copy) */
@@ -8433,13 +8572,23 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     KUnitEnds<<<unsigned((NU + 255) / 256), 256, 0, S>>>(C.DTot, C.DUnitOff, (uint32_t*)C.DRaw, W1, Ws, NU);
     KMoveUnits2<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
                                                                         (uint32_t*)C.DRaw, W1, Ws, NU);
+    static const bool DevT = !(getenv("IDX2GPU_DEVTAIL") && atoi(getenv("IDX2GPU_DEVTAIL")) == 0);
+    C.DevTail = DevT && !Hd.Lossless;
     if (!C.EncodeSymbols(S, (uint32_t*)C.DRaw))
       return 0;
     Hd.ModelOffset = (Hd.PayloadOffset + Rb - Carried + 15) / 16 * 16;
-    Hd.ModelBytes = C.Model.size();
-    Hd.SymOffset = (Hd.ModelOffset + Hd.ModelBytes + 15) / 16 * 16;
-    Hd.SymBytes = C.SymBytes;
-    Hd.TotalBytes = (Hd.SymOffset + Hd.SymBytes + 7) / 8 * 8;
+    if (C.DevTail)
+    { // the sizes come from KTailModel (read at the end)
+      Hd.ModelBytes = Hd.SymOffset = Hd.SymBytes = 0;
+      Hd.TotalBytes = Hd.ModelOffset;
+    }
+    else
+    {
+      Hd.ModelBytes = C.Model.size();
+      Hd.SymOffset = (Hd.ModelOffset + Hd.ModelBytes + 15) / 16 * 16;
+      Hd.SymBytes = C.SymBytes;
+      Hd.TotalBytes = (Hd.SymOffset + Hd.SymBytes + 7) / 8 * 8;
+    }
   }
   else if (C.V5)
   { // the tails payload first (the rANS states start from its first bits), then the symbols
@@ -8477,7 +8626,12 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     const uint64_t PayEnd = Hd.PayloadOffset + (RawBytes - Carried);
     cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.PayloadOffset - Hd.TableOffset, S);
     const uint64_t Z0 = std::max<uint64_t>(PayEnd, Hd.PayloadOffset + (RawBytes - Carried + 3) / 4 * 4);
-    if (Hd.TotalBytes > Z0)
+    if (C.DevTail)
+    { // up to the model (KTailModel zeroes its padding, KRansGather its segments)
+      if (Hd.ModelOffset > Z0)
+        cudaMemsetAsync(C.DOut + Z0, 0, Hd.ModelOffset - Z0, S);
+    }
+    else if (Hd.TotalBytes > Z0)
       cudaMemsetAsync(C.DOut + Z0, 0, Hd.TotalBytes - Z0, S);
   }
   else
@@ -8492,10 +8646,39 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   {
     if (RawBytes > Carried && !InPlace)
       cudaMemcpyAsync(PayDst, C.DRaw + Carried, RawBytes - Carried, cudaMemcpyDeviceToDevice, S);
-    if (Hd.ModelBytes)
-      cudaMemcpyAsync(C.DOut + Hd.ModelOffset, C.PinUpModel ? C.PinUpModel : C.Model.data(), Hd.ModelBytes,
-                      cudaMemcpyHostToDevice, S);
-    C.GatherSymbols(C.DOut + Hd.SymOffset, S);
+    if (C.DevTail)
+    { // the header (its sizes patched by KTailModel), the model, the symbols; one read of the sizes at the end
+      uint8_t* Hp = C.HPinUp + (C.TabBytesH + 63) / 64 * 64; // after the tables (their upload may be pending)
+      memcpy(Hp, &Hd, sizeof(stream_header));
+      cudaMemcpyAsync(C.DOut, Hp, sizeof(stream_header), cudaMemcpyHostToDevice, S);
+      if (!C.DTail)
+        CK(cudaMalloc(&C.DTail, 8 * 8));
+      const int NW = C.NChains;
+      KTailModel<<<1, 1024, 0, S>>>(C.DNWords, C.DNSteps, C.DChainU, NW, C.DTabStage, C.TabBytesH, C.DOut, Hd.ModelOffset,
+                                    C.OutCap, C.DSegOffB, C.DTail, int(offsetof(stream_header, TotalBytes)),
+                                    int(offsetof(stream_header, ModelBytes)), int(offsetof(stream_header, SymOffset)),
+                                    int(offsetof(stream_header, SymBytes)));
+      C.GatherSymbols(C.DOut, S, C.DTail);
+      uint64_t* Tl = (uint64_t*)C.Pin(64);
+      cudaMemcpyAsync(Tl, C.DTail, 5 * 8, cudaMemcpyDeviceToHost, S);
+      cudaStreamSynchronize(S);
+      if (Tl[4])
+      {
+        C.Err = "output overflow";
+        return 0;
+      }
+      Hd.TotalBytes = Tl[0];
+      Hd.ModelBytes = Tl[1];
+      Hd.SymOffset = Tl[2];
+      Hd.SymBytes = Tl[3];
+    }
+    else
+    {
+      if (Hd.ModelBytes)
+        cudaMemcpyAsync(C.DOut + Hd.ModelOffset, C.PinUpModel ? C.PinUpModel : C.Model.data(), Hd.ModelBytes,
+                        cudaMemcpyHostToDevice, S);
+      C.GatherSymbols(C.DOut + Hd.SymOffset, S);
+    }
   }
 #if IDX2_GPU_NVCOMP
   if (Hd.Lossless)
@@ -8545,7 +8728,9 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     KAnsGather<<<NC, 256, 0, S>>>(POut, OutSz, C.DAnsOff, C.DOut + Hd.PayloadOffset, (uint32_t*)(C.DOut + Hd.PayloadOffset));
   }
 #endif
-  if (C.V5 && C.PinUpModel)
+  if (C.V5 && C.DevTail)
+    ; // (uploaded before KTailModel)
+  else if (C.V5 && C.PinUpModel)
   { // the header from the pinned upload buffer (after the model bytes)
     uint8_t* Hp = C.PinUpModel + (Hd.ModelBytes + 15) / 16 * 16;
     memcpy(Hp, &Hd, sizeof(stream_header));
