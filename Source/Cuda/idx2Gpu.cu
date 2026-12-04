@@ -1022,7 +1022,11 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
   const Ti* Ip[PF]; // the next batch's first slice, per prefetch slot (advanced by NB slices per batch)
   int SmI[PF];
-  Real Pf[NB][PF];
+  /* the prefetched samples: raw when the input type has the working type's size (the centring is applied at the
+  shared-memory store, a batch later: applied here, the warp waited for DRAM at the prefetch) */
+  constexpr bool RawPf = sizeof(Ti) == sizeof(Real);
+  using pf_t = std::conditional_t<RawPf, Ti, Real>;
+  pf_t Pf[NB][PF];
   const int64_t BIsz = int64_t(NB) * A.Isz;
   auto Prefetch = [&](int K0) {
 #pragma unroll
@@ -1030,7 +1034,12 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
         if (SmI[J] >= 0 && K0 + Bs < Ze)
-          Pf[Bs][J] = AddOffF<Real, Ti>(Ip[J][Bs * A.Isz], -A.Off, -A.OffF);
+        {
+          if constexpr (RawPf)
+            Pf[Bs][J] = Ip[J][Bs * A.Isz];
+          else
+            Pf[Bs][J] = AddOffF<Real, Ti>(Ip[J][Bs * A.Isz], -A.Off, -A.OffF);
+        }
 #pragma unroll
     for (int J = 0; J < PF; ++J)
       Ip[J] += BIsz;
@@ -1057,7 +1066,12 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
         if (SmI[J] >= 0 && Bs < Nb)
-          T[Bs * SS + SmI[J]] = Pf[Bs][J];
+        {
+          if constexpr (RawPf)
+            T[Bs * SS + SmI[J]] = AddOffF<Real, Ti>(Pf[Bs][J], -A.Off, -A.OffF);
+          else
+            T[Bs * SS + SmI[J]] = Pf[Bs][J];
+        }
     if (K0 + NB < Ze)
       Prefetch(K0 + NB);
     __syncthreads();

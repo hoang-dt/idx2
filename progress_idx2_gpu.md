@@ -303,12 +303,32 @@ decompress = process; best of 5 after a warm-up.
     - [-] KLift3F interior X/Y lifting by warps (rows of 40: 2 samples per lane; columns of 24: a lane per sample):
           2.63 vs 2.02 ms (more instructions in total: 20 lanes x 2 samples per warp-instruction vs a thread per line).
           KLift3F is issue-bound as much as latency-bound.
+    - [x] KLift3F in z chunks (IDX2GPU_ZCHUNK, default 96 then 64, 32): ncu showed 1.80 waves of whole-line blocks
+          (2 blocks/SM x 142 = 284 slots for 512 tiles; SMs active 74% of the kernel); Miranda 288 tiles = 1.01 waves.
+          A block lifts outputs [Z0, Z1) from inputs [Z0 - 8, Z1 + 5) in the steady range (outputs at >= Z0 depend on
+          samples >= Z0 - 5 only: bit-identical), UMax flushes and stores suppressed outside the chunk. KLift3F Nyx
+          2.15 -> 1.68 ms, Miranda 1.18 -> 0.78 ms; encode Nyx +9-10%, Miranda +15-31%.
+    - [x] KLift3F prefetch raw (sizeof(Ti) == sizeof(Real)), centring at the shared-memory store a batch later (the
+          offset add right after the load made the warp wait for DRAM there: 50% of stall samples): 1.68 -> 1.63 ms,
+          encode Nyx +1.4-5%. The stalls are now barriers: the XY phase runs 96 (X) / 128 (Y) of 512 threads.
+    - [-] KSepAll forward by warps in registers (lane: 4 consecutive samples, every pass with shuffles, polynomial
+          extensions by broadcast shuffles; byte-identical): 1.74 -> 2.89 ms (1 line per warp at a time), 2.91 (4
+          lines interleaved, 92 registers), 3.17 (2 lines, capped at 40 registers). The coarse passes keep all 32
+          lanes busy for a few positions and each step needs up to 6 broadcast shuffles: more instructions than the
+          shared-memory steps (6.7 warp instructions per sample).
     - [-] KLift3F next batch by cp.async straight into the tile (issued after the X/Y lifting has read it, centring
           as a pass over the thread's own samples): 2.39 ms (UMax instance) / unchanged (other); 16 bytes of stack.
           54% of KLift3F's stall samples are on the register prefetch's offset add (it waits for DRAM right there).
   - [ ] G12f. KEncode5 (Nyx 1.26-1.34 ms, DRAM 75%: reads 554 MB; 37% of stalls on the coefficient gather): fuse with
         the lifting or narrower input. Fusion is blocked by the unit shape (a 3D level-0 unit is a parity class of a
         32^3 brick: needs the whole brick; a SCALE XY unit spans 32 z-slices).
+    - [x] Study: KEncode5 with its input wrapped to an L2-sized window (debug knob) is barely faster (SCALE 1.57 -> 1.52
+          ms): not DRAM-bound, so fusing through L2 buys little. Gather-only (return after the gather): Nyx 0.80 ms
+          (strided level array: x stride 2), SCALE 0.41 ms (unit-major dense). ~160 instructions per leaf, IPC 1.9.
+    - [x] Gather with every load of the thread issued first (16 floats + packed Inv): Nyx KEncode5 1.30 -> 1.23 ms.
+    - [x] 3D levels unit-major (KLift3F DN instance: Store() by z parity into DnW, the low pass compact in z pairs;
+          IDX2GPU_EDENSE3=0: old): Nyx KEncode5 L0 1.05 -> 0.93 ms (DRAM 75%, IPC 2.57), level 1 now KLift2DW from the
+          compact low pass (KLift2D 280 -> 142 us). Encode Nyx +3-5.5%. Bytes identical.
   - [x] G12g. Fixed costs per Compress (Hurricane 1e-2 was 1137 us of which ~200 us GPU idle: KMinMax round trip, 4 host
         syncs, ~30 tiny kernels at ~4 us of host launch each). Same bytes throughout:
         - pinned uploads (warp offsets, model, header); the model tables written through a 64-bit accumulator (the
