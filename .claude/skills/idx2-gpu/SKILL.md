@@ -133,3 +133,27 @@ IDX2GPU_WARPSTAT=<csv>.
 - Instruction count per element is the usual hidden cost of tile kernels (KLift2D ~134, KSepAll ~215 per output):
   `hotk.sh` then `byinst.sh` lists instructions per source line. Fewer instructions only help if occupancy holds:
   KSepAll per-line variants (shared or registers) lost to the barrier-heavy original at 8 warps/SM.
+- G12 tools (bench/gpu, also in Z:\idx2bench): `trenv.sh <field> <tol> [VAR=v,..]` (gpu_trace + per-kernel sums with
+  env; csh cannot prefix env, pass it here), `binab.sh "<envA>" "<envB>" [rounds] [fields]` (interleaved A/B of
+  BINA=idx2GpuBench.base vs the build), `streqb.sh "<fields>" [EB]` / `streqe.sh "<fields>" <envB> [EB]` (byte identity
+  base vs build), `ncuocc.sh <kernel> <skip> <field> <tol>` (ncux + waves, block limits, L2 hit), `resb.sh <binary>
+  <mangled part>` (registers/stack), `memsets.sh` (large memsets/copies with sizes), `sweepb.sh` (sweep with BIN=),
+  `gpuidle.sh` (waits until GPU 1 has no other compute process). Keep idx2GpuBench.base = the last commit's build
+  (cp after each commit). ONE.sh env strings can carry REPS=5.
+- marie is shared: before trusting an A/B check `nvidia-smi --query-compute-apps=pid,process_name --format=csv`; other
+  users' jobs on GPU 1 made both binaries 3-10x slower (numbers looked like noise, ratios 0.3-3.6).
+- Waves: long-lived blocks (KLift3F streams a whole z line) ran 1.8 waves on Nyx with SMs idle 26% of the kernel; z
+  chunks (8-sample warm-up inside the steady Z pattern; IDX2GPU_ZCHUNK) gave 2.15 -> 1.68 ms, Miranda 1.18 -> 0.78.
+  Check `Waves Per SM` and active-vs-elapsed pipe percentages in ncu for any grid of few long blocks.
+- Strided gathers: a 3D level read through the level array (x stride 2) cost KEncode5 ~2x in its gather; 3D levels
+  are written unit-major by KLift3F's DN instance (IDX2GPU_EDENSE3=0: old). KEncode5 is not DRAM-bound otherwise
+  (an L2-resident input made it only 4% faster).
+- Kernels can write small results straight into cudaMallocHost memory (UVA: device-accessible): the container scalars
+  (KTailTop) and the final sizes (KTailModel) need no D2H copy (each copy left the GPU idle 3-8 us). Not for many
+  blocks: 1024 blocks writing partials over PCIe delayed KMinMax's completion (slower than one copy).
+- Static __shared__ arrays count against the 99 KB per block together with the dynamic size the launch requests
+  (SepAll asks for 96 KB): cudaFuncSetAttribute fails with "invalid argument" when they add up past it.
+- The z ring must stay 16 slots: bench/gpu/zsched_test.py with RING = 8 fails for every N >= 9.
+- Tail order (v5, gpu-enc3): KSegCount -> KTailTop (1 block) -> KUnitOffsets replace 14 launches (IDX2GPU_TAILF=0);
+  KTables serializes the frequency tables on the device (IDX2GPU_DEVTAB=0: host writer + model read back); KReset
+  before KMinMax. Level 0 of banded fields is coded per band on SEnc (IDX2GPU_BANDENC=0).
