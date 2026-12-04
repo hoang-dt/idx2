@@ -266,6 +266,65 @@ ScaleShS(Real* Sh, int N, int NL, int NLp, int St, Real Even, Real Odd)
   __syncthreads();
 }
 
+/* LiftStepShS / ScaleShS for 32 lines and 256 threads: a thread keeps its line (lane) and the positions of its warp
+(K = warp + 8 j: a pointer stepped by 16 positions), the two line-end items are peeled (the polynomial extensions);
+the same operations on the same values */
+template <typename Real> __device__ __forceinline__ void
+LiftStepSh32(Real* Sh, int N, int NLp, int St, int Parity, Real Coef)
+{
+  const int Li = threadIdx.x & 31, W = threadIdx.x >> 5;
+  const int Half = Parity ? N / 2 : (N + 1) / 2;
+  const int S = St * NLp;
+  Real* X = Sh + Li;
+  auto Generic = [&](int I) {
+    Real L, R;
+    if (I > 0)
+      L = X[(I - 1) * S];
+    else
+    {
+      Real A = X[1 * S];
+      L = N >= 6 ? Real(3) * A - Real(3) * X[3 * S] + X[5 * S] : (N >= 4 ? Real(2) * A - X[3 * S] : A);
+    }
+    if (I + 1 < N)
+      R = X[(I + 1) * S];
+    else
+    {
+      Real A = X[(N - 2) * S];
+      R = N >= 6 ? Real(3) * A - Real(3) * X[(N - 4) * S] + X[(N - 6) * S] : (N >= 4 ? Real(2) * A - X[(N - 4) * S] : A);
+    }
+    X[I * S] += Coef * (L + R);
+  };
+  const int KLo = Parity ? 0 : 1;                                        // interior: I = 2 K + Parity > 0 ..
+  const int KHi = (2 * (Half - 1) + Parity + 1 < N) ? Half : Half - 1;  // .. and I + 1 < N
+  if (Half > 0)
+  {
+    if (!Parity && W == 0)
+      Generic(0);
+    if (KHi < Half && (Half - 1) % 8 == W && !(Half - 1 == 0 && !Parity))
+      Generic(2 * (Half - 1) + Parity);
+  }
+  int K = W < KLo ? W + 8 : W;
+  Real* P = X + (2 * K + Parity) * S;
+  for (; K < KHi; K += 8, P += 16 * S)
+  {
+    const Real L = P[-S], R = P[S];
+    P[0] += Coef * (L + R);
+  }
+  __syncthreads();
+}
+
+template <typename Real> __device__ __forceinline__ void
+ScaleSh32(Real* Sh, int N, int NLp, int St, Real Even, Real Odd)
+{
+  const int Li = threadIdx.x & 31, W = threadIdx.x >> 5;
+  const int S = St * NLp;
+  const Real F = (W & 1) ? Odd : Even; // I = W + 8 j: the parity of W
+  Real* P = Sh + Li + W * S;
+  for (int I = W; I < N; I += 8, P += 8 * S)
+    P[0] *= F;
+  __syncthreads();
+}
+
 /* Lines: line l = (i, j) with i = l % Ni, j = l / Ni starts at Base + i * Si + j * Sj; its samples are Sa
 apart. Mode 0: natural order; 1 (forward separable): stored in Mallat order (even samples first);
 2 (inverse separable): loaded from Mallat order. XMajor: consecutive positions are contiguous in memory
@@ -334,8 +393,9 @@ loading (inverse): position p of pass j = ctz(p) (q = p >> j odd) goes to ceil(E
 low pass p >> Kp to p >> Kp. Type conversion and centring of the input (forward) or output (inverse). */
 template <typename Ti, typename To, typename Real> __global__ void
 KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int NPasses,
-        int Forward, int XMajor, double OffInD, double OffOutD, int64_t OSa, int64_t OSi, int64_t OSj, int64_t OOff)
-{
+        int Forward, int XMajor, double OffInD, double OffOutD, int64_t OSa, int64_t OSi, int64_t OSj, int64_t OOff,
+        bool Fast32 = true)
+{ // Fast32: the 32-line path (LiftStepSh32) when the shape allows
   extern __shared__ unsigned char SmemRaw[];
   const double OffIn = -OffInD, OffOut = OffOutD;
   const int NLp = NL + 1;
@@ -371,6 +431,60 @@ KSepAll(const Ti* In, To* Out, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj
     const int Q = P >> J;
     return ((Ext[J] + 1) >> 1) + (Q >> 1);
   };
+  if (Nl == 32 && blockDim.x == 256 && !XMajor && N <= 256 && Fast32)
+  { /* 32 lines, 256 threads: a thread keeps line Li = lane and positions P = warp + 8 j (incremental addresses,
+    the Mallat order from a table) */
+    __shared__ int MQ[256]; // (static shared memory counts against the 96 KB the launches request)
+    for (int P = threadIdx.x; P < N; P += blockDim.x)
+      MQ[P] = Mallat(P);
+    const int Li = threadIdx.x & 31, W = threadIdx.x >> 5;
+    const Ti* Src = In + LBase[Li];
+    __syncthreads();
+    constexpr int LB = 8;
+    for (int P0 = W; P0 < N; P0 += 8 * LB)
+    {
+      Ti Vl[LB];
+#pragma unroll
+      for (int K = 0; K < LB; ++K)
+      {
+        const int P = P0 + 8 * K;
+        if (P < N)
+          Vl[K] = Src[int64_t(Forward ? P : MQ[P]) * Sa];
+      }
+#pragma unroll
+      for (int K = 0; K < LB; ++K)
+      {
+        const int P = P0 + 8 * K;
+        if (P < N)
+          A[P * NLp + Li] = AddOff<Real, Ti>(Vl[K], OffIn);
+      }
+    }
+    __syncthreads();
+    if (Forward)
+      for (int K = 0; K < Kp; ++K)
+      {
+        const int Nk = Ext[K], St = 1 << K;
+        LiftStepSh32(A, Nk, NLp, St, 1, Real(Alpha97));
+        LiftStepSh32(A, Nk, NLp, St, 0, Real(Beta97));
+        LiftStepSh32(A, Nk, NLp, St, 1, Real(Gamma97));
+        LiftStepSh32(A, Nk, NLp, St, 0, Real(Delta97));
+        ScaleSh32(A, Nk, NLp, St, Real(1.0 / K97), Real(K97));
+      }
+    else
+      for (int K = Kp - 1; K >= 0; --K)
+      {
+        const int Nk = Ext[K], St = 1 << K;
+        ScaleSh32(A, Nk, NLp, St, Real(K97), Real(1.0 / K97));
+        LiftStepSh32(A, Nk, NLp, St, 0, Real(-Delta97));
+        LiftStepSh32(A, Nk, NLp, St, 1, Real(-Gamma97));
+        LiftStepSh32(A, Nk, NLp, St, 0, Real(-Beta97));
+        LiftStepSh32(A, Nk, NLp, St, 1, Real(-Alpha97));
+      }
+    To* Dst = Out + OBase[Li];
+    for (int P = W; P < N; P += 8)
+      Dst[int64_t(Forward ? MQ[P] : P) * OSa] = AddOff<To, Real>(A[P * NLp + Li], OffOut);
+    return;
+  }
   constexpr int LB = 8; // loads in flight per thread before their shared-memory stores
   for (int I0 = threadIdx.x; I0 < Nl * N; I0 += LB * blockDim.x)
   {
