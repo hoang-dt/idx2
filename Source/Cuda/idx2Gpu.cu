@@ -9220,7 +9220,9 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   /* value range (for the header and the precision choice) */
   {
     const int NB = 1024;
-    static const int Every = getenv("IDX2GPU_STATS_EVERY") ? atoi(getenv("IDX2GPU_STATS_EVERY")) : 16;
+    // a sample of 1 chunk of 256 values in 64 (16: 2x the kernel time on Nyx, the same centre and precision choice to
+    // ~0.01%; the streams differ by ~0.0005%)
+    static const int Every = getenv("IDX2GPU_STATS_EVERY") ? atoi(getenv("IDX2GPU_STATS_EVERY")) : 64;
     if (D.F64Input)
       KMinMax<double><<<NB, 256, 0, S>>>((const double*)DIn, NVals, C.DMinMax, Every);
     else
