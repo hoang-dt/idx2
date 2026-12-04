@@ -208,7 +208,9 @@ decompress = process; best of 5 after a warm-up.
         (padding). KMoveUnits2 is at the DRAM floor (190 us for 90 MB). Decoder: reads the stored tails in place
         (GetRun2 over carried + stored words) instead of copying them behind the carried bytes. IDX2GPU_INPLACE=0:
         old path.
-  - [ ] G11g. KLift (per-axis kernel): 64-bit div/mod per element -> per-line bases (as KSepAll); helps both sides.
+  - [x] G11g. KLift (per-axis kernel): 64-bit div/mod per element -> per-line bases in shared memory, the stride-1
+        LiftStepShS/ScaleShS (shift indexing): Nyx encoder KLift 310 -> 201 us, decoder 378 -> 294 us, Miranda 130 -> 82 us;
+        byte-identical. 16 or 32 lines per block (instead of 8) slower.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
 - [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).

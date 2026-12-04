@@ -221,63 +221,6 @@ ScaleSh(Real* Sh, int N, int NL, int NLp, Real Even, Real Odd)
   __syncthreads();
 }
 
-/* Lines: line l = (i, j) with i = l % Ni, j = l / Ni starts at Base + i * Si + j * Sj; its samples are Sa
-apart. Mode 0: natural order; 1 (forward separable): stored in Mallat order (even samples first);
-2 (inverse separable): loaded from Mallat order. XMajor: consecutive positions are contiguous in memory
-(the load/store loops run along positions); otherwise consecutive lines are contiguous. */
-template <typename Real> __global__ void
-KLift(Real* Base, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int Forward,
-      int Mode, int XMajor)
-{
-  extern __shared__ unsigned char SmemRaw[];
-  Real* Sh = (Real*)SmemRaw;
-  const int NLp = NL + 1;
-  const int64_t L0 = int64_t(blockIdx.x) * NL;
-  const int Nl = int(min(int64_t(NL), NLines - L0));
-  const int H = (N + 1) / 2;
-  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
-  {
-    int Li, P;
-    if (XMajor) { Li = Idx / N; P = Idx % N; }
-    else { Li = Idx % Nl; P = Idx / Nl; }
-    int64_t L = L0 + Li;
-    const Real* Src = Base + (L % Ni) * Si + (L / Ni) * Sj;
-    int Q = (Mode == 2) ? ((P & 1) ? H + (P >> 1) : (P >> 1)) : P;
-    Sh[P * NLp + Li] = Src[Q * Sa];
-  }
-  __syncthreads();
-  if (Forward)
-  {
-    LiftStepSh(Sh, N, Nl, NLp, 1, Real(Alpha97));
-    LiftStepSh(Sh, N, Nl, NLp, 0, Real(Beta97));
-    LiftStepSh(Sh, N, Nl, NLp, 1, Real(Gamma97));
-    LiftStepSh(Sh, N, Nl, NLp, 0, Real(Delta97));
-    ScaleSh(Sh, N, Nl, NLp, Real(1.0 / K97), Real(K97));
-  }
-  else
-  {
-    ScaleSh(Sh, N, Nl, NLp, Real(K97), Real(1.0 / K97));
-    LiftStepSh(Sh, N, Nl, NLp, 0, Real(-Delta97));
-    LiftStepSh(Sh, N, Nl, NLp, 1, Real(-Gamma97));
-    LiftStepSh(Sh, N, Nl, NLp, 0, Real(-Beta97));
-    LiftStepSh(Sh, N, Nl, NLp, 1, Real(-Alpha97));
-  }
-  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
-  {
-    int Li, P;
-    if (XMajor) { Li = Idx / N; P = Idx % N; }
-    else { Li = Idx % Nl; P = Idx / Nl; }
-    int64_t L = L0 + Li;
-    Real* Dst = Base + (L % Ni) * Si + (L / Ni) * Sj;
-    int Q = (Mode == 1) ? ((P & 1) ? H + (P >> 1) : (P >> 1)) : P;
-    Dst[Q * Sa] = Sh[P * NLp + Li];
-  }
-}
-
-
-/* Separable axis: every pass of the 1D multi-level transform of NL lines in one launch (lines in shared
-memory; forward: lift the prefix, store it in Mallat order; inverse: the reverse), with the type conversion of
-the input (forward) or output (inverse). Lines: line l = (i, j) starts at i * Si + j * Sj, samples Sa apart. */
 /* lifting step / scaling on the lattice of stride St (positions I * St, I < N) of NL lines in shared memory */
 template <typename Real> __device__ __forceinline__ void
 LiftStepShS(Real* Sh, int N, int NL, int NLp, int St, int Parity, Real Coef)
@@ -322,6 +265,68 @@ ScaleShS(Real* Sh, int N, int NL, int NLp, int St, Real Even, Real Odd)
   }
   __syncthreads();
 }
+
+/* Lines: line l = (i, j) with i = l % Ni, j = l / Ni starts at Base + i * Si + j * Sj; its samples are Sa
+apart. Mode 0: natural order; 1 (forward separable): stored in Mallat order (even samples first);
+2 (inverse separable): loaded from Mallat order. XMajor: consecutive positions are contiguous in memory
+(the load/store loops run along positions); otherwise consecutive lines are contiguous. */
+template <typename Real> __global__ void
+KLift(Real* Base, int N, int64_t Sa, int Ni, int64_t Si, int64_t Sj, int64_t NLines, int NL, int Forward,
+      int Mode, int XMajor)
+{ // (per-line base addresses once per block, shift indexing for power-of-two line counts: the 64-bit div/mod and the
+  // integer divisions per element made it ALU-bound)
+  extern __shared__ unsigned char SmemRaw[];
+  Real* Sh = (Real*)SmemRaw;
+  __shared__ int64_t LBase[64]; // NL <= 64
+  const int NLp = NL + 1;
+  const int64_t L0 = int64_t(blockIdx.x) * NL;
+  const int Nl = int(min(int64_t(NL), NLines - L0));
+  const int H = (N + 1) / 2;
+  if (threadIdx.x < Nl)
+  {
+    const int64_t L = L0 + threadIdx.x;
+    LBase[threadIdx.x] = (L % Ni) * Si + (L / Ni) * Sj;
+  }
+  __syncthreads();
+  const bool P2 = !XMajor && (Nl & (Nl - 1)) == 0;
+  const int Lnl = __ffs(Nl) - 1;
+  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
+  {
+    int Li, P;
+    if (XMajor) { Li = Idx / N; P = Idx % N; }
+    else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
+    else { Li = Idx % Nl; P = Idx / Nl; }
+    const int Q = (Mode == 2) ? ((P & 1) ? H + (P >> 1) : (P >> 1)) : P;
+    Sh[P * NLp + Li] = Base[LBase[Li] + Q * Sa];
+  }
+  __syncthreads();
+  if (Forward)
+  {
+    LiftStepShS(Sh, N, Nl, NLp, 1, 1, Real(Alpha97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 0, Real(Beta97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 1, Real(Gamma97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 0, Real(Delta97));
+    ScaleShS(Sh, N, Nl, NLp, 1, Real(1.0 / K97), Real(K97));
+  }
+  else
+  {
+    ScaleShS(Sh, N, Nl, NLp, 1, Real(K97), Real(1.0 / K97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 0, Real(-Delta97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 1, Real(-Gamma97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 0, Real(-Beta97));
+    LiftStepShS(Sh, N, Nl, NLp, 1, 1, Real(-Alpha97));
+  }
+  for (int Idx = threadIdx.x; Idx < Nl * N; Idx += blockDim.x)
+  {
+    int Li, P;
+    if (XMajor) { Li = Idx / N; P = Idx % N; }
+    else if (P2) { Li = Idx & (Nl - 1); P = Idx >> Lnl; }
+    else { Li = Idx % Nl; P = Idx / Nl; }
+    const int Q = (Mode == 1) ? ((P & 1) ? H + (P >> 1) : (P >> 1)) : P;
+    Base[LBase[Li] + Q * Sa] = Sh[P * NLp + Li];
+  }
+}
+
 
 /* Separable axis: every pass of the 1D multi-level transform of NL lines in one launch. The passes work in place on
 the lattices of stride 2^k (as the coarsest level does); the Mallat order is applied when storing (forward) or
