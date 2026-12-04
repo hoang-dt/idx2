@@ -4233,8 +4233,10 @@ PackFrame(int Ep, int Cls, bool NeedM, uint32_t Sig, int Nd, uint64_t Dd)
 /* the records of the frames (a warp per unit, the units spread over the grid) and the histogram (one block of 32
 warps per SM, the histogram in shared memory) */
 __global__ void __launch_bounds__(1024)
-KRecordV(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ctr, int Batch, int NoHist)
-{
+KRecordV(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ctr, int Batch, int NoHist, int Compact = 1)
+{ // Compact: the significant nodes of a depth are queued per warp and framed 32 at a time (were framed in place with
+  // the other lanes of the 32-node chunk idle: ~14% of the lanes busy at Nyx 1e-4)
+  __shared__ int WQ[32][64]; // per warp: (node << 8) | plane
   extern __shared__ unsigned Hs[]; // [HistN], then the trees
   tree_desc* Trees = (tree_desc*)(Hs + HistN);
   for (int I = threadIdx.x; I < HistN; I += blockDim.x)
@@ -4267,6 +4269,55 @@ KRecordV(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ctr
       const int ND = T.NLeaves / T.NodeLeaves[D];
       const int8_t* Vd = B.V + Ui.NodeOff + T.VBase[D];
       int Run = 0;
+      if (Compact)
+      {
+        int* Qw = WQ[Wi];
+        int Qn = 0;
+        auto Frame = [&](int Cnt) { // frames of queue entries 0 .. Cnt - 1 (Cnt <= 32), records Run ..
+          if (Lane < Cnt)
+          {
+            const int Pk = Qw[Lane], N = Pk >> 8, Ep = Pk & 0xFF;
+            int Cls, Nd;
+            uint32_t Sig;
+            bool NeedM;
+            uint64_t Dd;
+            FrameSyms(B, T, Ui, D, N, Ep, &Cls, &Sig, &NeedM, &Nd, &Dd);
+            if (!NoHist)
+            {
+              if (NeedM)
+                atomicAdd(&Hs[HistKey(NDCtx + Cls * 6 + EpBucket(Ep), int(Sig))], 1u);
+              for (int J = 0; J < Nd; ++J)
+                atomicAdd(&Hs[HistKey(Cls * 32 + Ep, int((Dd >> (5 * J)) & 31))], 1u);
+            }
+            Rec[Base + Run + Lane] = PackFrame(Ep, Cls, NeedM, Sig, Nd, Dd);
+          }
+          Run += Cnt;
+        };
+        for (int N0 = 0; N0 < ND; N0 += 32)
+        {
+          const int N = N0 + Lane;
+          const int Ep = N < ND ? (D == 0 ? E - 1 : int(Vd[N])) : -1;
+          const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Ep >= 0);
+          if (Ep >= 0)
+            Qw[Qn + __popc(Bm & LtM)] = (N << 8) | Ep;
+          Qn += __popc(Bm);
+          __syncwarp();
+          if (Qn >= 32)
+          {
+            Frame(32);
+            const int Rest = Lane < Qn - 32 ? Qw[32 + Lane] : 0;
+            __syncwarp();
+            if (Lane < Qn - 32)
+              Qw[Lane] = Rest;
+            Qn -= 32;
+            __syncwarp();
+          }
+        }
+        if (Qn)
+          Frame(Qn);
+        __syncwarp();
+        continue;
+      }
       for (int N0 = 0; N0 < ND; N0 += 32)
       {
         const int N = N0 + Lane;
