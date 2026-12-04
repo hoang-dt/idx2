@@ -1,0 +1,117 @@
+---
+name: idx2-gpu
+description: Build, verify and benchmark the idx2 GPU (CUDA) codec on marie and compare it with cuSZ. Use when the user asks to "build the GPU codec", "benchmark idx2 on the GPU", "compare with cuSZ", "profile the GPU kernels", "check GPU vs CPU bits", or changes Source/Cuda/*.
+---
+
+# idx2 GPU codec (Source/Cuda, branch gpu-codec)
+
+Files: `idx2Gpu.cu` (kernels + codec), `idx2GpuPlan.cpp` (layout from the CPU's Finalize), `idx2Gpu.h` (stream header),
+`idx2GpuBench.cu` (RD + timing), `idx2GpuCheck.cu` (CPU cross-check; only meaningful for the v0 layout).
+Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scratch.duongh_ent/idx2bench on marie).
+
+## Build / run (marie, GPU 1 = RTX 6000 Ada)
+- `bash bench/sync.sh` (tars Source + bench to marie), then
+  `ssh marie "bash -c 'true; bash /home/scratch.duongh_ent/idx2bench/gpu_build.sh'"` -> build-gpu and build-gpu-nofmad
+  (CUDA 13.1, arch 86;89, nvCOMP from ext/nvcomp via -DIDX2_NVCOMP_DIR).
+- Bench: `idx2GpuBench <file> nx ny nz f32|f64 <reps >= 1> <sep -1|mask> <rel tol...>` prints JSON per tolerance
+  (reps 0 crashes). Env: IDX2GPU_DUMP=<prefix> (decoded arrays), IDX2GPU_DUMP_STREAM, IDX2GPU_DUMP_SIZES.
+- Sweeps: `gpu_sweep.sh gpu <name>` -> results/<name>.jsonl (cuSZ error bounds on 4 fields);
+  `gpu_cputol.sh` (the CPU v1.1 tolerances); `python bench/gpu/bd_gpu.py <gpu jsonl> <cusz jsonl> <rd.csv>`.
+- Profiling: `gpu_nsys.sh <nyx|hurricane|scale|miranda> <tol>` (kernel table; uses --force-export, a stale .sqlite
+  otherwise gives old numbers); `gpu_ncu.sh <kernel regex> <launch-skip>`; `gpu_ncusass.sh` + `ncu_hot.py` for
+  per-source-line stall samples.
+- A/B: `gpu_ab.sh` (srcA = another commit's tree). Marie is shared: runs vary +-10%; interleave A/B.
+- Encoder/decoder timeline: `gpu_trace.sh <field> <tol>` (every GPU op of the last Compress: start, duration, gap; host
+  gaps show as large `gap`). Quick check after a change: `bench/gpu/v5test.sh` (bytes + PSNR + speed, 4 fields x 3 tols;
+  a pure speed change must keep the bytes identical). `tm.sh <field> <tol> [build]` runs one case with IDX2GPU_TIMING.
+- Kernel analysis: `ncux.sh <kernel> <skip> <field> <tol>` (occupancy, IPC, DRAM bytes, FP64/FMA/ALU pipe use: tells
+  FP64-bound vs issue-bound vs memory-bound), `ncumem.sh`, `hotk.sh <kernel> <skip> <field> <tol>` (stall samples per
+  source line) then `src/bench/gpu/byinst.sh` (same, sorted by executed instructions).
+- rANS warp balance: `wstat.sh <field> <tol> <stepbal>` -> results/wstat_*.csv (per warp steps, symbols, units,
+  frames, encoder and decoder cycles from clock64; fit a cost model with numpy lstsq).
+- Encoder round tools (run from Windows: a wrapper doing `sshpass ... ssh duongh@marie "bash -c 'true; bash
+  /home/scratch.duongh_ent/idx2bench/src/bench/gpu/<script> <args>'"`): `bld.sh [save]` (incremental build-gpu; save =
+  keep the binary as bin/idx2GpuBench.base), `encab.sh [rounds] [fields]` (A/B baseline binary vs build-gpu: bytes,
+  PSNR, median enc/dec GB/s, B/A; alternates the run order per round: the 2nd run of a pair is often ~1-3% slower;
+  env EB, REPS), `etrace.sh nyx:1e-2,scale:1e-4` (encoder GPU time per kernel + span), `dtrace2.sh <cases>`
+  (decoder kernel times, baseline vs current), `envk.sh <cases> <kernels,comma> VAR=a VAR=b` (etrace per env setting),
+  `envrun.sh VAR=v,VAR2=w <script> <args>`, `stall.sh <kernel> <skip> <field> <tol>` (ncu: duration, IPC, waves,
+  block limits, stall reasons, DRAM bytes), `f2f.sh <names,comma>` (FP64-pipe SASS instructions per kernel),
+  `sass.sh <mangled part> <OPS,comma>` (SASS op counts), `umaxstat.sh` (coded-unit fraction per field/tol).
+  Arguments go through csh: no `|` or quotes in them (use commas).
+
+## Stream v5 (default; Source/Cuda/idx2Gpu.cu "Version 5")
+Encoder per level: Lift3F (KLift3F 3D / KLift2D XY, XY levels write units dense + a compact low pass, both record
+per-unit max |coefficient| into DUMax) -> KListEnc (units that may be non-empty) -> KEncode5 on the list (second
+stream, overlapping the next level). SCALE-size separable-z volumes: EncodeBands (z forward of a band of rows into an
+L2-sized buffer, then KLift2D from it).
+KEncode5 (per unit: node planes -> DV, raw tails, symbol counts, warp-partition cost) -> EncodeSymbols (KChains cuts
+the warps on the cost prefix, KRecord records the steps with a block per warp, KHist, KNormFreq builds the model on the
+device, KRansEnc backwards with exact reciprocal division; the host serializes the tables while it runs; KRansGather). Decoder: ParseModel (host) -> KClearLP -> KBfs<true> (32 rANS
+chains per warp, breadth-first frames) -> KRecon per level (dense unit-major output read by KLift3J/KLift2D via
+CoefAt). Encode v4 streams with IDX2GPU_V4=1 (both versions decode). A/B per version: bench/gpu/v5test.sh.
+Study tools: IDX2GPU_HIST=<file> + bench/gpu/gpu_hist.sh (context histograms, v4 encoder only for GHist).
+
+## Knobs (env)
+IDX2GPU_FUSED=0 (old per-axis path), IDX2GPU_EXACT_INV=1 (CPU axis order in the inverse), IDX2GPU_ANS=0,
+IDX2GPU_ANS_CS/STATES/SUB, IDX2GPU_F32_SHIFT (float transform if tol >= std 2^-shift; default 15 / 12 for f64 input),
+IDX2GPU_SEPBRICK (bricks along separable axes, default 16), IDX2GPU_SMALL (tile threshold for the per-axis path),
+IDX2GPU_STATS=7 (previous internal decoder, debug).
+v5: IDX2GPU_RANS_WARPSYMS (symbols per rANS warp, default 3600: ~22 B each), IDX2GPU_RANS_WARPFILL (warps wanted to
+fill the GPU, 1200), IDX2GPU_RANS_WARPBITS (longest chain, 131072 bits), IDX2GPU_BFS_WPB (decoder warps per block),
+IDX2GPU_DENSE=0 (level-array coefficients instead of unit-major), IDX2GPU_RECON_SPLIT=1 (empty units on a 2nd stream).
+Encoder: IDX2GPU_STEPBAL=0 (cut warps on symbols instead of the cost estimate), IDX2GPU_BALFR/BALSY (cost = frames x
+(BALFR + largest d count) + BALSY x symbols; 6/1), IDX2GPU_OLDREC=1 (warp-serial KBfs<false> recorder),
+IDX2GPU_SMALLXY=0 (small 3D levels: extract + 3 per-axis passes), IDX2GPU_ZSTEADY=0 (Z lifting all table-driven).
+High precision: IDX2GPU_DF64=0/1 (encoder transform in double-float vs double; default on when the device's
+FP32:FP64 ratio > 4, off in the nofmad build), IDX2GPU_DF64D (decoder). Debug: IDX2GPU_TIMING (rANS steps/activity),
+IDX2GPU_WARPSTAT=<csv>.
+
+## Pitfalls
+- Polynomial extension reads N - 2, N - 4, N - 6: a tile at the far end must start at <= N - 12.
+- Once a per-plane __syncthreads is removed, consecutive block scans must not share a buffer (nondeterministic decode).
+- FP64 is 1/64 rate on Ada: keep per-element double math (and double->float conversions) out of the kernels.
+- Streaming Z lifting: the lazy schedule (BuildZSched) needs the "stall near the end" rule; validate any change with
+  scratchpad zsched_test.py-style whole-line comparisons for N = 2..699.
+- 2D (XY-only) levels must be parallel over z-slices (grid.z), or small fields leave the GPU idle.
+- Never take the address of a kernel parameter struct (e.g. walker.Init(&A)): nvcc copies the whole param struct to
+  the stack (1.2 KB) and every field read goes to local memory. Check `cuobjdump --dump-resource-usage` STACK.
+- Arrays indexed with runtime indices (Lv[K] with K from a loop bound) live in local memory even if the hot loop is
+  unrolled elsewhere; spell bit masks instead.
+- Per-thread scattered gathers/scatters through LeafPos are transaction-bound: stage through shared memory and touch
+  global memory in raster order (InvLeaf table: raster index -> leaf).
+- rANS warps are latency-bound when few (low rates): one SM-wide block with many warps sharing the table copy beats
+  4-warp blocks (53 KB smem allows one block per SM).
+- ssh on marie: env vars cannot prefix commands inside the csh-quoted string; write a wrapper script (nsys_v4.sh).
+- Double-float (df64) arithmetic: build the error-free transforms from __fadd_rn/__fsub_rn/__fmul_rn. With plain
+  operators the default --fmad=true contracts hi*hi + e into an FMA after inlining and silently loses ~1 dB. Any
+  df64<->double conversion per element is FP64 work again: quantize/dequantize natively (FloorU32, split integers).
+- A kernel whose blocks use > 50 KB of shared memory runs one block per SM: size the blocks so the grid is one wave
+  (ceil(warps / SMs) warps per block); a second partial wave doubled the decoder's rANS time.
+- The rANS kernels take as long as their slowest warp: balance warps on cost (steps), not symbols. Sparse units have
+  few symbols per step (a round takes 1 + the largest d count of its 32 frames).
+- Decoder: `gpu_dtrace.sh <field> <tol>` is the decode-side timeline (gpu_trace.sh covers the encoder).
+- A kernel that grows past 64 registers drops to one 512-thread block per SM: check `res2.sh <mangled name part>`
+  (cuobjdump -res-usage) after adding per-thread state, and cap with __launch_bounds__(threads, 2).
+- rANS decode cost is dominated by the slot -> symbol search: the lookup tables are decoder-only (no format change);
+  more buckets are cheap. Blocks of KBfs hold up to 32 warps (launch_bounds 1024): keep the grid one wave.
+- Knobs: IDX2GPU_BANDMB (separable-z band buffer, 40; 0 = whole level), IDX2GPU_BANDL2=0, IDX2GPU_RECONLIST=0,
+  IDX2GPU_DECOVL=0, IDX2GPU_F32_SHIFT (float transform if tol >= std 2^-shift; default 17, 14 for f64 inputs).
+- Check launch geometry against the kernel: KMinMax was launched dim3(NB, 16) but never read blockIdx.y (16x work).
+- 64-bit div/mod per element (line index -> address) made KSepAll ALU-bound: precompute per-line bases.
+- Patching this file from Git Bash: python heredocs turn a backslash-n inside C strings into real newlines. Write patch
+  scripts with the Write tool and use raw strings (r'''...''') for code containing escapes.
+- `float(double kernel param)` next to a per-element use: nvcc rematerializes the F2F.F32.F64 from the constant bank
+  at every use under register pressure (FP64 pipe). Pass the float value as its own param (lift3_args::OffF, AddOffF).
+- Register-prefetch loops: the arithmetic placed right after a load forces the wait there, but moving it to the use
+  lets nvcc sink the loads (64-register cap) and the prefetch disappears (KLift3F 2.0 -> 2.4 ms). Measure both.
+- Optional per-element work in a hot kernel (KLift3F's per-unit maxima): even disabled at runtime it changed the
+  codegen (+14% instructions); make it a template instance and inline it in the steady Z pattern (not in Emit).
+- Grids with large static shared memory per warp: check waves (ncu "Waves Per SM", stall.sh). KRansEnc's 32 KB per
+  4-warp block ran 2272 warps in 1.33 waves (16-step staging: one wave). KHist is DRAM-bound: more warps don't help.
+- Stream v5 region order is free: the decoder only uses the header offsets (ModelOffset, SymOffset, PayloadOffset).
+  The encoder writes the stored tails in place after the tables (IDX2GPU_INPLACE=0: old order + payload copy).
+- Encoder knobs: IDX2GPU_UMAX=0 (no per-unit maxima / KListEnc), IDX2GPU_UMAXGATE (0.9: skip the maxima on 3D levels
+  when the last Compress found more non-empty units), IDX2GPU_UMAXSTAT=1 (print the coded fraction), IDX2GPU_EBANDMB
+  (40) / IDX2GPU_EBANDL2X (3: bands only if level 0 > 3x L2), IDX2GPU_EDENSE=0 (XY levels in the level array),
+  IDX2GPU_RANSCS (116 = pipelined KRansEncP<16>; 16, 32: KRansEnc), IDX2GPU_HISTB/HISTAGG (KHist variants).

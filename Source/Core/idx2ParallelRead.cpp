@@ -156,25 +156,37 @@ ParallelReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8
   if (!ChunkCacheIt)
     return idx2_Error(idx2_err_code::ChunkNotFound);
   chunk_cache* ChunkCache = ChunkCacheIt.Val;
+  /* the chunk caches of a file are created together when the file is first read, so this pointer
+  stays valid while the lock is released below */
+  while (ChunkCache->Loading)
+    D->ChunkLoaded.wait(Lock);
   if (Size(ChunkCache->ChunkStream.Stream) == 0) // chunk has not been loaded
   {
     timer IOTimer;
     StartTimer(&IOTimer);
-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
-    if (!Fp)
-      return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
-    i32 ChunkPos = ChunkCache->ChunkPos;
-    i64 ChunkOffset = ChunkPos > 0 ? FileCache->ChunkOffsets[ChunkPos - 1] : 0;
-    i64 ChunkSize = FileCache->ChunkOffsets[ChunkPos] - ChunkOffset;
-    idx2_FSeek(Fp, ChunkOffset, SEEK_SET);
     bitstream ChunkStream;
-    // NOTE: not a memory leak since we will keep track of this in ChunkCache
-    InitWrite(&ChunkStream, ChunkSize);
-    ReadBuffer(Fp, &ChunkStream.Stream);
+    {
+      idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+      if (!Fp)
+        return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
+      i32 ChunkPos = ChunkCache->ChunkPos;
+      i64 ChunkOffset = ChunkPos > 0 ? FileCache->ChunkOffsets[ChunkPos - 1] : 0;
+      i64 ChunkSize = FileCache->ChunkOffsets[ChunkPos] - ChunkOffset;
+      idx2_FSeek(Fp, ChunkOffset, SEEK_SET);
+      // NOTE: not a memory leak since we will keep track of this in ChunkCache
+      InitWrite(&ChunkStream, ChunkSize);
+      ReadBuffer(Fp, &ChunkStream.Stream);
+    }
     D->BytesData_ += Size(ChunkStream.Stream);
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);
+    /* parse (and decompress) without holding the lock; other threads that need this chunk wait */
+    ChunkCache->Loading = true;
+    Lock.unlock();
     // TODO: check for error
     DecompressChunk(&ChunkStream, ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
+    Lock.lock();
+    ChunkCache->Loading = false;
+    D->ChunkLoaded.notify_all();
   }
 
   return *ChunkCache;
@@ -277,7 +289,7 @@ ParallelReadFileExponents(const idx2_file& Idx2,
       idx2_err_code::SizeMismatched, "number of chunks is either %d or %d\n", NChunks, NChunks2);
 
   // NOTE: this should no longer be true if a file stores more than one level
-  if (NChunks % Size(Idx2.Subbands) != 0)
+  if (!IsV11(Idx2) && NChunks % Size(Idx2.Subbands) != 0)
     return idx2_Error(idx2_err_code::SizeMismatched,
                       "number of chunks = %d is not divisible by number of subbands which is %d\n",
                       NChunks,

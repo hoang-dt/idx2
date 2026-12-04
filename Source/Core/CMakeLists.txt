@@ -30,6 +30,7 @@ set(IDX2_CORE_HEADER_FILES
   Function.h
   HashSet.h
   HashTable.h
+  idx2BrickCoder.h
   idx2Common.h
   idx2Decode.h
   idx2Encode.h
@@ -73,6 +74,7 @@ set(IDX2_CORE_SOURCE_FILES
   DataSet.cpp
   FileSystem.cpp
   Format.cpp
+  idx2BrickCoder.cpp
   idx2Common.cpp
   idx2Decode.cpp
   idx2ParallelDecode.cpp

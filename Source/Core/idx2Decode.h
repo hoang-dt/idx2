@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Expected.h"
 #include "HashTable.h"
 #include "Volume.h"
 #include "idx2Common.h"
@@ -39,6 +40,7 @@ struct decode_data
   BS::thread_pool ThreadPool;
 
   std::mutex FileCacheMutex;
+  std::condition_variable ChunkLoaded; // signaled when a chunk has been decompressed
   std::mutex BrickPoolMutex;
   std::mutex Mutex;
   std::condition_variable AllTasksDone;
@@ -74,6 +76,23 @@ ParallelDecode(const idx2_file& Idx2, const params& P, buffer* OutBuf = nullptr)
 
 void
 DecompressBufZstd(const buffer& Input, buffer* Output);
+
+/* v1.1 helpers shared by the serial and the parallel decoders (see idx2BrickCoder.h) */
+int
+DecodeCutV11(const idx2_file& Idx2, f64 Tolerance);
+
+error<idx2_err_code>
+DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf);
+
+expected<bool, idx2_err_code>
+DecodeSubbandV11(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int CutDec,
+                 const subband& S, volume* BVol, const v3i& Valid3, bool Parallel,
+                 const v3i& Origin3 = v3i(0), const v3i* LevelDims3 = nullptr,
+                 const v3i& GlobalOrigin3 = v3i(0));
+
+void
+CopyFromParentV11(const idx2_file& Idx2, const subband& S, const v3i& Brick3, const v3i& Valid3,
+                  const volume& PVol, volume* BVol);
 
 void
 DecompressBufZstd(const buffer& Input, bitstream* Output);

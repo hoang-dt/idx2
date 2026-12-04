@@ -54,6 +54,9 @@ ParseDecodeOptions(int Argc, cstr* Argv, params* P)
   }
 
   P->ParallelDecode = OptExists(Argc, Argv, "--parallel");
+  OptVal(Argc, Argv, "--threads", &P->NThreads);
+  if (P->NThreads > 1)
+    P->ParallelDecode = true;
 }
 
 
@@ -162,9 +165,42 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
 
   // Parse the optional version (--version)
   OptVal(Argc, Argv, "--version", &P->Version);
+  // Parse the wavelet (--wavelet cdf53|cdf97), only used by format version 1.1
+  char Wavelet[16] = {};
+  if (OptVal(Argc, Argv, "--wavelet", Wavelet))
+  {
+    if (strcmp(Wavelet, "cdf97") == 0 || strcmp(Wavelet, "97") == 0)
+      P->WaveletKind = 1;
+    else if (strcmp(Wavelet, "cdf53") == 0 || strcmp(Wavelet, "53") == 0)
+      P->WaveletKind = 0;
+    else
+      idx2_ExitIf(true, "Unsupported wavelet (use cdf53 or cdf97)\n");
+  }
   // Parse the optional output directory (--out_dir)
   OptVal(Argc, Argv, "--out_dir", &P->OutDir);
 
+  // Parse the transform domain (--transform global|brick), v1.1 only
+  char Domain[16] = {};
+  if (OptVal(Argc, Argv, "--transform", Domain))
+    P->GlobalTransform = strcmp(Domain, "brick") == 0 ? 0 : 1;
+
+  // Parse the separable axes (--separable none|auto|x|y|z|xy|...), v1.1 global transform only
+  char Sep[16] = {};
+  if (OptVal(Argc, Argv, "--separable", Sep))
+  {
+    if (strcmp(Sep, "auto") == 0)
+      P->SeparableAxes = -1;
+    else
+    {
+      P->SeparableAxes = 0;
+      for (const char* C = Sep; *C; ++C)
+        if (*C >= 'x' && *C <= 'z')
+          P->SeparableAxes |= 1 << (*C - 'x');
+    }
+  }
+
+  // Parse the number of threads (--threads), v1.1 only
+  OptVal(Argc, Argv, "--threads", &P->NThreads);
 }
 
 
@@ -219,6 +255,8 @@ SetParams(idx2_file* Idx2, params* P)
   SetName(Idx2, P->Meta.Name);
   SetField(Idx2, P->Meta.Field);
   SetVersion(Idx2, P->Version);
+  Idx2->WaveletKind = i8(P->WaveletKind);
+  Idx2->GlobalTransform = i8(P->GlobalTransform);
   SetDimensions(Idx2, P->Meta.Dims3);
   SetDataType(Idx2, P->Meta.DType);
   SetBrickSize(Idx2, P->BrickDims3);
@@ -289,7 +327,7 @@ Idx2App(int Argc, const char* Argv[])
       //      error Result = ReadVolume(P.Meta.File, P.Meta.Dims3, P.Meta.DType, &Vol.Vol);
       idx2_ExitIfError(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, &Vol, map_mode::Read));
       brick_copier Copier(&Vol.Vol);
-      if (P.Version == v2i(1, 0))
+      if (P.Version[0] == 1)
       {
         idx2_ExitIfError(Encode(&Idx2, P, Copier));
       }
@@ -337,7 +375,39 @@ Idx2App(int Argc, const char* Argv[])
 }
 
 #if !VISUS_IDX2 // visus will have a different entry point
+#if defined(__linux__)
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+/* With more than one thread, run with OMP_WAIT_POLICY=passive unless the user chose a policy. The
+encoder and decoder alternate many short OpenMP regions with work on their own thread pool; with the
+default (spinning) policy the idle OpenMP threads keep every core busy, so any other process on one
+of the cores (or the pool threads) preempts a thread that the next barrier waits for: 16-thread runs
+on a shared machine were 1.2-3x slower. libgomp reads the policy when it is loaded, before main, so
+the process re-executes itself once with the variable set. */
+static void
+SetPassiveWaitPolicy(int Argc, const char* Argv[])
+{
+  if (getenv("OMP_WAIT_POLICY") || getenv("IDX2_NO_REEXEC"))
+    return;
+  int Threads = 1;
+  for (int I = 1; I + 1 < Argc; ++I)
+    if (strcmp(Argv[I], "--threads") == 0)
+      Threads = atoi(Argv[I + 1]);
+  if (Threads <= 1)
+    return;
+  setenv("OMP_WAIT_POLICY", "passive", 1);
+  setenv("IDX2_NO_REEXEC", "1", 1);
+  execv("/proc/self/exe", (char* const*)Argv);
+  /* exec failed: carry on with the default policy */
+}
+#endif
+
 int main(int Argc, const char* Argv[]) {
+#if defined(__linux__)
+  SetPassiveWaitPolicy(Argc, Argv);
+#endif
   return Idx2App(Argc, Argv);
 }
 #endif

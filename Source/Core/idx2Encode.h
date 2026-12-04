@@ -48,6 +48,7 @@ struct channel
   u64 LastChunk = 0;     // current chunk
   u64 LastBrick = 0;
   i32 NBricks = 0;
+  array<u8> Ready;       // (v1.1) the assembled (and possibly compressed) chunk, prepared in parallel
 };
 
 
@@ -114,6 +115,14 @@ struct encode_data
   //bitstream BlockStream; // only used by v0.1
   array<t2<u32, channel*>> SortedChannels;
   array<sub_channel_info> SortedSubChannels;
+  /* v1.1 parallel encoding: when set, the encoded brick subbands are serialized here instead of
+  being written to the channels (they are replayed later, in order, by the main thread) */
+  array<u8>* Recorder = nullptr;
+  /* v1.1 parallel encoding: bricks on StopLevel do not pass their low pass subband to a parent but
+  save it in TopLLL (dims TopLLLDims); -1 means no stop level */
+  i8 StopLevel = -1;
+  array<f64>* TopLLL = nullptr;
+  v3i TopLLLDims = v3i(0);
 };
 
 
