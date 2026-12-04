@@ -299,6 +299,13 @@ decompress = process; best of 5 after a warm-up.
     - [-] Batching KLift2D's / KSepAll's loads before their shared stores: no change (the compiler already did).
     - [-] KSepAll alternatives: a thread per line in shared memory (no barriers; 8 warps/SM: 2.23 ms vs 1.5), the
           line in registers fully unrolled (199 registers, 8 warps/SM: 2.66 ms). Occupancy wins over instructions here.
+    - [-] KLift2DW with 16-row tiles (12 KB windows, 2x blocks/SM): slower (1.58 vs 1.32 ms; Y halo 1.5x).
+    - [-] KLift3F interior X/Y lifting by warps (rows of 40: 2 samples per lane; columns of 24: a lane per sample):
+          2.63 vs 2.02 ms (more instructions in total: 20 lanes x 2 samples per warp-instruction vs a thread per line).
+          KLift3F is issue-bound as much as latency-bound.
+    - [-] KLift3F next batch by cp.async straight into the tile (issued after the X/Y lifting has read it, centring
+          as a pass over the thread's own samples): 2.39 ms (UMax instance) / unchanged (other); 16 bytes of stack.
+          54% of KLift3F's stall samples are on the register prefetch's offset add (it waits for DRAM right there).
   - [ ] G12f. KEncode5 (Nyx 1.34 ms, DRAM 75%: reads 554 MB): fuse with the lifting or narrower input.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
