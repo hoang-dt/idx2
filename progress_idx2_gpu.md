@@ -180,18 +180,34 @@ decompress = process; best of 5 after a warm-up.
   Baseline (v14) encode time split: Nyx 1e-2 3.7 ms = KLift3F 2.0 + KEncode5 0.89 + level-1 per-axis 0.6; Nyx 1e-6
   7.6 ms adds rANS stage 3.3 ms (KRansEnc 1.2, KRecord 0.93, KHist 0.46, D2D copies 0.32, KMoveUnits 0.19); SCALE 1e-2
   5.3 ms = KLift2D 2.2 + KSepAll 1.55 + KEncode5 1.25.
-  - [~] G11a. KLift3F float(Off) rematerialized per element as F2F.F32.F64 (FP64 pipe 28%, IPC 1.35 vs KLift3J 2.39):
-        offset converted on the host (AddOffF); same for KLift2D/KLift3J/KLift3I.
-  - [ ] G11b. rANS encoder grid waves (decoder lesson): KRansEnc 32 KB smem per 4-warp block = 3 blocks/SM -> 2272
-        warps take 1.33 waves; KHist 256 blocks of 8 warps with 80 KB smem = 1.8 waves. Fix: 16-step staging (one
-        wave), KHist one block of 32 warps per SM.
-  - [ ] G11c. separable z in L2-sized bands (mirror of SepAllBand): z forward of a band of rows (+ halo rows) into the
-        band buffer, then KLift2D forward from it (SCALE/Hurricane: saves a write + read of the volume).
-  - [ ] G11d. non-empty units only in KEncode5 (mirror of the KRecon list): per-unit max |coefficient| from the
-        lifting -> units surely below the cut are skipped (outputs zeroed by memset); low rates.
+  - [x] G11a. KLift3F float(Off) rematerialized per element as F2F.F32.F64 (FP64 pipe 28%, IPC 1.35 vs KLift3J 2.39):
+        offset converted on the host (AddOffF) in the forward kernels. No measurable gain (KLift3F is bound by load
+        latency + barriers, not FP64); kept as a cleanup. In the inverse kernels it read ~2% slower (reverted there).
+  - [x] G11b. rANS encoder grid waves (decoder lesson): KRansEnc 32 KB smem per 4-warp block = 3 blocks/SM -> 2272
+        warps took 1.33 waves. 16-step staging: one wave, KRansEnc -32% (Nyx 1e-6 1216 -> 825 us), encode +1.8%.
+        KHist: one 32-warp block per SM made no difference: it is at the DRAM floor (96%, 315 MB of symbols at Nyx
+        1e-6); run- and warp-aggregated atomics: no change / slower. KRecord: 80% DRAM (writes the symbols).
+  - [x] G11c. separable z in L2-sized bands (mirror of SepAllBand): z forward of a band of rows (+ 4 halo rows each side,
+        the far-end rule) into the band buffer, then KLift2D forward from it. SCALE: KLift2D 2.2 -> 1.65 ms; KSepAll
+        unchanged (instruction/latency bound; under ncu the band stays in L2). Hurricane (100 MB ~ one L2): slower
+        (halo rows, launches) -> bands only when the level-0 array > 3x L2 (IDX2GPU_EBANDL2X, IDX2GPU_EBANDMB).
+  - [x] G11d. non-empty units only in KEncode5 (mirror of the KRecon list): per-unit max |coefficient| from the
+        lifting (warp-reduced per brick row, atomicMax), KListEnc keeps the units with max x (largest subband weight
+        x 1.001) >= 0.999 (1 - rounding) 2^cut, the others get empty outputs (Sizes rows by memset). Byte-identical.
+        Nyx 1e-2: KEncode5 885 -> 320 us (+17% encode); candidates at level 0: Nyx 15% (1e-2) .. 100% (3e-5),
+        Hurricane 57% .. 100%, SCALE 33% .. 100%, Miranda 12% (1e-2) .. 51% (1e-6). Tracking cost in KLift3F: +8.7%
+        with a per-emit check -> +2.2% with the steady Z pattern inlined (pair parities known, one brick-end test per
+        pair) and a separate template instance; skipped on 3D-lifted levels when the previous Compress found > 90%
+        of the level's units non-empty (KEncode5 counts them; IDX2GPU_UMAXGATE). tol/std does not predict the
+        fraction (Miranda 51% at 2^-15.5, Hurricane 57% at 2^-4.9).
   - [ ] G11e. KLift3F writes the dense unit-major layout + a compact low pass (mirror of the decoder's slots): KEncode5
         reads units contiguously, the next level reads a compact low pass (Nyx level 1: 220 -> ~145 us as decoded).
-  - [ ] G11f. container: tails written in place (no 100 MB D2D copy at high rates, fewer memsets).
+  - [x] G11f. container: stored tails moved in place right after the tables (layout: tables, tails, model, symbols; the
+        header has every offset, so old streams still decode); word-wise move (KUnitEnds zeroes each unit's end words,
+        interior words stored). No 90 MB D2D copy / memset at high rates (Nyx 1e-6 6.97 -> 6.69 ms); sizes +-8 bytes
+        (padding). KMoveUnits2 is at the DRAM floor (190 us for 90 MB). Decoder: reads the stored tails in place
+        (GetRun2 over carried + stored words) instead of copying them behind the carried bytes. IDX2GPU_INPLACE=0:
+        old path.
   - [ ] G11g. KLift (per-axis kernel): 64-bit div/mod per element -> per-line bases (as KSepAll); helps both sides.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.

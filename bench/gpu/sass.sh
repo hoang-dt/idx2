@@ -6,5 +6,5 @@ O=/tmp/idx2bench/sass.txt; mkdir -p /tmp/idx2bench
 cuobjdump -sass -arch sm_89 $L 2>/dev/null | awk -v k="$1" '/Function : /{p = index($0, k) > 0} p' > $O
 echo "lines $(wc -l < $O)"
 grep -m3 "Function :" $O
-P=${2:-"DADD|DMUL|DFMA|F2F|I2F.F64|F2I.F64|DSETP"}
+P=$(echo ${2:-DADD,DMUL,DFMA,F2F,I2F.F64,F2I.F64,DSETP} | tr , "|")
 grep -oE "($P)[A-Z0-9_.]*" $O | sort | uniq -c | sort -rn | head -20

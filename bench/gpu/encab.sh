@@ -20,7 +20,8 @@ for F in $FL; do
     miranda) Ar="$D/miranda-velocityx-[384-384-256]-Float64.raw 384 384 256 f64";;
   esac
   for I in $(seq $R); do
-    for V in A B; do
+    ORD="A B"; [ $((I % 2)) = 0 ] && ORD="B A" # alternate the order (the second run of a pair is often slower)
+    for V in $ORD; do
       if [ $V = A ]; then X=$BA; else X=$BB; fi
       $X $Ar ${REPS:-3} -1 $EB 2>/dev/null | grep '^{' | sed "s#^{#{\"f\":\"$F\",\"v\":\"$V\",#" >> $O/r.jsonl
     done

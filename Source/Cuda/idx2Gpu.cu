@@ -750,7 +750,49 @@ struct lift3_args
   int ZKa = 0, ZKb = -1, ZPar = 0; // Z schedule steady range [ZKa, ZKb]: groups K of parity ZPar run the fixed
                                    // pattern (steps 0..3 at K - 1 .. K - 4, emit K - 4, K - 3), the others nothing
   float OffF = 0;                  // float(Off) (AddOffF)
+  uint32_t* UMax = nullptr;        // forward: max |coefficient| per unit (float bits, atomicMax), unit map in Dn
 };
+
+template <typename Real> __device__ __forceinline__ float
+AbsF(Real V)
+{
+  return fabsf(float(V));
+}
+
+/* forward lifting, per-unit maxima: lanes hold the max |coefficient| of their column (one row y, x = x0 + lane) over a
+z range of one brick; lanes of the same brick and x parity are combined, one atomic per (brick, x parity). Z: a slice
+of the brick row, Zpar: the z parity of the values (lifted z). Uniform per warp (shuffles). */
+__device__ __forceinline__ void
+UnitMaxWarp(const lift3_args& A, int X, int Y, int Z, int Zpar, float M)
+{
+  const int Lane = threadIdx.x & 31;
+  const int Bw = min(32, 1 << A.Dn.Lb[0]);
+  for (int Mk = 2; Mk < Bw; Mk <<= 1)
+    M = fmaxf(M, __shfl_xor_sync(0xFFFFFFFFu, M, Mk));
+  if (M > 0.f && (Lane & (Bw - 1)) < 2)
+  {
+    const int Code = ((A.Axes & 1) ? (X & 1) : 0) | ((A.Axes & 2) ? (Y & 1) << 1 : 0) | ((A.Axes & 4) ? Zpar << 2 : 0);
+    if (Code)
+    {
+      const int Bk = (X >> A.Dn.Lb[0]) + A.Dn.NBx * ((Y >> A.Dn.Lb[1]) + A.Dn.NBy * (Z >> A.Dn.Lb[2]));
+      atomicMax(&A.UMax[A.Dn.SubU[Code] + Bk], __float_as_uint(M));
+    }
+  }
+}
+
+/* the same for one lane (columns that do not fill a warp row) */
+__device__ __forceinline__ void
+UnitMaxLane(const lift3_args& A, int X, int Y, int Z, int Zpar, float M)
+{
+  if (!(M > 0.f))
+    return;
+  const int Code = ((A.Axes & 1) ? (X & 1) : 0) | ((A.Axes & 2) ? (Y & 1) << 1 : 0) | ((A.Axes & 4) ? Zpar << 2 : 0);
+  if (Code)
+  {
+    const int Bk = (X >> A.Dn.Lb[0]) + A.Dn.NBx * ((Y >> A.Dn.Lb[1]) + A.Dn.NBy * (Z >> A.Dn.Lb[2]));
+    atomicMax(&A.UMax[A.Dn.SubU[Code] + Bk], __float_as_uint(M));
+  }
+}
 
 /* Z lifting after sample K entered the ring: the steady pattern in straight-line code, the table elsewhere (same ops,
 same order) */
@@ -854,7 +896,7 @@ SlotGet(coef_slot<Real>& S, const lift3_args& A, const Real* C, const Real* Low,
 }
 
 /* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting */
-template <typename Ti, typename Real, int TX, int TY, int NB> __global__ void __launch_bounds__(TX * TY)
+template <typename Ti, typename Real, int TX, int TY, int NB, bool UM = false> __global__ void __launch_bounds__(TX * TY)
 KLift3F(const Ti* In, Real* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
@@ -881,9 +923,27 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   Real* Rg = Ring + Tid;
   const int64_t Plane = int64_t(A.Nx) * A.Ny;
   Real* const OutCol = Out + (int64_t(Y) * A.Nx + X); // this thread's column
+  float Mx0 = 0.f, Mx1 = 0.f; // UMax: this column's max |coefficient| in the current z brick (even, odd z)
+  const int Bzm = (1 << A.Dn.Lb[2]) - 1;
   auto Emit = [&](int O) {
     if (Mine)
-      OutCol[O * Plane] = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
+    {
+      const Real V = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
+      OutCol[O * Plane] = V;
+      if (UM)
+      {
+        if (O & 1)
+          Mx1 = fmaxf(Mx1, AbsF(V));
+        else
+          Mx0 = fmaxf(Mx0, AbsF(V));
+      }
+    }
+    if (UM && ((O & Bzm) == Bzm || O + 1 == A.Nz))
+    { // the brick row along z is complete (emits are in order, block-uniform)
+      UnitMaxWarp(A, X, Y, O, 0, Mx0);
+      UnitMaxWarp(A, X, Y, O, 1, Mx1);
+      Mx0 = Mx1 = 0.f;
+    }
   };
   constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
   const Ti* Ip[PF]; // the next batch's first slice, per prefetch slot (advanced by NB slices per batch)
@@ -949,7 +1009,48 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
       if (LiftZ)
       {
         Rg[(K & (ZRing - 1)) * NT] = V[Bs];
-        ZStep(A, K, Cz, Rg, NT, Emit);
+        if (UM && K >= A.ZKa && K <= A.ZKb)
+        { // ZStep's steady pattern with the maxima inline: the pair (K - 4, K - 3) has the parities (ZPar, !ZPar); a
+          // brick row ends at an odd z: after the pair when ZPar = 0, between its samples when ZPar = 1
+          if ((K & 1) == A.ZPar)
+          {
+            Rg[((K - 1) & (ZRing - 1)) * NT] += Cz[0] * (ZAt(Rg, NT, K - 2) + ZAt(Rg, NT, K));
+            Rg[((K - 2) & (ZRing - 1)) * NT] += Cz[1] * (ZAt(Rg, NT, K - 3) + ZAt(Rg, NT, K - 1));
+            Rg[((K - 3) & (ZRing - 1)) * NT] += Cz[2] * (ZAt(Rg, NT, K - 4) + ZAt(Rg, NT, K - 2));
+            Rg[((K - 4) & (ZRing - 1)) * NT] += Cz[3] * (ZAt(Rg, NT, K - 5) + ZAt(Rg, NT, K - 3));
+            const Real V1 = ZAt(Rg, NT, K - 4) * (A.ZPar ? Real(K97) : Real(1.0 / K97));
+            const Real V2 = ZAt(Rg, NT, K - 3) * (A.ZPar ? Real(1.0 / K97) : Real(K97));
+            if (Mine)
+            {
+              OutCol[(K - 4) * Plane] = V1;
+              OutCol[(K - 3) * Plane] = V2;
+            }
+            if (A.ZPar)
+            {
+              Mx1 = fmaxf(Mx1, AbsF(V1));
+              if (((K - 4) & Bzm) == Bzm)
+              {
+                UnitMaxWarp(A, X, Y, K - 4, 0, Mx0);
+                UnitMaxWarp(A, X, Y, K - 4, 1, Mx1);
+                Mx0 = Mx1 = 0.f;
+              }
+              Mx0 = fmaxf(Mx0, AbsF(V2));
+            }
+            else
+            {
+              Mx0 = fmaxf(Mx0, AbsF(V1));
+              Mx1 = fmaxf(Mx1, AbsF(V2));
+              if (((K - 3) & Bzm) == Bzm)
+              {
+                UnitMaxWarp(A, X, Y, K - 3, 0, Mx0);
+                UnitMaxWarp(A, X, Y, K - 3, 1, Mx1);
+                Mx0 = Mx1 = 0.f;
+              }
+            }
+          }
+        }
+        else
+          ZStep(A, K, Cz, Rg, NT, Emit);
       }
       else if (Mine)
         Out[K * Plane + int64_t(Y) * A.Nx + X] = V[Bs];
@@ -1224,13 +1325,23 @@ KLift2D(const Ti* In, const Real* Low, To* Out, lift3_args A)
       const int Jy = Idx / Nox, Jx = Idx - Jy * Nox;
       const Real* Ts = T + ((Oy + Jy) * Ld + Ox + Jx);
       To* Dst = Out + (K0 * OPlane + int64_t(Y0 + Jy - A.OutY0) * A.Nx + X0 + Jx);
+      float Mi = 0.f;
 #pragma unroll
       for (int Bs = 0; Bs < NB; ++Bs)
         if (Bs < Nb)
         {
           const Real V = Ts[Bs * SS];
           Dst[Bs * OPlane] = Fwd ? To(V) : AddOff<To, Real>(V, A.Off);
+          if (Fwd)
+            Mi = fmaxf(Mi, AbsF(V));
         }
+      if (Fwd && A.UMax)
+      { // z is not lifted here: the batch's slices belong to one brick row
+        if (Nox == TX)
+          UnitMaxWarp(A, X0 + Jx, Y0 + Jy, K0, 0, Mi); // a warp = one tile row
+        else
+          UnitMaxLane(A, X0 + Jx, Y0 + Jy, K0, 0, Mi);
+      }
     }
     __syncthreads();
   }
@@ -1630,6 +1741,7 @@ struct enc_out
   uint64_t* Cursor;
   uint64_t ScratchBits;
   int* Error;
+  uint32_t* NonEmpty = nullptr; // v5: count of the level's non-empty units (the per-unit maxima heuristic)
 };
 
 /* Last existing child of internal group Gi at depth Dp (child index, -1: none) */
@@ -2381,7 +2493,24 @@ struct dec_in
   const uint32_t* Payload;
   double RecOffset;
   int Stats, Level; // unused (statistics of the former layout)
+  const uint32_t* Payload1 = nullptr; // v5: payload words >= PayWs (the stored part, read in place in the stream)
+  uint64_t PayWs = ~uint64_t(0);      // ... words below: Payload (the bytes the rANS states carry)
 };
+
+/* GetRun over a payload split at word Ws: words [0, Ws) in W0, the others at W1 + (w - Ws) */
+__device__ __forceinline__ uint32_t
+GetRun2(const uint32_t* W0, const uint32_t* W1, uint64_t Ws, uint64_t Off, int Len)
+{
+  if (Len <= 0)
+    return 0;
+  const uint64_t Wd = Off >> 5;
+  const int Sh = int(Off & 31);
+  uint64_t X = __ldg(Wd < Ws ? W0 + Wd : W1 + (Wd - Ws));
+  if (Sh + Len > 32)
+    X |= uint64_t(__ldg(Wd + 1 < Ws ? W0 + Wd + 1 : W1 + (Wd + 1 - Ws))) << 32;
+  const uint32_t R = uint32_t(X >> Sh);
+  return Len == 32 ? R : (R & ((1u << Len) - 1));
+}
 
 constexpr int StatCls = 40;
 constexpr int StatRel = 8;
@@ -3530,8 +3659,8 @@ KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uin
 /* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits) */
 template <typename Real> __global__ void __launch_bounds__(256, 4)
 KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
-         uint32_t* Cnt, uint32_t* CntW, int SigBytes)
-{ // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
+         uint32_t* Cnt, uint32_t* CntW, int SigBytes, const int* List, const int* ListCnt)
+{ // List: the blocks (Bk * NSub + Sub) to code (the others are empty, written by KListEnc); block i codes List[i] // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
   extern __shared__ unsigned char SmemRaw[];
   int8_t* Sig = (int8_t*)SmemRaw;
   Real* Vs = (Real*)(SmemRaw + SigBytes);
@@ -3546,7 +3675,14 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
     SMxd = 0;
   }
   const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
-  const int Sub = blockIdx.x % La.NSub, Bk = blockIdx.x / La.NSub;
+  int Bi = blockIdx.x;
+  if (List)
+  {
+    if (Bi >= *ListCnt)
+      return;
+    Bi = __ldg(&List[Bi]);
+  }
+  const int Sub = Bi % La.NSub, Bk = Bi / La.NSub;
   unit_geo G;
   UnitGeo(Tb, La, Bk, Sub, &G);
   const tree_desc& T = *G.T;
@@ -3927,6 +4063,8 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   if (Tid == 0)
   {
     Out.Exps[G.Unit] = uint8_t(Root + 1);
+    if (Out.NonEmpty)
+      atomicAdd(Out.NonEmpty, 1u);
     Out.Sizes[int64_t(G.Unit) * MaxNP] = uint32_t(Tot);
     for (int Pl = 1; Pl < MaxNP; ++Pl)
       Out.Sizes[int64_t(G.Unit) * MaxNP + Pl] = 0;
@@ -4021,7 +4159,7 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
   for (int K = 0; K < LPT; ++K)
   {
     const int L = Lv[K] >= 0 ? 1 + Lv[K] : 0;
-    Rr[K] = L ? GetRun(In.Payload, Pr, L) : 0u;
+    Rr[K] = L ? GetRun2(In.Payload, In.Payload1, In.PayWs, Pr, L) : 0u;
     Pr += L;
   }
   const double Scale = ldexp(1.0, Cut);
@@ -4109,6 +4247,36 @@ KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in
     ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, __ldg(&List[I]));
     __syncthreads(); // shared memory reused by the next unit
   }
+}
+
+/* encoder: the blocks (Bk * NSub + Sub) of a level whose unit may be non-empty (max |coefficient| x the largest weight
+of the subband >= Thr, the smallest magnitude that quantizes to a nonzero value, with a margin); the others get the
+outputs of an empty unit (as KEncode5's Empty) */
+__global__ void
+KListEnc(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMax, float Thr, int NBlocks, int* List,
+         int* ListCnt, uint32_t* Cnt, uint32_t* CntW, uint8_t* Exps)
+{
+  const int B = blockIdx.x * blockDim.x + threadIdx.x;
+  bool On = false;
+  if (B < NBlocks)
+  {
+    const int Sub = B % La.NSub, Bk = B / La.NSub, C = La.ChunkBegin + Sub;
+    const int U = Tb.Chunks[C].UnitBase + Bk;
+    On = !(__uint_as_float(UMax[U]) * WMax[C] < Thr);
+    if (!On)
+    { // (the level's Sizes rows are zeroed by a memset)
+      Cnt[U] = 0;
+      CntW[U] = 0;
+      Exps[U] = 0;
+    }
+  }
+  const unsigned M = __ballot_sync(0xFFFFFFFFu, On);
+  int Base = 0;
+  if ((threadIdx.x & 31) == 0 && M)
+    Base = atomicAdd(ListCnt, __popc(M));
+  Base = __shfl_sync(0xFFFFFFFFu, Base, 0);
+  if (On)
+    List[Base + __popc(M & ((1u << (threadIdx.x & 31)) - 1u))] = B;
 }
 
 /* the blocks (Bk * NSub + Sub) of a level whose unit is not empty */
@@ -4630,6 +4798,51 @@ KMoveUnits(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* To
   }
 }
 
+/* v5 encoder: the two end words of every non-empty unit's payload range zeroed (KMoveUnits2 ORs into them); words
+[0, Ws) are in W0 (the bytes the rANS states carry), the others at W1 + (w - Ws) (the stored payload, in the output) */
+__global__ void
+KUnitEnds(const uint32_t* Tot, const uint64_t* UnitOff, uint32_t* W0, uint32_t* W1, uint64_t Ws, int NU)
+{
+  const int U = blockIdx.x * blockDim.x + threadIdx.x;
+  if (U >= NU)
+    return;
+  const uint32_t N = Tot[U];
+  if (!N)
+    return;
+  const uint64_t D0 = UnitOff[U], Wa = D0 >> 5, Wl = (D0 + N - 1) >> 5;
+  (Wa < Ws ? W0[Wa] : W1[Wa - Ws]) = 0u;
+  (Wl < Ws ? W0[Wl] : W1[Wl - Ws]) = 0u;
+}
+
+/* v5 encoder: the units' tail bits from the scratch into the payload, one warp per unit, word by word: words inside
+the unit's bit range are stored, its two end words (shared with the neighbours) ORed */
+__global__ void
+KMoveUnits2(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* Tot, const uint64_t* UnitOff,
+            uint32_t* W0, uint32_t* W1, uint64_t Ws, int NU)
+{
+  const int Lane = threadIdx.x & 31;
+  const int U = int((blockIdx.x * int64_t(blockDim.x) + threadIdx.x) >> 5);
+  if (U >= NU)
+    return;
+  const uint32_t N = Tot[U];
+  if (!N)
+    return;
+  const uint64_t Src = UnitBase[U], D0 = UnitOff[U], D1 = D0 + N;
+  const uint64_t Wa = D0 >> 5, Wb = (D1 + 31) >> 5;
+  for (uint64_t W = Wa + Lane; W < Wb; W += 32)
+  {
+    const uint64_t B0 = W << 5;
+    uint32_t* Dw = W < Ws ? W0 + W : W1 + (W - Ws);
+    if (B0 >= D0 && B0 + 32 <= D1)
+      *Dw = GetRun(Scratch, Src + (B0 - D0), 32);
+    else
+    {
+      const uint64_t Lo = max(B0, D0), Hi = min(B0 + 32, D1);
+      atomicOr(Dw, GetRun(Scratch, Src + (Lo - D0), int(Hi - Lo)) << int(Lo - B0));
+    }
+  }
+}
+
 /* per block: min, max, sum (in the input type per thread; the sum only centres the data) */
 template <typename T> __global__ void
 KMinMax(const T* X, int64_t N, double* Out, int Every)
@@ -4805,6 +5018,9 @@ struct codec_impl
     cudaFree(DListCnt);
     for (int L = 0; L < MaxLevels; ++L)
       cudaFree(DDenseL[L]);
+    cudaFree(DUMax);
+    cudaFree(DWMax);
+    cudaFree(DNonEmpty);
     if (EvModel)
       cudaEventDestroy(EvModel);
     if (SEnc)
@@ -5237,6 +5453,11 @@ struct codec_impl
     static const int AxMask = getenv("IDX2GPU_LIFTAXES") ? atoi(getenv("IDX2GPU_LIFTAXES")) : 7; // debug (timing only)
     lift3_args A{ LD[0], LD[1], LD[2], Axes & AxMask, Isx, Isy, Isz, 0, 0, 0, nullptr, nullptr, Off };
     A.OffF = float(Off);
+    if (UMaxArm)
+    { // per-unit maxima of this level (EncodeLevel codes the candidate units only)
+      A.UMax = DUMax;
+      A.Dn = UMaxDn;
+    }
     if (LD[2] >= 2)
     {
       auto Z = ZOff.at({ LD[2], 1 });
@@ -5255,18 +5476,128 @@ struct codec_impl
       const size_t Sm2 = sizeof(Real) * size_t(NB2) * (TY2 + 8) * (TX2 + 9);
       CK(cudaFuncSetAttribute(KLift2D<Ti, Real, Real, TX2, TY2, NB2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm2)));
       dim3 G2((LD[0] + TX2 - 1) / TX2, (LD[1] + TY2 - 1) / TY2, (LD[2] + NB2 - 1) / NB2);
+      if (FBandRows)
+      { // the tile rows of output rows [FBandY0, FBandY0 + FBandRows) (In: the band's input, global rows)
+        A.TileY0 = FBandY0 / TY2;
+        G2.y = (std::min(FBandRows, LD[1] - FBandY0) + TY2 - 1) / TY2;
+      }
       KLift2D<Ti, Real, Real, TX2, TY2, NB2, true><<<G2, 512, Sm2, S>>>(In, nullptr, Out, A);
       CK(cudaGetLastError());
       return true;
     }
     const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
-    CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
-    KLift3F<Ti, Real, TX, TY, NB><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+    if (A.UMax)
+    { // (the per-unit maxima cost ~5% of the kernel: a separate instance)
+      CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+      KLift3F<Ti, Real, TX, TY, NB, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+    }
+    else
+    {
+      CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+      KLift3F<Ti, Real, TX, TY, NB><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+    }
     CK(cudaGetLastError());
     return true;
   }
   int BandY0 = 0, BandRows = 0; // XY inverse of a band of rows (multiple of 32) into a band buffer (0: whole level)
+  int FBandY0 = 0, FBandRows = 0; // XY forward of a band of output rows (multiple of 32) from a band buffer
+
+  /* encoder, separable z on an XY level 0 (mirror of the decoder's bands): per band of rows, the z forward of the band
+  (with the XY lifting's halo rows) into an L2-sized buffer, then the XY forward of the band's tile rows from it; the
+  buffer is reused, so the z-transformed volume does not go through DRAM. Same arithmetic as the whole-volume path. */
+  template <typename Ti, typename Real> bool EncodeBands(const Ti* In, Real* Out, cudaStream_t S, double C0, int Rows)
+  {
+    const plan_desc& D = Plan.Desc;
+    const int* LD = D.Levels[0].D;
+    const int Nx = LD[0], Ny = LD[1], Nz = LD[2];
+    const int BufRows = Rows + 16;
+    Real* T0 = (Real*)Tmp0;
+    const int N = Nz;
+    const size_t MaxSmem = 96 * 1024;
+    int NL = 32;
+    while (NL > 8 && size_t(N) * (NL + 1) * sizeof(Real) > 24 * 1024)
+      NL /= 2;
+    while (NL > 1 && size_t(N) * (NL + 1) * sizeof(Real) > MaxSmem)
+      NL /= 2;
+    const size_t Smem = size_t(N) * (NL + 1) * sizeof(Real);
+    if (Smem > MaxSmem)
+    {
+      Err = "separable axis too long for the shared-memory transform";
+      return false;
+    }
+    CK(cudaFuncSetAttribute(KSepAll<Ti, Real, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
+    static const bool Persist = !(getenv("IDX2GPU_BANDL2") && atoi(getenv("IDX2GPU_BANDL2")) == 0);
+    const size_t Bb = size_t(BufRows) * Nx * Nz * sizeof(Real);
+    if (Persist)
+    { // keep the band buffer in L2 (persisting window)
+      int Dev = 0, MaxP = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&MaxP, cudaDevAttrMaxPersistingL2CacheSize, Dev);
+      cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, std::min<size_t>(Bb, size_t(MaxP)));
+      cudaStreamAttrValue Av = {};
+      Av.accessPolicyWindow.base_ptr = T0;
+      Av.accessPolicyWindow.num_bytes = Bb;
+      Av.accessPolicyWindow.hitRatio = std::min(1.0f, float(double(MaxP) / double(std::max<size_t>(Bb, 1))));
+      Av.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+      Av.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+      cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &Av);
+    }
+    const int Hy = (D.Axes & 2) && Ny >= 2 ? 4 : 0;
+    bool Ok = true;
+    for (int Y0 = 0; Y0 < Ny && Ok; Y0 += Rows)
+    {
+      const int Nr = std::min(Rows, Ny - Y0);
+      const int Ya = Hy ? std::max(0, std::min(Y0 - Hy, Ny - 12)) : Y0; // the rows the band's tiles read (halo, far-end rule)
+      const int Yb = Hy ? std::min(Ny, Y0 + Nr + Hy) : Y0 + Nr;
+      if (Yb - Ya > BufRows)
+      {
+        Err = "band buffer too small";
+        return false;
+      }
+      const int64_t NLines = int64_t(Nx) * (Yb - Ya);
+      KSepAll<Ti, Real, Real><<<unsigned((NLines + NL - 1) / NL), 256, Smem, S>>>(
+        In + int64_t(Ya) * Nx, T0, N, int64_t(Nx) * Ny, Nx, 1, Nx, NLines, NL, D.SepPasses, 1, 0, C0, 0.0,
+        int64_t(Nx) * BufRows, 1, Nx, 0);
+      CK(cudaGetLastError());
+      FBandY0 = Y0;
+      FBandRows = Rows;
+      Ok = Lift3F<Real, Real>(T0 - int64_t(Ya) * Nx, 1, Nx, int64_t(Nx) * BufRows, Out, LD, D.Axes, S);
+      FBandRows = 0;
+    }
+    if (Persist)
+    {
+      cudaStreamAttrValue Av = {};
+      Av.accessPolicyWindow.num_bytes = 0;
+      cudaStreamSetAttribute(S, cudaStreamAttributeAccessPolicyWindow, &Av);
+      cudaCtxResetPersistingL2Cache();
+    }
+    return Ok;
+  }
+  /* rows per band of EncodeBands (0: no bands) */
+  int EncBandRows() const
+  {
+    static const double BandMB = getenv("IDX2GPU_EBANDMB") ? atof(getenv("IDX2GPU_EBANDMB")) : 40.0;
+    const plan_desc& D = Plan.Desc;
+    if (!(D.SepAxes == 4 && !(D.Axes & 4) && D.NLevels > 1 && BandMB > 0))
+      return 0;
+    const int* LD = D.Levels[0].D;
+    static int L2 = 0;
+    if (!L2)
+    {
+      int Dev = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&L2, cudaDevAttrL2CacheSize, Dev);
+    }
+    static const double MinL2 = getenv("IDX2GPU_EBANDL2X") ? atof(getenv("IDX2GPU_EBANDL2X")) : 3.0;
+    if (double(LD[0]) * LD[1] * LD[2] * 4 < MinL2 * L2)
+      return 0; // the z-transformed volume mostly stays in L2 anyway (Hurricane): the halo rows would cost more
+    const double RowBytes = double(LD[0]) * LD[2] * 8; // (the larger Real: the buffer must fit Tmp0 either way)
+    int Rows = std::max(32, int(BandMB * 1048576.0 / RowBytes) / 32 * 32);
+    if (Rows + 16 >= LD[1])
+      return 0; // one band: the whole-volume path
+    return Rows;
+  }
   /* fused inverse lifting of one level: Coef (detail) + Low (low pass, dims LL) -> Out (type To) */
   template <typename To, typename Real> bool Lift3I(const Real* Coef, const Real* Low, const int* LL, To* Out, const int* LD,
                                                     int Axes, cudaStream_t S, double Off = 0)
@@ -5432,7 +5763,8 @@ struct codec_impl
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     const void* Src = DIn;
     int SrcKind = D.F64Input ? 2 : 1; // 1: float, 2: double, 3: Real working array
-    if (D.SepAxes)
+    const int BandR = EncBandRows();
+    if (D.SepAxes && !BandR)
     {
       Real* T0 = (Real*)Tmp0;
       bool First = true;
@@ -5456,6 +5788,7 @@ struct codec_impl
     {
       const level_desc& Lv = D.Levels[L];
       Real* A = (Real*)Levels[L];
+      LvUMax[L] = false;
       static const bool SmallXY = !(getenv("IDX2GPU_SMALLXY") && atoi(getenv("IDX2GPU_SMALLXY")) == 0);
       if (SmallXY && L > 0 && L + 1 < D.NLevels && SmallLevel(L) && Lv.Passes == 1)
       { // small 3D level: XY tiles over every slice (strided read of the finer level's low pass), then Z per axis
@@ -5465,9 +5798,19 @@ struct codec_impl
       }
       else if (L + 1 < D.NLevels && !SmallLevel(L))
       {
-        bool Ok = SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
+        LvUMax[L] = UMaxLevel(L, S);
+        if (L == 0 && BandR)
+        {
+          const bool Ok0 = D.F64Input ? EncodeBands<double, Real>((const double*)DIn, A, S, C0, BandR)
+                                      : EncodeBands<float, Real>((const float*)DIn, A, S, C0, BandR);
+          UMaxArm = false;
+          if (!Ok0)
+            return false;
+        }
+        bool Ok = (L == 0 && BandR) ? true : SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
                 : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
                                : Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S);
+        UMaxArm = false;
         if (!Ok)
           return false;
       }
@@ -5696,8 +6039,37 @@ struct codec_impl
       const int SigBytes = (Plan.Desc.MaxNodes + 16 + 15) / 16 * 16;
       const size_t SmE = size_t(SigBytes) + sizeof(Real) * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32);
       CK(cudaFuncSetAttribute(KEncode5<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      const int* List = nullptr;
+      const int* ListCnt = nullptr;
+      const double Rd = Plan.Desc.Rounding64 / 64.0;
+      const double Thr = 0.999 * (1.0 - Rd) * std::ldexp(1.0, Hdr.Cut); // |w c| below: quantizes to 0
+      if (LvUMax[L] && Thr > 1e-30 && Thr < 1e30)
+      { // the units that may be non-empty (from the lifting's maxima); the others are written as empty
+        const int NBl = NBk * La.NSub;
+        if (!DList)
+        {
+          CK(cudaMalloc(&DList, size_t(std::max(1, Plan.Desc.NUnits)) * 4));
+          CK(cudaMalloc(&DListCnt, MaxLevels * 4));
+        }
+        CK(cudaMemsetAsync(DListCnt + L, 0, 4, S));
+        CK(cudaMemsetAsync(EncOut.Sizes + int64_t(UMaxFirst[L]) * MaxNP, 0, size_t(NBl) * MaxNP * 4, S));
+        KListEnc<<<unsigned((NBl + 255) / 256), 256, 0, S>>>(Tables(), La, DUMax, DWMax, float(Thr), NBl, DList + UMaxFirst[L],
+                                                             DListCnt + L, DCnt, DCnt + Plan.Desc.NUnits, EncOut.Exps);
+        List = DList + UMaxFirst[L];
+        ListCnt = DListCnt + L;
+        if (getenv("IDX2GPU_UMAXSTAT"))
+        { // debug: the candidate fraction of the level
+          int Hc = 0;
+          cudaMemcpyAsync(&Hc, ListCnt, 4, cudaMemcpyDeviceToHost, S);
+          cudaStreamSynchronize(S);
+          fprintf(stderr, "umax level %d: %d of %d units coded (%.3f), tol/std 2^%.2f\n", L, Hc, NBl, double(Hc) / NBl,
+                  std::log2(Hdr.Tolerance / std::max(Std, 1e-300)));
+        }
+      }
+      enc_out Eo = EncOut;
+      Eo.NonEmpty = DNonEmpty + L;
       KEncode5<Real><<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
-        (const Real*)Levels[L], Tables(), La, Hdr.Cut, Plan.Desc.Rounding64 / 64.0, EncOut, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes);
+        (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt);
       CK(cudaGetLastError());
       return true;
     }
@@ -5723,6 +6095,63 @@ struct codec_impl
     return true;
   }
 
+  /* encoder: per-unit max |coefficient| from the forward lifting (levels made of parity subbands): KEncode5 codes only
+  the units that may be non-empty */
+  uint32_t* DUMax = nullptr;
+  float* DWMax = nullptr; // per chunk: the largest weight of its positions (x 1.001)
+  bool UMaxArm = false;
+  uint32_t* DNonEmpty = nullptr;        // per level, counted by KEncode5
+  double LastFrac[MaxLevels] = {};      // non-empty fraction of each level in the previous Compress (-1: none)
+  bool HaveFrac = false;
+  dense_desc UMaxDn = {};
+  bool LvUMax[MaxLevels] = {};
+  int UMaxFirst[MaxLevels] = {};
+  bool UMaxLevel(int L, cudaStream_t S)
+  {
+    static const bool On = !(getenv("IDX2GPU_UMAX") && atoi(getenv("IDX2GPU_UMAX")) == 0);
+    const plan_desc& D = Plan.Desc;
+    int First = 0;
+    if (!On || !V5 || !DenseLevel(L, &UMaxDn, &First, true))
+      return false;
+    static const double Gate = getenv("IDX2GPU_UMAXGATE") ? atof(getenv("IDX2GPU_UMAXGATE")) : 0.9;
+    if ((D.Axes & 4) && D.Levels[L].D[2] >= 2 && HaveFrac && LastFrac[L] > Gate)
+      return false; // 3D lifting (KLift3F): the maxima cost ~2% of it; the last Compress found almost no empty units
+
+    const int NB2 = 4; // KLift2D slices per batch (float; 2 for double): a batch must stay in one brick row
+    if (!(D.Axes & 4) && (D.BrickD[2] % NB2) != 0)
+      return false;
+    if (!DUMax)
+    {
+      CK(cudaMalloc(&DUMax, size_t(std::max(1, D.NUnits)) * 4));
+      std::vector<float> Wm(D.NChunks, 0.f);
+      for (int C = 0; C < D.NChunks; ++C)
+      {
+        const chunk_desc& Cd = Plan.Chunks[C];
+        const subband_desc& Sb = Plan.Subbands[Cd.Sub];
+        const level_desc& Lv = D.Levels[Cd.Level];
+        double W = 1;
+        for (int A = 0; A < 3; ++A)
+        {
+          double Mx = 0;
+          const int St = std::max(1, Sb.Strd[A]);
+          for (int P = 0; P < Lv.D[A]; ++P)
+            if (((P - Sb.From[A]) % St + St) % St == 0)
+              Mx = std::max(Mx, std::fabs(Plan.Weights[Cd.WBase[A] + P]));
+          W *= Mx;
+        }
+        Wm[C] = float(W * 1.001);
+      }
+      if (!Upload(&DWMax, Wm))
+        return false;
+    }
+    const level_args La = LevelArgs(L);
+    const int NU = La.NB.x * La.NB.y * La.NB.z * La.NSub;
+    UMaxFirst[L] = First;
+    CK(cudaMemsetAsync(DUMax + First, 0, size_t(NU) * 4, S));
+    UMaxArm = true;
+    return true;
+  }
+
   /* v5 decoder: unit-major detail coefficients for the inverse lifting (levels made of parity subbands) */
   void* DDense = nullptr;
   size_t DenseBytes = 0;
@@ -5740,12 +6169,12 @@ struct codec_impl
     CurDn = LvDn[L];
     DDense = DDenseL[L];
   }
-  bool DenseLevel(int L, dense_desc* Dd, int* First) const
+  bool DenseLevel(int L, dense_desc* Dd, int* First, bool Enc = false) const
   {
     static const bool Off = (getenv("IDX2GPU_DENSE") && atoi(getenv("IDX2GPU_DENSE")) == 0) ||
                             (getenv("IDX2GPU_EXACT_INV") && atoi(getenv("IDX2GPU_EXACT_INV")));
     const plan_desc& D = Plan.Desc;
-    if (Off || L + 1 >= D.NLevels || SmallLevel(L))
+    if ((Off && !Enc) || L + 1 >= D.NLevels || SmallLevel(L))
       return false;
     const int* BD = D.BrickD;
     *Dd = dense_desc();
@@ -6268,17 +6697,24 @@ struct codec_impl
 
   /* encoder: the symbols of every unit (counts from KEncode5 in DCnt), the model, the rANS warps (the region is
   gathered later by GatherSymbols) */
-  bool EncodeSymbols(cudaStream_t S, uint32_t* Payload)
+  /* rANS warps for Tot symbols (32 states each, ~40 bytes of directory and flush): enough to fill the GPU (WarpFill)
+  while the overhead stays ~0.5% (a warp per WarpSyms symbols, ~22 bytes each), and chains of at most ~WarpBits / 2
+  symbols per warp */
+  int ChainCount(uint64_t Tot) const
   {
     const int NU = Plan.Desc.NUnits;
-    const uint64_t Tot = TotSymH; // CountSymbols, read back with the container tables
-    /* warps (32 rANS states each, ~40 bytes of directory and flush): enough to fill the GPU (WarpFill) while the
-    overhead stays ~0.5% (a warp per WarpSyms symbols, ~22 bytes each), and chains of at most ~WarpBits / 2 symbols per warp */
     static const double WarpBits = getenv("IDX2GPU_RANS_WARPBITS") ? atof(getenv("IDX2GPU_RANS_WARPBITS")) : 131072.0;
     static const double WarpSyms = getenv("IDX2GPU_RANS_WARPSYMS") ? atof(getenv("IDX2GPU_RANS_WARPSYMS")) : 1800.0;
     static const double WarpFill = getenv("IDX2GPU_RANS_WARPFILL") ? atof(getenv("IDX2GPU_RANS_WARPFILL")) : 2272.0; // 16 warps x 142 SMs: one wave of the decoder
     const double Nw0 = std::max(double(Tot) * 2.0 / WarpBits, std::min(double(Tot) / WarpSyms, WarpFill));
-    NChains = NU ? int(std::min<double>(std::max(1.0, std::floor(Nw0 + 0.5)), double(NU))) : 0;
+    return NU ? int(std::min<double>(std::max(1.0, std::floor(Nw0 + 0.5)), double(NU))) : 0;
+  }
+
+  bool EncodeSymbols(cudaStream_t S, uint32_t* Payload)
+  {
+    const int NU = Plan.Desc.NUnits;
+    const uint64_t Tot = TotSymH; // CountSymbols, read back with the container tables
+    NChains = ChainCount(Tot);
     const int NW = NChains;
     if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !SymAlloc(size_t(Tot) + 64) || !FrontAlloc())
       return false;
@@ -6570,6 +7006,9 @@ struct codec_impl
     {
       CK(cudaMemsetAsync(DCursor, 0, 8, S));
       CK(cudaMemsetAsync(DError, 0, 4, S));
+      if (!DNonEmpty)
+        CK(cudaMalloc(&DNonEmpty, MaxLevels * 4));
+      CK(cudaMemsetAsync(DNonEmpty, 0, MaxLevels * 4, S));
       EncOut.Exps = DExps;
       EncOut.Sizes = DSizes;
       EncOut.UnitBase = DUnitBase;
@@ -6684,13 +7123,22 @@ struct codec_impl
       const uint64_t Rb = (Hdr.PayloadBits + 7) / 8;
       const uint64_t Carried = std::min<uint64_t>(uint64_t(NChains) * 124, Rb);
       CK(cudaMemsetAsync(DRaw, 0, Carried + 64, S));
-      if (Rb > Carried)
+      static const bool InPlaceD = !(getenv("IDX2GPU_INPLACE") && atoi(getenv("IDX2GPU_INPLACE")) == 0);
+      const bool Split2 = InPlaceD && Carried % 4 == 0 && Rb > Carried; // the stored part read in place
+      if (Rb > Carried && !Split2)
         CK(cudaMemcpyAsync(DRaw + Carried, DComp + Hdr.PayloadOffset, Rb - Carried, cudaMemcpyDeviceToDevice, S));
       if (!DecodeSymbols(DComp + Hdr.SymOffset, S))
         return false;
       if (Split)
         CK(cudaStreamWaitEvent(S, Ev1, 0));
       In.Payload = (const uint32_t*)DRaw;
+      In.Payload1 = nullptr;
+      In.PayWs = ~uint64_t(0);
+      if (Split2)
+      {
+        In.Payload1 = (const uint32_t*)(DComp + Hdr.PayloadOffset);
+        In.PayWs = Carried / 4;
+      }
     }
     if (Fused)
       return DecodeFused<Real>(DOutV, S, In);
@@ -6901,9 +7349,26 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     return 0;
   KScalars<<<1, 32, 0, S>>>(C.DTopBits, C.DSegOff + NSeg - 1, C.DUnitOff + NU - 1, C.DSegLen + NSeg - 1, C.DTot + NU - 1,
                             C.DError, C.V5 ? C.DTotSym : nullptr, C.DScal);
-  uint64_t* Sc = (uint64_t*)C.Pin(64);
+  uint64_t* Sc = (uint64_t*)C.Pin(64 + MaxLevels * 4);
   cudaMemcpyAsync(Sc, C.DScal, 7 * 8, cudaMemcpyDeviceToHost, S);
+  if (C.V5 && C.DNonEmpty)
+    cudaMemcpyAsync(Sc + 8, C.DNonEmpty, MaxLevels * 4, cudaMemcpyDeviceToHost, S);
   cudaStreamSynchronize(S);
+  if (C.V5 && C.DNonEmpty)
+  { // the levels' non-empty fractions (the next Compress decides on the per-unit maxima with them)
+    const uint32_t* Ne = (const uint32_t*)(Sc + 8);
+    for (int L = 0; L < D.NLevels; ++L)
+    {
+      const level_desc& Lv = D.Levels[L];
+      int NuL = 0;
+      for (const chunk_desc& Cd : C.Plan.Chunks)
+        if (Cd.Level == L)
+          NuL += Cd.NUnits;
+      C.LastFrac[L] = NuL ? double(Ne[L]) / NuL : 1.0;
+      (void)Lv;
+    }
+    C.HaveFrac = true;
+  }
   Last[0] = Sc[0];
   Last[1] = Sc[1];
   Last[2] = Sc[2];
@@ -6922,7 +7387,33 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   Hd.TableOffset = (sizeof(stream_header) + 7) / 8 * 8;
   Hd.PayloadOffset = (Hd.TableOffset + (Hd.TableBits + 7) / 8 + 15) / 16 * 16; // 16: ANS chunk alignment
   uint64_t Carried = 0; // v5: payload bytes carried by the rANS states
-  if (C.V5)
+  static const bool InPlace = !(getenv("IDX2GPU_INPLACE") && atoi(getenv("IDX2GPU_INPLACE")) == 0);
+  if (C.V5 && InPlace)
+  { /* the stored tails (all but the first bytes, which the rANS states carry) moved in place right after the tables,
+    then the model and the symbols (their sizes are known after the rANS pass); the header gives every offset */
+    const uint64_t Rb = (Hd.PayloadBits + 7) / 8;
+    const uint64_t CarryB = uint64_t(C.ChainCount(C.TotSymH)) * 124;
+    Carried = std::min<uint64_t>(CarryB, Rb);
+    const uint64_t Ws = (Carried % 4 == 0) ? Carried / 4 : (Rb + 3) / 4; // words [0, Ws): the carried bytes
+    if (Hd.PayloadOffset + (Rb - Carried) + 16 > C.OutCap)
+    {
+      C.Err = "output overflow";
+      return 0;
+    }
+    uint32_t* W1 = (uint32_t*)(C.DOut + Hd.PayloadOffset);
+    cudaMemsetAsync(C.DRaw, 0, std::min<uint64_t>(C.ScratchBits / 8, CarryB + 64), S);
+    KUnitEnds<<<unsigned((NU + 255) / 256), 256, 0, S>>>(C.DTot, C.DUnitOff, (uint32_t*)C.DRaw, W1, Ws, NU);
+    KMoveUnits2<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
+                                                                        (uint32_t*)C.DRaw, W1, Ws, NU);
+    if (!C.EncodeSymbols(S, (uint32_t*)C.DRaw))
+      return 0;
+    Hd.ModelOffset = (Hd.PayloadOffset + Rb - Carried + 15) / 16 * 16;
+    Hd.ModelBytes = C.Model.size();
+    Hd.SymOffset = (Hd.ModelOffset + Hd.ModelBytes + 15) / 16 * 16;
+    Hd.SymBytes = C.SymBytes;
+    Hd.TotalBytes = (Hd.SymOffset + Hd.SymBytes + 7) / 8 * 8;
+  }
+  else if (C.V5)
   { // the tails payload first (the rANS states start from its first bits), then the symbols
     const uint64_t Rb = (Hd.PayloadBits + 7) / 8;
     cudaMemsetAsync(C.DRaw, 0, std::min<uint64_t>(C.ScratchBits / 8, std::max<uint64_t>(Rb, uint64_t(NU) * 124) + 64), S);
@@ -6937,7 +7428,8 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     Hd.SymBytes = C.SymBytes;
     Hd.PayloadOffset = (Hd.SymOffset + Hd.SymBytes + 15) / 16 * 16;
   }
-  Hd.TotalBytes = (Hd.PayloadOffset + (Hd.PayloadBits + 7) / 8 - Carried + 7) / 8 * 8;
+  if (!(C.V5 && InPlace))
+    Hd.TotalBytes = (Hd.PayloadOffset + (Hd.PayloadBits + 7) / 8 - Carried + 7) / 8 * 8;
   if (Hd.TotalBytes > C.OutCap)
   {
     C.Err = "output overflow";
@@ -6952,7 +7444,16 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     PayDst = C.DRaw;
     cudaMemsetAsync(C.DRaw, 0, (RawBytes + 7) / 8 * 8 + 8, S);
   }
-  cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.TotalBytes - Hd.TableOffset, S);
+  if (C.V5 && InPlace)
+  { // everything but the stored tails (written in place, their last word included)
+    const uint64_t PayEnd = Hd.PayloadOffset + (RawBytes - Carried);
+    cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.PayloadOffset - Hd.TableOffset, S);
+    const uint64_t Z0 = std::max<uint64_t>(PayEnd, Hd.PayloadOffset + (RawBytes - Carried + 3) / 4 * 4);
+    if (Hd.TotalBytes > Z0)
+      cudaMemsetAsync(C.DOut + Z0, 0, Hd.TotalBytes - Z0, S);
+  }
+  else
+    cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.TotalBytes - Hd.TableOffset, S);
   uint32_t* Tab = (uint32_t*)(C.DOut + Hd.TableOffset);
   KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, Tab, C.DTopBits);
   KSegTablesW<<<(NSeg + 3) / 4, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
@@ -6961,7 +7462,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
                                                                        (uint32_t*)PayDst, NU);
   if (C.V5)
   {
-    if (RawBytes > Carried)
+    if (RawBytes > Carried && !InPlace)
       cudaMemcpyAsync(PayDst, C.DRaw + Carried, RawBytes - Carried, cudaMemcpyDeviceToDevice, S);
     if (Hd.ModelBytes)
       cudaMemcpyAsync(C.DOut + Hd.ModelOffset, C.Model.data(), Hd.ModelBytes, cudaMemcpyHostToDevice, S);
