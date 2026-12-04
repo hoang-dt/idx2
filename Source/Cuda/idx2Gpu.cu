@@ -776,6 +776,7 @@ struct lift3_args
   void* DnW = nullptr;             // forward (XY levels): detail coefficients unit-major (map in Dn), low pass to LowW
   void* LowW = nullptr;            // ... compact low pass, LwX x LwY per slice
   int LwX = 0, LwY = 0;
+  int ZChunk = 0; // KLift3F: output slices per block along z (blockIdx.z; 0: the whole line)
 };
 
 template <typename Real> __device__ __forceinline__ float
@@ -947,6 +948,17 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   Real* Ring = T + NB * SS;   // [ZRing * NT]
   const int Tid = threadIdx.x, Tx = Tid % TX, Ty = Tid / TX;
   const int X = X0 + Tx, Y = Y0 + Ty;
+  /* z chunk: outputs [Z0, Z1) from inputs [Zs, Ze). An interior start enters 8 samples early in the steady range (the
+  values at Z0 and beyond depend on samples >= Z0 - 5 only, so they are the whole line's, bit for bit); an end before
+  the line's leaves the steady range only after Z1 - 1 is emitted (at Z1 + 4 at the latest) */
+  int Z0 = 0, Z1 = A.Nz, Zs = 0, Ze = A.Nz;
+  if (A.ZChunk > 0)
+  {
+    Z0 = blockIdx.z * A.ZChunk;
+    Z1 = min(A.Nz, Z0 + A.ZChunk);
+    Zs = Z0 - 8 >= A.ZKa ? Z0 - 8 : 0;
+    Ze = Z1 + 5 <= A.ZKb ? Z1 + 5 : A.Nz;
+  }
   const bool Mine = X < A.Nx && Y < A.Ny;
   Real* Rg = Ring + Tid;
   const int64_t Plane = int64_t(A.Nx) * A.Ny;
@@ -986,6 +998,8 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
       OutCol[O * Plane] = V;
   };
   auto Emit = [&](int O) {
+    if (O < Z0 || O >= Z1)
+      return; // (block-uniform)
     if (Mine)
     {
       const Real V = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
@@ -1015,7 +1029,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
     for (int Bs = 0; Bs < NB; ++Bs)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
-        if (SmI[J] >= 0 && K0 + Bs < A.Nz)
+        if (SmI[J] >= 0 && K0 + Bs < Ze)
           Pf[Bs][J] = AddOffF<Real, Ti>(Ip[J][Bs * A.Isz], -A.Off, -A.OffF);
 #pragma unroll
     for (int J = 0; J < PF; ++J)
@@ -1031,20 +1045,20 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
     {
       int Iy = Idx / Wx, Ix = Idx % Wx;
       SmI[J] = Iy * Ld + Ix;
-      Ip[J] = In + (int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy);
+      Ip[J] = In + (int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy + int64_t(Zs) * A.Isz);
     }
   }
-  Prefetch(0);
-  for (int K0 = 0; K0 < A.Nz; K0 += NB)
+  Prefetch(Zs);
+  for (int K0 = Zs; K0 < Ze; K0 += NB)
   {
-    const int Nb = min(NB, A.Nz - K0);
+    const int Nb = min(NB, Ze - K0);
 #pragma unroll
     for (int Bs = 0; Bs < NB; ++Bs)
 #pragma unroll
       for (int J = 0; J < PF; ++J)
         if (SmI[J] >= 0 && Bs < Nb)
           T[Bs * SS + SmI[J]] = Pf[Bs][J];
-    if (K0 + NB < A.Nz)
+    if (K0 + NB < Ze)
       Prefetch(K0 + NB);
     __syncthreads();
     if (InX)
@@ -1078,17 +1092,20 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
             Rg[((K - 2) & (ZRing - 1)) * NT] += Cz[1] * (ZAt(Rg, NT, K - 3) + ZAt(Rg, NT, K - 1));
             Rg[((K - 3) & (ZRing - 1)) * NT] += Cz[2] * (ZAt(Rg, NT, K - 4) + ZAt(Rg, NT, K - 2));
             Rg[((K - 4) & (ZRing - 1)) * NT] += Cz[3] * (ZAt(Rg, NT, K - 5) + ZAt(Rg, NT, K - 3));
-            const Real V1 = ZAt(Rg, NT, K - 4) * (A.ZPar ? Real(K97) : Real(1.0 / K97));
-            const Real V2 = ZAt(Rg, NT, K - 3) * (A.ZPar ? Real(1.0 / K97) : Real(K97));
+            const bool Out1 = K - 4 >= Z0 && K - 4 < Z1, Out2 = K - 3 >= Z0 && K - 3 < Z1; // (block-uniform)
+            const Real V1 = Out1 ? ZAt(Rg, NT, K - 4) * (A.ZPar ? Real(K97) : Real(1.0 / K97)) : Real(0);
+            const Real V2 = Out2 ? ZAt(Rg, NT, K - 3) * (A.ZPar ? Real(1.0 / K97) : Real(K97)) : Real(0);
             if (Mine)
             {
-              Store(K - 4, V1);
-              Store(K - 3, V2);
+              if (Out1)
+                Store(K - 4, V1);
+              if (Out2)
+                Store(K - 3, V2);
             }
             if (A.ZPar)
             {
               Mx1 = fmaxf(Mx1, AbsF(V1));
-              if (((K - 4) & Bzm) == Bzm)
+              if (((K - 4) & Bzm) == Bzm && Out1)
               {
                 UnitMaxWarp(A, X, Y, K - 4, 0, Mx0);
                 UnitMaxWarp(A, X, Y, K - 4, 1, Mx1);
@@ -1100,7 +1117,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
             {
               Mx0 = fmaxf(Mx0, AbsF(V1));
               Mx1 = fmaxf(Mx1, AbsF(V2));
-              if (((K - 3) & Bzm) == Bzm)
+              if (((K - 3) & Bzm) == Bzm && Out2)
               {
                 UnitMaxWarp(A, X, Y, K - 3, 0, Mx0);
                 UnitMaxWarp(A, X, Y, K - 3, 1, Mx1);
@@ -1116,7 +1133,7 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
         Out[K * Plane + int64_t(Y) * A.Nx + X] = V[Bs];
     }
   }
-  if (LiftZ)
+  if (LiftZ && Ze == A.Nz)
     ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, NT, Emit);
 }
 
@@ -6440,6 +6457,25 @@ struct codec_impl
     }
     const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
+    { /* z chunks (a block per tile and chunk): whole-line blocks ran 1.8 waves on Nyx (SMs idle ~26% of the time) */
+      // 96 slices (Nyx: 2.15 -> 1.68 ms; 64: 1.72, 128: 1.76; Miranda 1.18 -> 0.78 ms), else 64, 32; chunks of whole
+      // brick rows (the per-unit maxima are flushed per brick row)
+      static const int ZCe = getenv("IDX2GPU_ZCHUNK") ? atoi(getenv("IDX2GPU_ZCHUNK")) : -1;
+      for (int ZC : { 96, 64, 32 })
+      {
+        if (ZCe >= 0)
+          ZC = ZCe;
+        if (ZC > 0 && ZC % std::max(1, Plan.Desc.BrickD[2]) == 0 && (A.Axes & 4) && LD[2] >= 2 * ZC &&
+            A.ZKa + 8 <= ZC && A.ZKb >= LD[2] - ZC)
+        {
+          A.ZChunk = ZC;
+          Gd.z = unsigned((LD[2] + ZC - 1) / ZC);
+          break;
+        }
+        if (ZCe >= 0)
+          break;
+      }
+    }
     if (DenseArm && (A.Axes & 4) && LD[2] >= 2)
     { // unit-major detail coefficients and a compact low pass (z pairs)
       A.Dn = DenseDn;
