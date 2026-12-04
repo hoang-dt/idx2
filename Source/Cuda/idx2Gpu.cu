@@ -1770,6 +1770,8 @@ struct enc_out
   uint64_t ScratchBits;
   int* Error;
   uint32_t* NonEmpty = nullptr; // v5: count of the level's non-empty units (the per-unit maxima heuristic)
+  uint32_t* NFu = nullptr;      // v5: frames (significant internal nodes) per depth of a unit [depth * NFuStride + unit]
+  int NFuStride = 0, NFuDepths = 0;
 };
 
 /* Last existing child of internal group Gi at depth Dp (child index, -1: none) */
@@ -2966,7 +2968,7 @@ KHist(const uint16_t* Pk, const uint64_t* Tot, unsigned* Hist, int HistAgg)
 /* encoder model, one warp per context: normalized 12-bit frequencies (every symbol seen keeps >= 1; the excess is
 taken from the largest frequencies, the deficit given to the most frequent symbol), cumulative table, presence flag */
 __global__ void __launch_bounds__(32)
-KNormFreq(const unsigned* Hist, uint16_t* Cum, uint8_t* Pres, uint2* STab)
+KNormFreq(const unsigned* Hist, uint16_t* Cum, uint8_t* Pres, uint2* STab, uint4* ETab)
 {
   const int Cx = blockIdx.x, Lane = threadIdx.x;
   const bool Dc = Cx < NDCtx;
@@ -3048,6 +3050,9 @@ KNormFreq(const unsigned* Hist, uint16_t* Cum, uint8_t* Pres, uint2* STab)
       const int L = Fd > 1 ? 32 - __clz(Fd - 1) : 0;
       const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fd)) / Fd + 1);
       STab[HistKey(Cx, Sy)] = make_uint2(Mg, uint32_t(Acc + Ex) | (Fd << 12) | (uint32_t(L) << 25));
+      if (ETab) // (magic, emit threshold (f << 20) - 1 (f = 4096: never), cum, 4096 - f | shifts)
+        ETab[HistKey(Cx, Sy)] = make_uint4(Mg, (Fd << (32 - RansQ)) - 1u, uint32_t(Acc + Ex),
+                                           ((1u << RansQ) - Fd) | (uint32_t(min(L, 1)) << 16) | (uint32_t(max(L - 1, 0)) << 24));
     }
     Acc += Tk;
   }
@@ -3112,6 +3117,7 @@ struct bfs_args
   written back from the final states) */
   uint32_t* Carry;
   unsigned long long* Dbg; // debug (IDX2GPU_WARPSTAT): per warp [frames, KRansEnc cycles, KBfs decode cycles]
+  unsigned long long* Study; // debug (IDX2GPU_STUDY): per (class, Ep) [nodes, sig, insig, sum d], then masks [.][256]
 };
 
 __device__ __forceinline__ uint64_t
@@ -3487,6 +3493,19 @@ KRecord(bfs_args B)
         }
       }
       const uint32_t Push = (Has && D + 1 < H) ? Msk : 0u;
+      if (B.Study && Has)
+      {
+        unsigned long long* St = B.Study + (Cls * 32 + Ep) * 4;
+        int Sd = 0;
+        for (uint32_t R = Sig; R; R &= R - 1)
+          Sd += Ep - int(int8_t(K >> (8 * (__ffs(R) - 1))));
+        atomicAdd(St, 1ull);
+        atomicAdd(St + 1, (unsigned long long)__popc(Sig));
+        atomicAdd(St + 2, (unsigned long long)__popc(Ex & ~Sig));
+        atomicAdd(St + 3, (unsigned long long)Sd);
+        if (NeedM)
+          atomicAdd(B.Study + 8 * 32 * 4 + (Cls * 32 + Ep) * 256 + Sig, 1ull);
+      }
       const unsigned MM = __ballot_sync(0xFFFFFFFFu, NeedM);
       const int NdMax = __reduce_max_sync(0xFFFFFFFFu, unsigned(Nd));
       const int NdSum = __reduce_add_sync(0xFFFFFFFFu, unsigned(Nd));
@@ -3751,6 +3770,292 @@ KRansEncP(bfs_args B, const uint2* STab, uint16_t* Words, uint32_t* NWords, uint
   }
 }
 
+/* encoder: the symbols of one frame (a significant internal node of depth D, plane Ep), as KRecord derives them:
+the split mask (NeedM: more than one existing child), the d count and the d values (5 bits each, child order) */
+__device__ __forceinline__ void
+FrameSyms(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Node, int Ep, int* Cls, uint32_t* Sig,
+          bool* NeedM, int* Nd, uint64_t* Dd)
+{
+  const int H = T.Height, Nc = T.NChildren[D];
+  *Cls = min(H - D - 1, 7);
+  const uint64_t K = LoadKids8(B.V + Ui.NodeOff + T.VBase[D + 1] + Node * Nc, Nc);
+  uint32_t Ex = (1u << Nc) - 1u;
+  if (!(Ui.Sb >> 30))
+  { // partial unit: the children whose first leaf lies inside the valid extent
+    Ex = 0;
+    const int Sx = Ui.Sb & 0x3FF, Sy = (Ui.Sb >> 10) & 0x3FF, Sz = (Ui.Sb >> 20) & 0x3FF;
+    const int Nl = D + 1 >= H ? 1 : T.NodeLeaves[D + 1];
+    for (int C = 0; C < Nc; ++C)
+    {
+      const uint32_t Pos = __ldg(&B.LeafPos[T.LeafPosBase + int64_t(Node * Nc + C) * Nl]);
+      if (int(Pos & 0x3FF) < Sx && int((Pos >> 10) & 0x3FF) < Sy && int((Pos >> 20) & 0x3FF) < Sz)
+        Ex |= 1u << C;
+    }
+  }
+  *NeedM = (Ex & (Ex - 1)) != 0;
+  { // the children with plane >= 0 (sign bit clear; absent children are 0xFF): the bytes' top bits gathered
+    const uint64_t Ng = ~K & 0x8080808080808080ull;
+    const uint32_t Lo = uint32_t(Ng) >> 7, Hi = uint32_t(Ng >> 32) >> 7; // bits 0, 8, 16, 24
+    *Sig = ((((Lo * 0x204081u) >> 21) & 0xFu) | ((((Hi * 0x204081u) >> 21) & 0xFu) << 4)) & Ex;
+  }
+  const uint32_t Sg = *Sig;
+  const uint32_t Msk = *NeedM ? Sg : Ex;
+  int N = 0;
+  uint64_t Dv = 0;
+  if (Ep > 0 && Msk)
+  {
+    bool Z = false;
+    for (uint32_t R = Msk; R; R &= R - 1)
+    {
+      if (!(R & (R - 1)) && !Z)
+        break;
+      const int C = __ffs(R) - 1;
+      const int Vc = int(int8_t(K >> (8 * C)));
+      Z = Z || Vc == Ep;
+      Dv |= uint64_t(uint32_t(Ep - Vc) & 31u) << (5 * N);
+      ++N;
+    }
+  }
+  *Nd = N;
+  *Dd = Dv;
+}
+
+/* one rANS step of a warp (lane = chain): the active lanes encode the symbol of table entry E; words backwards */
+__device__ __forceinline__ void
+RansStep(bool Act, uint2 E, uint32_t& X, int& Ptr, uint16_t* W, unsigned LtM)
+{
+  const uint32_t F = (E.y >> 12) & 0x1FFFu;
+  const bool Emit = Act && uint64_t(X) >= (uint64_t(F) << (32 - RansQ));
+  const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+  Ptr -= __popc(Bm);
+  if (Emit)
+  {
+    W[Ptr + __popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+    X >>= 16;
+  }
+  if (Act)
+  { // x' = (x / f) * 2^12 + x % f + c = x + c + q (2^12 - f)
+    const int L = int(E.y >> 25);
+    const uint32_t T = __umulhi(E.x, X);
+    const uint32_t Q = (T + ((X - T) >> min(L, 1))) >> max(L - 1, 0);
+    X = X + (E.y & 0xFFFu) + Q * ((1u << RansQ) - F);
+  }
+}
+
+/* Encoder symbol stage from the node planes (replaces KRecord + KHist + KRansEnc; same words). In KRecord's
+breadth-first order the frames (significant internal nodes) of depth D of a rANS warp are its units' significant
+nodes of depth D in (unit, node) order: the records are kept depth-major, units in order within a depth, so a warp's
+list of depth D is contiguous. KEncode5 counts the frames per depth of each unit (NFu, depth-major), one exclusive
+scan of NFu gives every unit's first record of each depth (GS), KRecordV (unit-parallel) writes one record per frame
+(its symbols packed) and the histogram, KRansEncR streams a warp's records backwards. Record: Ep (5 bits) | Cls << 5 | NeedM << 8 |
+Sig << 9 | Nd << 17 (4 bits: up to 8) | d_j << (21 + 5 j). */
+__device__ __forceinline__ uint64_t
+PackFrame(int Ep, int Cls, bool NeedM, uint32_t Sig, int Nd, uint64_t Dd)
+{
+  return uint64_t(Ep & 31) | (uint64_t(Cls) << 5) | (uint64_t(NeedM) << 8) | (uint64_t(Sig & 0xFF) << 9) |
+         (uint64_t(Nd) << 17) | (Dd << 21);
+}
+
+/* the records of the frames (a warp per unit, the units spread over the grid) and the histogram (one block of 32
+warps per SM, the histogram in shared memory) */
+__global__ void __launch_bounds__(1024)
+KRecordV(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ctr, int Batch, int NoHist)
+{
+  extern __shared__ unsigned Hs[]; // [HistN], then the trees
+  tree_desc* Trees = (tree_desc*)(Hs + HistN);
+  for (int I = threadIdx.x; I < HistN; I += blockDim.x)
+    Hs[I] = 0;
+  for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
+    ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
+  __syncthreads();
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
+  const unsigned LtM = (1u << Lane) - 1u;
+  for (;;)
+  { // the next units (dynamic: unit costs vary widely; Batch 32 when most units are empty)
+    int Ub = 0;
+    if (Lane == 0)
+      Ub = atomicAdd(Ctr, Batch);
+    Ub = __shfl_sync(0xFFFFFFFFu, Ub, 0);
+    if (Ub >= B.NU)
+      break;
+    const int Ul = Ub + Lane;
+    const int El = Lane < Batch && Ul < B.NU ? B.Exps[Ul] : 0;
+    for (unsigned NE = __ballot_sync(0xFFFFFFFFu, El != 0); NE; NE &= NE - 1)
+    {
+    const int Li = __ffs(NE) - 1, U = Ub + Li;
+    const int E = __shfl_sync(0xFFFFFFFFu, El, Li);
+    const uinfo Ui = B.UI[U];
+    const tree_desc& T = Trees[Ui.Tree];
+    const int H = T.Height;
+    for (int D = 0; D < H; ++D)
+    {
+      const uint64_t Base = GS[int64_t(D) * B.NU + U];
+      const int ND = T.NLeaves / T.NodeLeaves[D];
+      const int8_t* Vd = B.V + Ui.NodeOff + T.VBase[D];
+      int Run = 0;
+      for (int N0 = 0; N0 < ND; N0 += 32)
+      {
+        const int N = N0 + Lane;
+        const int Ep = N < ND ? (D == 0 ? E - 1 : int(Vd[N])) : -1;
+        const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Ep >= 0);
+        if (Ep >= 0)
+        {
+          int Cls, Nd;
+          uint32_t Sig;
+          bool NeedM;
+          uint64_t Dd;
+          FrameSyms(B, T, Ui, D, N, Ep, &Cls, &Sig, &NeedM, &Nd, &Dd);
+          if (!NoHist)
+          {
+            if (NeedM)
+              atomicAdd(&Hs[HistKey(NDCtx + Cls * 6 + EpBucket(Ep), int(Sig))], 1u);
+            for (int J = 0; J < Nd; ++J)
+              atomicAdd(&Hs[HistKey(Cls * 32 + Ep, int((Dd >> (5 * J)) & 31))], 1u);
+          }
+          Rec[Base + Run + __popc(Bm & LtM)] = PackFrame(Ep, Cls, NeedM, Sig, Nd, Dd);
+        }
+        Run += __popc(Bm);
+      }
+    }
+    }
+  }
+  __syncthreads();
+  for (int I = threadIdx.x; I < HistN; I += blockDim.x)
+    if (Hs[I])
+      atomicAdd(&Hist[I], Hs[I]);
+}
+
+/* the table entries of a round's symbols (lane: its frame's d symbols, then the mask) */
+__device__ __forceinline__ void
+RoundTab(uint64_t R, bool Has, const uint4* ETab, uint4 (&E)[9])
+{
+  const int Ep = int(R & 31), Cls = int((R >> 5) & 7), Nd = Has ? int((R >> 17) & 15) : 0;
+  const bool NeedM = Has && ((R >> 8) & 1);
+  const int Kd = (Cls * 32 + Ep) * 32;
+  const uint32_t Dh = uint32_t(R >> 21), Dl = uint32_t(R >> 41); // d_0..5, d_4..7 (5 bits each)
+#pragma unroll
+  for (int J = 0; J < 8; ++J)
+    E[J] = J < Nd ? __ldg(&ETab[Kd + int(((J < 6 ? Dh >> (5 * J) : Dl >> (5 * (J - 4)))) & 31)]) : make_uint4(0, 0, 0, 0);
+  E[8] = NeedM ? __ldg(&ETab[HistKey(NDCtx + Cls * 6 + EpBucket(Ep), int((R >> 9) & 0xFF))]) : make_uint4(0, 0, 0, 0);
+}
+
+/* KRansEncR's step: table entry (magic, emit threshold, cum, 4096 - f | shifts), no branches; WP: the warp's next
+word slot + 1 */
+__device__ __forceinline__ void
+RansStepE(bool Act, const uint4& E, uint32_t& X, uint16_t*& WP, unsigned LtM)
+{
+  const bool Emit = Act && X > E.y;
+  const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+  WP -= __popc(Bm);
+  if (Emit)
+    WP[__popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+  const uint32_t Xs = Emit ? X >> 16 : X;
+  const uint32_t T = __umulhi(E.x, Xs);
+  const uint32_t Q = (T + ((Xs - T) >> ((E.w >> 16) & 0xFF))) >> (E.w >> 24);
+  const uint32_t Xn = Xs + E.z + Q * (E.w & 0xFFFFu);
+  X = Act ? Xn : Xs;
+}
+
+/* rANS encoder over the records: a warp's rounds (32 frames, lane l = frame 32 r + l) from the deepest depth and the
+last round backwards; a round's d steps from the last, then its split-mask step. Software-pipelined: the records two
+rounds ahead and the table entries one round ahead are in flight while a round is encoded. */
+__global__ void __launch_bounds__(128)
+KRansEncR(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
+          int NDepth, const uint64_t* Rec)
+{
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= B.NW)
+    return;
+  const int U0 = B.WarpU[Wp], U1 = B.WarpU[Wp + 1];
+  const uint64_t S0 = ChainSym(B.Base, B.Tot, B.NU, U0), S1 = ChainSym(B.Base, B.Tot, B.NU, U1);
+  uint16_t* WP = Words + S1; // words backwards from the end of the warp's region
+  const long long C0 = clock64();
+  uint32_t X = 0x80000000u | GetRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
+  const uint32_t BaseL = Lane < NDepth ? GS[int64_t(Lane) * B.NU + U0] : 0; // lane d: the warp's list of depth d
+  const int NfL = Lane < NDepth ? int(GS[int64_t(Lane) * B.NU + U1] - BaseL) : 0;
+  /* round positions (depth, round) backwards; D < 0: done */
+  auto Prev = [&](int& D, int& R) {
+    if (R > 0)
+    {
+      --R;
+      return;
+    }
+    for (--D; D >= 0; --D)
+    {
+      const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, D);
+      if (Nf)
+      {
+        R = (Nf - 1) >> 5;
+        return;
+      }
+    }
+  };
+  auto Load = [&](int D, int R, bool& Has) -> uint64_t {
+    Has = false;
+    if (D < 0)
+      return 0;
+    const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, D);
+    const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, BaseL, D);
+    Has = 32 * R + Lane < Nf;
+    return Has ? __ldg(&Rec[uint64_t(Bs) + 32 * R + Lane]) : 0;
+  };
+  int Da = NDepth, Ra = 0;
+  Prev(Da, Ra); // the round to encode
+  int Db = Da, Rb = Ra;
+  Prev(Db, Rb); // the next one
+  bool HasA, HasB;
+  const uint64_t RecA = Load(Da, Ra, HasA);
+  uint64_t RecB = Load(Db, Rb, HasB);
+  uint4 Ea[9];
+  RoundTab(RecA, HasA, ETab, Ea);
+  uint64_t RA = RecA;
+  while (Da >= 0)
+  {
+    int Dc = Db, Rc = Rb;
+    Prev(Dc, Rc);
+    bool HasC;
+    const uint64_t RecC = Load(Dc, Rc, HasC); // two rounds ahead
+    uint4 Eb[9];
+    RoundTab(RecB, HasB, ETab, Eb); // one round ahead
+    {
+      const int Nd = HasA ? int((RA >> 17) & 15) : 0;
+      const bool NeedM = HasA && ((RA >> 8) & 1);
+      const int NdMax = __reduce_max_sync(0xFFFFFFFFu, unsigned(Nd));
+      const unsigned MM = __ballot_sync(0xFFFFFFFFu, NeedM);
+#pragma unroll
+      for (int J = 7; J >= 0; --J)
+        if (J < NdMax)
+          RansStepE(J < Nd, Ea[J], X, WP, LtM);
+      if (MM)
+        RansStepE(NeedM, Ea[8], X, WP, LtM);
+    }
+    Da = Db;
+    Ra = Rb;
+    HasA = HasB;
+    RA = RecB;
+#pragma unroll
+    for (int J = 0; J < 9; ++J)
+      Ea[J] = Eb[J];
+    Db = Dc;
+    Rb = Rc;
+    HasB = HasC;
+    RecB = RecC;
+  }
+  States[int64_t(Wp) * 32 + Lane] = X;
+  int SbT;
+  WarpExcl(31 - __clz(X), &SbT); // stored state bits (the top bit is implied)
+  if (Lane == 0)
+  {
+    NWords[Wp] = uint32_t((Words + S1) - WP); // the words are at WP ..
+    B.NSteps[Wp] = uint32_t(SbT);
+    if (B.Dbg)
+      B.Dbg[int64_t(Wp) * 3 + 1] = (unsigned long long)(clock64() - C0);
+  }
+  (void)S0;
+}
+
 /* gather the warps' segments (32 states, then the words padded to 4 bytes) into the symbol region */
 __global__ void
 KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uint32_t* States, const uint64_t* SegOff,
@@ -3791,12 +4096,15 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   __shared__ float WarpMaxF[32];
   __shared__ int Root;
   __shared__ int SFr, SMxd; // frames (significant internal nodes) and the largest d count of a frame
+  __shared__ int SFrD[MaxDepth]; // frames per depth
   const int WFr = Tb.BalFr, WSy = Tb.BalSy;    // warp-partition weight: frames (WFr + max d) + WSy symbols
   if (threadIdx.x == 0)
   {
     SFr = 0;
     SMxd = 0;
   }
+  if (threadIdx.x < MaxDepth)
+    SFrD[threadIdx.x] = 0;
   const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
   int Bi = blockIdx.x;
   if (List)
@@ -4143,6 +4451,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
     for (int Dp = 0; Dp + 1 < H; ++Dp)
     {
       const int Nc = T.NChildren[Dp], Nd = T.NodeBase[Dp + 1] - T.NodeBase[Dp];
+      const int Fr0 = Fr;
       for (int J = Tid; J < Nd; J += BS)
       {
         const int Ep = Sig[T.NodeBase[Dp] + J];
@@ -4165,9 +4474,13 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
         ++Fr;
         Mxd = max(Mxd, Nd);
       }
+      const int Fw = int(__reduce_add_sync(0xFFFFFFFFu, unsigned(Fr - Fr0)));
+      if ((Tid & 31) == 0 && Fw)
+        atomicAdd(&SFrD[Dp], Fw);
     }
     if (H > 0)
     {
+      const int Fr0 = Fr;
       const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1;
       const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) >> Lcp;
       const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
@@ -4198,6 +4511,9 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
           Mxd = max(Mxd, Nd);
         }
       }
+      const int Fw = int(__reduce_add_sync(0xFFFFFFFFu, unsigned(Fr - Fr0)));
+      if ((Tid & 31) == 0 && Fw)
+        atomicAdd(&SFrD[H - 1], Fw);
     }
     /* one scan: symbol counts and tail bits (sign + bits below the MSB per significant leaf) */
 #pragma unroll
@@ -4217,6 +4533,8 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
       Cnt[G.Unit] = uint32_t(T1);
       CntW[G.Unit] = uint32_t(SFr * (WFr + SMxd)) + uint32_t(T1) * WSy; // ~ decoder cycles (fit: steps, symbols, frames)
     }
+    if (Out.NFu && Tid < Out.NFuDepths)
+      Out.NFu[int64_t(Tid) * Out.NFuStride + G.Unit] = uint32_t(SFrD[Tid]);
   }
   __shared__ uint64_t SBase;
   const uint64_t Words = (uint64_t(Tot) + 31) / 32;
@@ -6318,6 +6636,9 @@ struct codec_impl
       }
       enc_out Eo = EncOut;
       Eo.NonEmpty = DNonEmpty + L;
+      Eo.NFu = DNFu;
+      Eo.NFuStride = Plan.Desc.NUnits;
+      Eo.NFuDepths = NFuDepths;
       KEncode5<Real><<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
         (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt,
         LvEncDense[L] ? (const Real*)DDenseL[L] : nullptr, EncDenseFirst[L]);
@@ -6553,6 +6874,7 @@ struct codec_impl
   uint64_t* DBase = nullptr;
   uint64_t* DBaseW = nullptr;
   unsigned long long* DWarpStat = nullptr; // debug (IDX2GPU_WARPSTAT=file)
+  unsigned long long* DStudy = nullptr;    // debug (IDX2GPU_STUDY=file)
   std::vector<unsigned long long> HWarpStat;  // encoder side: steps, symbols, units per warp // encoder: prefix of the per-unit step estimates (warp partition) [NU + 1]
   uint64_t* DTotSym = nullptr;
   unsigned* DHist = nullptr;
@@ -6571,6 +6893,7 @@ struct codec_impl
   uint8_t* DPres = nullptr;
   cudaEvent_t EvModel = nullptr;
   uint2* DSTab = nullptr; // encoder: (division magic, cum | freq << 12 | shift << 25) by histogram key
+  uint4* DETab = nullptr; // encoder (KRansEncR): (magic, emit threshold, cum, 4096 - freq | shifts)
   std::vector<uint8_t> HLut;
 
   void BuildLut()
@@ -6596,7 +6919,7 @@ struct codec_impl
   void FreeV5()
   {
     cudaFree(DV); cudaFree(DInvLeaf); DInvLeaf = nullptr; cudaFree(DLaArr); DLaArr = nullptr; cudaFree(DSymB); cudaFree(DCtxB); cudaFree(DWordsB); cudaFree(DCnt); cudaFree(DBase); cudaFree(DBaseW); DBaseW = nullptr; cudaFree(DTotSym);
-    cudaFree(DHist); cudaFree(DCum); cudaFree(DPres); DPres = nullptr; cudaFree(DSTab); DSTab = nullptr; cudaFree(DLut); cudaFree(DChainU); cudaFree(DNWords); cudaFree(DStates); cudaFree(DSegOffB);
+    cudaFree(DHist); cudaFree(DCum); cudaFree(DPres); DPres = nullptr; cudaFree(DSTab); DSTab = nullptr; cudaFree(DETab); DETab = nullptr; cudaFree(DLut); cudaFree(DChainU); cudaFree(DNWords); cudaFree(DStates); cudaFree(DSegOffB);
     DV = nullptr; DSymB = nullptr; DCtxB = nullptr; DWordsB = nullptr; DCnt = nullptr; DBase = nullptr; DTotSym = nullptr;
     DHist = nullptr; DCum = nullptr; DLut = nullptr; DChainU = nullptr; DNWords = nullptr; DStates = nullptr; DSegOffB = nullptr;
     ChainCap = 0;
@@ -6646,6 +6969,7 @@ struct codec_impl
     CK(cudaMalloc(&DCum, NCum * 2));
     CK(cudaMalloc(&DPres, NDCtx + NMCtx));
     CK(cudaMalloc(&DSTab, HistN * 8));
+    CK(cudaMalloc(&DETab, HistN * 16));
     CK(cudaMalloc(&DLut, NLut));
     (void)NS;
     return SetupUnitInfo();
@@ -6657,6 +6981,7 @@ struct codec_impl
       return true;
     cudaFree(DChainU); cudaFree(DNWords); cudaFree(DStates); cudaFree(DSegOffB); cudaFree(DNSteps);
     ChainCap = std::max<size_t>((N + 31) / 32 * 32, 1024);
+
     CK(cudaMalloc(&DNSteps, (ChainCap / 32 + 1) * 4));
     CK(cudaMalloc(&DChainU, (ChainCap + 1) * 4));
     CK(cudaMalloc(&DNWords, ChainCap / 32 * 4 + 4));
@@ -6842,6 +7167,12 @@ struct codec_impl
   uint64_t* DFront = nullptr;
   uint32_t* DStepMask = nullptr;
   uint32_t* DNSteps = nullptr;
+  uint32_t* DGS = nullptr;     // encoder: exclusive scan of NFu (depth-major): a unit's first record of a depth
+  uint64_t* DRec = nullptr;    // one record per frame
+  int* DRecCtr = nullptr;      // KRecordV's unit counter
+  uint32_t* DNFu = nullptr;    // frames per depth of each unit, depth-major (KEncode5)
+  int NFuDepths = 0;           // the trees' largest height (depths with internal nodes)
+  size_t RecCap = 0;
   size_t SymCap = 0;
   int* DErrV5 = nullptr;
 
@@ -6929,6 +7260,7 @@ struct codec_impl
     B.Ctx = DCtxB;
     B.NSteps = DNSteps;
     B.Dbg = DWarpStat;
+    B.Study = DStudy;
     return B;
   }
 
@@ -6967,7 +7299,9 @@ struct codec_impl
     const uint64_t Tot = TotSymH; // CountSymbols, read back with the container tables
     NChains = ChainCount(Tot);
     const int NW = NChains;
-    if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !SymAlloc(size_t(Tot) + 64) || !FrontAlloc())
+    /* IDX2GPU_RANSV=0: symbols recorded by KRecord (KHist, KRansEncP) instead of regenerated from the node planes */
+    static const bool RansV = !(getenv("IDX2GPU_RANSV") && atoi(getenv("IDX2GPU_RANSV")) == 0);
+    if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !SymAlloc(size_t(Tot) + 64) || (!RansV && !FrontAlloc()))
       return false;
     if (getenv("IDX2GPU_WARPSTAT"))
     {
@@ -6976,6 +7310,14 @@ struct codec_impl
       CK(cudaMemset(DWarpStat, 0, (size_t(NW) + 1) * 3 * 8));
     }
     CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
+    static const char* StudyF = getenv("IDX2GPU_STUDY");
+    constexpr size_t StudyN = 8 * 32 * 4 + 8 * 32 * 256;
+    if (StudyF)
+    {
+      if (!DStudy)
+        CK(cudaMalloc(&DStudy, StudyN * 8));
+      CK(cudaMemsetAsync(DStudy, 0, StudyN * 8, S));
+    }
     if (NW)
     {
       /* warps cut on the estimated steps (rounds take 1 + the largest d count of their frames: units with sparse
@@ -6988,7 +7330,48 @@ struct codec_impl
       const bfs_args Ba = BfsArgs();
       const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
       static const bool OldRec = getenv("IDX2GPU_OLDREC") && atoi(getenv("IDX2GPU_OLDREC"));
-      if (OldRec)
+      static int NSMv = 0;
+      if (!NSMv)
+      {
+        int Dev = 0;
+        cudaGetDevice(&Dev);
+        cudaDeviceGetAttribute(&NSMv, cudaDevAttrMultiProcessorCount, Dev);
+      }
+      if (RansV)
+      { // the frames from the node planes: lists per (warp, depth), records, histogram (no recorded symbols)
+        if (!DGS)
+        {
+          size_t Cap = 0;
+          for (const chunk_desc& Cd : Plan.Chunks)
+            Cap += size_t(Cd.NUnits) * Plan.Trees[Plan.Subbands[Cd.Sub].Tree].NodeBase[Plan.Trees[Plan.Subbands[Cd.Sub].Tree].Height];
+          RecCap = Cap + 32;
+          CK(cudaMalloc(&DGS, (size_t(std::max(NU, 1)) * NFuDepths + 1) * 4));
+          CK(cudaMalloc(&DRec, RecCap * 8));
+          CK(cudaMalloc(&DRecCtr, 4));
+        }
+        { // every unit's first record of each depth: GS[0] = 0, GS[i + 1] = the inclusive sum of NFu (depth-major)
+          const int Nn = NU * NFuDepths;
+          size_t Need = 0;
+          cub::DeviceScan::InclusiveSum(nullptr, Need, DNFu, DGS + 1, Nn);
+          if (Need > CubTmpBytes)
+          {
+            cudaFree(DCubTmp);
+            CubTmpBytes = Need;
+            CK(cudaMalloc(&DCubTmp, CubTmpBytes));
+          }
+          size_t Tb = CubTmpBytes;
+          CK(cudaMemsetAsync(DGS, 0, 4, S));
+          cub::DeviceScan::InclusiveSum(DCubTmp, Tb, DNFu, DGS + 1, Nn, S);
+        }
+        CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+        const size_t Sm = HistN * 4 + TS;
+        CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+        static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
+        const int Batch = 1; // (32 units per grab: one warp got 32 dense coarse units, 0.6 ms at 1e-2)
+        KRecordV<<<unsigned(NSMv), 1024, Sm, S>>>(Ba, DHist, DGS, DRec, DRecCtr, Batch, NoHist);
+        CK(cudaGetLastError());
+      }
+      else if (OldRec)
         KBfs<false><<<unsigned((NW + 3) / 4), 128, TS, S>>>(Ba);
       else
         KRecord<<<unsigned(NW), 256, TS, S>>>(Ba);
@@ -7002,11 +7385,29 @@ struct codec_impl
       }
       static const int HistB = getenv("IDX2GPU_HISTB") ? atoi(getenv("IDX2GPU_HISTB")) : 1024;
       static const int HistAgg = getenv("IDX2GPU_HISTAGG") ? atoi(getenv("IDX2GPU_HISTAGG")) : 0;
-      if (HistB == 256)
+      if (RansV)
+        ;
+      else if (HistB == 256)
         KHist<<<256, 256, HistN * 4, S>>>(DCtxB, DTotSym, DHist, HistAgg);
       else // one block of 32 warps per SM: one wave (80 KB of shared memory: one block per SM)
         KHist<<<unsigned(NSMh), 1024, HistN * 4, S>>>(DCtxB, DTotSym, DHist, HistAgg);
       CK(cudaGetLastError());
+      if (StudyF)
+      { // debug: tolerance, the node statistics, the masks by exact Ep, the symbol histogram
+        std::vector<unsigned long long> Hs(StudyN);
+        std::vector<unsigned> Hh(HistN);
+        CK(cudaStreamSynchronize(S));
+        CK(cudaMemcpy(Hs.data(), DStudy, StudyN * 8, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(Hh.data(), DHist, HistN * 4, cudaMemcpyDeviceToHost));
+        if (FILE* Fo = fopen(StudyF, "ab"))
+        {
+          const double Tl = Hdr.Tolerance;
+          fwrite(&Tl, 8, 1, Fo);
+          fwrite(Hs.data(), 8, StudyN, Fo);
+          fwrite(Hh.data(), 4, HistN, Fo);
+          fclose(Fo);
+        }
+      }
     }
     if (getenv("IDX2GPU_TIMING") && NW)
     { // debug: steps vs symbols (lane activity of the rANS steps)
@@ -7038,7 +7439,7 @@ struct codec_impl
         HWarpStat[K * 3 + 2] = Wu[K + 1] - Wu[K];
       }
     }
-    KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab);
+    KNormFreq<<<NDCtx + NMCtx, 32, 0, S>>>(DHist, DCum, DPres, DSTab, RansV ? DETab : nullptr);
     HCum.resize(NCum);
     HPres.resize(NDCtx + NMCtx);
     const size_t PinB = size_t(NW) * 12 + 4 + size_t(NCum) * 2 + HPres.size();
@@ -7058,7 +7459,11 @@ struct codec_impl
       bfs_args Ba = BfsArgs();
       Ba.Carry = Payload;
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
-      if (RCs == 32)
+      if (RansV)
+      {
+        KRansEncR<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec);
+      }
+      else if (RCs == 32)
         KRansEnc<32><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
       else if (RCs == 116)
         KRansEncP<16><<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DSTab, DWordsB, DNWords, DStates);
@@ -7264,6 +7669,14 @@ struct codec_impl
       if (!DNonEmpty)
         CK(cudaMalloc(&DNonEmpty, MaxLevels * 4));
       CK(cudaMemsetAsync(DNonEmpty, 0, MaxLevels * 4, S));
+      if (!DNFu)
+      { // per-unit frame counts by depth (zero for the units KEncode5 leaves empty)
+        NFuDepths = 1;
+        for (const tree_desc& T : Plan.Trees)
+          NFuDepths = std::max(NFuDepths, T.Height);
+        CK(cudaMalloc(&DNFu, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4));
+      }
+      CK(cudaMemsetAsync(DNFu, 0, size_t(std::max(D.NUnits, 1)) * NFuDepths * 4, S));
       EncOut.Exps = DExps;
       EncOut.Sizes = DSizes;
       EncOut.UnitBase = DUnitBase;

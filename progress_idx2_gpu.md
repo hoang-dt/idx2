@@ -7,6 +7,10 @@ rate-distortion on SDRBench data, **without losing rate-distortion relative to t
 data resident on the GPU, timings without host<->device copies (same for cuSZ).
 Branch: `gpu-codec` (off `rd-brick-coder`).
 
+**G12 goal (2026-12-04, branch `gpu-enc3` off master):** compression faster than every cuSZ pipeline except lrz (spl,
+hicr, hitp; hitp is the fastest of them: Nyx 155-170, SCALE 126-148, Hurricane 96-112 GB/s; Miranda f64: only lrz
+exists) at every tolerance, losing at most 5% compression ratio at equal quality (PSNR) anywhere.
+
 ## Baseline: cuSZ 0.19 (bench/gpu/cusz_bench.cu, results/gpu_cusz.jsonl on marie)
 Built with CUDA 13.1 (`-DCMAKE_DISABLE_FIND_PACKAGE_PORTABLE=ON`, submodules, CUPTI include path).
 Timed: compress = process + archive on a reused context (abs error bound, range reduction not timed),
@@ -244,9 +248,46 @@ decompress = process; best of 5 after a warm-up.
   - [x] G11g. KLift (per-axis kernel): 64-bit div/mod per element -> per-line bases in shared memory, the stride-1
         LiftStepShS/ScaleShS (shift indexing): Nyx encoder KLift 310 -> 201 us, decoder 378 -> 294 us, Miranda 130 -> 82 us;
         byte-identical. 16 or 32 lines per block (instead of 8) slower.
+- [~] G12. Compression speed vs cuSZ spl/hicr/hitp (<= 5% ratio at equal PSNR). Targets (encode ms, v15 -> needed):
+  Nyx 1e-6 6.34 -> 3.46, 1e-5 5.53 -> 3.31, 1e-4 4.36 -> 3.21, 1e-3 3.53 -> 3.18, 1e-2 3.03 (ok); SCALE 1e-6 11.8 -> 4.48,
+  1e-5 6.61 -> 4.06, 1e-4 5.63 -> 3.95, 1e-2 3.95 -> 3.81; Hurricane 1e-6 2.37 -> 1.04, 1e-5 1.53 -> 0.94, 1e-4 1.41 ->
+  0.92, 1e-2 1.04 -> 0.89. Floors (RTX 6000 Ada, D2D copy 840 GB/s r+w): Nyx level-0 lifting (r+w 1.07 GB) ~1.28 ms.
+  v15 profile: Nyx 1e-6 = KLift3F 1.97 + KEncode5 1.34 + KRecord 0.93 + KRansEncP 0.70 + KHist 0.45 + rest 0.95 ms;
+  SCALE 1e-2 = KLift2D 1.57 + KSepAll 1.53 + KEncode5 0.58; Hurricane 1e-6 (df64) = KLift2D 0.80 + KEncode5 0.53 +
+  KSepAll 0.43 + KRecord 0.18 + KRansEncP 0.16. ncu: KLift3F DRAM 59% (long scoreboard 8.1, barrier 5.3, IPC 1.43);
+  KEncode5 DRAM 75%; KRecord 80%; KHist 96%; KLift2D 53%, KSepAll 40% (latency bound).
+  - [x] G12a. Float transform at 1e-6 (rd_f32hi.jsonl: forced df64 vs forced float, equal-PSNR bytes): Hurricane 3e-6
+        +0.96%, 2e-6 +3.1%, 1e-6 +7.9% (float cannot reach df64's 135.4 dB: ~133.4 dB ceiling), SCALE 3e-6 +1.6%,
+        1e-6 +4.6%; Nyx 0. Speed with float at 1e-6: SCALE 48 -> 76, Hurricane 42 -> 63 GB/s. The default
+        (tol >= std 2^-17) already picks float at 3e-6; Hurricane 1e-6 must keep df64 -> not a lever by itself.
+  - [x] G12b. Leaf-level exponents raw instead of rANS (study: KRecord instrumented, IDX2GPU_STUDY): raw costs
+        ~0.3 bits per significant leaf: +3.4% (Hurricane 1e-6) .. +9.5% (Nyx 1e-4) of the file. Rejected (budget 5%).
+        86% of the rANS symbols are leaf-level (class 0) d symbols and masks; ~2.17 coded bits per symbol (Nyx 1e-6).
+  - [x] G12c. Symbol stage from the node planes (byte-identical, IDX2GPU_RANSV=0: old path). In KRecord's BFS order the
+        frames of depth D of a rANS warp are its units' significant nodes of depth D in (unit, node) order, so no
+        recorded symbols are needed: KEncode5 also counts frames per depth per unit (NFu), KScanFr places each unit in
+        its warp's depth lists (scan), cub sum places the lists, KRecordV (unit-parallel, dynamic unit counter, 80 KB
+        shared histogram) writes one 8-byte record per frame (Ep, class, NeedM, mask, d count, 8 x 5-bit d) + the
+        histogram, KRansEncR streams a warp's records backwards (records 2 rounds and table entries 1 round ahead in
+        registers; uint4 encoder table: magic, emit threshold, cum, 4096 - f | shifts; branch-free step).
+        Nyx 1e-6: 2.08 ms (KRecord + KHist + KRansEncP) -> 1.03 (KRecordV 0.42 + KRansEncR 0.58 + scans 0.03);
+        Nyx 1e-4 0.49 -> 0.39; SCALE 1e-4 0.81 -> 0.57. Encode Nyx 1e-6 6.34 -> 5.35 ms.
+        Dead ends on the way: regenerating the frames inside the rANS kernel (KRansEncV: serial unit walks, 0.97 ms)
+        and a chain-warp histogram kernel (KHistV: 4.5 ms on SCALE 1e-4: warps owning thousands of near-empty units
+        walked them one dependent load at a time); frame counts by lane = unit (serial 16-byte loads per lane: 392 us
+        on SCALE) or by warp per unit (434 us): counting moved into KEncode5.
+  - [ ] G12d. KRansEncR (Nyx 1e-6 0.58 ms, ~17 warps/SM, issue/latency bound ~50 SASS per step): smem word staging,
+        fewer per-round instructions.
+  - [ ] G12e. Transform kernels at the DRAM floor: KLift3F (Nyx 2.0 vs ~1.3 ms), KLift2D (even with no lifting it
+        takes 1.67 ms for Nyx-size data: load -> sync -> compute -> store per short block, no overlap) and KSepAll +
+        KLift2D bands on SCALE (3.1 ms for 2 x 565 MB of DRAM traffic; 84 short launches).
+  - [ ] G12f. KEncode5 (Nyx 1.34 ms, DRAM 75%: reads 554 MB): fuse with the lifting or narrower input.
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
-- [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).
+- [ ] G7. P > 31 planes per unit (error "more than 32 bit planes in a unit"). Rechecked at dd355e7: SCALE T 1e-6 works
+  since the data is centred on the mean (3e943e6); the tightest rel tol that works is 3e-7 on SCALE T and Hurricane TC
+  (2e-7 fails; ~142 dB), 1.5e-7 on Miranda (1e-7 fails; 154 dB), 7e-9 on Nyx (5e-9 fails; 174 dB). CPU v1.1 reaches
+  176 dB (Hurricane TC) and 188 dB (Miranda). Likely fix: 64-bit magnitudes (or a second 32-plane word) for units with P > 31.
 
 ## Log
 - v0 (5eda576): bit-exact; Nyx k=8 75.60 dB = CPU. Sizes table 290 KB vs payload 518 KB at low rate.
