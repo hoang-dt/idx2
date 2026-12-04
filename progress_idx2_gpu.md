@@ -367,6 +367,17 @@ decompress = process; best of 5 after a warm-up.
         pointer steps, peeled line ends; Mallat order from a 256-entry table): 31.7M -> 22.5M instructions per SCALE
         band, 52 -> 46 us; SCALE encode +5.5%, decode +6-9.5%; Hurricane decode +3.5% (its KSepAll is DRAM bound).
         Registers 37 -> 48 (5 blocks/SM); capping at 6 blocks/SM spills (-1.5%).
+  - [x] G12k. Startup and tail folding: statistics from a 1/64 sample (KMinMax 2x faster on Nyx; streams differ by
+        ~0.001%, same PSNR; +0.5%); KReset (6 memsets) before KMinMax and one statistics read; KRecordV's depth-major
+        frame offsets computed by the fused tail (cub scan + memset gone): +0.5%. Dead ends: KMinMax partials into
+        mapped pinned memory (1024 blocks of PCIe writes delay the kernel's completion: -1.5..-3% on Hurricane; small
+        single-block writes such as the scalars are fine); KEncode5 unit geometry by one thread per block (-1.7%:
+        the extra barrier and thread 0's serial latency); KLift3F with 8-slice batches (1 block/SM, spills: 2.02 vs
+        1.62 ms); bands on Hurricane after the KSepAll speed-up (band kernels reach ~420 GB/s: latency bound).
+  - Checkpoint g12c (sweep gpu_idx2_g12c, bytes identical to v15): encode vs v15 geomean 1.239, vs g12a 1.134. Best
+    non-lrz cuSZ beaten: Nyx 1e-2 .. 1e-3, SCALE 1e-2 .. 3e-3 (1e-3: 146.0 vs 146.6). Factor still needed: Nyx 3e-4
+    1.04, 1e-4 1.11, 3e-5 1.16, 1e-5 1.25, 3e-6 1.30, 1e-6 1.32; SCALE 3e-4 1.10 .. 3e-6 1.33, 1e-6 2.55; Hurricane
+    1e-2 1.08, 3e-3 1.18 .. 3e-6 1.36, 1e-6 2.01.
   - Checkpoint (sweep gpu_idx2_g12b, bytes identical): encode vs g12a geomean 1.106; Nyx 207.7 / 191.4 / 179.3 /
     160.9 / 149.7 / 142.1 / 128.8 / 122.2 / 117.4 GB/s (1e-2 .. 1e-6; hitp beaten up to 1e-3), SCALE 160.1 / 145.6 /
     138.5 / 125.3 / 113.2 / 109.2 / 101.9 / 97.5 / 50.2 (beaten at 1e-2), Hurricane 100.0 / 91.6 / 87.5 / 84.3 / 79.7
