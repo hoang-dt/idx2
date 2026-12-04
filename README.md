@@ -18,7 +18,7 @@ Each figure has a `-light` and a `-dark` variant (the PR picks one from the read
 
 - `data/rd.csv`, `data/speed.csv`: CPU runs, exported by `bench/export_csv.py` from the benchmark results
   (`bench/bench.py`; Threadripper PRO 3975WX, Ubuntu 24.04). Sizes include idx2's metadata file.
-- `data/gpu_idx2_v14.jsonl`: idx2 GPU at commit 58cd6cf (sweep `gpu_idx2_v14`, RTX 6000 Ada, data on the device,
+- `data/gpu_idx2_v15.jsonl`: idx2 GPU at commit dd355e7 (sweep `gpu_idx2_v15`, RTX 6000 Ada, data on the device,
   best of 5 after a warm-up, no host transfers).
 - `data/gpu_cusz.jsonl`: cuSZ 0.19 (`bench/gpu/cusz_bench.cu`), same GPU and timing rules.
 

@@ -133,7 +133,7 @@ for (f, t, c), mine in list(sp_by.items()):
 
 # GPU
 gpu = collections.defaultdict(list)
-for fn in ("gpu_idx2_v14.jsonl", "gpu_cusz.jsonl"):
+for fn in ("gpu_idx2_v15.jsonl", "gpu_cusz.jsonl"):
   for l in open(os.path.join(D, fn)):
     if l.startswith("{"):
       r = json.loads(l)
@@ -208,7 +208,7 @@ def fig_cpu_bits(mode):
   ax.text(0.94, 1.02, "← fewer", transform=ax.get_xaxis_transform(), fontsize=8.5, color=T["ink2"], ha="right")
   head(fig, "CPU: idx2 v1.1 needs fewer bits than every other codec on most fields",
        "BD-rate on 31 SDRBench fields (Miranda, Hurricane, Nyx, SCALE, QMCPack), PSNR 40–140 dB where the curves overlap. "
-       "Black tick = median.", T)
+       f"{'Black' if mode == 'light' else 'White'} tick = median.", T)
   save(fig, "cpu_bits", mode)
 
 
@@ -368,10 +368,11 @@ def fig_gpu_summary(mode):
     rows = [(c, gsum[(k, c)]) for c in GPU_CODECS[1:] if gsum.get((k, c))]
     strip(ax, rows, T, colors, "", ticks, lambda c, v, note=note: f"{note} at {sum(x > 1 for x in v)}/{len(v)}")
     ax.set_title(ttl, pad=8)
-  fig.text(0.012, 0.018, "At each idx2 GPU point (4 fields × 7–9 tolerances), the cuSZ pipeline interpolated at the same PSNR, no extrapolation.\nLog scale; right of 1× = idx2 better. Black tick = median.",
+  fig.text(0.012, 0.018, "At each idx2 GPU point (4 fields × 7–9 tolerances), the cuSZ pipeline interpolated at the same PSNR, no extrapolation.\nLog scale; right of 1× = idx2 better. "
+           f"{'Black' if mode == 'light' else 'White'} tick = median.",
            ha="left", fontsize=9.5, color=T["ink2"])
   head(fig, "GPU at equal PSNR: idx2 is smaller than every cuSZ pipeline at every point,\nand faster than cuSZ hicr (cuSZ's best ratio) at every point",
-       "cuSZ 0.19 pipelines lrz (default), spl, hicr, hitp on RTX 6000 Ada, data on the device. lrz, spl and hitp compress faster; lrz also decompresses faster.\n"
+       "cuSZ 0.19 pipelines lrz (default), spl, hicr, hitp on RTX 6000 Ada, data on the device. lrz, spl and hitp compress faster at most points; lrz also decompresses faster.\n"
        "Miranda (f64) has lrz only: the other pipelines do not accept f64 input.", T)
   save(fig, "gpu_summary", mode)
 
