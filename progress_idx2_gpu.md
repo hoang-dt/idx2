@@ -209,6 +209,9 @@ decompress = process; best of 5 after a warm-up.
   - [-] KLift3F prefetch: 54% of its stall samples are on the input loads (the offset add right after each load waits
         for DRAM at the prefetch). Deferring the add to the tile store: KLift3F 2.0 -> 2.4 ms (under the 64-register cap
         the compiler then sinks the loads to their use: no prefetch at all). Reverted.
+  - [x] KEncode5<df64>: magnitudes quantized in the gather (32 bits + sign bits by leaf, clamped to the top plane later)
+        instead of 8-byte values in shared memory: 4 blocks/SM instead of 2. Byte-identical. SCALE 1e-6 KEncode5 3.5 ->
+        2.34 ms (encode 13.0 -> 11.8 ms), Hurricane 0.73 -> 0.55, Miranda 0.49 -> 0.41 ms.
   - [x] KRansEncP: software-pipelined loads (the next chunk's contexts in registers, the masks of the one after it in
         flight while the current chunk is encoded; only the L2 table lookups wait): KRansEnc -15% (Nyx 1e-6 821 -> 699
         us, SCALE 1e-4 340 -> 289), 74 registers (one wave still fits). 8-step chunks: slower (756 us).

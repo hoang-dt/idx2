@@ -3820,6 +3820,36 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   }
   constexpr bool FM = sizeof(Real) == 4;
   constexpr bool DF = std::is_same<Real, df64>::value;
+  /* double-float (QG): the magnitudes are quantized in the gather (|v| 2^-cut + rounding, floored; clamped to the
+  unit's top plane later, as FloorU32 with that bound would) and stored as 32 bits + a sign bit by leaf index: half
+  the shared memory of the 8-byte values (4 blocks per SM instead of 2). The host sizes the shared memory alike. */
+  const bool QG = DF && Cut > -120 && Cut < 120;
+  uint32_t* Ms = (uint32_t*)(SmemRaw + SigBytes);
+  uint32_t* NegW = Ms + (NLeaves + NLeaves / 32 + 32);
+  const float SfQ = QG ? __int_as_float((127 - Cut) << 23) : 0.f; // 2^-Cut
+  df64 MaxDg = df64(0.f); // QG: this thread's max |v| over its gathered values
+  if (QG)
+  {
+    for (int I = Tid; I <= NLeaves / 32; I += BS)
+      NegW[I] = 0u;
+    __syncthreads();
+  }
+  auto PutV = [&](int I, Real V) {
+    if constexpr (DF)
+    {
+      if (QG)
+      {
+        const df64 Av = Abs(df64(V));
+        if (MaxDg < Av)
+          MaxDg = Av;
+        Ms[I + (I >> 5)] = FloorU32(df64(__fmul_rn(Av.hi, SfQ), __fmul_rn(Av.lo, SfQ)) + df64(float(Rounding)), 0xFFFFFFFFu);
+        if (df64(V).hi < 0.f)
+          atomicOr(&NegW[I >> 5], 1u << (I & 31));
+        return;
+      }
+    }
+    Vs[I + (I >> 5)] = V;
+  };
   { /* gather in raster order of the subband grid (neighbouring lanes, neighbouring addresses), by leaf index */
     const int Lx = 31 - __clz(T.D[0]), Lxy = Lx + 31 - __clz(T.D[1]);
     const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
@@ -3846,8 +3876,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
           else
             V = Real((Wxy * __ldg(&G.Wz[Z * G.Stz])) * double(A[Axy + Z * G.Sz]));
         }
-        const int I = __ldg(&Inv[R]);
-        Vs[I + (I >> 5)] = V;
+        PutV(__ldg(&Inv[R]), V);
       }
     }
     else
@@ -3871,8 +3900,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
           V = Real(W * double(A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz]));
         }
       }
-      const int I = __ldg(&Inv[R]);
-      Vs[I + (I >> 5)] = V;
+      PutV(__ldg(&Inv[R]), V);
     }
   }
   __syncthreads();
@@ -3888,6 +3916,11 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
     const int I = Tid * LPT + K;
     if (I < NLeaves && (G.Full || LeafValid(G, __ldg(&G.LeafPos[I]))))
     {
+      if (QG)
+      {
+        Valid |= 1u << K;
+        continue;
+      }
       const Real V = Vs[I + (I >> 5)];
       if (FM)
       {
@@ -3906,7 +3939,7 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
     }
   }
   if constexpr (DF)
-    MaxAbs = double(MaxD);
+    MaxAbs = double(QG ? MaxDg : MaxD); // (invalid leaves gathered 0: the same maximum)
   if (FM)
   { // float maxima (exact: the max of floats is one of them, as double(max) = max of the doubles), every thread
     // reduces the warps' maxima itself (one barrier)
@@ -3967,7 +4000,22 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   uint32_t M[LPT];
   uint32_t Neg = 0;
   const uint32_t MMax = P >= 31 ? 0xFFFFFFFFu : ((2u << P) - 1u);
-  if (DF && CutAbs > -120 && CutAbs < 120)
+  if (QG)
+  { // magnitudes quantized in the gather (CutAbs = Cut here)
+    const uint32_t Nw = (NegW[(Tid * LPT) >> 5] >> ((Tid * LPT) & 31)) & ((LPT >= 32) ? 0xFFFFFFFFu : ((1u << LPT) - 1u));
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+    {
+      M[K] = 0;
+      if ((Valid >> K) & 1)
+      {
+        const int I = Tid * LPT + K;
+        M[K] = min(Ms[I + (I >> 5)], MMax);
+        Neg |= ((Nw >> K) & 1u) << K;
+      }
+    }
+  }
+  else if (DF && CutAbs > -120 && CutAbs < 120)
   { // double-float: |v| 2^-cut + rounding (exact scaling), floor in float arithmetic
     const float Sf = __int_as_float((127 - CutAbs) << 23); // 2^-CutAbs
     const df64 Rd = df64(float(Rounding));
@@ -6236,7 +6284,10 @@ struct codec_impl
     if (V5)
     {
       const int SigBytes = (Plan.Desc.MaxNodes + 16 + 15) / 16 * 16;
-      const size_t SmE = size_t(SigBytes) + sizeof(Real) * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32);
+      size_t SmE = size_t(SigBytes) + sizeof(Real) * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32);
+      if (std::is_same<Real, df64>::value && Hdr.Cut > -120 && Hdr.Cut < 120) // KEncode5's QG layout
+        SmE = size_t(SigBytes) + 4 * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32) +
+              4 * (size_t(Plan.Desc.MaxLeaves) / 32 + 1);
       CK(cudaFuncSetAttribute(KEncode5<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
       const int* List = nullptr;
       const int* ListCnt = nullptr;
