@@ -339,6 +339,30 @@ decompress = process; best of 5 after a warm-up.
           instead of 71); KRecordV, KNormFreq and the model read enqueued before the container scalars are waited for.
         Hurricane 1e-2 Compress 1137 -> ~1020 us. IDX2GPU_DEVTAIL=0, IDX2GPU_PREREC=0: previous paths.
         Left: ~30 tiny kernels in the tail (~110 us: 4 cub scans + KPassTot x2, table passes, KUnitEnds/KMoveUnits2...).
+  - [x] G12h. Per-band level-0 coding (separable-z fields): KListBand + KEncode5 for a band's brick rows on SEnc right
+        after its XY lifting (units, maxima complete; coefficients in L2). The GPU is already saturated in the band
+        phase: SCALE +3% at 1e-2, neutral at 1e-4, df64 -3.8% (float only; IDX2GPU_BANDENC=0: level-wide).
+        Hurricane with bands (IDX2GPU_EBANDL2X=0) still loses (1.5-4%) even with per-band coding.
+  - [x] G12i. Tail (Hurricane 1e-4: ~136 us from the last KEncode5, ~11%): the host launches at ~3.5-4 us per call
+        while the GPU runs each tiny op in 1-2 us, so runs of tiny ops are host-bound, and every small D2H/H2D copy in
+        the stream leaves the GPU idle 3-8 us. Same bytes throughout:
+        - KSegCount + KTailTop (one block) + KUnitOffsets replace KUnitTotals, KSegTablesW, KTopTable, 4 cub scans, 2
+          KPassTot, KScalars (IDX2GPU_TAILF=0: old);
+        - KTables: the frequency tables serialized on the device in the host writer's format (one block, warp per
+          context, block scan, atomicOr of LSB-first Gamma codes), on SEnc; no model read back, no host wait
+          (IDX2GPU_DEVTAB=0: host);
+        - the container scalars and the final sizes written by the kernels into mapped pinned memory (cudaMallocHost
+          memory is device-accessible with UVA): no small copies;
+        - KMinMax with 4 loads in flight (no change: not loop-latency bound).
+        Hurricane encode +2-5%, SCALE 1e-2 +4%, Nyx +1-2%.
+  - [x] G12j. KSepAll 32-line path (LiftStepSh32 / ScaleSh32: a thread keeps line = lane and positions warp + 8 j,
+        pointer steps, peeled line ends; Mallat order from a 256-entry table): 31.7M -> 22.5M instructions per SCALE
+        band, 52 -> 46 us; SCALE encode +5.5%, decode +6-9.5%; Hurricane decode +3.5% (its KSepAll is DRAM bound).
+        Registers 37 -> 48 (5 blocks/SM); capping at 6 blocks/SM spills (-1.5%).
+  - Checkpoint (sweep gpu_idx2_g12b, bytes identical): encode vs g12a geomean 1.106; Nyx 207.7 / 191.4 / 179.3 /
+    160.9 / 149.7 / 142.1 / 128.8 / 122.2 / 117.4 GB/s (1e-2 .. 1e-6; hitp beaten up to 1e-3), SCALE 160.1 / 145.6 /
+    138.5 / 125.3 / 113.2 / 109.2 / 101.9 / 97.5 / 50.2 (beaten at 1e-2), Hurricane 100.0 / 91.6 / 87.5 / 84.3 / 79.7
+    / 77.1 / 75.3 / 74.0 / 46.9 (factor still needed 1.12 .. 1.41, 2.05 at 1e-6), Miranda 254 .. 101.
   - Checkpoint (sweep gpu_idx2_g12a, bytes identical to v15 at all 36 points), encode GB/s v15 -> now (best non-lrz
     cuSZ, factor still needed): Nyx 1e-2 177 -> 178 (170, ok), 1e-3 152 -> 153 (169, 1.10), 1e-4 123 -> 128 (167,
     1.30), 1e-5 97 -> 113 (162, 1.43), 1e-6 85 -> 105 (155, 1.48); SCALE 1e-2 143 -> 155 (148, ok), 1e-3 124 -> 133 (147,
