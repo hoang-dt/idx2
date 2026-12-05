@@ -891,6 +891,8 @@ struct lift3_args
   void* LowW = nullptr;            // ... compact low pass, LwX x LwY per slice
   int LwX = 0, LwY = 0;
   int ZChunk = 0; // KLift3F: output slices per block along z (blockIdx.z; 0: the whole line)
+  int Skip = 0;   // KLift3F debug (timing only): bit 0 skips the X lifting, bit 1 the Y lifting (halos still loaded)
+  int ZCk0 = 0;   // KLift3F: z chunk of blockIdx.z = 0 (slab launches)
 };
 
 template <typename Real> __device__ __forceinline__ float
@@ -1038,8 +1040,8 @@ SlotGet(coef_slot<Real>& S, const lift3_args& A, const Real* C, const Real* Low,
 /* Forward: In (type Ti, strided) -> Out (dense Real, level dims); NB z-slices per round of tile lifting. DN: the
 detail coefficients unit-major instead (A.DnW, map in A.Dn, as KLift2D's), the low pass compact to A.LowW (LwX x LwY
 per z pair) */
-template <typename Ti, typename Real, int TX, int TY, int NB, bool UM = false, bool DN = false> __global__ void
-__launch_bounds__(TX * TY)
+template <typename Ti, typename Real, int TX, int TY, int NB, bool UM = false, bool DN = false, bool V4 = false>
+__global__ void __launch_bounds__(TX * TY, sizeof(Real) == 4 ? 2 : 1)
 KLift3F(const Ti* In, Real* Out, lift3_args A)
 {
   extern __shared__ unsigned char SmemRaw[];
@@ -1059,8 +1061,9 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   constexpr int Ld = TX + 8 + 1, SS = (TY + 8) * Ld;
   const Real Cz[4] = { Real(Alpha97), Real(Beta97), Real(Gamma97), Real(Delta97) };
   Real* T = (Real*)SmemRaw;   // [NB][(TY + 8) * Ld]
-  Real* Ring = T + NB * SS;   // [ZRing * NT]
   const int Tid = threadIdx.x, Tx = Tid % TX, Ty = Tid / TX;
+  constexpr int RS = NT;      // ring stride
+  Real* Rg = T + NB * SS + Tid; // [ZRing * NT]
   const int X = X0 + Tx, Y = Y0 + Ty;
   /* z chunk: outputs [Z0, Z1) from inputs [Zs, Ze). An interior start enters 8 samples early in the steady range (the
   values at Z0 and beyond depend on samples >= Z0 - 5 only, so they are the whole line's, bit for bit); an end before
@@ -1068,13 +1071,12 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
   int Z0 = 0, Z1 = A.Nz, Zs = 0, Ze = A.Nz;
   if (A.ZChunk > 0)
   {
-    Z0 = blockIdx.z * A.ZChunk;
+    Z0 = (blockIdx.z + A.ZCk0) * A.ZChunk;
     Z1 = min(A.Nz, Z0 + A.ZChunk);
     Zs = Z0 - 8 >= A.ZKa ? Z0 - 8 : 0;
     Ze = Z1 + 5 <= A.ZKb ? Z1 + 5 : A.Nz;
   }
   const bool Mine = X < A.Nx && Y < A.Ny;
-  Real* Rg = Ring + Tid;
   const int64_t Plane = int64_t(A.Nx) * A.Ny;
   Real* const OutCol = Out + (int64_t(Y) * A.Nx + X); // this thread's column
   float Mx0 = 0.f, Mx1 = 0.f; // UMax: this column's max |coefficient| in the current z brick (even, odd z)
@@ -1111,12 +1113,12 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
     else
       OutCol[O * Plane] = V;
   };
-  auto Emit = [&](int O) {
+  auto EmitV = [&](int O, Real Raw) {
     if (O < Z0 || O >= Z1)
       return; // (block-uniform)
     if (Mine)
     {
-      const Real V = ZAt(Rg, NT, O) * ((O & 1) ? Real(K97) : Real(1.0 / K97));
+      const Real V = Raw * ((O & 1) ? Real(K97) : Real(1.0 / K97));
       Store(O, V);
       if (UM)
       {
@@ -1133,16 +1135,37 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
       Mx0 = Mx1 = 0.f;
     }
   };
-  constexpr int PF = ((TX + 8) * (TY + 8) + NT - 1) / NT;
+  auto Emit = [&](int O) { EmitV(O, ZAt(Rg, RS, O)); };
+  constexpr int PF = V4 ? 1 : ((TX + 8) * (TY + 8) + NT - 1) / NT;
   const Ti* Ip[PF]; // the next batch's first slice, per prefetch slot (advanced by NB slices per batch)
   int SmI[PF];
   /* the prefetched samples: raw when the input type has the working type's size (the centring is applied at the
   shared-memory store, a batch later: applied here, the warp waited for DRAM at the prefetch) */
   constexpr bool RawPf = sizeof(Ti) == sizeof(Real);
   using pf_t = std::conditional_t<RawPf, Ti, Real>;
-  pf_t Pf[NB][PF];
+  pf_t Pf[V4 ? 1 : NB][PF];
   const int64_t BIsz = int64_t(NB) * A.Isz;
+  /* V4 (float input, Isx = 1, rows 16-byte aligned: host-checked): the window rows as float4, PF4 slots per thread
+  over the (slice, row, quad) items of a batch. The scalar loads of the 40 x 24 window (two per thread and slice,
+  rows straddling cache lines) throttled the load/store unit: with the X/Y lifting skipped the halo loads still cost
+  0.3 ms of Nyx's 1.6, the lifting 0.1 */
+  constexpr int PF4 = V4 ? (NB * (TY + 8) * ((TX + 8) / 4) + NT - 1) / NT : 1;
+  const float4* Ip4[PF4];
+  int Sm4[PF4], Bs4[PF4];
+  float4 Pf4[PF4];
+  const int64_t BIsz4 = int64_t(NB) * A.Isz / 4;
   auto Prefetch = [&](int K0) {
+    if constexpr (V4)
+    {
+#pragma unroll
+      for (int J = 0; J < PF4; ++J)
+      {
+        if (Sm4[J] >= 0 && K0 + Bs4[J] < Ze)
+          Pf4[J] = *Ip4[J];
+        Ip4[J] += BIsz4;
+      }
+      return;
+    }
 #pragma unroll
     for (int Bs = 0; Bs < NB; ++Bs)
 #pragma unroll
@@ -1158,42 +1181,87 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
     for (int J = 0; J < PF; ++J)
       Ip[J] += BIsz;
   };
-#pragma unroll
-  for (int J = 0; J < PF; ++J)
+  if constexpr (V4)
   {
-    int Idx = Tid + J * NT;
-    SmI[J] = -1;
-    Ip[J] = In;
-    if (Idx < Wx * Wy)
+    const int Wq = Wx >> 2, Per = Wy * Wq;
+#pragma unroll
+    for (int J = 0; J < PF4; ++J)
     {
-      int Iy = Idx / Wx, Ix = Idx % Wx;
-      SmI[J] = Iy * Ld + Ix;
-      Ip[J] = In + (int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy + int64_t(Zs) * A.Isz);
+      const int It = Tid + J * NT;
+      Sm4[J] = -1;
+      Bs4[J] = NB;
+      Ip4[J] = (const float4*)In;
+      if (It < NB * Per)
+      {
+        const int Bs = It / Per, Rm = It - Bs * Per, R = Rm / Wq, Q = Rm - R * Wq;
+        Sm4[J] = Bs * SS + R * Ld + 4 * Q;
+        Bs4[J] = Bs;
+        Ip4[J] = (const float4*)(In + (int64_t(Gx0 + 4 * Q) + int64_t(Gy0 + R) * A.Isy + int64_t(Zs + Bs) * A.Isz));
+      }
+    }
+  }
+  else
+  {
+#pragma unroll
+    for (int J = 0; J < PF; ++J)
+    {
+      int Idx = Tid + J * NT;
+      SmI[J] = -1;
+      Ip[J] = In;
+      if (Idx < Wx * Wy)
+      {
+        int Iy = Idx / Wx, Ix = Idx % Wx;
+        SmI[J] = Iy * Ld + Ix;
+        Ip[J] = In + (int64_t(Gx0 + Ix) * A.Isx + int64_t(Gy0 + Iy) * A.Isy + int64_t(Zs) * A.Isz);
+      }
     }
   }
   Prefetch(Zs);
   for (int K0 = Zs; K0 < Ze; K0 += NB)
   {
     const int Nb = min(NB, Ze - K0);
+    if constexpr (V4)
+    {
 #pragma unroll
-    for (int Bs = 0; Bs < NB; ++Bs)
-#pragma unroll
-      for (int J = 0; J < PF; ++J)
-        if (SmI[J] >= 0 && Bs < Nb)
+      for (int J = 0; J < PF4; ++J)
+        if (Sm4[J] >= 0 && Bs4[J] < Nb)
         {
-          if constexpr (RawPf)
-            T[Bs * SS + SmI[J]] = AddOffF<Real, Ti>(Pf[Bs][J], -A.Off, -A.OffF);
-          else
-            T[Bs * SS + SmI[J]] = Pf[Bs][J];
+          Real* P = T + Sm4[J];
+          P[0] = AddOffF<Real, Ti>(Pf4[J].x, -A.Off, -A.OffF);
+          P[1] = AddOffF<Real, Ti>(Pf4[J].y, -A.Off, -A.OffF);
+          P[2] = AddOffF<Real, Ti>(Pf4[J].z, -A.Off, -A.OffF);
+          P[3] = AddOffF<Real, Ti>(Pf4[J].w, -A.Off, -A.OffF);
         }
-    if (K0 + NB < Ze)
-      Prefetch(K0 + NB);
-    __syncthreads();
-    if (InX)
+      if (K0 + NB < Ze)
+        Prefetch(K0 + NB);
+      __syncthreads();
+    }
+    else
+    {
+#pragma unroll
+      for (int Bs = 0; Bs < NB; ++Bs)
+#pragma unroll
+        for (int J = 0; J < PF; ++J)
+          if (SmI[J] >= 0 && Bs < Nb)
+          {
+            if constexpr (RawPf)
+              T[Bs * SS + SmI[J]] = AddOffF<Real, Ti>(Pf[Bs][J], -A.Off, -A.OffF);
+            else
+              T[Bs * SS + SmI[J]] = Pf[Bs][J];
+          }
+      if (K0 + NB < Ze)
+        Prefetch(K0 + NB);
+      __syncthreads();
+    }
+    if (A.Skip & 1)
+      ;
+    else if (InX)
       RegLiftTile<Real, TX, TY, NB, 0>(T, 0, Wy, true);
     else if (Hx)
       TileLift<Real, TX, TY, NB, 0>(T, Gx0, Wx, A.Nx, 0, Wy, true);
-    if (InY)
+    if (A.Skip & 2)
+      ;
+    else if (InY)
       RegLiftTile<Real, TX, TY, NB, 1>(T, X0 - Gx0, min(TX, A.Nx - X0), true);
     else if (Hy)
       TileLift<Real, TX, TY, NB, 1>(T, Gy0, Wy, A.Ny, X0 - Gx0, min(TX, A.Nx - X0), true);
@@ -1210,19 +1278,19 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
       const int K = K0 + Bs;
       if (LiftZ)
       {
-        Rg[(K & (ZRing - 1)) * NT] = V[Bs];
+        Rg[(K & (ZRing - 1)) * RS] = V[Bs];
         if (UM && K >= A.ZKa && K <= A.ZKb)
         { // ZStep's steady pattern with the maxima inline: the pair (K - 4, K - 3) has the parities (ZPar, !ZPar); a
           // brick row ends at an odd z: after the pair when ZPar = 0, between its samples when ZPar = 1
           if ((K & 1) == A.ZPar)
           {
-            Rg[((K - 1) & (ZRing - 1)) * NT] += Cz[0] * (ZAt(Rg, NT, K - 2) + ZAt(Rg, NT, K));
-            Rg[((K - 2) & (ZRing - 1)) * NT] += Cz[1] * (ZAt(Rg, NT, K - 3) + ZAt(Rg, NT, K - 1));
-            Rg[((K - 3) & (ZRing - 1)) * NT] += Cz[2] * (ZAt(Rg, NT, K - 4) + ZAt(Rg, NT, K - 2));
-            Rg[((K - 4) & (ZRing - 1)) * NT] += Cz[3] * (ZAt(Rg, NT, K - 5) + ZAt(Rg, NT, K - 3));
+            Rg[((K - 1) & (ZRing - 1)) * RS] += Cz[0] * (ZAt(Rg, RS, K - 2) + ZAt(Rg, RS, K));
+            Rg[((K - 2) & (ZRing - 1)) * RS] += Cz[1] * (ZAt(Rg, RS, K - 3) + ZAt(Rg, RS, K - 1));
+            Rg[((K - 3) & (ZRing - 1)) * RS] += Cz[2] * (ZAt(Rg, RS, K - 4) + ZAt(Rg, RS, K - 2));
+            Rg[((K - 4) & (ZRing - 1)) * RS] += Cz[3] * (ZAt(Rg, RS, K - 5) + ZAt(Rg, RS, K - 3));
             const bool Out1 = K - 4 >= Z0 && K - 4 < Z1, Out2 = K - 3 >= Z0 && K - 3 < Z1; // (block-uniform)
-            const Real V1 = Out1 ? ZAt(Rg, NT, K - 4) * (A.ZPar ? Real(K97) : Real(1.0 / K97)) : Real(0);
-            const Real V2 = Out2 ? ZAt(Rg, NT, K - 3) * (A.ZPar ? Real(1.0 / K97) : Real(K97)) : Real(0);
+            const Real V1 = Out1 ? ZAt(Rg, RS, K - 4) * (A.ZPar ? Real(K97) : Real(1.0 / K97)) : Real(0);
+            const Real V2 = Out2 ? ZAt(Rg, RS, K - 3) * (A.ZPar ? Real(1.0 / K97) : Real(K97)) : Real(0);
             if (Mine)
             {
               if (Out1)
@@ -1255,14 +1323,14 @@ KLift3F(const Ti* In, Real* Out, lift3_args A)
           }
         }
         else
-          ZStep(A, K, Cz, Rg, NT, Emit);
+          ZStep(A, K, Cz, Rg, RS, Emit);
       }
       else if (Mine && !DN) // (DN: z is lifted)
         Out[K * Plane + int64_t(Y) * A.Nx + X] = V[Bs];
     }
   }
   if (LiftZ && Ze == A.Nz)
-    ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, NT, Emit);
+    ZRun(A.ZStart, A.ZOps, A.Nz, A.Nz, Cz, Rg, RS, Emit);
 }
 
 /* Inverse: coefficients Coef (dense Real, level dims) with the low pass taken from Low (dims Lx, Ly, Lz) at
@@ -5362,12 +5430,12 @@ KListEnc(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMax
     List[Base + __popc(M & ((1u << (threadIdx.x & 31)) - 1u))] = B;
 }
 
-/* KListEnc for the units of brick rows [By0, By0 + NByB) (every subband, x, z brick) */
+/* KListEnc for the units of brick rows [By0, By0 + NByB) x [Bz0, Bz0 + NBzB) (every subband, x brick) */
 __global__ void
-KListBand(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMax, float Thr, int By0, int NByB, int* List,
-          int* ListCnt, uint32_t* Cnt, uint32_t* CntW, uint8_t* Exps)
+KListBand(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMax, float Thr, int By0, int NByB, int Bz0,
+          int NBzB, int* List, int* ListCnt, uint32_t* Cnt, uint32_t* CntW, uint8_t* Exps)
 {
-  const int NBlk = La.NSub * La.NB.x * NByB * La.NB.z;
+  const int NBlk = La.NSub * La.NB.x * NByB * NBzB;
   const int J = blockIdx.x * blockDim.x + threadIdx.x;
   bool On = false;
   int B = 0;
@@ -5377,7 +5445,7 @@ KListBand(coder_tables Tb, level_args La, const uint32_t* UMax, const float* WMa
     int R = J / La.NSub;
     const int Bx = R % La.NB.x;
     R /= La.NB.x;
-    const int By = By0 + R % NByB, Bz = R / NByB;
+    const int By = By0 + R % NByB, Bz = Bz0 + R / NByB;
     const int Bk = Bx + La.NB.x * (By + La.NB.y * Bz), C = La.ChunkBegin + Sub;
     B = Bk * La.NSub + Sub;
     const int U = Tb.Chunks[C].UnitBase + Bk;
@@ -7089,8 +7157,14 @@ struct codec_impl
       CK(cudaGetLastError());
       return true;
     }
+    static const bool V4E = !(getenv("IDX2GPU_L3V4") && atoi(getenv("IDX2GPU_L3V4")) == 0);
+    constexpr bool V4T = std::is_same<Ti, float>::value && std::is_same<Real, float>::value;
+    // the window rows as float4: x contiguous, every row start (Gx0: X0 - 4, 0 or Nx - 12) 16-byte aligned
+    const bool V4 = V4T && V4E && Isx == 1 && LD[0] % 4 == 0 && Isy % 4 == 0 && Isz % 4 == 0 && (uintptr_t(In) & 15) == 0;
     const size_t Sm = Lift3SmemF<Real, TX, TY, NB>();
     dim3 Gd((LD[0] + TX - 1) / TX, (LD[1] + TY - 1) / TY);
+    static const int SkipE = getenv("IDX2GPU_L3SKIP") ? atoi(getenv("IDX2GPU_L3SKIP")) : 0; // debug (timing only)
+    A.Skip = SkipE;
     { /* z chunks (a block per tile and chunk): whole-line blocks ran 1.8 waves on Nyx (SMs idle ~26% of the time) */
       // 96 slices (Nyx: 2.15 -> 1.68 ms; 64: 1.72, 128: 1.76; Miranda 1.18 -> 0.78 ms), else 64, 32; chunks of whole
       // brick rows (the per-unit maxima are flushed per brick row)
@@ -7110,6 +7184,12 @@ struct codec_impl
           break;
       }
     }
+    if (FSlabNz > 0)
+    { // output slices [FSlabZ0, FSlabZ0 + FSlabNz): one z chunk (SlabOk checked the chunk rules)
+      A.ZChunk = FSlabNz;
+      A.ZCk0 = FSlabZ0 / FSlabNz;
+      Gd.z = 1;
+    }
     if (DenseArm && (A.Axes & 4) && LD[2] >= 2)
     { // unit-major detail coefficients and a compact low pass (z pairs)
       A.Dn = DenseDn;
@@ -7117,34 +7197,57 @@ struct codec_impl
       A.LowW = DenseLow;
       A.LwX = (A.Axes & 1) ? (LD[0] + 1) / 2 : LD[0];
       A.LwY = (A.Axes & 2) ? (LD[1] + 1) / 2 : LD[1];
-      if (A.UMax)
-      {
-        CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
-        KLift3F<Ti, Real, TX, TY, NB, true, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
-      }
-      else
-      {
-        CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
-        KLift3F<Ti, Real, TX, TY, NB, false, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
-      }
-      CK(cudaGetLastError());
+    }
+    auto Go = [&](auto Um, auto Dn) -> bool { // (the per-unit maxima cost ~5% of the kernel: a separate instance)
+      constexpr bool U = decltype(Um)::value, D = decltype(Dn)::value;
+      if constexpr (V4T)
+        if (V4)
+        {
+          CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, U, D, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+          KLift3F<Ti, Real, TX, TY, NB, U, D, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
+          return true;
+        }
+      CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, U, D>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+      KLift3F<Ti, Real, TX, TY, NB, U, D><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
       return true;
-    }
-    if (A.UMax)
-    { // (the per-unit maxima cost ~5% of the kernel: a separate instance)
-      CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
-      KLift3F<Ti, Real, TX, TY, NB, true><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
-    }
-    else
-    {
-      CK(cudaFuncSetAttribute(KLift3F<Ti, Real, TX, TY, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
-      KLift3F<Ti, Real, TX, TY, NB><<<Gd, TX * TY, Sm, S>>>(In, Out, A);
-    }
+    };
+    const bool Dense = DenseArm && (A.Axes & 4) && LD[2] >= 2;
+    const bool Ok = Dense && A.UMax ? Go(std::true_type{}, std::true_type{})
+                    : Dense         ? Go(std::false_type{}, std::true_type{})
+                    : A.UMax        ? Go(std::true_type{}, std::false_type{})
+                                    : Go(std::false_type{}, std::false_type{});
+    if (!Ok)
+      return false;
     CK(cudaGetLastError());
     return true;
   }
   int BandY0 = 0, BandRows = 0; // XY inverse of a band of rows (multiple of 32) into a band buffer (0: whole level)
   int FBandY0 = 0, FBandRows = 0; // XY forward of a band of output rows (multiple of 32) from a band buffer
+  int FSlabZ0 = 0, FSlabNz = 0;   // KLift3F forward of a slab of output slices (EncodeFused: 3D levels coded per slab)
+  cudaEvent_t EvSlab[2] = {};
+  /* slices per slab for coding a 3D level slab by slab (0: no slabs): the KEncode5 of slab s (stream SEnc) reads its
+  coefficients from L2 while KLift3F lifts slab s + 1 */
+  template <typename Real> int SlabSize(int L)
+  {
+    static const int SlabE = getenv("IDX2GPU_SLAB") ? atoi(getenv("IDX2GPU_SLAB")) : 0;
+    const plan_desc& D = Plan.Desc;
+    const int* LD = D.Levels[L].D;
+    if (SlabE <= 0 || !(D.Axes & 4) || !(D.Axes & 3) || LD[2] < 2 * SlabE || !SEnc)
+      return 0;
+    const level_args La = LevelArgs(L);
+    const double Rd = Plan.Desc.Rounding64 / 64.0;
+    const double Thr = 0.999 * (1.0 - Rd) * std::ldexp(1.0, Hdr.Cut);
+    if (!std::is_same<Real, float>::value || !V5 || !LvUMax[L] || !LvEncDense[L] || !(Thr > 1e-30 && Thr < 1e30) ||
+        La.BD.z <= 0 || SlabE % La.BD.z != 0)
+      return 0;
+    auto It = ZSteady.find({ LD[2], 1 });
+    if (It == ZSteady.end() || !(It->second[0] + 8 <= SlabE && It->second[1] >= LD[2] - SlabE))
+      return 0;
+    if (!EvSlab[0])
+      for (cudaEvent_t& E : EvSlab)
+        cudaEventCreateWithFlags(&E, cudaEventDisableTiming);
+    return SlabE;
+  }
   /* encoder, XY levels: KLift2D writes the detail coefficients unit-major (DDenseL[L], as the decoder's KRecon) and the
   low pass compact (Levels[L]): KEncode5 reads units contiguously, the next level reads a compact low pass */
   bool DenseArm = false;
@@ -7522,9 +7625,34 @@ struct codec_impl
           if (!Ok0)
             return false;
         }
-        bool Ok = (L == 0 && BandR) ? true : SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
-                : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
-                               : Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S);
+        auto Lift = [&]() {
+          return SrcKind == 1 ? Lift3F<float, Real>((const float*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
+               : SrcKind == 2 ? Lift3F<double, Real>((const double*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S, C0)
+                              : Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes, S);
+        };
+        const int Slab = (L == 0 && BandR) || !Ovl ? 0 : SlabSize<Real>(L);
+        bool Ok = true;
+        if (Slab)
+        { // slab by slab: KLift3F (S), then the slab's units on SEnc (their coefficients and maxima are complete)
+          CK(cudaEventRecord(EvLev[L], S)); // (SEnc after the level's resets on S)
+          CK(cudaStreamWaitEvent(SEnc, EvLev[L], 0));
+          const int NSl = (Lv.D[2] + Slab - 1) / Slab;
+          for (int Sl = 0; Sl < NSl && Ok; ++Sl)
+          {
+            FSlabZ0 = Sl * Slab;
+            FSlabNz = Slab;
+            Ok = Lift();
+            FSlabNz = 0;
+            if (!Ok)
+              break;
+            CK(cudaEventRecord(EvSlab[Sl & 1], S));
+            CK(cudaStreamWaitEvent(SEnc, EvSlab[Sl & 1], 0));
+            Ok = EncodeBandUnits<Real>(L, Sl * Slab, Slab, Sl, NSl, SEnc, true);
+          }
+          LvEncDone[L] = Ok;
+        }
+        else if (!(L == 0 && BandR))
+          Ok = Lift();
         UMaxArm = false;
         DenseArm = false;
         if (!Ok)
@@ -7775,8 +7903,8 @@ struct codec_impl
     return std::is_same<Real, float>::value && V5 && SEnc && LvUMax[L] && LvEncDense[L] && Thr > 1e-30 && Thr < 1e30 &&
            La.BD.y > 0 && Rows % La.BD.y == 0; // (df64: slower, 3.8% at SCALE 1e-6)
   }
-  template <typename Real> bool EncodeBandUnits(int L, int Y0, int Nr, int Band, int NBands, cudaStream_t SE)
-  {
+  template <typename Real> bool EncodeBandUnits(int L, int Y0, int Nr, int Band, int NBands, cudaStream_t SE, bool Zb = false)
+  { // the units of output rows [Y0, Y0 + Nr) (Zb: slices)
     const level_args La = LevelArgs(L);
     int BS;
     size_t Smem;
@@ -7807,15 +7935,16 @@ struct codec_impl
       CK(cudaMemsetAsync(EncOut.Sizes + int64_t(UMaxFirst[L]) * MaxNP, 0, size_t(NBl) * MaxNP * 4, SE));
       BandListOff = 0;
     }
-    const int By0 = Y0 / La.BD.y, By1 = std::min(La.NB.y, (Y0 + Nr + La.BD.y - 1) / La.BD.y);
-    const int NByB = By1 - By0;
-    if (NByB <= 0)
+    const int Bd = Zb ? La.BD.z : La.BD.y, NBd = Zb ? La.NB.z : La.NB.y;
+    const int B0 = Y0 / Bd, B1 = std::min(NBd, (Y0 + Nr + Bd - 1) / Bd);
+    if (B1 <= B0)
       return true;
-    const int NBlk = La.NSub * La.NB.x * NByB * La.NB.z;
+    const int By0 = Zb ? 0 : B0, NByB = Zb ? La.NB.y : B1 - B0, Bz0 = Zb ? B0 : 0, NBzB = Zb ? B1 - B0 : La.NB.z;
+    const int NBlk = La.NSub * La.NB.x * NByB * NBzB;
     int* List = DList + UMaxFirst[L] + BandListOff;
     BandListOff += NBlk;
-    KListBand<<<unsigned((NBlk + 255) / 256), 256, 0, SE>>>(Tables(), La, DUMax, DWMax, float(Thr), By0, NByB, List,
-                                                             DBandCnt + Band, DCnt, DCnt + Plan.Desc.NUnits, EncOut.Exps);
+    KListBand<<<unsigned((NBlk + 255) / 256), 256, 0, SE>>>(Tables(), La, DUMax, DWMax, float(Thr), By0, NByB, Bz0, NBzB,
+                                                             List, DBandCnt + Band, DCnt, DCnt + Plan.Desc.NUnits, EncOut.Exps);
     enc_out Eo = EncOut;
     Eo.NonEmpty = DNonEmpty + L;
     Eo.NFu = DNFu;

@@ -397,6 +397,23 @@ decompress = process; best of 5 after a warm-up.
     (1.19), 3e-5 115.7 (1.22), 1e-5 107.9 (1.29), 3e-6 102.7 (1.31), 1e-6 50.4 (2.51); Hurricane 1e-2 104.2 (1.08),
     3e-3 95.5 (1.18), 1e-3 89.7 (1.24), 3e-4 87.9 (1.26), 1e-4 83.7 (1.31), 3e-5 .. 3e-6 (1.35), 1e-6 48.3 (1.99);
     Miranda 274.5 .. 100.2 (only lrz exists for f64).
+  - [x] G12m. KLift3F restructure (byte-identical throughout):
+    - [-] Z window in registers for steady batches (5 carried values + the batch; the shared ring only for the table-
+          driven line ends): neutral to -0.8% (the Z phase is not on the critical path). Removed.
+    - [-] cp.async input in 3 stages (two batches in flight per block, 4-byte copies; the Z ring per thread in local
+          memory for the ends, the shared ring gone): 1735 vs 1689 us. Removed.
+    - [x] Cost split (IDX2GPU_L3SKIP=3: halos loaded, X/Y lifting skipped): 1.53-1.61 ms vs 1.65; the old "z only"
+          floor (LIFTAXES=4, 1.13-1.27 ms) writes only 298 MB (its debug stores alias): not a floor. ncu: full 1.60 ms
+          at 79% of DRAM peak (576 MB read, 497 MB written), SKIP=3 1.475 ms at 86%; ~1.41 ms is the floor for
+          1.07 GB at 90%. KLift3F is within ~15% of the DRAM floor; the X/Y lifting costs ~0.12 ms.
+    - [x] Window rows as float4 (V4 instance: x contiguous, rows 16-byte aligned; IDX2GPU_L3V4=0: scalar): 1697 ->
+          1650 us; encode Nyx +3.5% at 1e-2 / 1e-3, Miranda +2% (1e-6: launch bounds kept at 1 block for 8-byte Real).
+    - [-] Slab coding of 3D levels (IDX2GPU_SLAB=<slices>, off by default): KLift3F per slab, then KListBand (now a
+          y x z box of brick rows) + KEncode5 of the slab's units on SEnc reading L2: neutral at 1e-4 .. 1e-6, -15% at
+          1e-2 (each slab launch runs 1.8 waves; 13 warm-up slices per chunk). KLift3F's 2 blocks/SM fill the register
+          file, so KEncode5 blocks cannot co-reside: the kernels only time-share the SMs.
+  - Nyx 1e-6 timeline after the transform and KEncode5 (4.6 ms total): KRecordV 433 us, KMoveUnits2 189 (DRAM bound),
+    KRansEncR 583 (latency bound), KTables 87 (SEnc), KRansGather 75: the coding stage is 1.36 ms, serial.
   - Open (G12): KLift3F's XY halos + lifting (~0.38 ms on Nyx over the z-only DRAM floor; segment split and 8-slice
     batches lost; a register Z ring for steady chunks would free 32 KB of shared memory per block), the band kernels
     (KSepAll / KLift2DW reach ~420 GB/s on bands: latency bound), KEncode5 (~190 instructions per leaf, IPC 2.6,
