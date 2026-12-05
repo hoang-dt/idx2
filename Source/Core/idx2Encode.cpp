@@ -897,17 +897,30 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
   range: a sparse sample of the input rules out f32 cheaply, the exact range (from the copy) confirms it
   (in the rare case it does not, the array is widened to f64) */
   bool TryF32 = false;
-  if (Idx2->DType == dtype::float32 && Copier.Volume->Type == dtype::float32)
-  {
-    const f32* In = (const f32*)Copier.Volume->Buffer.Data;
-    i64 N = Size(Copier.Volume->Buffer) / i64(sizeof(f32));
-    f32 Lo = In[0], Hi = In[0];
+  const bool F64In = Copier.Volume->Type == dtype::float64;
+  if ((Idx2->DType == dtype::float32 && Copier.Volume->Type == dtype::float32) || (IsV12(*Idx2) && F64In))
+  { /* a sparse sample: range (rules f32 out cheaply) and mean (v1.2: the data are centered on it, so that the
+    f32 rounding is relative to the deviations, not to the offset of the values) */
+    i64 N = Size(Copier.Volume->Buffer) / (F64In ? 8 : 4);
+    auto At = [&](i64 I) {
+      return F64In ? ((const f64*)Copier.Volume->Buffer.Data)[I] : f64(((const f32*)Copier.Volume->Buffer.Data)[I]);
+    };
+    f64 Lo = At(0), Hi = At(0), Sum = 0;
+    i64 Ns = 0;
     for (i64 I = 0; I < N; I += 1021)
     {
-      Lo = In[I] < Lo ? In[I] : Lo;
-      Hi = In[I] > Hi ? In[I] : Hi;
+      f64 V = At(I);
+      Lo = V < Lo ? V : Lo;
+      Hi = V > Hi ? V : Hi;
+      Sum += V;
+      ++Ns;
     }
-    TryF32 = UseF32Transform(Idx2->Tolerance, f64(Hi) - f64(Lo));
+    if (IsV12(*Idx2) && !(getenv("IDX2_CENTER") && atoi(getenv("IDX2_CENTER")) == 0))
+    {
+      Idx2->Center = f64(f32(Sum / f64(Ns))); // (an f32 value: exact in the metadata and in f32 arithmetic)
+      Copier.Offset = Idx2->Center;
+    }
+    TryF32 = UseF32Transform(Idx2->Tolerance, Hi - Lo, F64In, Copier.Offset != 0 || IsV12(*Idx2));
   }
   Resize(&A.Vol, D3, TryF32 ? dtype::float32 : dtype::float64, &Mallocator());
   {
@@ -930,7 +943,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, MinMax.Max);
     }
     if (A.Vol.Type == dtype::float32 &&
-        !UseF32Transform(Idx2->Tolerance, Idx2->ValueRange.Max - Idx2->ValueRange.Min))
+        !UseF32Transform(Idx2->Tolerance, Idx2->ValueRange.Max - Idx2->ValueRange.Min, F64In, IsV12(*Idx2)))
     { // widen to f64
       brick_volume W;
       Resize(&W.Vol, D3, dtype::float64, &Mallocator());
@@ -945,6 +958,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     }
   }
   const bool F32 = A.Vol.Type == dtype::float32;
+  Idx2->F32Transform = i8(F32);
   /* separable axes: decomposed on their own first */
   for (int Ax = 0; Ax < 3; ++Ax)
     if (Idx2->SeparableAxes & (1 << Ax))
@@ -1095,7 +1109,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
   }
   {
     prof_scope Ps(&ProfSig_);
-    int SampleShift = 3; // 1/8 of the bricks of each level (0: all)
+    int SampleShift = 4; // 1/16 of the bricks of each level (0: all)
     if (cstr Env = getenv("IDX2_SIG_SAMPLE"))
       SampleShift = Max(0, atoi(Env));
     f64 EscFrac = 0.002;
@@ -1425,11 +1439,13 @@ brick_copier::Copy(const extent& ExtentGlobal, const extent& ExtentLocal, brick_
 {
   v2d MinMax;
   if (Volume->Type == dtype::float32 && Brick->Vol.Type == dtype::float32)
-    MinMax = (CopyExtentExtentMinMaxRows<f32, f32>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
+    MinMax = (CopyExtentExtentMinMaxRows<f32, f32>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol, Offset));
   else if (Volume->Type == dtype::float32)
-    MinMax = (CopyExtentExtentMinMaxRows<f32, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
+    MinMax = (CopyExtentExtentMinMaxRows<f32, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol, Offset));
+  else if (Volume->Type == dtype::float64 && Brick->Vol.Type == dtype::float32)
+    MinMax = (CopyExtentExtentMinMaxRows<f64, f32>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol, Offset));
   else if (Volume->Type == dtype::float64)
-    MinMax = (CopyExtentExtentMinMaxRows<f64, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol));
+    MinMax = (CopyExtentExtentMinMaxRows<f64, f64>(ExtentGlobal, *Volume, ExtentLocal, &Brick->Vol, Offset));
 
   return MinMax;
 }

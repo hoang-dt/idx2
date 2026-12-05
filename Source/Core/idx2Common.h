@@ -194,6 +194,8 @@ struct idx2_file
   int SeparablePasses = 0;       // number of 1D transform passes along the separable axes
   int BrickGroup = 1;             // (v1.2) bricks per group in the bit plane chunk offset tables
   int SigCoder = 0;               // (v1.2) significance coding: 0 = v1.1, 1 = joint masks raw, 2 = Huffman
+  f64 Center = 0;                 // (v1.2) subtracted from the data before the transform, added back after
+  i8 F32Transform = -1;           // (v1.2) whether the encoder transformed in f32 (-1: unknown)
   mutable const sig_model* SigModel = nullptr; // (v1.2, SigCoder 2) the Huffman codes (model.bin)
 
 #if VISUS_IDX2

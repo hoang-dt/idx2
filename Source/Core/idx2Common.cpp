@@ -187,6 +187,13 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
   {
     fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
     fprintf(Fp, "    (sig-coder %d)\n", Idx2.SigCoder);
+    { // the center is an f32 value: its bits (the metadata parser reads floats in f32 and no exponents)
+      f32 Cf = f32(Idx2.Center);
+      i32 Cb;
+      memcpy(&Cb, &Cf, 4);
+      fprintf(Fp, "    (center-bits %d)\n", Cb);
+    }
+    fprintf(Fp, "    (f32-transform %d)\n", int(Idx2.F32Transform));
   }
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
@@ -379,6 +386,19 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         {
           idx2_Assert(Expr->type == SE_INT);
           Idx2->SigCoder = int(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "f32-transform"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->F32Transform = i8(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "center-bits"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          i32 Cb = i32(Expr->i);
+          f32 Cf;
+          memcpy(&Cf, &Cb, 4);
+          Idx2->Center = f64(Cf);
         }
       }
       if (Expr->type == SE_ID)

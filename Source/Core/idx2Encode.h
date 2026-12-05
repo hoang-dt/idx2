@@ -143,6 +143,7 @@ struct brick_volume;
 struct brick_copier
 {
   const volume* Volume = nullptr;
+  f64 Offset = 0; // (v1.2) subtracted from the values (the data are centered on their mean)
 
   brick_copier() {};
   brick_copier(const volume* InputVolume);

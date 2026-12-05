@@ -290,11 +290,15 @@ GetLiftThreads()
 
 
 bool
-UseF32Transform(f64 Tolerance, f64 Range)
+UseF32Transform(f64 Tolerance, f64 Range, bool F64Input, bool Centered)
 {
   static int Enabled = [] { const char* E = getenv("IDX2_F32"); return E ? atoi(E) : 1; }();
-  static int Shift = [] { const char* E = getenv("IDX2_F32_SHIFT"); return E ? atoi(E) : 15; }();
-  return Enabled && Range > 0 && Tolerance >= ldexp(Range, -Shift);
+  static int Shift = [] { const char* E = getenv("IDX2_F32_SHIFT"); return E ? atoi(E) : 0; }();
+  static int Shift64 = [] { const char* E = getenv("IDX2_F32_SHIFT64"); return E ? atoi(E) : 12; }();
+  if (F64Input && !Centered) // (v1.1: float64 data always in f64)
+    return false;
+  const int S = F64Input ? Shift64 : Shift > 0 ? Shift : Centered ? 16 : 15;
+  return Enabled && S > 0 && Range > 0 && Tolerance >= ldexp(Range, -S);
 }
 
 

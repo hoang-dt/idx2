@@ -974,8 +974,13 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   const int Margin = 12; // lifting support of the inverse 9/7 (with boundary extension), with slack
   const v3i BD3 = Idx2.BrickDims3;
   /* float32 data at moderate precision: windows and lifting in single precision */
-  const bool F32 = Idx2.DType == dtype::float32 &&
-                   UseF32Transform(Tolerance, Idx2.ValueRange.Max - Idx2.ValueRange.Min);
+  /* (v1.2) at the encoded precision, the precision of the encoder's transform (the metadata keeps the
+  tolerance and the range in f32: deciding again right at the threshold could differ) */
+  const bool F32 = (IsV12(Idx2) && Idx2.F32Transform >= 0 && !(P.DecodeTolerance > Idx2.Tolerance))
+                     ? Idx2.F32Transform == 1
+                     : (Idx2.DType == dtype::float32 || (IsV12(Idx2) && Idx2.DType == dtype::float64)) &&
+                         UseF32Transform(Tolerance, Idx2.ValueRange.Max - Idx2.ValueRange.Min,
+                                         Idx2.DType == dtype::float64, IsV12(Idx2));
   const dtype WT = F32 ? dtype::float32 : dtype::float64;
   const i64 WBytes = F32 ? 4 : 8;
 
@@ -1233,14 +1238,15 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
         continue;
       grid Src(SF3 + v3i(0, 0, Z0 * SS3.Z), v3i(N3.X, N3.Y, Z1 - Z0), SS3);
       grid Dst(v3i(0, 0, Z0), v3i(N3.X, N3.Y, Z1 - Z0), v3i(1));
+      const f64 C = Idx2.Center;
       if (F32 && OutputVol->Type == dtype::float32)
-        CopyGridGridRows<f32, f32>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f32, f32>(Src, Prev.Vol, Dst, OutputVol, C);
       else if (F32)
-        CopyGridGridRows<f32, f64>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f32, f64>(Src, Prev.Vol, Dst, OutputVol, C);
       else if (OutputVol->Type == dtype::float32)
-        CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol, C);
       else
-        CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol, C);
     }
   }
   Dealloc(&Prev.Vol);
@@ -1387,7 +1393,7 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
               auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGridRows<f64, f32>)
                                                                 : (CopyGridGridRows<f64, f64>);
               dprof_scope Ps(&DProfOut_);
-              CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol);
+              CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol, 0.0);
               Dealloc(&BVol);
               Delete(&D.BrickPool.BrickTable, BrickKey);
             }

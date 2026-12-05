@@ -99,8 +99,18 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
         -6.9/-4.2/-3.2%, Nyx -10.0/-4.4/-2.1%, SCALE -7.2/-5.7/-3.0%; counting all bricks would add only
         0.1-1.4% at k6 (Hurricane), 0.1-0.3% at k12.
   - [ ] E4. sign context (Miranda signs 81-89% of raw with the previous sign), first refinement bit.
-- [ ] F. f32 transform reach: subtract the mean, std-relative threshold, f64 inputs (GPU: <= 0.03 dB at std 2^-15,
-      2^-12 for doubles).
+- [x] F. f32 transform reach (v1.2): the data minus a sample mean (f32 value, `(center-bits N)` in the metadata;
+      subtracted in the input copy, added in the output copy), f32 working arrays for float32 data down to
+      tol = range 2^-16 (was 2^-15) and for float64 data down to range 2^-12 (was never); the encoder's choice is
+      recorded (`(f32-transform 0|1)`) and followed by the decoder at the encoded precision (the metadata parser
+      keeps floats in f32: deciding again right at the threshold could differ).
+      PSNR loss of f32 vs f64 (bench/psnr_ab.sh, centered, k = 14/16/18/20): Hurricane TC .002/.034/.47/4.4 dB,
+      SCALE T .001/.014/.18/2.1 (uncentered: .07/.73/5.4/15.8), Miranda vx (f64) .001/.006/.09/.84, Nyx T 0;
+      Hurricane U, QCLOUD, Nyx vx, baryon density, SCALE U <= .011 dB at k16; Miranda density (f64) .11 dB at k14,
+      1.6 dB at k16 (its coarse coefficients stay large) -> 2^-12 for float64 data (.009 dB at k12).
+      A std-relative rule (GPU) does not fit the CPU losses (Miranda needs std 2^-12.6, Hurricane/SCALE 2^-14.5).
+      Speed at the new f32 points: k16 float32 fields encode -11..-16%, decode -12..-17%; Miranda (f64) k <= 12
+      encode -23%, decode -20%. v1.1 files decode identically (bench/v11compat.sh).
 - [ ] V. Verification: feature_tests.sh (region, downsampled, progressive, parallel, v1.0/v1.1 decodes), RD sweep
       vs v1.1 (BD-rate), 1-thread speed.
 

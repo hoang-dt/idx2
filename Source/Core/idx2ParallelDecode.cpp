@@ -338,7 +338,7 @@ DecodeTask(const idx2_file& Idx2,
         P.OutMode == params::out_mode::RegularGridFile ? &OutVol->Vol : OutVolMem;
       auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGridRows<f64, f32>)
                                                         : (CopyGridGridRows<f64, f64>);
-      CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol);
+      CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol, 0.0);
       Dealloc(&BVol); // TODO: dealloc here or outside?
     }
     else if (P.OutMode == params::out_mode::HashMap)
