@@ -9,325 +9,6 @@ KNormFreq6 (frequencies, table entries, serialized lengths) -> KTabScan6 + KTabW
 KRansEncR6 (warps backwards). Decoder: ParseModel6 (host, packed tables) -> KBfs6.
 ------------------------------------------------------------------------------------------------ */
 
-/* shared-memory sections start at 16-byte boundaries (the tree table has 8-byte fields) */
-__host__ __device__ __forceinline__ size_t
-V6Pad16(size_t B)
-{
-  return (B + 15) / 16 * 16;
-}
-
-/* frame record: 7 bits per child (bits 0..5: plane 0..31, 62: not significant, 63: absent; bit 6: the leaf's bit
-Ps - 1), Ps << 56 (5 bits), min(children height, 3) << 61 */
-constexpr uint32_t V6Insig = 62, V6Absent = 63;
-
-/* the child code of DV byte Bv (existing child) */
-__device__ __forceinline__ uint32_t
-V6ChildCode(uint8_t Bv)
-{
-  if (Bv == 0xFFu)
-    return V6Insig;
-  return uint32_t(Bv & 31u) | ((Bv & 0x40u) ? ((uint32_t(Bv) >> 5) & 1u) << 6 : 0u);
-}
-
-/* 64 KB tables (global, L1-cached): pext [mask * 256 + value] (the bits of value at the mask's positions, packed),
-pdep [mask * 256 + value] (the low bits of value at the mask's positions) */
-__global__ void
-KBitTabs64(uint8_t* Pext, uint8_t* Pdep)
-{
-  const int I = blockIdx.x * blockDim.x + threadIdx.x;
-  if (I >= 65536)
-    return;
-  const uint32_t M = uint32_t(I) >> 8, V = uint32_t(I) & 0xFFu;
-  Pext[I] = uint8_t(v6::Compress8(M, V));
-  Pdep[I] = uint8_t(v6::Expand8(M, V));
-}
-
-/* nibble tables (shared memory): pext / pdep of a 4-bit value by a 4-bit mask, byte masks of 4 bits */
-struct v6_bits
-{
-  uint8_t Pext[256]; // [mask * 16 + value]
-  uint8_t Pdep[256]; // [mask * 16 + value]
-  uint32_t Spread[16];
-};
-
-__device__ __forceinline__ void
-V6BitsInit(v6_bits* T)
-{
-  for (int I = threadIdx.x; I < 256; I += blockDim.x)
-  {
-    const uint32_t M = uint32_t(I) >> 4, V = uint32_t(I) & 15u;
-    uint32_t C = 0, E = 0;
-    int J = 0;
-    for (int K = 0; K < 4; ++K)
-      if ((M >> K) & 1u)
-      {
-        C |= ((V >> K) & 1u) << J;
-        E |= ((V >> J) & 1u) << K;
-        ++J;
-      }
-    T->Pext[I] = uint8_t(C);
-    T->Pdep[I] = uint8_t(E);
-  }
-  for (int I = threadIdx.x; I < 16; I += blockDim.x)
-    T->Spread[I] = ((I & 1) ? 0xFFu : 0u) | ((I & 2) ? 0xFF00u : 0u) | ((I & 4) ? 0xFF0000u : 0u) | ((I & 8) ? 0xFF000000u : 0u);
-}
-
-__device__ __forceinline__ uint32_t
-V6Pext8(const v6_bits& T, uint32_t M, uint32_t V)
-{
-  return uint32_t(T.Pext[((M & 15u) << 4) | (V & 15u)]) |
-         (uint32_t(T.Pext[((M >> 4) << 4) | ((V >> 4) & 15u)]) << __popc(M & 15u));
-}
-
-__device__ __forceinline__ uint32_t
-V6Pdep8(const v6_bits& T, uint32_t M, uint32_t X)
-{
-  return uint32_t(T.Pdep[((M & 15u) << 4) | (X & 15u)]) |
-         (uint32_t(T.Pdep[((M >> 4) << 4) | ((X >> __popc(M & 15u)) & 15u)]) << 4);
-}
-
-/* a frame unpacked from its record: children bytes plane + 1 (0: not significant or absent), existing children,
-refinement bits, Ps, children height (capped at 3) */
-struct v6_frame
-{
-  uint32_t Lo, Hi, Ex, Ref;
-  uint32_t Pl;   // planes of the significant children (bit p)
-  int Ps, Hc;
-  int KB0, KB1, KBJ; // compact key bases: s = 0, s >= 1 (+ (min(s, 3) - 1) * NHc * NPsb * 254), joint
-};
-
-__device__ __forceinline__ v6_frame
-V6Unpack(uint64_t R)
-{
-  v6_frame F;
-  F.Lo = F.Hi = F.Ex = F.Ref = F.Pl = 0;
-#pragma unroll
-  for (int K = 0; K < 8; ++K)
-  {
-    const uint32_t C = uint32_t(R >> (7 * K)) & 0x7Fu, P = C & 63u;
-    F.Ex |= (P != V6Absent ? 1u : 0u) << K;
-    F.Ref |= ((C >> 6) & 1u) << K;
-    F.Pl |= P < 32u ? 1u << P : 0u;
-    const uint32_t By = P < 32u ? P + 1u : 0u;
-    if (K < 4)
-      F.Lo |= By << (8 * K);
-    else
-      F.Hi |= By << (8 * (K - 4));
-  }
-  F.Ps = int((R >> 56) & 31);
-  F.Hc = int((R >> 61) & 3);
-  const int Psb = v6::PlaneBucket(F.Ps);
-  F.KB0 = (F.Hc * v6::NPsb + Psb) * 508 - 4;
-  F.KB1 = v6::NHKeyS0 + (F.Hc * v6::NPsb + Psb) * 254 - 2;
-  F.KBJ = v6::NHKeyS0 + v6::NHKeyS1 + Psb * 256;
-  return F;
-}
-
-/* bits of the bytes whose top bit is set (bytes 0..3 -> bits 0..3) */
-__device__ __forceinline__ uint32_t V6Bits4(uint32_t M);
-
-/* the plane bits and key bases of a frame whose Lo / Hi / Ex / Ref / Hc are set */
-__device__ __forceinline__ void
-V6FrameFinish(v6_frame* F)
-{
-  uint32_t Pl = 0;
-#pragma unroll
-  for (int K = 0; K < 8; ++K)
-  {
-    const uint32_t P1 = ((K < 4 ? F->Lo : F->Hi) >> (8 * (K & 3))) & 0xFFu;
-    Pl |= P1 ? 1u << (P1 - 1u) : 0u;
-  }
-  F->Pl = Pl;
-  F->Ps = 31 - __clz(Pl | 1u);
-  const int Psb = v6::PlaneBucket(F->Ps);
-  F->KB0 = (F->Hc * v6::NPsb + Psb) * 508 - 4;
-  F->KB1 = v6::NHKeyS0 + (F->Hc * v6::NPsb + Psb) * 254 - 2;
-  F->KBJ = v6::NHKeyS0 + v6::NHKeyS1 + Psb * 256;
-}
-
-/* a frame from its children's DV bytes (Kd: plane, flags 0x40 | value 0x20 for a joint refinement bit, 0xFF: not
-significant), the existing children and the children's height (capped at 3) */
-__device__ __forceinline__ v6_frame
-V6FrameFromKids(uint64_t Kd, uint32_t Ex, int Hc)
-{
-  v6_frame F;
-  const uint32_t W[2] = { uint32_t(Kd), uint32_t(Kd >> 32) };
-  uint32_t P[2], Rf[2];
-#pragma unroll
-  for (int H = 0; H < 2; ++H)
-  {
-    const uint32_t Ins = __vcmpeq4(W[H], 0xFFFFFFFFu);
-    P[H] = ((W[H] & 0x1F1F1F1Fu) + 0x01010101u) & ~Ins;
-    Rf[H] = (W[H] & (W[H] << 1)) & ~Ins; // bit 6 and bit 5 set: the top bit of (W & W << 1) at bit 6 -> bits << 1
-  }
-  /* absent children: no plane */
-  const uint32_t AbLo = ~(((Ex & 1u) ? 0xFFu : 0u) | ((Ex & 2u) ? 0xFF00u : 0u) | ((Ex & 4u) ? 0xFF0000u : 0u) | ((Ex & 8u) ? 0xFF000000u : 0u));
-  const uint32_t AbHi = ~(((Ex & 16u) ? 0xFFu : 0u) | ((Ex & 32u) ? 0xFF00u : 0u) | ((Ex & 64u) ? 0xFF0000u : 0u) | ((Ex & 128u) ? 0xFF000000u : 0u));
-  F.Lo = P[0] & ~AbLo;
-  F.Hi = P[1] & ~AbHi;
-  F.Ex = Ex;
-  F.Hc = Hc;
-  F.Ref = Hc == 0 ? ((V6Bits4((Rf[0] << 1) & ~AbLo) | (V6Bits4((Rf[1] << 1) & ~AbHi) << 4)) & Ex) : 0u;
-  V6FrameFinish(&F);
-  return F;
-}
-
-/* the frame record (KRecordV6 -> KRansEncR6): one byte per child, plane + 1 (bits 0..5, 0: not significant or
-absent), bit 6: the joint refinement bit (leaf groups), bit 7: absent; child 0 always exists: its bit 7 marks Hc != 0,
-then Hc - 1 is in the bits 6 of children 0 and 1 (no refinement bits in internal frames) */
-__device__ __forceinline__ uint64_t
-V6PackRec(const v6_frame& F)
-{
-  uint32_t Lo = F.Lo, Hi = F.Hi;
-#pragma unroll
-  for (int K = 0; K < 8; ++K)
-  {
-    const uint32_t B = (((F.Ref >> K) & 1u) << 6) | (((F.Ex >> K) & 1u) ? 0u : 0x80u);
-    if (K < 4)
-      Lo |= B << (8 * K);
-    else
-      Hi |= B << (8 * (K - 4));
-  }
-  if (F.Hc)
-    Lo |= 0x80u | (uint32_t((F.Hc - 1) & 1) << 6) | (uint32_t((F.Hc - 1) >> 1) << 14);
-  return uint64_t(Lo) | (uint64_t(Hi) << 32);
-}
-
-__device__ __forceinline__ v6_frame
-V6UnpackRec(uint64_t R)
-{
-  v6_frame F;
-  const uint32_t Lo = uint32_t(R), Hi = uint32_t(R >> 32);
-  F.Hc = (Lo & 0x80u) ? 1 + int((Lo >> 6) & 1u) + 2 * int((Lo >> 14) & 1u) : 0;
-  F.Ex = (~(V6Bits4(Lo) | (V6Bits4(Hi) << 4)) | 1u) & 0xFFu;
-  F.Ref = F.Hc == 0 ? (V6Bits4(Lo << 1) | (V6Bits4(Hi << 1) << 4)) : 0u;
-  F.Lo = Lo & 0x3F3F3F3Fu;
-  F.Hi = Hi & 0x3F3F3F3Fu;
-  V6FrameFinish(&F);
-  return F;
-}
-
-/* bits of the bytes whose top bit is set (bytes 0..3 -> bits 0..3) */
-__device__ __forceinline__ uint32_t
-V6Bits4(uint32_t M)
-{
-  return ((((M & 0x80808080u) >> 7) * 0x00204081u) >> 21) & 0xFu;
-}
-
-/* the children significant above plane B and at plane B */
-__device__ __forceinline__ void
-V6StepMasks(const v6_frame& F, int B, uint32_t* SigA, uint32_t* New)
-{
-  const uint32_t T = uint32_t(B + 1) * 0x01010101u;
-  *SigA = V6Bits4(__vcmpgtu4(F.Lo, T)) | (V6Bits4(__vcmpgtu4(F.Hi, T)) << 4);
-  *New = V6Bits4(__vcmpeq4(F.Lo, T)) | (V6Bits4(__vcmpeq4(F.Hi, T)) << 4);
-}
-
-/* the compact key (idx2V6.h HKeyBase + symbol) of step S of a frame; -1: no symbol */
-__device__ __forceinline__ int
-V6Key(const v6_bits& Tb, const v6_frame& F, int S, bool JR)
-{
-  const int B = F.Ps - S;
-  if (B < 0)
-    return -1;
-  uint32_t SigA, New;
-  V6StepMasks(F, B, &SigA, &New);
-  const bool Joint = JR && F.Hc == 0 && S == 1;
-  const uint32_t Cand = F.Ex & ~SigA;
-  if (!Cand && !Joint)
-    return -1;
-  const int NCand = __popc(Cand);
-  if (S == 0 && NCand == 1)
-    return -1;
-  uint32_t V = V6Pext8(Tb, Cand, New);
-  if (Joint)
-  {
-    V |= V6Pext8(Tb, SigA & F.Ex, F.Ref) << NCand;
-    return F.KBJ + NCand * (v6::NPsb * 256) + int(V);
-  }
-  return (S == 0 ? F.KB0 : F.KB1 + (min(S, 3) - 1) * (v6::NHc * v6::NPsb * 254)) + (1 << NCand) + int(V);
-}
-
-/* the children's masks by plane (the planes of the significant children = the bits of F.Pl), as a queue of bytes:
-ascending planes (Asc) or descending (else) */
-__device__ __forceinline__ void
-V6Events(const v6_frame& F, bool Asc, uint32_t* QLo, uint32_t* QHi)
-{
-  uint32_t Lo = 0, Hi = 0;
-  const int NE = __popc(F.Pl);
-#pragma unroll
-  for (int K = 0; K < 8; ++K)
-  {
-    const uint32_t P1 = ((K < 4 ? F.Lo : F.Hi) >> (8 * (K & 3))) & 0xFFu; // plane + 1 (0: not significant / absent)
-    int R = __popc(F.Pl & ((1u << ((P1 - 1u) & 31u)) - 1u)); // rank among the planes, ascending
-    if (!Asc)
-      R = NE - 1 - R;
-    const uint32_t Bt = P1 ? (1u << K) << (8 * (R & 3)) : 0u;
-    Lo |= R < 4 ? Bt : 0u;
-    Hi |= R < 4 ? 0u : Bt;
-  }
-  *QLo = Lo;
-  *QHi = Hi;
-}
-
-/* pop the queue's next mask */
-__device__ __forceinline__ uint32_t
-V6Pop(uint32_t& QLo, uint32_t& QHi)
-{
-  const uint32_t M = QLo & 0xFFu;
-  QLo = __funnelshift_r(QLo, QHi, 8);
-  QHi >>= 8;
-  return M;
-}
-
-/* the existing children at plane B (bytes plane + 1 == B + 1) */
-__device__ __forceinline__ uint32_t
-V6NewAt(const v6_frame& F, int B)
-{
-  const uint32_t T = uint32_t(B + 1) * 0x01010101u;
-  return V6Bits4(__vcmpeq4(F.Lo, T)) | (V6Bits4(__vcmpeq4(F.Hi, T)) << 4);
-}
-
-/* the candidates at plane B (B >= -1): the existing children not significant above B */
-__device__ __forceinline__ uint32_t
-V6CandAt(const v6_frame& F, int B)
-{
-  const uint32_t T = uint32_t(max(B + 1, 0)) * 0x01010101u;
-  return F.Ex & ~(V6Bits4(__vcmpgtu4(F.Lo, T)) | (V6Bits4(__vcmpgtu4(F.Hi, T)) << 4));
-}
-
-/* the key of step S (Cand, New: the candidates and the children significant at its plane; -1: no symbol) */
-__device__ __forceinline__ int
-V6KeyCN(const v6_bits& Tb, const v6_frame& F, int S, bool JRf, uint32_t Cand, uint32_t New)
-{
-  const bool Joint = JRf && S == 1;
-  const int NCand = __popc(Cand);
-  if ((!Cand && !Joint) || (S == 0 && NCand == 1))
-    return -1;
-  const uint32_t V = V6Pext8(Tb, Cand, New);
-  if (Joint)
-    return F.KBJ + NCand * (v6::NPsb * 256) + int(V | (V6Pext8(Tb, F.Ex & ~Cand, F.Ref) << NCand));
-  return (S == 0 ? F.KB0 : F.KB1 + (min(S, 3) - 1) * (v6::NHc * v6::NPsb * 254)) + (1 << NCand) + int(V);
-}
-
-/* whether step S of a frame (plane B = Ps - S) codes the same key as step S + 1: an empty mask in the same context
-(s >= 3, no child at planes B and B - 1) */
-__device__ __forceinline__ bool
-V6SameAsNext(const v6_frame& F, int S)
-{
-  const int B = F.Ps - S;
-  return S >= 3 && B >= 1 && !((F.Pl >> (B - 1)) & 3u);
-}
-
-/* the last coded step of a frame (-1: none) */
-__device__ __forceinline__ int
-V6Last(const v6_frame& F, bool JR)
-{
-  const uint32_t Ins = (~(V6Bits4(__vcmpgtu4(F.Lo, 0u)) | (V6Bits4(__vcmpgtu4(F.Hi, 0u)) << 4))) & F.Ex;
-  const int MinP = __ffs(F.Pl) - 1; // the smallest plane of the significant children
-  return v6::FrameLastStep(F.Ps, F.Hc, F.Ex, JR, MinP, Ins != 0);
-}
-
 /* the frame of node Node of depth D from the node planes */
 __device__ __forceinline__ v6_frame
 V6FrameOf(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Node)
@@ -348,37 +29,6 @@ V6FrameOf(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Nod
     }
   }
   return V6FrameFromKids(LoadKids8(Pk, Nc), Ex, min(H - D - 1, 3));
-}
-
-/* the record of a frame (node Node of depth D, plane Ep) from the node planes */
-__device__ __forceinline__ uint64_t
-V6Record(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Node, int Ep)
-{
-  const int H = T.Height, Nc = T.NChildren[D];
-  const uint8_t* Pk = (const uint8_t*)(B.V + Ui.NodeOff + T.VBase[D + 1] + Node * Nc);
-  uint32_t Ex = (1u << Nc) - 1u;
-  if (!(Ui.Sb >> 30))
-  {
-    Ex = 0;
-    const int Sx = Ui.Sb & 0x3FF, Sy = (Ui.Sb >> 10) & 0x3FF, Sz = (Ui.Sb >> 20) & 0x3FF;
-    const int Nl = D + 1 >= H ? 1 : T.NodeLeaves[D + 1];
-    for (int C = 0; C < Nc; ++C)
-    {
-      const uint32_t Pos = __ldg(&B.LeafPos[T.LeafPosBase + int64_t(Node * Nc + C) * Nl]);
-      if (int(Pos & 0x3FF) < Sx && int((Pos >> 10) & 0x3FF) < Sy && int((Pos >> 20) & 0x3FF) < Sz)
-        Ex |= 1u << C;
-    }
-  }
-  const uint64_t K = LoadKids8((const int8_t*)Pk, Nc);
-  uint64_t R = 0;
-#pragma unroll
-  for (int C = 0; C < 8; ++C)
-  {
-    const uint32_t Code = ((Ex >> C) & 1u) ? V6ChildCode(uint8_t(K >> (8 * C))) : V6Absent;
-    R |= uint64_t(Code) << (7 * C);
-  }
-  const int Hc = min(H - D - 1, 3);
-  return R | (uint64_t(Ep & 31) << 56) | (uint64_t(Hc) << 61);
 }
 
 /* the records of the frames (KRecordV's structure: a warp per unit, the significant nodes of a depth queued per warp,
@@ -432,39 +82,16 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
           const v6_frame F = V6FrameOf(B, T, Ui, D, N);
           Rec[Base + Run + Lane] = V6PackRec(F);
           if (Hist)
-          {
-            const int Last = V6Last(F, JR != 0);
-            const bool JRf = JR && F.Hc == 0;
-            uint32_t Cand = F.Ex; // at plane Ps: every existing child is a candidate
-            uint32_t QLo, QHi;
-            V6Events(F, false, &QLo, &QHi);
-            for (int S = 0; S <= Last;)
-            { /* one step, or a run of empty masks in one context (s >= 3, up to the next child's plane) */
-              const int B = F.Ps - S;
-              const uint32_t New = ((F.Pl >> B) & 1u) ? V6Pop(QLo, QHi) : 0u;
-              int Ln = 1;
-              if (S >= 3 && !New)
-              {
-                const uint32_t Below = F.Pl & ((1u << B) - 1u);
-                const int En = Below ? 31 - __clz(Below) : -1;
-                Ln = min(Last, F.Ps - En - 1) - S + 1;
+            V6HistFrame(*Tb, F, JR != 0, [&](int Key, uint32_t Ln) {
+              const uint32_t Sh = 16u * uint32_t(Key & 1);
+              const uint32_t Old = atomicAdd(&Hw[Key >> 1], Ln << Sh);
+              if (((Old >> Sh) & 0xFFFFu) + Ln > 0xFFFFu)
+              { // the counter wrapped: 65536 to the global count (a low counter's carry leaves the high one)
+                if (!Sh)
+                  atomicSub(&Hw[Key >> 1], 1u << 16);
+                atomicAdd(&Hist[Key], 65536u);
               }
-              const int Key = V6KeyCN(*Tb, F, S, JRf, Cand, New);
-              Cand &= ~New;
-              if (Key >= 0)
-              {
-                const uint32_t Sh = 16u * uint32_t(Key & 1);
-                const uint32_t Old = atomicAdd(&Hw[Key >> 1], uint32_t(Ln) << Sh);
-                if (((Old >> Sh) & 0xFFFFu) + uint32_t(Ln) > 0xFFFFu)
-                { // the counter wrapped: 65536 to the global count (a low counter's carry leaves the high one)
-                  if (!Sh)
-                    atomicSub(&Hw[Key >> 1], 1u << 16);
-                  atomicAdd(&Hist[Key], 65536u);
-                }
-              }
-              S += Ln;
-            }
-          }
+            });
         }
         Run += Cnt;
       };
@@ -815,12 +442,11 @@ plane B = Ps - S rises: Cand(B) = Cand(B - 1) | New(B), the children's masks pop
 records are loaded two rounds ahead, the table entries two steps ahead. */
 __global__ void __launch_bounds__(128)
 KRansEncR6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
-           int NDepth, const uint64_t* Rec, int JR, const uint8_t* Px64)
+           int NDepth, const uint64_t* Rec, int JR)
 {
   __shared__ v6_bits Tb;
   V6BitsInit(&Tb);
   __syncthreads();
-  (void)Px64;
   const int Lane = threadIdx.x & 31;
   const unsigned LtM = (1u << Lane) - 1u;
   const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -1034,15 +660,14 @@ KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
     W1 = 32 + Lane < NWd ? Wd16[32 + Lane] : 0u;
     W2 = 64 + Lane < NWd ? Wd16[64 + Lane] : 0u;
   }
-  /* one warp step: the active lanes decode a symbol of context Cx */
-  auto Step = [&](bool Act, int Cx) -> uint32_t {
+  /* one warp step: the active lanes decode a symbol of context Cx (Lb: its LUT bits) */
+  auto Step = [&](bool Act, int Cx, int Lb) -> uint32_t {
     uint32_t S = 0;
     if (Act)
     {
       const uint32_t Slot = X & ((1u << RansQ) - 1u);
       const uint32_t O = Off[Cx];
       const uint16_t* Cc = Cm + (O & 0xFFFFu);
-      const int Lb = V6LutBits(Cx);
       S = Lut[(O >> 16) + (Slot >> (RansQ - Lb))];
       while (Cc[S + 1] <= Slot)
         ++S;
@@ -1141,7 +766,7 @@ KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
         const bool Impl = !Done && S == 0 && NCand == 1;
         const bool Act = !Done && !Impl;
         const int Cx = Joint ? v6::JointCtx(NCand, Psb) : CxB + min(S, 3) * (v6::NCandV * v6::NPsb) + NCand * v6::NPsb;
-        const uint32_t Sy = Step(Act, Cx);
+        const uint32_t Sy = Step(Act, Cx, Joint ? 7 : min(NCand + 1, 7)); // (V6LutBits)
         if (!Done && (Sy || Impl || Joint))
         {
           const uint32_t Newly = Impl ? Cand : V6Pdep8(Tbits, Cand, Sy);

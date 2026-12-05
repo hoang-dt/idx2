@@ -34,6 +34,8 @@ namespace v6 = idx2v6;
 namespace idx2gpu
 {
 
+#include "idx2GpuV6Frame.cuh"
+
 #define CK(x)                                                                                        \
   do                                                                                                 \
   {                                                                                                  \
@@ -4720,15 +4722,21 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   __shared__ float WarpMaxF[32];
   __shared__ int Root;
   __shared__ int SFr, SMxd; // frames (significant internal nodes) and the largest d count of a frame
+  __shared__ int SSt;       // v6: the frames' steps (lane occupancy of the rANS warps)
+  __shared__ int SMxD[MaxDepth]; // v6: the longest frame (steps) of each depth
   __shared__ int SFrD[MaxDepth]; // frames per depth
   const int WFr = Tb.BalFr, WSy = Tb.BalSy;    // warp-partition weight: frames (WFr + max d) + WSy symbols
   if (threadIdx.x == 0)
   {
     SFr = 0;
     SMxd = 0;
+    SSt = 0;
   }
   if (threadIdx.x < MaxDepth)
+  {
     SFrD[threadIdx.x] = 0;
+    SMxD[threadIdx.x] = 0;
+  }
   const int BS = blockDim.x, Tid = threadIdx.x, Warp = Tid >> 5;
   int Bi = blockIdx.x;
   if (List)
@@ -5130,7 +5138,7 @@ Gathered:
         Zx = Zx || (((Msk >> C) & 1) && Vc[C] == Ep);
       return __popc(Msk) - (Zx ? 0 : 1);
     };
-    int Cn = 0, Fr = 0, Mxd = 0;
+    int Cn = 0, Fr = 0, Mxd = 0, St = 0, MxD = 0; // (MxD: v6, the longest frame of the current depth)
     for (int Dp = 0; Dp + 1 < H; ++Dp)
     {
       const int Nc = T.NChildren[Dp], Nd = T.NodeBase[Dp + 1] - T.NodeBase[Dp];
@@ -5168,6 +5176,8 @@ Gathered:
           Cn += Last < 0 ? 0 : Last + 1 - (__popc(Ex) == 1 ? 1 : 0);
           ++Fr;
           Mxd = max(Mxd, Last + 1);
+          MxD = max(MxD, Last + 1);
+          St += Last + 1;
           continue;
         }
         const int Nd = Dcount(Ep, Msk, Vc);
@@ -5176,8 +5186,13 @@ Gathered:
         Mxd = max(Mxd, Nd);
       }
       const int Fw = int(__reduce_add_sync(0xFFFFFFFFu, unsigned(Fr - Fr0)));
+      const int Mw = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(MxD)));
       if ((Tid & 31) == 0 && Fw)
+      {
         atomicAdd(&SFrD[Dp], Fw);
+        atomicMax(&SMxD[Dp], Mw);
+      }
+      MxD = 0;
     }
     if (H > 0)
     {
@@ -5214,6 +5229,8 @@ Gathered:
           Cn += Last < 0 ? 0 : Last + 1 - (__popc(ExG) == 1 ? 1 : 0);
           ++Fr;
           Mxd = max(Mxd, Last + 1);
+          MxD = max(MxD, Last + 1);
+          St += Last + 1;
           continue;
         }
         Cn += (Ex & (Ex - 1)) ? 1 : 0;
@@ -5227,8 +5244,12 @@ Gathered:
         }
       }
       const int Fw = int(__reduce_add_sync(0xFFFFFFFFu, unsigned(Fr - Fr0)));
+      const int Mw = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(MxD)));
       if ((Tid & 31) == 0 && Fw)
+      {
         atomicAdd(&SFrD[H - 1], Fw);
+        atomicMax(&SMxD[H - 1], Mw);
+      }
     }
     /* one scan: symbol counts and tail bits (sign + bits below the MSB per significant leaf) */
 #pragma unroll
@@ -5236,17 +5257,23 @@ Gathered:
       Nb += Lv[K] >= 0 ? 1 + Lv[K] - int((JrM >> K) & 1u) : 0;
     Fr = __reduce_add_sync(0xFFFFFFFFu, unsigned(Fr));
     Mxd = __reduce_max_sync(0xFFFFFFFFu, unsigned(Mxd));
+    St = __reduce_add_sync(0xFFFFFFFFu, unsigned(St));
     if ((Tid & 31) == 0)
     {
       atomicAdd(&SFr, Fr);
       atomicMax(&SMxd, Mxd);
+      atomicAdd(&SSt, St);
     }
     int O1, T1;
     BlockScan2(Cn, Nb, Buf2, &O1, &Off, &T1, &Tot); // (its barrier also completes SFr, SMxd)
     if (Tid == 0)
     {
       Cnt[G.Unit] = uint32_t(T1);
-      CntW[G.Unit] = uint32_t(SFr * (WFr + SMxd)) + uint32_t(T1) * WSy; // ~ decoder cycles (fit: steps, symbols, frames)
+      uint32_t W6 = 0; // v6: per depth, frames x (2 + the longest frame): ~ the warp steps (rounds take their longest frame)
+      if (Out.V6)
+        for (int Dp = 0; Dp < H && Dp < MaxDepth; ++Dp)
+          W6 += uint32_t(SFrD[Dp]) * uint32_t(2 + SMxD[Dp]);
+      CntW[G.Unit] = Out.V6 ? W6 : uint32_t(SFr * (WFr + SMxd)) + uint32_t(T1) * WSy; // ~ decoder cycles (fit: steps, symbols, frames)
     }
     if (Out.NFu && Tid < Out.NFuDepths)
       Out.NFu[int64_t(Tid) * Out.NFuStride + G.Unit] = uint32_t(SFrD[Tid]);
@@ -9136,7 +9163,7 @@ struct codec_impl
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
       if (V6)
         KRansEncR6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
-                                                          V6JR, DPext64);
+                                                          V6JR);
       else if (RansV)
       {
         KRansEncR<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec);
@@ -9421,7 +9448,6 @@ struct codec_impl
   size_t DCumCap6 = 0, DLutCap6 = 0;
   v6_dec_tabs DecTabs6 = {};
   int SmBfs6 = 0;
-  uint8_t* DPext64 = nullptr; // [mask * 256 + value] pext, then pdep (64 KB each)
   uint16_t* DPrior6 = nullptr; // the default model's frequencies by compact key
   int V6Prior = 1;             // encoder: the default model may be chosen (IDX2GPU_V6PRIOR=0: stored tables only)
   bool SetupV6()
@@ -9430,9 +9456,6 @@ struct codec_impl
       return true;
     CK(cudaMalloc(&DPrior6, size_t(v6::NHKeys) * 2));
     CK(cudaMemcpy(DPrior6, v6::PriorFreq, size_t(v6::NHKeys) * 2, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&DPext64, 2 * 65536));
-    KBitTabs64<<<256, 256>>>(DPext64, DPext64 + 65536);
-    CK(cudaDeviceSynchronize());
     CK(cudaMalloc(&DHist6, size_t(v6::NHKeys) * 4));
     CK(cudaMalloc(&DCum6, size_t(v6::NCtx) * 256 * 2));
     CK(cudaMalloc(&DPres6, v6::NCtx));
@@ -9446,14 +9469,77 @@ struct codec_impl
   {
     cudaFree(DHist6); cudaFree(DCum6); cudaFree(DPres6); cudaFree(DETab6); cudaFree(DOff6); cudaFree(DDCum6); cudaFree(DLut6);
     cudaFree(DLen6); cudaFree(DTabOff6); DLen6 = nullptr; DTabOff6 = nullptr;
-    cudaFree(DPext64); DPext64 = nullptr;
     cudaFree(DPrior6); DPrior6 = nullptr;
+    cudaFree(DTabs6); DTabs6 = nullptr; DTabs6Cap = 0;
+    if (HPin6)
+      cudaFreeHost(HPin6);
+    HPin6 = nullptr;
+    HPin6Cap = 0;
+    if (EvPin6)
+      cudaEventDestroy(EvPin6);
+    EvPin6 = nullptr;
     DHist6 = nullptr; DCum6 = nullptr; DPres6 = nullptr; DETab6 = nullptr; DOff6 = nullptr; DDCum6 = nullptr; DLut6 = nullptr;
     DCumCap6 = DLutCap6 = 0;
   }
-  /* decoder: the model region of a v6 stream (v5's warp directory, then per possible context a table) */
+  /* decoder: the default model's tables per context (cumulative N + 1 entries, LUT 2^LB entries), built once */
+  std::vector<uint16_t> DefCum6;
+  std::vector<uint8_t> DefLut6;
+  std::vector<int> DefCumOff6, DefLutOff6; // per context (-1: the default model has no table)
+  /* decoder: one pinned staging area for the tables and the warp directory (uploaded in one copy, no host wait) */
+  uint8_t* HPin6 = nullptr;
+  size_t HPin6Cap = 0;
+  uint8_t* DTabs6 = nullptr;
+  size_t DTabs6Cap = 0;
+  cudaEvent_t EvPin6 = nullptr; // the last upload from HPin6
+  static void CumLut6(int Cx, const uint16_t* F, uint16_t* Cum, uint8_t* Lut)
+  {
+    const int N = 1 << v6::CtxBits(Cx);
+    int Acc = 0;
+    for (int Sy = 0; Sy < N; ++Sy)
+    {
+      Cum[Sy] = uint16_t(Acc);
+      Acc += F[Sy];
+    }
+    Cum[N] = uint16_t(1 << RansQ);
+    const int Lb = V6LutBits(Cx);
+    int Sy = 0;
+    for (int B = 0; B < (1 << Lb); ++B)
+    {
+      const uint32_t Slot = uint32_t(B) << (RansQ - Lb);
+      while (Sy < N - 1 && Cum[Sy + 1] <= Slot)
+        ++Sy;
+      Lut[B] = uint8_t(Sy);
+    }
+  }
+  void BuildDefTabs6()
+  {
+    DefCumOff6.assign(v6::NCtx, -1);
+    DefLutOff6.assign(v6::NCtx, -1);
+    DefCum6.clear();
+    DefLut6.clear();
+    for (int Cx = 0; Cx < v6::NCtx; ++Cx)
+    {
+      const int KB = v6::HKeyBase(Cx);
+      if (KB < 0)
+        continue;
+      const int N = 1 << v6::CtxBits(Cx);
+      int Sum = 0;
+      for (int Sy = 0; Sy < N; ++Sy)
+        Sum += v6::PriorFreq[KB + Sy];
+      if (Sum != (1 << RansQ))
+        continue;
+      DefCumOff6[Cx] = int(DefCum6.size());
+      DefLutOff6[Cx] = int(DefLut6.size());
+      DefCum6.resize(DefCum6.size() + N + 1);
+      DefLut6.resize(DefLut6.size() + (size_t(1) << V6LutBits(Cx)));
+      CumLut6(Cx, &v6::PriorFreq[KB], &DefCum6[DefCumOff6[Cx]], &DefLut6[DefLutOff6[Cx]]);
+    }
+  }
+  /* decoder: the model region of a v6 stream (v5's warp directory, then per possible context a table: idx2V6.h) */
   bool ParseModel6(const std::vector<uint8_t>& M, cudaStream_t S)
   {
+    static const bool HostT = getenv("IDX2GPU_HOSTT") != nullptr;
+    const double T0 = HostT ? NowS() : 0;
     size_t Pos = 0;
     auto GetU32 = [&]() -> uint32_t {
       uint32_t V = 0;
@@ -9474,14 +9560,45 @@ struct codec_impl
     };
     if (!SetupV6())
       return false;
+    if (DefCumOff6.empty())
+      BuildDefTabs6();
     NChains = int(GetU32());
     const int NW = NChains;
-    std::vector<int> Cu(NW + 1);
+    /* staging layout: [Off: NCtx u32][Cum: u16][Lut: u8][Cu: (NW + 1) int][SegOff: (NW + 1) u64], each 16-aligned */
+    const size_t CumMax = size_t(v6::NHKeys + v6::NCtx) + 8, LutMax = size_t(v6::NCtx) * 128 + 16;
+    const size_t OOff = 0, OCum = V6Pad16(size_t(v6::NCtx) * 4), OLut = OCum + V6Pad16(CumMax * 2);
+    const size_t OCu = OLut + V6Pad16(LutMax), OSeg = OCu + V6Pad16(size_t(NW + 1) * 4);
+    const size_t Need = OSeg + size_t(NW + 1) * 8 + 16;
+    if (EvPin6)
+      CK(cudaEventSynchronize(EvPin6)); // (the previous upload from the staging area)
+    if (Need > HPin6Cap)
+    {
+      if (HPin6)
+        cudaFreeHost(HPin6);
+      HPin6Cap = Need + (1 << 20);
+      if (cudaMallocHost(&HPin6, HPin6Cap) != cudaSuccess)
+      {
+        HPin6 = nullptr;
+        HPin6Cap = 0;
+        Err = "pinned allocation failed";
+        return false;
+      }
+    }
+    if (Need > DTabs6Cap)
+    {
+      cudaFree(DTabs6);
+      DTabs6Cap = Need + (1 << 20);
+      CK(cudaMalloc(&DTabs6, DTabs6Cap));
+    }
+    uint32_t* HOff = (uint32_t*)(HPin6 + OOff);
+    uint16_t* Cum = (uint16_t*)(HPin6 + OCum);
+    uint8_t* Lut = HPin6 + OLut;
+    int* Cu = (int*)(HPin6 + OCu);
+    uint64_t* Off = (uint64_t*)(HPin6 + OSeg);
     Cu[0] = 0;
     for (int K = 1; K < NW; ++K)
       Cu[K] = Cu[K - 1] + int(GetVar());
     Cu[NW] = Plan.Desc.NUnits;
-    std::vector<uint64_t> Off(NW + 1);
     uint64_t O = 0;
     for (int K = 0; K < NW; ++K)
     {
@@ -9491,20 +9608,25 @@ struct codec_impl
     }
     Off[NW] = O;
     bit_reader Br{ M.data() + Pos, M.size() - Pos, 0 };
-    std::vector<uint32_t> HOff(v6::NCtx, 0);
-    std::vector<uint16_t> Cum;
-    std::vector<uint8_t> Lut;
+    memset(HOff, 0, size_t(v6::NCtx) * 4);
+    size_t NCumE = 0, NLutE = 0;
     for (int Cx = 0; Cx < v6::NCtx; ++Cx)
     {
       if (!V6CtxPossible(Cx))
         continue;
-      const int N = 1 << v6::CtxBits(Cx);
-      uint16_t F[256] = {};
       if (!Br.Get(1))
         continue; // absent
-      const int KB = v6::HKeyBase(Cx);
+      const int N = 1 << v6::CtxBits(Cx), KB = v6::HKeyBase(Cx), Lb = V6LutBits(Cx);
+      if (NCumE > 65535 || NLutE > 65535)
+      {
+        Err = "v6 model: tables too large";
+        return false;
+      }
+      HOff[Cx] = uint32_t(NCumE) | uint32_t(NLutE << 16);
+      uint16_t F[256];
       if (Br.Get(1))
       { // stored: gamma(nonzero), (gamma(gap), gamma(f)) per nonzero symbol
+        memset(F, 0, sizeof(F));
         const int Nz = int(Br.Gamma());
         int Prev = -1;
         for (int I = 0; I < Nz; ++I)
@@ -9517,6 +9639,15 @@ struct codec_impl
       }
       else
       { // the default model, patched
+        const int Np = int(Br.Gamma()) - 1;
+        if (Np == 0 && DefCumOff6[Cx] >= 0)
+        { // as built: copied
+          memcpy(Cum + NCumE, &DefCum6[DefCumOff6[Cx]], size_t(N + 1) * 2);
+          memcpy(Lut + NLutE, &DefLut6[DefLutOff6[Cx]], size_t(1) << Lb);
+          NCumE += size_t(N + 1);
+          NLutE += size_t(1) << Lb;
+          continue;
+        }
         int Big = 0;
         for (int Sy = 0; Sy < N; ++Sy)
         {
@@ -9524,7 +9655,6 @@ struct codec_impl
           if (F[Sy] > F[Big])
             Big = Sy;
         }
-        const int Np = int(Br.Gamma()) - 1;
         int Prev = -1;
         for (int I = 0; I < Np; ++I)
         {
@@ -9542,56 +9672,23 @@ struct codec_impl
         Err = "v6 model: bad frequency table";
         return false;
       }
-      const size_t CO = Cum.size(), LO = Lut.size();
-      if (CO > 65535 || LO > 65535)
-      {
-        Err = "v6 model: tables too large";
-        return false;
-      }
-      HOff[Cx] = uint32_t(CO) | uint32_t(LO << 16);
-      int Acc = 0;
-      for (int Sy = 0; Sy < N; ++Sy)
-      {
-        Cum.push_back(uint16_t(Acc));
-        Acc += F[Sy];
-      }
-      Cum.push_back(uint16_t(1 << RansQ));
-      const int Lb = V6LutBits(Cx);
-      int Sy = 0;
-      for (int B = 0; B < (1 << Lb); ++B)
-      {
-        const uint32_t Slot = uint32_t(B) << (RansQ - Lb);
-        while (Sy < N - 1 && Cum[CO + Sy + 1] <= Slot)
-          ++Sy;
-        Lut.push_back(uint8_t(Sy));
-      }
-    }
-    Cum.resize((Cum.size() + 1) / 2 * 2 + 2, 0);
-    Lut.resize((Lut.size() + 3) / 4 * 4 + 4, 0);
-    if (Cum.size() > DCumCap6)
-    {
-      cudaFree(DDCum6);
-      DCumCap6 = Cum.size() + 4096;
-      CK(cudaMalloc(&DDCum6, DCumCap6 * 2));
-    }
-    if (Lut.size() > DLutCap6)
-    {
-      cudaFree(DLut6);
-      DLutCap6 = Lut.size() + 4096;
-      CK(cudaMalloc(&DLut6, DLutCap6));
+      CumLut6(Cx, F, Cum + NCumE, Lut + NLutE);
+      NCumE += size_t(N + 1);
+      NLutE += size_t(1) << Lb;
     }
     if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !FrontAlloc())
       return false;
-    CK(cudaMemcpyAsync(DOff6, HOff.data(), HOff.size() * 4, cudaMemcpyHostToDevice, S));
-    CK(cudaMemcpyAsync(DDCum6, Cum.data(), Cum.size() * 2, cudaMemcpyHostToDevice, S));
-    CK(cudaMemcpyAsync(DLut6, Lut.data(), Lut.size(), cudaMemcpyHostToDevice, S));
-    CK(cudaMemcpyAsync(DChainU, Cu.data(), Cu.size() * 4, cudaMemcpyHostToDevice, S));
-    CK(cudaMemcpyAsync(DSegOffB, Off.data(), Off.size() * 8, cudaMemcpyHostToDevice, S));
-    DecTabs6.Off = DOff6;
-    DecTabs6.Cum = DDCum6;
-    DecTabs6.Lut = DLut6;
-    DecTabs6.CumN = int(Cum.size());
-    DecTabs6.LutN = int(Lut.size());
+    CK(cudaMemcpyAsync(DTabs6, HPin6, Need, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DChainU, DTabs6 + OCu, size_t(NW + 1) * 4, cudaMemcpyDeviceToDevice, S));
+    CK(cudaMemcpyAsync(DSegOffB, DTabs6 + OSeg, size_t(NW + 1) * 8, cudaMemcpyDeviceToDevice, S));
+    if (!EvPin6)
+      CK(cudaEventCreateWithFlags(&EvPin6, cudaEventDisableTiming));
+    CK(cudaEventRecord(EvPin6, S));
+    DecTabs6.Off = (const uint32_t*)(DTabs6 + OOff);
+    DecTabs6.Cum = (const uint16_t*)(DTabs6 + OCum);
+    DecTabs6.Lut = DTabs6 + OLut;
+    DecTabs6.CumN = int((NCumE + 1) / 2 * 2);
+    DecTabs6.LutN = int((NLutE + 3) / 4 * 4);
     const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
     const size_t SmTab = V6Pad16(size_t(v6::NCtx) * 4) + V6Pad16(size_t((DecTabs6.CumN + 1) / 2) * 4) +
                          V6Pad16(size_t((DecTabs6.LutN + 3) / 4) * 4);
@@ -9602,7 +9699,8 @@ struct codec_impl
     if (getenv("IDX2GPU_V6DBG"))
       fprintf(stderr, "v6 decoder tables: cum %d lut %d -> %zu bytes, shared %d (%d bytes)\n", DecTabs6.CumN,
               DecTabs6.LutN, SmTab, DecTabs6.InShared, SmBfs6);
-    CK(cudaStreamSynchronize(S)); // the host vectors are temporaries
+    if (HostT)
+      fprintf(stderr, "v6 model parse (host): %.1f us\n", (NowS() - T0) * 1e6);
     return true;
   }
   /* decoder: all the warps in one kernel (node planes -> DV) */
