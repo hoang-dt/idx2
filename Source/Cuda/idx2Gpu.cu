@@ -6646,6 +6646,46 @@ BuildZSched(int N, bool Fwd, std::vector<int>* Start, std::vector<int>* Ops)
 }
 
 #include "idx2GpuV6.cuh"
+#include "idx2GpuV12.cuh"
+
+/* (v1.2) exact range and the sum of every 1021st value (the CPU encoder's centre sample): per block partials
+[Lo, Hi, Sum, Ns] */
+template <typename T>
+__global__ void
+KStats12(const T* In, int64_t N, double* Out)
+{
+  __shared__ double S[4][256];
+  double Lo = 1e300, Hi = -1e300, Sum = 0, Ns = 0;
+  for (int64_t I = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; I < N; I += int64_t(gridDim.x) * blockDim.x)
+  {
+    const double V = double(In[I]);
+    Lo = V < Lo ? V : Lo;
+    Hi = V > Hi ? V : Hi;
+  }
+  for (int64_t K = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; K * 1021 < N; K += int64_t(gridDim.x) * blockDim.x)
+  {
+    Sum += double(In[K * 1021]);
+    Ns += 1;
+  }
+  S[0][threadIdx.x] = Lo;
+  S[1][threadIdx.x] = Hi;
+  S[2][threadIdx.x] = Sum;
+  S[3][threadIdx.x] = Ns;
+  __syncthreads();
+  for (int H = blockDim.x / 2; H > 0; H /= 2)
+  {
+    if (threadIdx.x < H)
+    {
+      S[0][threadIdx.x] = min(S[0][threadIdx.x], S[0][threadIdx.x + H]);
+      S[1][threadIdx.x] = max(S[1][threadIdx.x], S[1][threadIdx.x + H]);
+      S[2][threadIdx.x] += S[2][threadIdx.x + H];
+      S[3][threadIdx.x] += S[3][threadIdx.x + H];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x < 4)
+    Out[blockIdx.x * 4 + threadIdx.x] = S[threadIdx.x][0];
+}
 
 struct codec_impl
 {
@@ -9828,6 +9868,246 @@ struct codec_impl
 
   /* the encoder's state resets (independent of the value range): enqueued by Compress before it waits for KMinMax */
   bool PreSetDone = false;
+  bool ForceV5 = false; // (progressive v1.2 encoding: the v5 units)
+
+  /* ---------------- progressive (v1.2) encoding: units on the device, then the CPU format's plane streams ---------------- */
+  bool V12Stats(const void* DIn, const int Dims[3], bool F64, double* Lo, double* Hi, double* Mean, cudaStream_t S)
+  {
+    const int64_t N = int64_t(Dims[0]) * Dims[1] * Dims[2];
+    const int NB = 512;
+    double* DSt = nullptr;
+    CK(cudaMalloc(&DSt, size_t(NB) * 4 * 8));
+    if (F64)
+      KStats12<double><<<NB, 256, 0, S>>>((const double*)DIn, N, DSt);
+    else
+      KStats12<float><<<NB, 256, 0, S>>>((const float*)DIn, N, DSt);
+    std::vector<double> H(size_t(NB) * 4);
+    CK(cudaMemcpyAsync(H.data(), DSt, H.size() * 8, cudaMemcpyDeviceToHost, S));
+    CK(cudaStreamSynchronize(S));
+    cudaFree(DSt);
+    double L = 1e300, Hh = -1e300, Sum = 0, Ns = 0;
+    for (int B = 0; B < NB; ++B)
+    {
+      L = std::min(L, H[size_t(B) * 4]);
+      Hh = std::max(Hh, H[size_t(B) * 4 + 1]);
+      Sum += H[size_t(B) * 4 + 2];
+      Ns += H[size_t(B) * 4 + 3];
+    }
+    *Lo = L;
+    *Hi = Hh;
+    *Mean = Ns > 0 ? Sum / Ns : 0.0;
+    return true;
+  }
+  bool V12Units(const void* DIn, const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick, double Tolerance,
+                int Cut, double Center, double Lo, double Hi, bool F32, cudaStream_t S)
+  {
+    if (!SetupPlan(Dims, F64, SepAxes, NLevels, SepBrick))
+      return false;
+    if (!Fused)
+    {
+      Err = "v1.2 encoding needs the fused pipeline";
+      return false;
+    }
+    const plan_desc& D = Plan.Desc;
+    Hdr = stream_header();
+    for (int A = 0; A < 3; ++A)
+      Hdr.Dims[A] = D.Dims[A];
+    Hdr.F64Input = D.F64Input;
+    Hdr.Min = Lo;
+    Hdr.Max = Hi;
+    Hdr.Center = Center;
+    Hdr.F32Transform = F32 ? 1 : 0;
+    Hdr.SepAxes = PlanSep;
+    Hdr.NLevels = PlanLevels;
+    Hdr.Cut = Cut;
+    Hdr.Rounding64 = D.Rounding64;
+    Hdr.RecOffset = D.RecOffset;
+    Hdr.Tolerance = Tolerance;
+    Hdr.NUnits = D.NUnits;
+    Hdr.NChunks = D.NChunks;
+    RecZeroed = GSReady = false;
+    PreSetDone = false;
+    ForceV5 = true;
+    CK(cudaMemsetAsync(DError, 0, 4, S));
+    const bool Ok = F32 ? EncodeT<float>(DIn, Tolerance, S) : UseDf64() ? EncodeT<df64>(DIn, Tolerance, S)
+                                                                       : EncodeT<double>(DIn, Tolerance, S);
+    ForceV5 = false;
+    if (!Ok)
+      return false;
+    int He = 0;
+    CK(cudaMemcpyAsync(&He, DError, 4, cudaMemcpyDeviceToHost, S));
+    CK(cudaStreamSynchronize(S));
+    if (He)
+    {
+      Err = He == 2 ? "scratch overflow" : "more than 32 bit planes in a unit (not supported yet)";
+      return false;
+    }
+    if (!DUI && !SetupUnitInfo())
+      return false;
+    return true;
+  }
+  /* shared memory of KCode12 for the plan's largest tree */
+  size_t V12Smem() const
+  {
+    int NL = 1, NI = 1;
+    for (const tree_desc& T : Plan.Trees)
+    {
+      NL = std::max(NL, T.NLeaves);
+      NI = std::max(NI, T.Height > 0 ? T.NodeBase[T.Height] : 0);
+    }
+    const size_t Stage = (size_t(56) * NI + 64) / 32 + 2;
+    return size_t(NL) * 4 + (size_t(NL) / 32 + 1) * 4 + size_t(NI) * 4 + 16 + Stage * 4;
+  }
+  v12_args V12Args() const
+  {
+    v12_args A = {};
+    A.UI = DUI;
+    A.Exps = DExps;
+    A.V = DV;
+    A.LeafPos = DLeafPos;
+    A.Trees = DTrees;
+    A.Scratch = DScratch;
+    A.UnitBase = DUnitBase;
+    A.NU = Plan.Desc.NUnits;
+    A.Cut = Hdr.Cut;
+    return A;
+  }
+  bool V12Count(const uint8_t* SampleH, int JR, int Signs, uint32_t* Cnt, cudaStream_t S)
+  {
+    const int NU = Plan.Desc.NUnits;
+    for (const tree_desc& T : Plan.Trees)
+      if (T.NLeaves > 4096 || (T.Height > 0 && T.NodeBase[T.Height] > v12::MaxNI))
+      {
+        Err = "v1.2 encoding: a tree too large for KCode12";
+        return false;
+      }
+    uint8_t* DS = nullptr;
+    unsigned* DC = nullptr;
+    const size_t NC = size_t(2) * v12::NCtxAll * v12::NSym;
+    CK(cudaMalloc(&DS, size_t(std::max(NU, 1))));
+    CK(cudaMalloc(&DC, NC * 4));
+    CK(cudaMemcpyAsync(DS, SampleH, size_t(NU), cudaMemcpyHostToDevice, S));
+    CK(cudaMemsetAsync(DC, 0, NC * 4, S));
+    v12_args A = V12Args();
+    A.SampleH = DS;
+    A.Cnt = DC;
+    A.CountJR = JR;
+    A.CountSigns = Signs;
+    const size_t Sm = V12Smem();
+    CK(cudaFuncSetAttribute(KCode12<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    if (NU)
+      KCode12<0><<<unsigned(NU), 128, Sm, S>>>(A);
+    CK(cudaGetLastError());
+    CK(cudaMemcpyAsync(Cnt, DC, NC * 4, cudaMemcpyDeviceToHost, S));
+    CK(cudaStreamSynchronize(S));
+    cudaFree(DS);
+    cudaFree(DC);
+    return true;
+  }
+  bool V12Code(const uint8_t* Has, const uint8_t* Len, const uint16_t* Code, int AnySign, int JointRef, const uint8_t* ULevel,
+               const uint8_t* USb, const uint64_t* UBrick, const int* Order, std::vector<uint8_t>* Rec,
+               std::vector<uint64_t>* Off, cudaStream_t S)
+  {
+    const int NU = Plan.Desc.NUnits;
+    /* the internal nodes of each tree in preorder */
+    std::vector<uint16_t> Pre;
+    std::vector<int> PreBase;
+    for (const tree_desc& T : Plan.Trees)
+    {
+      PreBase.push_back(int(Pre.size()));
+      if (T.Height == 0)
+        continue;
+      std::vector<std::pair<int, int>> Stk(1, { 0, 0 });
+      while (!Stk.empty())
+      {
+        const std::pair<int, int> Nd = Stk.back();
+        Stk.pop_back();
+        Pre.push_back(uint16_t(T.NodeBase[Nd.first] + Nd.second));
+        if (Nd.first + 1 < T.Height)
+          for (int C = T.NChildren[Nd.first] - 1; C >= 0; --C)
+            Stk.push_back({ Nd.first + 1, Nd.second * T.NChildren[Nd.first] + C });
+      }
+    }
+    Pre.push_back(0);
+    const size_t NC = size_t(v12::NCtxAll) * v12::NSym;
+    uint8_t *DHas = nullptr, *DLen = nullptr, *DUL = nullptr, *DUS = nullptr, *DRec = nullptr;
+    uint16_t *DCode = nullptr, *DPre = nullptr;
+    uint64_t *DUB = nullptr, *DOff = nullptr;
+    uint32_t* DBits = nullptr;
+    int* DPB = nullptr;
+    const size_t NUs = size_t(std::max(NU, 1));
+    CK(cudaMalloc(&DHas, v12::NCtxAll));
+    CK(cudaMalloc(&DLen, NC));
+    CK(cudaMalloc(&DCode, NC * 2));
+    CK(cudaMalloc(&DUL, NUs));
+    CK(cudaMalloc(&DUS, NUs));
+    CK(cudaMalloc(&DUB, NUs * 8));
+    CK(cudaMalloc(&DOff, NUs * 8));
+    CK(cudaMalloc(&DBits, NUs * 32 * 4));
+    CK(cudaMalloc(&DPre, Pre.size() * 2));
+    CK(cudaMalloc(&DPB, PreBase.size() * 4));
+    CK(cudaMemcpyAsync(DHas, Has, v12::NCtxAll, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DLen, Len, NC, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DCode, Code, NC * 2, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DUL, ULevel, size_t(NU), cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DUS, USb, size_t(NU), cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DUB, UBrick, size_t(NU) * 8, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DPre, Pre.data(), Pre.size() * 2, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DPB, PreBase.data(), PreBase.size() * 4, cudaMemcpyHostToDevice, S));
+    CK(cudaMemsetAsync(DBits, 0, NUs * 32 * 4, S));
+    v12_args A = V12Args();
+    A.Pre = DPre;
+    A.PreBase = DPB;
+    A.Has = DHas;
+    A.Len = DLen;
+    A.Code = DCode;
+    A.AnySign = AnySign;
+    A.JointRef = JointRef;
+    A.Bits = DBits;
+    A.ULevel = DUL;
+    A.USb = DUS;
+    A.UBrick = DUB;
+    const size_t Sm = V12Smem();
+    CK(cudaFuncSetAttribute(KCode12<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    CK(cudaFuncSetAttribute(KCode12<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    if (NU)
+      KCode12<1><<<unsigned(NU), 128, Sm, S>>>(A);
+    CK(cudaGetLastError());
+    std::vector<uint32_t> Bits(NUs * 32);
+    std::vector<uint8_t> Ex(NUs);
+    CK(cudaMemcpyAsync(Bits.data(), DBits, Bits.size() * 4, cudaMemcpyDeviceToHost, S));
+    CK(cudaMemcpyAsync(Ex.data(), DExps, size_t(NU), cudaMemcpyDeviceToHost, S));
+    CK(cudaStreamSynchronize(S));
+    /* the records in the given order: 15 bytes, then per group (u32 bits, bytes) */
+    std::vector<uint64_t> RecOff(NUs, 0);
+    Off->assign(size_t(NU) + 1, 0);
+    uint64_t O = 0;
+    for (int K = 0; K < NU; ++K)
+    {
+      const int U = Order[K];
+      RecOff[size_t(U)] = O;
+      (*Off)[size_t(K)] = O;
+      uint64_t Sz = 15;
+      const int E = Ex[size_t(U)];
+      for (int G = 0; G < E; ++G)
+        Sz += 4 + (uint64_t(Bits[size_t(U) * 32 + G]) + 7) / 8;
+      O += Sz;
+    }
+    (*Off)[size_t(NU)] = O;
+    CK(cudaMalloc(&DRec, size_t(O) + 16));
+    CK(cudaMemcpyAsync(DOff, RecOff.data(), NUs * 8, cudaMemcpyHostToDevice, S));
+    A.RecOff = DOff;
+    A.Rec = DRec;
+    if (NU)
+      KCode12<2><<<unsigned(NU), 128, Sm, S>>>(A);
+    CK(cudaGetLastError());
+    Rec->resize(size_t(O));
+    CK(cudaMemcpyAsync(Rec->data(), DRec, size_t(O), cudaMemcpyDeviceToHost, S));
+    CK(cudaStreamSynchronize(S));
+    cudaFree(DHas); cudaFree(DLen); cudaFree(DCode); cudaFree(DUL); cudaFree(DUS); cudaFree(DUB); cudaFree(DOff);
+    cudaFree(DBits); cudaFree(DPre); cudaFree(DPB); cudaFree(DRec);
+    return true;
+  }
   bool RecZeroed = false; // this Compress: KReset zeroed DHist and DRecCtr
   bool GSReady = false;   // this Compress: the fused tail computed DGS
   bool V5Rec = true;      // (DHist exists: SetupV5)
@@ -9858,7 +10138,7 @@ struct codec_impl
     { /* IDX2GPU_V6=0: stream v5 (default v6); IDX2GPU_V6JR=0: v6 without joint first refinement symbols */
       static const bool V6E = !(getenv("IDX2GPU_V6") && atoi(getenv("IDX2GPU_V6")) == 0);
       static const int V6JRE = getenv("IDX2GPU_V6JR") ? atoi(getenv("IDX2GPU_V6JR")) : 1;
-      V6 = V5 && V6E;
+      V6 = V5 && V6E && !ForceV5;
       V6JR = V6JRE ? 1 : 0;
       static const bool V6PriorE = !(getenv("IDX2GPU_V6PRIOR") && atoi(getenv("IDX2GPU_V6PRIOR")) == 0);
       V6Prior = V6PriorE ? 1 : 0;
@@ -10067,6 +10347,26 @@ struct codec_impl
 
 
 codec::codec() : I(new codec_impl) {}
+bool codec::V12Stats(const void* DIn, const int Dims[3], bool F64, double* Lo, double* Hi, double* Mean, cudaStream_t S)
+{
+  return I->V12Stats(DIn, Dims, F64, Lo, Hi, Mean, S);
+}
+bool codec::V12Units(const void* DIn, const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
+                     double Tolerance, int Cut, double Center, double Lo, double Hi, bool F32, cudaStream_t S)
+{
+  return I->V12Units(DIn, Dims, F64, SepAxes, NLevels, SepBrick, Tolerance, Cut, Center, Lo, Hi, F32, S);
+}
+const host_plan& codec::Plan() const { return I->Plan; }
+bool codec::V12Count(const uint8_t* SampleH, int JR, int Signs, uint32_t* Cnt, cudaStream_t S)
+{
+  return I->V12Count(SampleH, JR, Signs, Cnt, S);
+}
+bool codec::V12Code(const uint8_t* Has, const uint8_t* Len, const uint16_t* Code, int AnySign, int JointRef,
+                    const uint8_t* ULevel, const uint8_t* USb, const uint64_t* UBrick, const int* Order,
+                    std::vector<uint8_t>* Rec, std::vector<uint64_t>* Off, cudaStream_t S)
+{
+  return I->V12Code(Has, Len, Code, AnySign, JointRef, ULevel, USb, UBrick, Order, Rec, Off, S);
+}
 codec::~codec() { delete I; }
 const stream_header& codec::Header() const { return I->Hdr; }
 std::string codec::Stats() const { return I->StatsBuf; }

@@ -8,6 +8,8 @@
 #include "idx2SparseBricks.h"
 #include "idx2BrickCoder.h"
 
+#include <vector>
+
 
 namespace idx2
 {
@@ -157,6 +159,26 @@ struct brick_copier
 
 void
 CompressBufZstd(const buffer& Input, bitstream* Output);
+
+/* (v1.1 global transform) choose the separable axes of Idx2 by a trial on a central crop of the data */
+error<idx2_err_code>
+ChooseSeparableAxesV11(idx2_file* Idx2, const params& P, brick_copier& Copier);
+
+/* (v1.2 with an external coder, e.g. the GPU) the bricks of a level in the encoder's order */
+std::vector<v3i>
+V12LevelBricks(const idx2_file& Idx2, i8 Level);
+
+/* (v1.2) the significance-model sample as EncodeV11Global draws it: per level, per brick of V12LevelBricks, 0: not
+counted, 1 / 2: counted in the first / second half (cross validation); *Shift: the sample is 1 / 2^Shift */
+void
+V12Sample(const idx2_file& Idx2, std::vector<std::vector<u8>>* Flags, int* Shift);
+
+/* (v1.2 with an external coder) the files from the coded brick subbands: per level, the records in the encoder's order
+(EncodeSubbandV11's recorder format: level, subband, brick, exponent, groups, top key, then (bits, bytes) per group).
+Idx2->SigModel, Center, F32Transform and ValueRange are set by the coder; ModelBytes go to model.bin. */
+error<idx2_err_code>
+EncodeV12Records(idx2_file* Idx2, const params& P, const std::vector<std::vector<u8>>& Records,
+                 const std::vector<u8>& ModelBytes);
 
 /* Encode a whole volume, assuming the volume is available  */
 error<idx2_err_code>

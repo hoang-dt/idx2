@@ -97,7 +97,16 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         instructions per key: frame setup ~77, steps + histogram ~100) is the irreducible part with this design;
         moving it into KEncode5 saves little. Rejected: interleaved (stride-32) key layout (KRecordV6 1146 us).
         OPEN: GPU v6 encode at k16-20 is 5-16% behind v5 (1.5-2.3% smaller output).
-- [ ] U4. GPU encoder + decoder of the v1.2 (progressive) format.
+- [~] U4. GPU encoder + decoder of the v1.2 (progressive) format.
+  - [x] encoder (Source/Cuda/idx2GpuV12.{cuh,cpp,h}; idx2App --gpu): the v5 unit pipeline with the CPU layout
+        (KEncode5 v5: node planes, tails), KCode12 (a block per unit: mode 0 counts the model sample's masks, mode 1
+        the bits of every plane stream, mode 2 the records in EncodeSubbandV11's recorder format; plane by plane,
+        nodes in preorder, masks compacted over the existing children like EncNodeJ), the host builds the model
+        (BuildSigModel on the GPU's counts, the CPU's sample and halves) and writes the files with the CPU code
+        (EncodeV12Records: replay, flush, metadata). Bricks along separable axes: 16 (the GPU units are <= 16^3;
+        the metadata records it). bench/uni/gpu12test.sh: 4 fields x k 6/12/20 decoded by the CPU at the CPU's PSNR
+        (full and 16x coarser decode), sizes -0.001..-0.48% vs the CPU encoder with the same bricks.
+  - [ ] decoder.
 - [~] U5. One API / app: idx2App `--progressive 0|1` (CPU; 0 writes the v6 stream as <field>.idx2, --decode sniffs
       the magic "IDX2" vs v1 metadata text) [done]; GPU library switch; cross-decode tests (CPU <-> GPU, both modes).
 - [ ] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5; figures; PR.

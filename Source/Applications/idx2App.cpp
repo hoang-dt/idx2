@@ -10,6 +10,11 @@
 
 #include "../idx2.h"
 #include "../Core/idx2V6Codec.h"
+#if IDX2_HAVE_GPU
+#include "../Cuda/idx2Gpu.h"
+#include "../Cuda/idx2GpuV12.h"
+#include <cuda_runtime.h>
+#endif
 
 #include <stdio.h>
 #include <string>
@@ -58,6 +63,126 @@ EncodeV6(const params& P)
   printf("progressive off (stream v6): %zu bytes -> %s\n", S.size(), Fn);
   return 0;
 }
+
+#if IDX2_HAVE_GPU
+/* --gpu: the input to the device */
+static void*
+GpuInput(const params& P, mmap_volume* Vol)
+{
+  if (ErrorExists(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, Vol, map_mode::Read)))
+    return nullptr;
+  const size_t Bytes = size_t(Prod<i64>(P.Meta.Dims3)) * size_t(SizeOf(P.Meta.DType));
+  void* D = nullptr;
+  if (cudaMalloc(&D, Bytes) != cudaSuccess || cudaMemcpy(D, Vol->Vol.Buffer.Data, Bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+  {
+    cudaFree(D);
+    return nullptr;
+  }
+  return D;
+}
+
+/* --gpu, progressive off: the GPU codec's stream (v6) in <out_dir>/<name>/<field>.idx2 */
+static int
+EncodeGpuV6(const params& P)
+{
+  mmap_volume Vol;
+  void* DIn = GpuInput(P, &Vol);
+  Unmap(&Vol);
+  if (!DIn)
+  {
+    fprintf(stderr, "cannot read %s to the GPU\n", P.InputFile);
+    return 1;
+  }
+  idx2gpu::codec C;
+  const int Dims[3] = { P.Meta.Dims3.X, P.Meta.Dims3.Y, P.Meta.Dims3.Z };
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  const uint8_t* DOut = nullptr;
+  size_t Bytes = 0;
+  if (C.Init(Dims, P.Meta.DType == dtype::float64, P.SeparableAxes, P.NLevels))
+    Bytes = C.Compress(DIn, P.Tolerance, S, &DOut);
+  cudaStreamSynchronize(S);
+  cudaFree(DIn);
+  if (!Bytes)
+  {
+    fprintf(stderr, "GPU compress: %s\n", C.Error().c_str());
+    return 1;
+  }
+  std::vector<uint8_t> H(Bytes);
+  cudaMemcpy(H.data(), DOut, Bytes, cudaMemcpyDeviceToHost);
+  CreateFullDir(idx2_PrintScratch("%s/%s", P.OutDir, P.Meta.Name));
+  cstr Fn = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
+  FILE* F = fopen(Fn, "wb");
+  const bool Wr = F && fwrite(H.data(), 1, H.size(), F) == H.size();
+  if (F)
+    fclose(F);
+  if (!Wr)
+    return 1;
+  printf("progressive off (stream v6, GPU): %zu bytes -> %s\n", Bytes, Fn);
+  return 0;
+}
+
+static error<idx2_err_code> SetParams(idx2_file* Idx2, params* P);
+
+/* --gpu, progressive on: v1.2 files coded on the GPU (the bricks along separable axes: 16 samples, the units of
+the GPU coder are <= 16^3; the metadata records the brick size) */
+static int
+EncodeGpuV12(idx2_file* Idx2, params P)
+{
+  mmap_volume Vol;
+  void* DIn = GpuInput(P, &Vol);
+  if (!DIn)
+  {
+    Unmap(&Vol);
+    fprintf(stderr, "cannot read %s to the GPU\n", P.InputFile);
+    return 1;
+  }
+  { // the separable axes: the CPU encoder's trial on the input
+    brick_copier Copier(&Vol.Vol);
+    SetLiftThreads(P.NThreads);
+    if (ErrorExists(ChooseSeparableAxesV11(Idx2, P, Copier)))
+    {
+      Unmap(&Vol);
+      cudaFree(DIn);
+      return 1;
+    }
+  }
+  Unmap(&Vol);
+  if (Idx2->SeparableAxes)
+  {
+    bool Change = false;
+    for (int A = 0; A < 3; ++A)
+      if ((Idx2->SeparableAxes & (1 << A)) && Idx2->BrickDims3[A] > 16)
+      {
+        P.BrickDims3[A] = 16;
+        Change = true;
+      }
+    if (Change)
+    {
+      P.SeparableAxes = Idx2->SeparableAxes;
+      Dealloc(Idx2);
+      *Idx2 = idx2_file();
+      if (ErrorExists(SetParams(Idx2, &P)))
+      {
+        cudaFree(DIn);
+        return 1;
+      }
+    }
+  }
+  idx2gpu::codec C;
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  std::string Err;
+  const bool Ok = idx2gpu::EncodeV12(C, DIn, Idx2, P, S, &Err);
+  cudaFree(DIn);
+  if (!Ok)
+  {
+    fprintf(stderr, "GPU progressive encode: %s\n", Err.c_str());
+    return 1;
+  }
+  return 0;
+}
+#endif
 
 /* whether a file is a stream v6 (its header) rather than v1 metadata (text) */
 static bool
@@ -168,6 +293,7 @@ ParseDecodeOptions(int Argc, cstr* Argv, params* P)
   }
 
   P->ParallelDecode = OptExists(Argc, Argv, "--parallel");
+  P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
   OptVal(Argc, Argv, "--threads", &P->NThreads);
   if (P->NThreads > 1)
     P->ParallelDecode = true;
@@ -282,6 +408,8 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
 
   // Bit-plane progressive files (1, default: v1.2) or one stream file (0: stream v6, the GPU codec's format)
   OptVal(Argc, Argv, "--progressive", &P->Progressive);
+  // --gpu: encode on the GPU (builds with the GPU codec)
+  P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
   // Parse the wavelet (--wavelet cdf53|cdf97), only used by format version 1.1
   char Wavelet[16] = {};
   if (OptVal(Argc, Argv, "--wavelet", Wavelet))
@@ -405,9 +533,17 @@ Idx2App(int Argc, const char* Argv[])
   if (P.Action == action::Encode)
   {
     RemoveDir(idx2_PrintScratch("%s/%s/%s", P.OutDir, P.Meta.Name, P.Meta.Field));
+#if IDX2_HAVE_GPU
+    if (P.Gpu && P.Progressive == 0)
+      return EncodeGpuV6(P);
+#endif
     if (P.Progressive == 0)
       return EncodeV6(P);
     idx2_ExitIfError(SetParams(&Idx2, &P));
+#if IDX2_HAVE_GPU
+    if (P.Gpu)
+      return EncodeGpuV12(&Idx2, P);
+#endif
 
 #if VISUS_IDX2
     //make sure these instances are alive for encoding/decoding operations
