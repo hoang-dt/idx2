@@ -63,9 +63,14 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
 - Long job pools: `bench/run_jobs.py --cores A-B --jobs jobs.txt` (one bench.py per line, skips finished (field, tag));
   final timing: `bench/run_speed.sh <idx2 binary>` run alone after everything else. marie is shared (load ~10 from
   other users): pick cores first with `read C1 C16 < <(bash bench/pick_cores.sh)` (idlest physical cores whose SMT
-  sibling N+32 is idle too) and pass `C1=$C1 C16=$C16`; `ONLY="idx2 sz3"` re-times a subset. A busy core inside the
+  sibling N+32 is idle too) and pass `C1=$C1 C16=$C16`; `ONLY="idx2 sz3"` re-times a subset. To time a new idx2
+  build against all codecs in one session: `IT=idx2-v12 X0=$S/bin/idx2App-base ONLY="idx2 base szx sz3 sperr mgard
+  tthresh" B=$S/srccpu/bench run_speed.sh <bin> results/speed_<tag>.jsonl` (`IT` = tag prefix of the idx2 runs,
+  `X0` = reference idx2 timed at 1 thread as `idx2base-1t`; ~65 min). A busy core inside the
   16-thread set stalls idx2's lifting barriers (Hurricane 16t was 2-4x slower than 8t on the same core set).
-- `bench/export_csv.py <results dir> <out dir>` writes the `rd.csv`/`speed.csv` used by the report dashboard.
+- `bench/export_csv.py <results dir> <out dir> [speed jsonl ...]` writes the `rd.csv`/`speed.csv` used by the
+  report dashboard and the PR figures (speed files default to `speed_final.jsonl`; tag -> codec name in
+  `SPEED_NAMES`, RD sweeps in `RD_SOURCES`, metadata keys in `META_KEY`).
   `python bench/speedcmp.py speed.csv` compares throughput at equal PSNR (idx2's timed points vs each codec,
   log-linear interpolation, no extrapolation) and counts the points idx2 wins: use it, not medians, for speed claims.
 - Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.

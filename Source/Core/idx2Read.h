@@ -18,6 +18,7 @@ struct chunk_cache
   bitstream ChunkStream;
   bool Ready = false;
   bool Loading = false; // (parallel decode) a thread is decompressing this chunk
+  array<i64> GroupBits; // (v1.2) bit offset in ChunkStream of each brick group's streams (-1: none)
 };
 
 void
@@ -29,6 +30,7 @@ struct chunk_exp_cache
   i32 ChunkPos; // chunk position in the offset array
   bitstream ChunkExpStream;
   bool Ready = false;
+  i32 NExps = 0; // (v1.2) number of exponents (bricks) in the chunk
 };
 
 void

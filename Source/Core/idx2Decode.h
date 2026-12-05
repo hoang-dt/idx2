@@ -97,5 +97,23 @@ CopyFromParentV11(const idx2_file& Idx2, const subband& S, const v3i& Brick3, co
 void
 DecompressBufZstd(const buffer& Input, bitstream* Output);
 
+/* An exponent chunk as stored -> 16-bit exponents in Cache->ChunkExpStream (zstd for v1.1, range coded v1.2) */
+void
+DecompressExponentChunk(const idx2_file& Idx2, const buffer& Input, chunk_exp_cache* Cache);
+
+/* (v1.2) a bit plane chunk as stored (possibly zstd-compressed) -> ChunkCache (stream and group offsets);
+the exponent chunk of the same bricks tells which groups have streams */
+void
+DecompressChunk12(const idx2_file& Idx2, const chunk_exp_cache& Exps, i16 BpKey, bitstream* ChunkStream,
+                  chunk_cache* ChunkCache);
+
+/* (v1.2) load the significance model of a file (sig-coder 2: <dir>/<name>/<field>/model.bin) */
+error<idx2_err_code>
+LoadSigModel(const idx2_file& Idx2);
+
+/* (v1.2) start a new decoding pass: the per-thread brick group cursors are reset */
+void
+NewDecodeEpoch12();
+
 } // namespace idx2
 

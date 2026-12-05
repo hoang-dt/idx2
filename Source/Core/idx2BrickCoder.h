@@ -19,6 +19,7 @@ Format v1.1 brick coding:
 #include "Array.h"
 #include "Volume.h"
 #include "Wavelet.h"
+#include <vector>
 
 
 namespace idx2
@@ -72,12 +73,13 @@ SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v
 void
 SetLiftThreads(int N);
 
-/* (v1.1) Whether the transform of float32 data can run in single precision: the rounding noise of
-f32 lifting (~2^-22 of the value range) must stay far below the quantization step. IDX2_F32=0 turns
-it off; IDX2_F32_SHIFT (default 15) is the smallest tolerance kept in f32, as a power of 2 of the
-value range. */
+/* Whether the transform can run in single precision: the rounding noise of f32 lifting must stay far below
+the quantization step. The smallest tolerance kept in f32, as a power of 2 of the value range: v1.1 (float32
+data, not centered): 2^-15 (IDX2_F32_SHIFT); v1.2 (Centered: the data minus their mean): float32 data 2^-16
+(<= 0.034 dB on 8 SDRBench fields; 2^-18 cost up to 0.5 dB), float64 data 2^-12 (IDX2_F32_SHIFT64; Miranda
+density lost 0.11 dB at 2^-14: its coarse coefficients stay large). IDX2_F32=0 turns it off. */
 bool
-UseF32Transform(f64 Tolerance, f64 Range);
+UseF32Transform(f64 Tolerance, f64 Range, bool F64Input = false, bool Centered = false);
 
 int
 GetLiftThreads();
@@ -119,6 +121,7 @@ struct subband_tree
   stack_array<int, 10> NChildren;        // number of children of a node at each depth
   array<u32> LeafPos;                    // packed (x | y << 10 | z << 20) of each leaf
   array<i32> LeafOffset;                 // x + y * Dims.X + z * Dims.X * Dims.Y
+  array<u32> RasterLeaf;                 // inverse of LeafOffset: the leaf at each raster position
 };
 
 /* Thread-safe; trees are built once per distinct shape and never freed */
@@ -147,6 +150,17 @@ struct bit_reader
 
 void
 InitRead(bit_reader* Br, const u8* Begin, const u8* End);
+
+/* Start reading at bit BitPos of the stream that begins at Base */
+void
+InitReadAt(bit_reader* Br, const u8* Base, const u8* End, i64 BitPos);
+
+/* Number of bits consumed from the stream that begins at Base */
+idx2_Inline i64
+ReaderBitPos(const bit_reader& Br, const u8* Base)
+{
+  return i64(Br.Ptr - Base) * 8 - Br.NBits;
+}
 
 
 /* Per-thread scratch space for the coder */
@@ -177,11 +191,121 @@ struct subband_code
 };
 
 
+/* (v1.2) Joint significance coding (see "Joint significance coding" in idx2BrickCoder.cpp): the decisions of
+a node's children at one plane form one symbol (a mask), coded with static Huffman codes per context. */
+constexpr int SigNCtx = 8 * 8 * 9 * 6; // (children height, planes since the parent, candidates, parent plane bucket)
+constexpr int SigEsc = 256;            // escape symbol: the mask follows raw
+constexpr int SigMaxLen = 12;          // longest code
+
+idx2_Inline int
+SigCtx(int Hc, int R, int NCand, int Psb)
+{
+  return ((Hc * 8 + R) * 9 + NCand) * 6 + Psb;
+}
+
+idx2_Inline int
+SigCtxCandidates(int Ctx)
+{
+  return (Ctx / 6) % 9;
+}
+
+/* Sign contexts (after the mask contexts): the signs of the leaves of a group that become significant at a plane,
+as one symbol; context: how many (1..8), the sign of the group's last leaf that became significant before (none,
++, -) */
+constexpr int SignNCtx = 8 * 3;
+
+idx2_Inline int
+SignCtx(int NNew, int Prev)
+{
+  return SigNCtx + (NNew - 1) * 3 + Prev;
+}
+
+/* Joint first refinement contexts (after the sign contexts; model files version 4): in a leaf group, at the plane
+below the group's top plane Ps, the mask of the candidates and the first refinement bits of the leaves significant
+at Ps form one symbol (candidates' bits low, refinement bits high; <= 8 bits). Context: the number of candidates,
+the bucket of Ps. (A leaf that becomes significant at its group's top plane is usually in the lower half of its
+range: p(1) ~ 0.25-0.3 for that bit.) */
+constexpr int RefJCtx0 = SigNCtx + SignNCtx;
+constexpr int RefJNCtx = 9 * 6;
+constexpr int SigNCtxAll = RefJCtx0 + RefJNCtx;
+
+idx2_Inline int
+RefJCtx(int NCand, int Psb)
+{
+  return RefJCtx0 + NCand * 6 + Psb;
+}
+
+idx2_Inline bool
+IsSignCtx(int Ctx)
+{
+  return Ctx >= SigNCtx && Ctx < RefJCtx0;
+}
+
+/* the number of bits of a context's symbols (candidates of a mask, signs; joint first refinement: up to 8) */
+idx2_Inline int
+SigCtxBits(int Ctx)
+{
+  return Ctx < SigNCtx ? SigCtxCandidates(Ctx) : Ctx < RefJCtx0 ? (Ctx - SigNCtx) / 3 + 1 : 8;
+}
+
+struct sig_counts
+{
+  u32 N[SigNCtxAll][257];
+  u8 Used[SigNCtxAll]; // (encoder) the context was counted (the rows of the others are never touched)
+};
+
+struct sig_model
+{
+  bool Has[SigNCtxAll] = {};      // the context has codes (else: raw bits)
+  u8 Choice[SigNCtxAll] = {};     // (model file) 0: raw, 1: the default model's codes, 2: stored code lengths
+  u8 Len[SigNCtxAll][257] = {};   // code lengths (0: the symbol has no code and escapes)
+  u16 Code[SigNCtxAll][257] = {}; // codes, bit-reversed (the first bit is the LSB)
+  u8 MaxLen[SigNCtxAll] = {};
+  u32 TabOff[SigNCtxAll] = {};
+  std::vector<u16> Tab;           // decoding tables: entry = symbol | length << 9
+  bool AnySign = false;           // a sign context has codes (else the signs are raw bits)
+  bool JointRef = false;          // joint first refinement symbols (model file version 4)
+};
+
+/* (encoder) joint first refinement symbols in new models (IDX2_SIG_JREF=0: off) */
+bool
+SigJointRefEnabled();
+
+struct sig_coder
+{
+  const sig_model* Model = nullptr; // null: raw masks
+  sig_counts* Counts = nullptr;     // set: only count the masks (nothing is written)
+};
+
+/* Huffman codes (length <= SigMaxLen) per context from the counts A (+ B) of a sample of 1 / Scale of the data:
+per context the cheapest of raw masks, the default model's codes (Prior), codes made from the counts (with B, two
+halves of the sample, judged by cross validation). */
+void
+BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Model, const sig_model* Prior = nullptr);
+
+/* The default model compiled in (idx2SigPrior.cpp; null if none) and its identifier (stored in model files that
+use it) */
+const sig_model*
+GetSigPrior();
+
+u32
+SigPriorHash();
+
+/* Build the default model from count dumps (IDX2_SIG_DUMP files) in Dir, write it (model file format) to Out */
+bool
+TrainSigPrior(const char* Dir, const char* Out);
+
+/* Fill the codes and decoding tables from Has / Len */
+void
+FinishSigModel(sig_model* Model);
+
+
 /* Encode the values in Ws->Vals (tree order, already weighted; invalid leaves must be 0).
-Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group. */
+Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group.
+Sc (v1.2): joint significance coding (null: the v1.1 bit order). */
 subband_code
 EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
-                  f64 Rounding = 0);
+                  f64 Rounding = 0, const sig_coder* Sc = nullptr);
 
 /* Bytes of the stream of group G after EncodeSubbandTree */
 idx2_Inline i64
@@ -200,8 +324,16 @@ LowAbs is the absolute lowest plane to decode (>= the encoded cut, at a group bo
 Writes the reconstructed (still weighted) values into Ws->Vals (tree order). */
 void
 DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
-                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding = 0);
+                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding = 0, const sig_coder* Sc = nullptr);
 
+
+/* Measurement (IDX2_SIG_STATS): the level and brick of the next coded unit */
+void
+SetSigStatsUnit(int Level, u64 Brick);
+
+/* (debug, IDX2_SIG_DEBUG) mask coding statistics of the run */
+void
+PrintSigDebug();
 
 /* Print bit statistics (only when compiled with IDX2_CODER_STATS) */
 void

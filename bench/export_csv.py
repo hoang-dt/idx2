@@ -3,17 +3,20 @@
 
 rd.csv:    one row per (codec, field, setting): bits/value, PSNR, ratio, max error.
 speed.csv: one row per timing run: codec, threads, field, PSNR, bits/value, encode/decode MB/s.
-Usage: python3 -I export_csv.py <results dir> <out dir>
+Usage: python3 -I export_csv.py <results dir> <out dir> [speed jsonl in the results dir ...]
+       (default speed_final.jsonl; speed_v12.jsonl has idx2 v1.2, the original idx2 and the other codecs timed in
+       one session)
 """
 import csv, glob, json, math, os, sys
 
 R, OUT = sys.argv[1], sys.argv[2]
+SPEED_FILES = sys.argv[3:] or ["speed_final.jsonl"]
 os.makedirs(OUT, exist_ok=True)
 
 # bench.py counted idx2's data files only; add the metadata file the decoder also reads
 # (measured per field by meta_size.py; the statistics text the encoder appends is not counted)
 META = json.load(open(os.path.join(R, "idx2_meta_bytes.json")))
-META_KEY = {"idx2 v1.1": "v11", "idx2 (original)": "base"}
+META_KEY = {"idx2 v1.2": "v12", "idx2 v1.1": "v11", "idx2 (original)": "base"}
 
 
 def with_meta(codec, r):
@@ -26,6 +29,7 @@ def with_meta(codec, r):
 
 # tag in the JSONL -> codec name in the report
 RD_SOURCES = [
+  ("v12h/rd.jsonl", {"idx2-v12": "idx2 v1.2"}),
   ("final_idx2d.jsonl", {"idx2-v11": "idx2 v1.1"}),
   ("ref_idx2_*.jsonl", {"idx2-base": "idx2 (original)"}),
   ("full_base.jsonl", {"idx2-base": "idx2 (original)"}),
@@ -74,14 +78,14 @@ with open(os.path.join(OUT, "rd.csv"), "w", newline="") as fo:
       n += 1
   print("rd rows", n)
 
-SPEED_NAMES = {"idx2": "idx2 v1.1", "szx": "SZx", "sz3": "SZ3", "sperr": "SPERR", "mgard": "MGARD",
-               "tthresh": "tthresh"}
+SPEED_NAMES = {"idx2": "idx2 v1.1", "idx2-v12": "idx2 v1.2", "idx2base": "idx2 (original)", "szx": "SZx",
+               "sz3": "SZ3", "sperr": "SPERR", "mgard": "MGARD", "tthresh": "tthresh"}
 with open(os.path.join(OUT, "speed.csv"), "w", newline="") as fo:
   w = csv.writer(fo)
   w.writerow(["codec", "threads", "field", "setting", "psnr_db", "bits_per_value", "encode_s", "decode_s",
               "encode_mb_s", "decode_mb_s", "raw_mb"])
   n = 0
-  for r in rows("speed_final.jsonl"):
+  for r in (r for f in SPEED_FILES for r in rows(f)):
     name, thr = r["tag"].rsplit("-", 1)
     psnr = r.get("psnr")
     if psnr is None or not math.isfinite(psnr):

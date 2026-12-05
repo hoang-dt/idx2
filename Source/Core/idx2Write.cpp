@@ -6,6 +6,7 @@
 #include "Statistics.h"
 #include "VarInt.h"
 #include "idx2BrickCoder.h"
+#include "idx2Container12.h"
 #include "zstd/zstd.h"
 #include <math.h>
 #include <stdlib.h>
@@ -32,6 +33,25 @@ static stat UncompressedChunkAddressesStat;
 static stat ChunkSizesStat;
 
 
+/* The exponents of a chunk (16 bits each in Sc->BrickExpStream, flushed) -> Out: zstd (v1.1) or the v1.2
+range-coded form */
+static void
+CompressExponentChunk(const idx2_file& Idx2, sub_channel* Sc, bitstream* Out)
+{
+  if (!IsV12(Idx2))
+  {
+    CompressBufZstd(ToBuffer(Sc->BrickExpStream), Out);
+    return;
+  }
+  static thread_local std::vector<u8> Tmp;
+  EncodeExponentChunk12((const u16*)Sc->BrickExpStream.Stream.Data, BitSize(Sc->BrickExpStream) / 16, &Tmp);
+  Rewind(Out);
+  GrowToAccomodate(Out, i64(Tmp.size()) + 8);
+  memcpy(Out->Stream.Data, Tmp.data(), Tmp.size());
+  Out->BitPtr = Out->Stream.Data + Tmp.size();
+}
+
+
 /* Write an exponent chunk to a file (we actually write to a buffer then later flush to a file).
 * The structure of a chunk:
 * A = (zstd compressed) exponents for each brick
@@ -49,7 +69,7 @@ WriteChunkExponents(const idx2_file& Idx2, encode_data* E, sub_channel* Sc, i8 L
     Flush(&Sc->BrickExpStream);
     UncompressedExpChunksStat.Add((f64)Size(Sc->BrickExpStream));
     Rewind(&E->ChunkExpStream);
-    CompressBufZstd(ToBuffer(Sc->BrickExpStream), &E->ChunkExpStream);
+    CompressExponentChunk(Idx2, Sc, &E->ChunkExpStream);
     CompressedExpChunksStat.Add((f64)Size(E->ChunkExpStream));
     Rewind(&Sc->BrickExpStream);
     u64 ChunkExpAddress = GetChunkAddress(Idx2, Sc->LastBrick, Level, Subband, ExponentBitPlane_);
@@ -65,7 +85,7 @@ WriteChunkExponents(const idx2_file& Idx2, encode_data* E, sub_channel* Sc, i8 L
   Flush(&Sc->BrickExpStream);
   UncompressedExpChunksStat.Add((f64)Size(Sc->BrickExpStream));
   Rewind(&E->ChunkExpStream);
-  CompressBufZstd(ToBuffer(Sc->BrickExpStream), &E->ChunkExpStream);
+  CompressExponentChunk(Idx2, Sc, &E->ChunkExpStream);
   CompressedExpChunksStat.Add((f64)Size(E->ChunkExpStream));
 
   /* rewind */
@@ -276,10 +296,34 @@ MaybeCompressChunk(const idx2_file& Idx2, const buffer& Raw)
 }
 
 
-/* Put the parts of a chunk together (see WriteChunk) */
+/* Put the parts of a chunk together (see WriteChunk; v1.2: see idx2Container12.h) */
 static void
-AssembleChunk(channel* C, bitstream* Out)
+AssembleChunk(const idx2_file& Idx2, channel* C, bitstream* Out)
 {
+  if (IsV12(Idx2))
+  {
+    const u32 G = u32(Idx2.BrickGroup);
+    std::vector<u64> Sizes; // bits of each group that has streams in this chunk (in brick order)
+    u32 LastGroup = ~u32(0);
+    for (i64 I = 0; I < Size(C->BrickIdx); ++I)
+    {
+      u32 Gr = C->BrickIdx[I] / G;
+      if (Gr != LastGroup)
+      {
+        Sizes.push_back(0);
+        LastGroup = Gr;
+      }
+      Sizes.back() += C->BrickBits[I];
+    }
+    Rewind(Out);
+    GrowToAccomodate(Out, Size(C->BrickStream) + i64(Sizes.size()) * 8 + 64);
+    Write(Out, 1, 8); // a raw v1.2 chunk starts with 1 (a zstd-compressed one with 0)
+    WriteGroupSizes12(Out, Sizes.data(), int(Sizes.size()) - 1);
+    GrowToAccomodate(Out, Size(C->BrickStream) + 16);
+    WriteStream(Out, &C->BrickStream); // starts at the next byte
+    Flush(Out);
+    return;
+  }
   i64 ChunkSize = Size(C->BrickDeltasStream) + Size(C->BrickSizeStream) + Size(C->BrickStream) + 64;
   Rewind(Out);
   GrowToAccomodate(Out, ChunkSize);
@@ -302,7 +346,7 @@ PrepareChunksParallel(const idx2_file& Idx2, const std::vector<channel*>& Todo, 
     channel* C = Todo[I];
     bitstream Bs;
     InitWrite(&Bs, Size(C->BrickDeltasStream) + Size(C->BrickSizeStream) + Size(C->BrickStream) + 64);
-    AssembleChunk(C, &Bs);
+    AssembleChunk(Idx2, C, &Bs);
     buffer Buf = MaybeCompressChunk(Idx2, ToBuffer(Bs));
     Resize(&C->Ready, Size(Buf));
     memcpy(Begin(C->Ready), Buf.Data, size_t(Size(Buf)));
@@ -332,15 +376,7 @@ WriteChunk(const idx2_file& Idx2, encode_data* E, channel* C, i8 Level, i8 Subba
   {
     BrickDeltasStat.Add((f64)Size(C->BrickDeltasStream)); // brick deltas
     BrickSizesStat.Add((f64)Size(C->BrickSizeStream));      // brick sizes
-    i64 ChunkSize =
-      Size(C->BrickDeltasStream) + Size(C->BrickSizeStream) + Size(C->BrickStream) + 64;
-    Rewind(&E->ChunkStream);
-    GrowToAccomodate(&E->ChunkStream, ChunkSize);
-    WriteVarByte(&E->ChunkStream, C->NBricks);
-    WriteStream(&E->ChunkStream, &C->BrickDeltasStream);
-    WriteStream(&E->ChunkStream, &C->BrickSizeStream);
-    WriteStream(&E->ChunkStream, &C->BrickStream);
-    Flush(&E->ChunkStream);
+    AssembleChunk(Idx2, C, &E->ChunkStream);
     buffer Buf = MaybeCompressChunk(Idx2, ToBuffer(E->ChunkStream));
     BitPlaneChunksStat.Add((f64)Size(Buf));
 
@@ -348,6 +384,8 @@ WriteChunk(const idx2_file& Idx2, encode_data* E, channel* C, i8 Level, i8 Subba
     Rewind(&C->BrickDeltasStream);
     Rewind(&C->BrickSizeStream);
     Rewind(&C->BrickStream);
+    Clear(&C->BrickIdx);
+    Clear(&C->BrickBits);
 
     u64 ChunkAddress = GetChunkAddress(Idx2, C->LastBrick, Level, Subband, BitPlane);
     if (!Idx2.external_write(Idx2, Buf, ChunkAddress))
@@ -366,7 +404,7 @@ WriteChunk(const idx2_file& Idx2, encode_data* E, channel* C, i8 Level, i8 Subba
   }
   else
   {
-    AssembleChunk(C, &E->ChunkStream);
+    AssembleChunk(Idx2, C, &E->ChunkStream);
     ChunkBuf = MaybeCompressChunk(Idx2, ToBuffer(E->ChunkStream));
   }
   BitPlaneChunksStat.Add((f64)Size(ChunkBuf));
@@ -375,6 +413,8 @@ WriteChunk(const idx2_file& Idx2, encode_data* E, channel* C, i8 Level, i8 Subba
   Rewind(&C->BrickDeltasStream);
   Rewind(&C->BrickSizeStream);
   Rewind(&C->BrickStream);
+  Clear(&C->BrickIdx);
+  Clear(&C->BrickBits);
 
   /* write to file */
   file_id FileId = ConstructFilePath(Idx2, C->LastBrick, Level, Subband, BitPlane);

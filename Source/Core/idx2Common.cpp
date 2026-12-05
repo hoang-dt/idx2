@@ -183,6 +183,18 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
     fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
     fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
   }
+  if (IsV12(Idx2))
+  {
+    fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
+    fprintf(Fp, "    (sig-coder %d)\n", Idx2.SigCoder);
+    { // the center is an f32 value: its bits (the metadata parser reads floats in f32 and no exponents)
+      f32 Cf = f32(Idx2.Center);
+      i32 Cb;
+      memcpy(&Cb, &Cf, 4);
+      fprintf(Fp, "    (center-bits %d)\n", Cb);
+    }
+    fprintf(Fp, "    (f32-transform %d)\n", int(Idx2.F32Transform));
+  }
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
   fclose(Fp);
@@ -364,6 +376,29 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         {
           idx2_Assert(Expr->type == SE_INT);
           Idx2->MinBitPlane = int(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "brick-group"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->BrickGroup = Max(1, int(Expr->i));
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "sig-coder"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->SigCoder = int(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "f32-transform"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->F32Transform = i8(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "center-bits"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          i32 Cb = i32(Expr->i);
+          f32 Cf;
+          memcpy(&Cf, &Cb, 4);
+          Idx2->Center = f64(Cf);
         }
       }
       if (Expr->type == SE_ID)
@@ -871,6 +906,22 @@ Finalize(idx2_file* Idx2, params* P)
     Idx2->Rounding64 = 21;
     if (cstr Env = getenv("IDX2_ROUND64"))
       Idx2->Rounding64 = atoi(Env);
+  }
+  if (IsV12(*Idx2) && P->Action == action::Encode)
+  { /* bricks per group of the chunk offset tables: the decoder decodes a group's bricks in order (region
+    decoding decodes the earlier bricks of the group too). The brick-local transform: one brick per group. */
+    int G = P->BrickGroup > 0 ? P->BrickGroup : 8;
+    if (cstr Env = getenv("IDX2_BRICK_GROUP"))
+      G = Max(1, atoi(Env));
+    Idx2->BrickGroup = Idx2->GlobalTransform ? G : 1;
+    /* significance coding: joint masks with Huffman codes need the global transform (the model comes from a
+    counting pass over all levels before any is coded) */
+    int Sig = P->SigCoder >= 0 ? P->SigCoder : 2;
+    if (cstr Env = getenv("IDX2_SIG_CODER"))
+      Sig = atoi(Env);
+    if (Sig == 2 && !Idx2->GlobalTransform)
+      Sig = 1;
+    Idx2->SigCoder = Sig;
   }
   if (cstr Env = getenv("IDX2_REC_OFFSET"))
     Idx2->RecOffset = atof(Env);

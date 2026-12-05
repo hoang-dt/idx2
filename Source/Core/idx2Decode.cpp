@@ -9,6 +9,7 @@
 #include "VarInt.h"
 #include "Zfp.h"
 #include "idx2BrickCoder.h"
+#include "idx2Container12.h"
 #include "idx2Lookup.h"
 #include "idx2Read.h"
 #include "idx2SparseBricks.h"
@@ -18,6 +19,12 @@
 #include <atomic>
 #include <future>
 #include <vector>
+#include <unordered_map>
+#include <type_traits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <stdlib.h>
 
 
@@ -81,6 +88,115 @@ DecompressBufZstd(const buffer& Input, bitstream* Output)
     fprintf(stderr, "Zstd decompression failed\n");
     exit(1);
   }
+}
+
+
+void
+DecompressExponentChunk(const idx2_file& Idx2, const buffer& Input, chunk_exp_cache* Cache)
+{
+  if (IsV12(Idx2))
+  {
+    DecodeExponentChunk12(Input.Data, Size(Input), &Cache->ChunkExpStream);
+    Cache->NExps = i32((Size(Cache->ChunkExpStream.Stream) - 16) / 2);
+  }
+  else
+  {
+    DecompressBufZstd(Input, &Cache->ChunkExpStream);
+  }
+}
+
+
+error<idx2_err_code>
+LoadSigModel(const idx2_file& Idx2)
+{
+  if (!(IsV12(Idx2) && Idx2.SigCoder == 2) || Idx2.SigModel)
+    return idx2_Error(idx2_err_code::NoError);
+  static std::mutex Mutex;
+  static std::map<std::string, std::unique_ptr<sig_model>> Models;
+  char Path[1024];
+  snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2.Dir.Size), Idx2.Dir.ConstPtr, Idx2.Name, Idx2.Field);
+  std::lock_guard<std::mutex> Lock(Mutex);
+  auto& M = Models[Path];
+  if (!M)
+  {
+    FILE* Fp = fopen(Path, "rb");
+    if (!Fp)
+      return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", Path);
+    std::vector<u8> Bytes;
+    u8 Buf[65536];
+    for (size_t N; (N = fread(Buf, 1, sizeof(Buf), Fp)) > 0;)
+      Bytes.insert(Bytes.end(), Buf, Buf + N);
+    fclose(Fp);
+    std::unique_ptr<sig_model> Mo(new sig_model());
+    if (!DecodeSigModel12(Bytes.data(), i64(Bytes.size()), Mo.get(), GetSigPrior(), SigPriorHash()))
+      return idx2_Error(idx2_err_code::SyntaxError,
+                        "bad significance model %s (or written with another built-in default model)\n", Path);
+    FinishSigModel(Mo.get());
+    M = std::move(Mo);
+  }
+  Idx2.SigModel = M.get();
+  return idx2_Error(idx2_err_code::NoError);
+}
+
+
+/* (v1.2) Undo the optional zstd stage of a chunk (it then starts with a zero byte) */
+static void
+UnzstdChunk(bitstream* ChunkStream)
+{
+  if (Size(ChunkStream->Stream) > 1 && ChunkStream->Stream.Data[0] == 0)
+  {
+    const byte* Src = ChunkStream->Stream.Data + 1;
+    size_t SrcCap = size_t(Size(ChunkStream->Stream) - 1);
+    size_t FrameBytes = ZSTD_findFrameCompressedSize(Src, SrcCap);
+    unsigned long long RawBytes = ZSTD_getFrameContentSize(Src, SrcCap);
+    idx2_Assert(!ZSTD_isError(FrameBytes) && RawBytes != ZSTD_CONTENTSIZE_ERROR &&
+                RawBytes != ZSTD_CONTENTSIZE_UNKNOWN);
+    bitstream Raw;
+    InitWrite(&Raw, i64(RawBytes) + 8); // zero padding: the bit readers refill 8 bytes at a time
+    size_t Got = ZSTD_decompress(Raw.Stream.Data, size_t(RawBytes), Src, FrameBytes);
+    idx2_Assert(!ZSTD_isError(Got) && Got == RawBytes);
+    (void)Got;
+    memset(Raw.Stream.Data + RawBytes, 0, size_t(Size(Raw.Stream)) - size_t(RawBytes));
+    Raw.Stream.Bytes = i64(RawBytes);
+    Dealloc(ChunkStream);
+    *ChunkStream = Raw;
+  }
+}
+
+
+void
+DecompressChunk12(const idx2_file& Idx2, const chunk_exp_cache& Exps, i16 BpKey, bitstream* ChunkStream,
+                  chunk_cache* Cc)
+{
+  UnzstdChunk(ChunkStream);
+  idx2_Assert(Size(ChunkStream->Stream) > 0 && ChunkStream->Stream.Data[0] == 1);
+  const u16* E = (const u16*)Exps.ChunkExpStream.Stream.Data;
+  const int N = Exps.NExps, G = Idx2.BrickGroup, NG = (N + G - 1) / G;
+  /* the groups that have streams in this chunk */
+  std::vector<int> Present;
+  for (int Gr = 0; Gr < NG; ++Gr)
+    for (int I = Gr * G; I < Min(N, (Gr + 1) * G); ++I)
+      if (HasPlaneStream12(E[I], Idx2.MinBitPlane, Idx2.BitPlanesPerChunk, BpKey))
+      {
+        Present.push_back(Gr);
+        break;
+      }
+  std::vector<u64> Sizes(Present.empty() ? 0 : Present.size() - 1);
+  bitstream Bs;
+  InitRead(&Bs, ChunkStream->Stream);
+  Read(&Bs, 8); // marker
+  ReadGroupSizes12(&Bs, Sizes.data(), int(Sizes.size()));
+  i64 Pos = ((BitSize(Bs) + 7) / 8) * 8; // the streams start at the next byte
+  Resize(&Cc->GroupBits, NG);
+  for (int Gr = 0; Gr < NG; ++Gr)
+    Cc->GroupBits[Gr] = -1;
+  for (size_t J = 0; J < Present.size(); ++J)
+  {
+    Cc->GroupBits[Present[J]] = Pos;
+    if (J < Sizes.size())
+      Pos += i64(Sizes[J]);
+  }
+  Cc->ChunkStream = *ChunkStream;
 }
 
 
@@ -348,6 +464,8 @@ struct dprof_scope
 };
 static f64 DProfExp_ = 0, DProfLocate_ = 0, DProfTree_ = 0, DProfScatter_ = 0, DProfLift_ = 0,
            DProfParent_ = 0, DProfBrick_ = 0, DProfOut_ = 0, DProfAll_ = 0;
+/* IDX2_SCATTER_RASTER=0: scatter each subband in tree order (writes at scattered positions) */
+static bool ScatterRaster_ = !(getenv("IDX2_SCATTER_RASTER") && atoi(getenv("IDX2_SCATTER_RASTER")) == 0);
 
 
 /* The lowest absolute bit plane to decode for a given decode tolerance */
@@ -358,6 +476,108 @@ DecodeCutV11(const idx2_file& Idx2, f64 Tolerance)
     return Idx2.MinBitPlane;
   int Offset = Idx2.MinBitPlane - (Exponent(Idx2.Tolerance) - 1);
   return Max(Idx2.MinBitPlane, Exponent(Tolerance) - 1 + Offset);
+}
+
+
+/* (v1.2) Per thread: where the next brick of a brick group continues in each bit plane chunk of a
+subband. Bricks of a group must be decoded in order; a brick further in the group first decodes the bricks
+before it (region decoding), a brick before the cursor restarts the group. */
+struct group_cursor
+{
+  i32 Next = -1;       // index in the chunk of the next brick to decode (-1: not started)
+  u64 PrevLinear = 0;  // linear index of the brick before it (the next one is the next existing brick)
+  i16 Tag[128];        // the plane key whose position is in Pos[Key & 127] (the keys of a group span < 128)
+  i64 Pos[128];
+  void Reset()
+  {
+    for (i16& T : Tag)
+      T = -32768;
+  }
+};
+
+struct cursor_table
+{
+  u64 Epoch = ~u64(0);
+  std::unordered_map<u64, group_cursor> Map;
+};
+
+static thread_local cursor_table Cursors_;
+static std::atomic<u64> CursorEpoch_{ 0 };
+
+void
+NewDecodeEpoch12()
+{
+  ++CursorEpoch_;
+}
+
+
+/* decode the subband S of a brick of a v1.2 file (exponent V > 0), whose streams continue at the cursor (or
+start at its group's offset) in each bit plane chunk; updates the cursor. The result is in Ws->Vals. */
+static expected<bool, idx2_err_code>
+DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 ChunkBrick, int CutDec,
+             const subband& S, int V, const v3i& Valid3, bool Parallel, group_cursor* Cur, brick_coder_ws* Ws)
+{
+  const int TopAbs = Idx2.MinBitPlane - 1 + V;
+  const int CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
+  const int Bpc = Idx2.BitPlanesPerChunk;
+  const int LowKey = PlaneKey(Max(CutDec, CutAbs), Bpc);
+  const int LowAbs = Max(CutAbs, LowKey * Bpc - 1024);
+  if (LowAbs > TopAbs)
+    return false;
+  const int TopKey = PlaneKey(TopAbs, Bpc);
+  const int NGroups = TopKey - LowKey + 1;
+  const int Gi = Ds.BrickInChunk / Idx2.BrickGroup;
+  const u8* Bases[64];
+  i16 Keys[64];
+  chunk_cache LocalCaches[64]; // keeps the (shared) chunk buffers referenced in the parallel path
+  for (int Gr = 0; Gr < NGroups; ++Gr)
+  {
+    const i16 Key = i16(TopKey - Gr);
+    const chunk_cache* Cc = nullptr;
+    if (Parallel)
+    {
+      auto ReadChunkResult = ParallelReadChunk(Idx2, D, ChunkBrick, Ds.Level, Ds.Subband, Key);
+      if (!ReadChunkResult)
+        return Error(ReadChunkResult);
+      LocalCaches[Gr] = Value(ReadChunkResult);
+      Cc = &LocalCaches[Gr];
+    }
+    else
+    {
+      auto ReadChunkResult = ReadChunk(Idx2, D, ChunkBrick, Ds.Level, Ds.Subband, Key);
+      if (!ReadChunkResult)
+        return Error(ReadChunkResult);
+      Cc = Value(ReadChunkResult);
+    }
+    i64 Pos = Cur->Tag[Key & 127] == Key ? Cur->Pos[Key & 127] : -1;
+    if (Pos < 0)
+    {
+      if (Gi >= Size(Cc->GroupBits) || Cc->GroupBits[Gi] < 0)
+        return idx2_Error(idx2_err_code::BrickNotFound);
+      Pos = Cc->GroupBits[Gi];
+    }
+    const u8* Base = Cc->ChunkStream.Stream.Data;
+    InitReadAt(&Ws->Readers[Gr], Base, Base + Size(Cc->ChunkStream.Stream), Pos);
+    Bases[Gr] = Base;
+    Keys[Gr] = Key;
+  }
+  const v3i D3 = Dims(S.Grid);
+  const subband_tree* T = GetSubbandTree(D3);
+  const v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
+  {
+    dprof_scope Ps(&DProfTree_);
+    sig_coder Sc;
+    Sc.Model = Idx2.SigModel;
+    DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset,
+                      Idx2.Rounding64 / 64.0, Idx2.SigCoder > 0 ? &Sc : nullptr);
+  }
+  for (int Gr = 0; Gr < NGroups; ++Gr)
+  {
+    const int Slot = Keys[Gr] & 127;
+    Cur->Tag[Slot] = Keys[Gr];
+    Cur->Pos[Slot] = ReaderBitPos(Ws->Readers[Gr], Bases[Gr]);
+  }
+  return true;
 }
 
 
@@ -380,6 +600,7 @@ DecodeSubbandV11(const idx2_file& Idx2,
 
   /* read the exponent (top bit plane) of the brick subband */
   int V = 0;
+  const u16* ExpArr = nullptr; // the exponents of the chunk (16 bits each)
   dprof_scope* ExpScope = new dprof_scope(&DProfExp_);
   if (Parallel)
   {
@@ -388,6 +609,7 @@ DecodeSubbandV11(const idx2_file& Idx2,
       return Error(ReadChunkExpResult);
     chunk_exp_cache Cec = Value(ReadChunkExpResult);
     bitstream Es = Cec.ChunkExpStream;
+    ExpArr = (const u16*)Es.Stream.Data;
     SeekToByte(&Es, i64(Ds.BrickInChunk) * 2);
     V = int(Read(&Es, 16));
   }
@@ -397,6 +619,7 @@ DecodeSubbandV11(const idx2_file& Idx2,
     if (!ReadChunkExpResult)
       return Error(ReadChunkExpResult);
     bitstream Es = Value(ReadChunkExpResult)->ChunkExpStream;
+    ExpArr = (const u16*)Es.Stream.Data;
     SeekToByte(&Es, i64(Ds.BrickInChunk) * 2);
     V = int(Read(&Es, 16));
   }
@@ -404,6 +627,69 @@ DecodeSubbandV11(const idx2_file& Idx2,
   if (V == 0)
     return false;
 
+  if (IsV12(Idx2))
+  { /* the bricks of a group are decoded in order: decode (and drop) those before this one first */
+    dprof_scope* LocScope = new dprof_scope(&DProfLocate_);
+    const int Gs = Idx2.BrickGroup;
+    if (Gs > 1 && !LevelDims3)
+      return idx2_Error(idx2_err_code::NotSupportedInVersion, "brick groups need the global transform\n");
+    const v3i BD3 = Idx2.BrickDims3;
+    const v3i NB3 = LevelDims3 ? (*LevelDims3 + BD3 - 1) / BD3 : Idx2.NBricks3[Ds.Level];
+    auto Exists = [&](u64 Lin) {
+      v3i B3 = GetSpatialBrick(Idx2, Ds.Level, Lin);
+      return B3.X < NB3.X && B3.Y < NB3.Y && B3.Z < NB3.Z;
+    };
+    const i32 Bi = Ds.BrickInChunk, G0 = (Bi / Gs) * Gs;
+    const int Lbpc = Log2Ceil(Idx2.BricksPerChunk[Ds.Level]);
+    const u64 Key = (u64(u8(Ds.Level)) << 56) | (u64(u8(Ds.Subband)) << 48) | ((Brick >> Lbpc) << 20) | u64(Bi / Gs);
+    const u64 Epoch = CursorEpoch_.load();
+    if (Cursors_.Epoch != Epoch)
+    {
+      Cursors_.Map.clear();
+      Cursors_.Epoch = Epoch;
+    }
+    group_cursor& Cur = Cursors_.Map[Key];
+    if (Cur.Next < 0 || Cur.Next > Bi)
+    { // (re)start the group: the linear index of its first brick
+      u64 Lin = Brick;
+      for (i32 Cnt = Bi; Cnt > G0;)
+        if (Exists(--Lin))
+          --Cnt;
+      Cur.Next = G0;
+      Cur.PrevLinear = Lin - 1;
+      Cur.Reset();
+    }
+    while (Cur.Next < Bi)
+    {
+      u64 Lin = Cur.PrevLinear + 1;
+      while (!Exists(Lin))
+        ++Lin;
+      const int Vj = ExpArr[Cur.Next];
+      if (Vj > 0)
+      {
+        decode_state Dj = Ds;
+        Dj.BrickInChunk = Cur.Next;
+        Dj.Brick = Lin;
+        Dj.Brick3 = GetSpatialBrick(Idx2, Ds.Level, Lin);
+        const v3i Valid3j = LevelDims3 ? Min(BD3, *LevelDims3 - Dj.Brick3 * BD3) : BrickValidDims(Idx2, Ds.Level, Dj.Brick3);
+        auto R = DecodeTree12(Idx2, D, Dj, Brick, CutDec, S, Vj, Valid3j, Parallel, &Cur, Ws);
+        if (!R)
+          return Error(R);
+      }
+      ++Cur.Next;
+      Cur.PrevLinear = Lin;
+    }
+    delete LocScope;
+    auto R = DecodeTree12(Idx2, D, Ds, Brick, CutDec, S, V, Valid3, Parallel, &Cur, Ws);
+    if (!R)
+      return Error(R);
+    Cur.Next = Bi + 1;
+    Cur.PrevLinear = Brick;
+    if (!Value(R))
+      return false;
+  }
+  else
+  {
   const int TopAbs = Idx2.MinBitPlane - 1 + V;
   const int CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
   const int Bpc = Idx2.BitPlanesPerChunk;
@@ -449,14 +735,17 @@ DecodeSubbandV11(const idx2_file& Idx2,
 
   delete LocScope;
   /* decode */
+  {
+    const subband_tree* T = GetSubbandTree(Dims(S.Grid));
+    v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
+    dprof_scope Ps(&DProfTree_);
+    DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset, Idx2.Rounding64 / 64.0);
+  }
+  } // v1.1
   const grid& G = S.Grid;
   v3i D3 = Dims(G);
   const subband_tree* T = GetSubbandTree(D3);
   v3i SbValid3 = SubbandValidDims(G, Valid3);
-  {
-    dprof_scope Ps(&DProfTree_);
-    DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset, Idx2.Rounding64 / 64.0);
-  }
   dprof_scope ScatterScope(&DProfScatter_);
 
   /* scatter to the brick (which starts at Origin3 in BVol) */
@@ -468,36 +757,87 @@ DecodeSubbandV11(const idx2_file& Idx2,
   else
     SubbandAxisWeights(wavelet_kind(Idx2.WaveletKind), Ds.Level, S, Idx2.BrickDims3, Valid3, W3);
   const f64* Vals = Begin(Ws->Vals);
-  f64* Dst = (f64*)BVol->Buffer.Data;
   v3i N3 = Dims(*BVol);
   v3i F3 = From(G) + Origin3, S3 = Strd(G);
   i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
   i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
   bool Full = SbValid3 == D3;
   int PktAxes = PacketAxes(S, D3);
-  if (PktAxes)
-  {
-    Resize(&Ws->Raster, T->NLeaves);
-    f64* R = Begin(Ws->Raster);
-    for (int I = 0; I < T->NLeaves; ++I)
-      R[T->LeafOffset[I]] = Vals[I];
-    PacketTransform(false, wavelet_kind(Idx2.WaveletKind), R, D3, SbValid3, PktAxes);
-    for (int Z = 0; Z < SbValid3.Z; ++Z)
-      for (int Y = 0; Y < SbValid3.Y; ++Y)
-        for (int X = 0; X < SbValid3.X; ++X)
-          Dst[Base + X * Sx + Y * Sy + Z * Sz] =
-            R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
-  }
-  else
-  {
-    for (int I = 0; I < T->NLeaves; ++I)
+  /* BVol: a brick (f64) or, with the global transform, the decoding window of the level (f32 or f64) */
+  auto Scatter = [&](auto* Dst) {
+    using real = std::remove_pointer_t<decltype(Dst)>;
+    if (PktAxes)
     {
-      u32 Pos = T->LeafPos[I];
-      int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
-      if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
-        Dst[Base + X * Sx + Y * Sy + Z * Sz] = Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
+      Resize(&Ws->Raster, T->NLeaves);
+      f64* R = Begin(Ws->Raster);
+      for (int I = 0; I < T->NLeaves; ++I)
+        R[T->LeafOffset[I]] = Vals[I];
+      PacketTransform(false, wavelet_kind(Idx2.WaveletKind), R, D3, SbValid3, PktAxes);
+      for (int Z = 0; Z < SbValid3.Z; ++Z)
+        for (int Y = 0; Y < SbValid3.Y; ++Y)
+          for (int X = 0; X < SbValid3.X; ++X)
+            Dst[Base + X * Sx + Y * Sy + Z * Sz] =
+              real(R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] / (W3[0][X] * W3[1][Y] * W3[2][Z]));
     }
-  }
+    else if (ScatterRaster_)
+    { /* the destination in raster order (rows), read from tree order through the inverse table (Vals fits in L1:
+      cheaper than writing the destination at the tree's scattered positions); same values as below */
+      const u32* Inv = Begin(T->RasterLeaf);
+      const bool V12 = IsV12(Idx2);
+      f64 Rbuf[3][256];
+      if (V12)
+        for (int A = 0; A < 3; ++A)
+          for (int I = 0; I < D3[A]; ++I)
+            Rbuf[A][I] = 1.0 / W3[A][I];
+      for (int Z = 0; Z < SbValid3.Z; ++Z)
+        for (int Y = 0; Y < SbValid3.Y; ++Y)
+        {
+          real* Row = Dst + Base + Y * Sy + Z * Sz;
+          const u32* InvRow = Inv + (i64(Z) * D3.Y + Y) * D3.X;
+          if (V12)
+          {
+            const f64 Ry = Rbuf[1][Y], Rz = Rbuf[2][Z];
+            for (int X = 0; X < SbValid3.X; ++X)
+              Row[X * Sx] = real(Vals[InvRow[X]] * ((Rbuf[0][X] * Ry) * Rz));
+          }
+          else
+          {
+            const f64 Wy = W3[1][Y], Wz = W3[2][Z];
+            for (int X = 0; X < SbValid3.X; ++X)
+              Row[X * Sx] = real(Vals[InvRow[X]] / (W3[0][X] * Wy * Wz));
+          }
+        }
+    }
+    else if (IsV12(Idx2))
+    { /* (v1.2) multiplications by the reciprocal weights (a division per value was most of this loop's time;
+      the values differ from v1.1's divisions in the last bit) */
+      f64 Rbuf[3][256];
+      for (int A = 0; A < 3; ++A)
+        for (int I = 0; I < D3[A]; ++I)
+          Rbuf[A][I] = 1.0 / W3[A][I];
+      for (int I = 0; I < T->NLeaves; ++I)
+      {
+        u32 Pos = T->LeafPos[I];
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+          Dst[Base + X * Sx + Y * Sy + Z * Sz] = real(Vals[I] * ((Rbuf[0][X] * Rbuf[1][Y]) * Rbuf[2][Z]));
+      }
+    }
+    else
+    {
+      for (int I = 0; I < T->NLeaves; ++I)
+      {
+        u32 Pos = T->LeafPos[I];
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+          Dst[Base + X * Sx + Y * Sy + Z * Sz] = real(Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]));
+      }
+    }
+  };
+  if (BVol->Type == dtype::float32)
+    Scatter((f32*)BVol->Buffer.Data);
+  else
+    Scatter((f64*)BVol->Buffer.Data);
   ++D->NSignificantBlocks;
   return true;
 }
@@ -676,6 +1016,7 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   }
 
   idx2_RAII(decode_data, D, Init(&D, &Idx2, &Mallocator()));
+  idx2_PropagateIfError(LoadSigModel(Idx2));
   const bool Parallel = P.NThreads > 1;
   if (Parallel)
     D.ThreadPool.reset(P.NThreads);
@@ -688,8 +1029,13 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   const int Margin = 12; // lifting support of the inverse 9/7 (with boundary extension), with slack
   const v3i BD3 = Idx2.BrickDims3;
   /* float32 data at moderate precision: windows and lifting in single precision */
-  const bool F32 = Idx2.DType == dtype::float32 &&
-                   UseF32Transform(Tolerance, Idx2.ValueRange.Max - Idx2.ValueRange.Min);
+  /* (v1.2) at the encoded precision, the precision of the encoder's transform (the metadata keeps the
+  tolerance and the range in f32: deciding again right at the threshold could differ) */
+  const bool F32 = (IsV12(Idx2) && Idx2.F32Transform >= 0 && !(P.DecodeTolerance > Idx2.Tolerance))
+                     ? Idx2.F32Transform == 1
+                     : (Idx2.DType == dtype::float32 || (IsV12(Idx2) && Idx2.DType == dtype::float64)) &&
+                         UseF32Transform(Tolerance, Idx2.ValueRange.Max - Idx2.ValueRange.Min,
+                                         Idx2.DType == dtype::float64, IsV12(Idx2));
   const dtype WT = F32 ? dtype::float32 : dtype::float64;
   const i64 WBytes = F32 ? 4 : 8;
 
@@ -809,75 +1155,45 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     auto DecodeOne = [&](decode_state Ds, bool Par) {
       v3i Origin3 = Ds.Brick3 * BD3;
       v3i Valid3 = Min(BD3, LD[L] - Origin3);
-      /* decode into a local copy of the brick (contiguous), then copy it back to the window */
-      static thread_local brick_volume Local;
-      if (!Local.Vol.Buffer || !(Dims(Local.Vol) == BD3))
-      {
-        if (Local.Vol.Buffer)
-          Dealloc(&Local.Vol);
-        Resize(&Local.Vol, BD3, dtype::float64, &Mallocator());
-      }
-      f64* Lb = (f64*)Local.Vol.Buffer.Data;
-      const i64 WOff = (i64(Origin3.Z - WLo3.Z) * WD3.Y + (Origin3.Y - WLo3.Y)) * WD3.X + (Origin3.X - WLo3.X);
-      if (F32)
-      {
-        const f32* Wb = (const f32*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-          {
-            f64* D = Lb + (i64(Z) * BD3.Y + Y) * BD3.X;
-            const f32* S = Wb + (i64(Z) * WD3.Y + Y) * WD3.X;
-            for (int X = 0; X < Valid3.X; ++X)
-              D[X] = S[X];
-          }
-      }
-      else
-      {
-        const f64* Wb = (const f64*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-            memcpy(Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Valid3.X * sizeof(f64));
-      }
+      /* the subbands are decoded straight into the window (where the low pass positions are already set and the
+      others are zero; the bricks of the window do not overlap) */
       for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
       {
         if (Sb == 0 && !Coarsest)
           continue;
         Ds.Subband = Sb;
-        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Local.Vol, Valid3, Par,
-                                       v3i(0), &LD[L], Origin3);
+        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Cur.Vol, Valid3, Par, Origin3 - WLo3, &LD[L],
+                                       Origin3);
         if (!Result)
           ++Failed;
-      }
-      if (F32)
-      {
-        f32* Wb = (f32*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-          {
-            f32* D = Wb + (i64(Z) * WD3.Y + Y) * WD3.X;
-            const f64* S = Lb + (i64(Z) * BD3.Y + Y) * BD3.X;
-            for (int X = 0; X < Valid3.X; ++X)
-              D[X] = f32(S[X]);
-          }
-      }
-      else
-      {
-        f64* Wb = (f64*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-            memcpy(Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Valid3.X * sizeof(f64));
       }
     };
     {
       dprof_scope Ps(&DProfBrick_);
+      NewDecodeEpoch12();
       if (Parallel)
       {
         const i64 NB = i64(Bricks.size());
         const i64 Group = Max(i64(1), NB / (8 * i64(P.NThreads)));
+        /* (v1.2) a task does not split a brick group (whose bricks are decoded in order) */
+        const int Lbpc = Log2Ceil(Idx2.BricksPerChunk[L]), Gs = Idx2.BrickGroup;
+        auto GroupId = [&](i64 I) {
+          return std::make_pair(Bricks[I].Brick >> Lbpc, Bricks[I].BrickInChunk / Gs);
+        };
+        std::vector<i64> Starts;
+        for (i64 G = 0; G < NB;)
+        {
+          Starts.push_back(G);
+          i64 E = Min(NB, G + Group);
+          while (IsV12(Idx2) && E < NB && GroupId(E) == GroupId(E - 1))
+            ++E;
+          G = E;
+        }
+        Starts.push_back(NB);
         std::vector<std::future<void>> Futures;
-        for (i64 G = 0; G < NB; G += Group)
-          Futures.push_back(D.ThreadPool.submit([&, G]() {
-            for (i64 I = G; I < Min(NB, G + Group); ++I)
+        for (size_t T = 0; T + 1 < Starts.size(); ++T)
+          Futures.push_back(D.ThreadPool.submit([&, T]() {
+            for (i64 I = Starts[T]; I < Starts[T + 1]; ++I)
               DecodeOne(Bricks[I], true);
           }));
         for (auto& F : Futures)
@@ -931,14 +1247,15 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
         continue;
       grid Src(SF3 + v3i(0, 0, Z0 * SS3.Z), v3i(N3.X, N3.Y, Z1 - Z0), SS3);
       grid Dst(v3i(0, 0, Z0), v3i(N3.X, N3.Y, Z1 - Z0), v3i(1));
+      const f64 C = Idx2.Center;
       if (F32 && OutputVol->Type == dtype::float32)
-        CopyGridGridRows<f32, f32>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f32, f32>(Src, Prev.Vol, Dst, OutputVol, C);
       else if (F32)
-        CopyGridGridRows<f32, f64>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f32, f64>(Src, Prev.Vol, Dst, OutputVol, C);
       else if (OutputVol->Type == dtype::float32)
-        CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f64, f32>(Src, Prev.Vol, Dst, OutputVol, C);
       else
-        CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol);
+        CopyGridGridRows<f64, f64>(Src, Prev.Vol, Dst, OutputVol, C);
     }
   }
   Dealloc(&Prev.Vol);
@@ -957,6 +1274,8 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 error<idx2_err_code>
 Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 {
+  NewDecodeEpoch12();
+  idx2_PropagateIfError(LoadSigModel(Idx2));
   if (IsV11(Idx2) && Idx2.GlobalTransform)
     return DecodeV11Global(Idx2, P, OutBuf);
   timer DecodeTimer;
@@ -1083,7 +1402,7 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
               auto CopyFunc = OutputVol->Type == dtype::float32 ? (CopyGridGridRows<f64, f32>)
                                                                 : (CopyGridGridRows<f64, f64>);
               dprof_scope Ps(&DProfOut_);
-              CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol);
+              CopyFunc(BrickGridLocal, BVol.Vol, Relative(OutBrickGrid, OutGrid), OutputVol, 0.0);
               Dealloc(&BVol);
               Delete(&D.BrickPool.BrickTable, BrickKey);
             }

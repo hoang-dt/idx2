@@ -1119,9 +1119,10 @@ Copy(const grid& SGrid, const volume& SVol, const grid& DGrid, volume* DVol)
 // i64 CopyGridGridCountZeroes(const grid& SGrid, const volume& SVol, const grid& DGrid, volume*
 // DVol);
 
-/* Fast row-wise copy between two extents (same dims), also computing the min/max of the values */
+/* Fast row-wise copy between two extents (same dims), also computing the min/max of the values (the copies are
+the values minus Offset) */
 template <typename stype, typename dtype> v2d
-CopyExtentExtentMinMaxRows(const extent& SGrid, const volume& SVol, const extent& DGrid, volume* DVol)
+CopyExtentExtentMinMaxRows(const extent& SGrid, const volume& SVol, const extent& DGrid, volume* DVol, f64 Offset = 0)
 {
   f64 Lo = traits<f64>::Max, Hi = traits<f64>::Min;
   v3i D3 = Dims(SGrid);
@@ -1136,13 +1137,22 @@ CopyExtentExtentMinMaxRows(const extent& SGrid, const volume& SVol, const extent
       const stype* idx2_Restrict S = SrcPtr + (i64(SF3.Z + Z) * SN3.Y + (SF3.Y + Y)) * SN3.X + SF3.X;
       dtype* idx2_Restrict D = DstPtr + (i64(DF3.Z + Z) * DN3.Y + (DF3.Y + Y)) * DN3.X + DF3.X;
       f64 RLo = Lo, RHi = Hi;
-      for (int X = 0; X < D3.X; ++X)
-      {
-        f64 V = (f64)S[X];
-        D[X] = (dtype)V;
-        RLo = V < RLo ? V : RLo;
-        RHi = V > RHi ? V : RHi;
-      }
+      if (Offset == 0)
+        for (int X = 0; X < D3.X; ++X)
+        {
+          f64 V = (f64)S[X];
+          D[X] = (dtype)V;
+          RLo = V < RLo ? V : RLo;
+          RHi = V > RHi ? V : RHi;
+        }
+      else
+        for (int X = 0; X < D3.X; ++X)
+        {
+          f64 V = (f64)S[X];
+          D[X] = (dtype)(V - Offset);
+          RLo = V < RLo ? V : RLo;
+          RHi = V > RHi ? V : RHi;
+        }
       Lo = RLo;
       Hi = RHi;
     }
@@ -1151,9 +1161,9 @@ CopyExtentExtentMinMaxRows(const extent& SGrid, const volume& SVol, const extent
 }
 
 
-/* Fast row-wise copy between two grids (same dims) */
+/* Fast row-wise copy between two grids (same dims), adding Offset to the values */
 template <typename stype, typename dtype> void
-CopyGridGridRows(const grid& SGrid, const volume& SVol, const grid& DGrid, volume* DVol)
+CopyGridGridRows(const grid& SGrid, const volume& SVol, const grid& DGrid, volume* DVol, f64 Offset = 0)
 {
   v3i D3 = Dims(SGrid);
   v3i SF3 = From(SGrid), SS3 = Strd(SGrid), DF3 = From(DGrid), DS3 = Strd(DGrid);
@@ -1168,7 +1178,12 @@ CopyGridGridRows(const grid& SGrid, const volume& SVol, const grid& DGrid, volum
         SrcPtr + (i64(SF3.Z + Z * SS3.Z) * SN3.Y + (SF3.Y + Y * SS3.Y)) * SN3.X + SF3.X;
       dtype* idx2_Restrict D =
         DstPtr + (i64(DF3.Z + Z * DS3.Z) * DN3.Y + (DF3.Y + Y * DS3.Y)) * DN3.X + DF3.X;
-      if (SS3.X == 1 && DS3.X == 1)
+      if (Offset != 0)
+      {
+        for (int X = 0; X < D3.X; ++X)
+          D[X * DS3.X] = (dtype)(f64(S[X * SS3.X]) + Offset);
+      }
+      else if (SS3.X == 1 && DS3.X == 1)
       {
         for (int X = 0; X < D3.X; ++X)
           D[X] = (dtype)S[X];
