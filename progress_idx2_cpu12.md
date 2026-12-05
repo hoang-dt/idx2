@@ -103,7 +103,47 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
         is >= 2% of the sign bits, and a context only if it saves >= 3% of its own bits.
         Sizes vs E3 (k = 12 / 20): Miranda vx -2.7/-2.7%, density -2.5/-1.1%, pressure -1.7/-1.2%; Hurricane, Nyx,
         SCALE: signs stay raw (speed unchanged). IDX2_SIG_SIGNS=0 turns it off.
-  - [ ] E5. first refinement bit (90-99% of raw in M2): not tried (small, a context per bit costs decoder speed).
+  - [~] E5. first refinement bit. Statistics (results/sig_m1, bench refstat): first refinement bits are 5-12% of
+        the raw bits; p(1) depends on q = Ps - the leaf's plane: q = 0 (the leaf became significant at its group's
+        top plane) p(1) 0.25-0.30 (25-60% of these bits), q >= 1 0.40-0.49. Entropy saving with q: 4-15% of these
+        bits = 0.3-0.9% of the raw bits. A Huffman code cannot save on 1-bit symbols (at low rates most groups
+        have one new leaf), so: at the plane Ps - 1 of a leaf group, the candidates' mask and the first refinement
+        bits of the leaves significant at Ps (exactly the q = 0 ones) form one symbol (<= 8 bits; context: number
+        of candidates, bucket of Ps; 54 contexts after the sign contexts; model file version 4 = JointRef).
+        First try (f4a, default model without these contexts): -0.3..-0.9% at k9-k20, but +0.1..+0.7% at k6 (the
+        plane Ps - 1 masks lost their default-model codes; stored tables from a small sample cost more).
+        [x] Default model retrained with the joint contexts (count dumps include them; model version 4, 563
+        contexts, 11.3 KB; its hash changed: v1.2 files of earlier cpu-v12 builds are refused with an explicit
+        error). Sizes vs the committed coder (k = 6/9/12/16/20): Hurricane TC -0.58/-0.72/-0.64/-0.50/-0.37%,
+        Miranda vx -0.76/-0.70/-0.98/-0.71/-0.70%, Nyx T -0.73/-0.80/-0.81/-0.93/-0.62%, SCALE T
+        -0.58/-0.82/-0.91/-0.66/-0.42% (held out of training); Miranda density, Hurricane QVAPOR -0.43..-1.11%.
+        Decoded data identical to the committed coder (full / coarse / coarser / 8 threads / region).
+        Speed: the first version decoded 5-7% slower even with joint refinement off (same files): the extra
+        per-plane tests in the decoder's leaf loop. Fixed by peeling the first plane (Ps: implied last candidate)
+        and the joint plane (Ps - 1) off the loop as template instantiations (DecPlaneJ<Leaves, AtPs, Joint>):
+        the other planes test neither. Two-level decoding tables (9-bit first level): no change (reverted);
+        code lengths capped at 10-11 bits: faster decode but +0.1..+1.2% size (rejected).
+        Final (f4k) vs committed (f3t), 1 thread, 4 fields x k = 8/12/16/20: encode -2.7..+1.2%, decode
+        -3.0..+2.8% (mostly +1..2% at k16-20), size -0.37..-0.98%. IDX2_SIG_JREF=0 turns it off.
+  - [x] S5. cap on the brick sample. Large-data study (the 6 Nyx fields stacked: 512 x 512 x 3072 f32, 805M
+        values, 24576 + 3511 coarser bricks): size vs the sample (relative to 1/16 = ~1540 bricks; k = 6/12/20):
+        1/4 -0.37/-0.03/-0.007%, 1/8 -0.07/-0.01/-0.002%, 1/32 +0.005/+0.06/+0.007%, 1/64 +0.06/+0.13/+0.02%,
+        1/128 +0.96/+0.26/+0.05%, 1/256 +0.98/+0.44/+0.09%: flat above ~1500 bricks except at the lowest rates.
+        The count itself costs less than thought: 1.2-2% of a 1-thread encode at 1/16 (0.09 s of 4.6 s at k6,
+        0.37 s of ~35 s at k20); the "count" timer also held one-time setup (the boundary norms, S6) that a v1.1
+        encode pays in its coding pass. Default cap: 4096 sampled bricks (shift raised until NBricks >> shift <=
+        4096, so >= 2048 bricks; binds above ~65K bricks = ~2G values; IDX2_SIG_SAMPLE_CAP, 0 = none). Saves up to
+        ~1-2% of the encode on very large data for an estimated <= 0.05%.
+        Not done: counting more bricks at low rates (1/4 vs 1/16 at k6: -0.25..-0.69%, ~+4-6% encode time there).
+  - [x] S6. boundary-aware subband weights (GetLineNorms, v1.1 and v1.2, encoder and decoder): the norm of every
+        position's synthesis basis function was computed by inverse-transforming an impulse over the whole line:
+        O(N^2) per (level length, passes), serial under a mutex: ~0.19 s for N = 3072 (8% of a 16-thread encode of
+        the stacked volume). Away from the ends the basis functions are translates (period 2^D) and the same
+        floating-point operations on the same nonzero values give the same norms bit for bit: exact norms within
+        64 * 2^D of each end and for one period, copies inside, checked against exact norms at 4 positions (any
+        difference: all exact; IDX2_NORMS_EXACT=1 forces it). Identical files and decodes (ident12 / dident12).
+        Stacked volume k6: 1-thread count phase 0.28 -> 0.14 s, decoder scatter 0.335 -> 0.19 s; 16-thread encode
+        1.04-1.11 -> 0.92-1.00 s.
 - [x] S. Speed (offset the +5..8% encode of the significance coder):
   - [x] S1. decoder: subbands scattered straight into the level window (no copy in / out per brick), bit-identical.
         Encoder: gathering straight from the level array was slower (rows of a brick far apart in a big level
@@ -185,7 +225,9 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
 - 6fd18dd: centering + f32 transform reach (F); brick sample 1/16.
 - 8c80ff9: decoder direct scatter, reciprocal weights (S1, S2); sign contexts (E4); 16-thread model step (S3);
   verification (V); skill .claude/skills/idx2-v12.
-- (next commit) subband gather / scatter in raster order (S4), bench/ident12.sh + dident12.sh, final timing.
+- 6e62676, 06a9dcc: subband gather / scatter in raster order (S4), bench/ident12.sh + dident12.sh, final timing.
+- (next commit) joint first refinement (E5) + retrained default model, peeled decoder planes, sample cap (S5),
+  boundary norms in O(N) (S6).
 
 ## Summary (kept up to date)
 CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progressive decoding.
@@ -198,6 +240,11 @@ CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progre
   Hurricane TC -9.1/-4.7/-2.6%, Miranda vx -12.2/-5.8/-4.1%, Nyx T -16.4/-6.1/-2.6%, SCALE T -9.4/-6.3/-3.3%.
 - Signs: Huffman-coded per (new leaves, previous sign) when that saves >= 2% of the sign bits (Miranda: -1..-2.7%
   of the file; elsewhere raw, no speed cost).
+- First refinement: at the plane below a leaf group's top plane, the candidates' mask and the first refinement
+  bits of the leaves significant at the top form one symbol (those bits are ~75% zeros): -0.4..-1.1% on every
+  field and rate, decode +0..2% (default model retrained with these contexts).
+- Sample cap: at most 4096 sampled bricks (only binds above ~2G values); the boundary weights' norms in O(N)
+  (also speeds up v1.1 coding of large volumes).
 - Transform: data centered on a sample mean; f32 for float32 data down to range 2^-16 (was 2^-15) and for float64
   data down to range 2^-12 (was never): -11..-23% time at those points for <= 0.034 dB.
 - Kept: precision-progressive decoding, region / resolution decoding, multi-threaded encode (byte-identical) and
@@ -207,4 +254,6 @@ CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progre
 - Speed vs main, 1 thread (4 fields x k = 8/12/16/20): decode faster everywhere (-2..-27%), encode -29..+3.4%
   (the f32 reach, and subband gather / scatter in raster order, which also speeds up v1.1 coding by the same
   bits). 16 threads: encode -8..+7%, decode -8..+3% (Nyx k8 decode equal when re-timed).
-- Open: E5 (refinement-bit context), cheaper sample count for big data (cap on the sampled bricks).
+- The RD sweep (BD-rate -7.0%) predates E5: add ~-0.4..-1%.
+- Open: counting more bricks at low rates (-0.3..-0.7% at k6 for ~+5% encode time there); q >= 1 first
+  refinement bits (p(1) ~0.40-0.47: <= ~0.1%).

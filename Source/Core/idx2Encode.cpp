@@ -1158,10 +1158,27 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     std::vector<std::unique_ptr<sig_counts, free_deleter>> Cnt(2 * NT);
     for (auto& Cp : Cnt)
       Cp.reset((sig_counts*)calloc(1, sizeof(sig_counts)));
-    std::vector<std::vector<v3i>> Sample(Lc + 1), Rest(Lc + 1);
+    std::vector<std::vector<v3i>> Sample(Lc + 1), Rest(Lc + 1), LevelLists(Lc + 1);
+    i64 NBricksAll = 0;
     for (i8 L = 0; L <= Lc; ++L)
     {
-      std::vector<v3i> All = LevelBricks(L);
+      LevelLists[L] = LevelBricks(L);
+      NBricksAll += i64(LevelLists[L].size());
+    }
+    /* large data: at most SampleCap sampled bricks (>= SampleCap / 2): the count costs 1 / 2^SampleShift of the
+    coding (1-2% of the encode at 1/16), the model needs a number of masks, not a fraction of the data. Sizes vs
+    the sample (Nyx fields stacked, 512 x 512 x 3072, k = 6 / 12 / 20): 1/32 (~770 bricks) vs 1/16 (~1540):
+    +0.005 / +0.06 / +0.007%, 1/64: +0.06 / +0.13 / +0.02%; 1/8: -0.07 / -0.01 / -0.002%. Binds above ~65K
+    bricks (~2G values with 32^3 bricks). IDX2_SIG_SAMPLE_CAP=0: no cap. */
+    i64 SampleCap = 4096;
+    if (cstr Env = getenv("IDX2_SIG_SAMPLE_CAP"))
+      SampleCap = atoll(Env);
+    if (SampleShift > 0 && SampleCap > 0)
+      while (SampleShift < 40 && (NBricksAll >> SampleShift) > SampleCap)
+        ++SampleShift;
+    for (i8 L = 0; L <= Lc; ++L)
+    {
+      const std::vector<v3i>& All = LevelLists[L];
       for (const v3i& B3 : All)
       {
         u64 Lin = GetLinearBrick(*Idx2, L, B3);
@@ -1254,14 +1271,18 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
         }
     }
     if (cstr Env = getenv("IDX2_SIG_DUMP"))
-    { // (training the default model) the counts: u32 [SigNCtx][257], scaled to the whole data
+    { /* (training the default model) the counts: u32 [SigNCtx + RefJNCtx][257] (the mask contexts, then the joint
+      first refinement contexts; not the signs), scaled to the whole data */
       if (FILE* Fd = fopen(Env, "wb"))
       {
         fwrite(&Scale, sizeof(Scale), 1, Fd);
-        std::vector<u32> Sum(size_t(SigNCtx) * 257);
-        for (int C = 0; C < SigNCtx; ++C)
+        std::vector<u32> Sum(size_t(SigNCtx + RefJNCtx) * 257);
+        for (int I = 0; I < SigNCtx + RefJNCtx; ++I)
+        {
+          const int C = I < SigNCtx ? I : RefJCtx0 + (I - SigNCtx);
           for (int S = 0; S < 257; ++S)
-            Sum[size_t(C) * 257 + S] = Cnt[0]->N[C][S] + Cnt[1]->N[C][S];
+            Sum[size_t(I) * 257 + S] = Cnt[0]->N[C][S] + Cnt[1]->N[C][S];
+        }
         fwrite(Sum.data(), sizeof(u32), Sum.size(), Fd);
         fclose(Fd);
       }
@@ -1271,6 +1292,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     static std::unique_ptr<sig_model> Model;
     Model.reset(new sig_model());
     BuildSigModel(*Cnt[0], Scale == 1 ? nullptr : Cnt[1].get(), Scale, Model.get(), GetSigPrior());
+    Model->JointRef = SigJointRefEnabled(); // (the sample was counted with the same setting)
     Idx2->SigModel = Model.get();
     SigT[2] = Seconds(ElapsedTime(&SigTimer));
     ResetTimer(&SigTimer);
@@ -1278,10 +1300,15 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     EncodeSigModel12(*Model, &Bytes, GetSigPrior() ? SigPriorHash() : 0);
     if (getenv("IDX2_SIG_DEBUG"))
     {
-      int NHas = 0;
+      int NHas = 0, NJ = 0, NHi = 0;
       for (int C = 0; C < SigNCtxAll; ++C)
+      {
         NHas += Model->Has[C];
-      printf("sigdbg: model %d contexts with codes, %zu bytes\n", NHas, Bytes.size());
+        NJ += C >= RefJCtx0 && Model->Has[C];
+        NHi += Model->Has[C] && Model->MaxLen[C] >= 11;
+      }
+      printf("sigdbg: model %d contexts with codes (%d joint refinement, %d with codes >= 11 bits), %zu bytes, "
+             "decoding tables %zu KB\n", NHas, NJ, NHi, Bytes.size(), Model->Tab.size() * 2 / 1024);
     }
     char Path[1024];
     snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2->Dir.Size), Idx2->Dir.ConstPtr, Idx2->Name, Idx2->Field);

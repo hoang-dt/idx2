@@ -286,8 +286,8 @@ number of candidates, whether the previous length was 0)
 struct sig_model_coder
 {
   u16 Has[9];
-  u16 Choice[10][4]; // [9]: sign contexts
-  u16 Tree[10][2][16];
+  u16 Choice[11][4]; // [9]: sign contexts, [10]: joint first refinement contexts
+  u16 Tree[11][2][16];
   sig_model_coder()
   {
     for (u16& P : Has)
@@ -304,14 +304,27 @@ struct sig_model_coder
 
 
 /* version 1: per context "has codes" and the lengths; version 2 (PriorHash != 0): per context a choice
-(0 raw, 1 the default model, 2 stored lengths, 2-bit tree) and the lengths of the stored ones */
+(0 raw, 1 the default model, 2 stored lengths, 2-bit tree) and the lengths of the stored ones; version 3: + the
+sign contexts; version 4: + the joint first refinement contexts (and the coder uses joint first refinement) */
+static int
+SigModelContexts(int Version)
+{
+  return Version >= 4 ? SigNCtxAll : Version == 3 ? RefJCtx0 : SigNCtx;
+}
+
+static int
+SigModelCoderIndex(int Ctx)
+{
+  return Ctx < SigNCtx ? SigCtxBits(Ctx) : Ctx < RefJCtx0 ? 9 : 10;
+}
+
 void
 EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 {
   bool Signs = false;
-  for (int Ctx = SigNCtx; Ctx < SigNCtxAll; ++Ctx)
+  for (int Ctx = SigNCtx; Ctx < RefJCtx0; ++Ctx)
     Signs = Signs || M.Has[Ctx];
-  const u8 Version = Signs ? 3 : PriorHash ? 2 : 1;
+  const u8 Version = M.JointRef ? 4 : Signs ? 3 : PriorHash ? 2 : 1;
   Out->assign({ 'I', 'D', 'X', 'M', Version });
   if (Version >= 2)
     for (int B = 0; B < 4; ++B)
@@ -319,11 +332,11 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
   rc_encoder E;
   E.Out = Out;
   sig_model_coder Mc;
-  const int NCtx = Version == 3 ? SigNCtxAll : SigNCtx;
+  const int NCtx = SigModelContexts(Version);
   for (int Ctx = 0; Ctx < NCtx; ++Ctx)
   {
     const int NCand = SigCtxBits(Ctx);
-    const int Mc9 = Ctx < SigNCtx ? NCand : 9; // the model of the choice / lengths
+    const int Mc9 = SigModelCoderIndex(Ctx); // the model of the choice / lengths
     if (NCand == 0)
       continue;
     if (Version >= 2)
@@ -361,7 +374,7 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 bool
 DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, u32 PriorHash)
 {
-  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || In[4] < 1 || In[4] > 3)
+  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || In[4] < 1 || In[4] > 4)
     return false;
   const int Version = In[4];
   i64 Pos = 5;
@@ -382,11 +395,12 @@ DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, 
     M->Has[Ctx] = false;
     M->Choice[Ctx] = 0;
   }
-  const int NCtx = Version == 3 ? SigNCtxAll : SigNCtx;
+  M->JointRef = Version >= 4;
+  const int NCtx = SigModelContexts(Version);
   for (int Ctx = 0; Ctx < NCtx; ++Ctx)
   {
     const int NCand = SigCtxBits(Ctx);
-    const int Mc9 = Ctx < SigNCtx ? NCand : 9;
+    const int Mc9 = SigModelCoderIndex(Ctx);
     if (NCand == 0)
       continue;
     if (Version >= 2)

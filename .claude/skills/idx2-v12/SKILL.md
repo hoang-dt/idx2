@@ -47,15 +47,23 @@ Timing is meaningless while a sweep runs on the machine (page cache / memory ban
 IDX2_SIG_CODER (0 v1.1 bit order, 1 joint raw, 2 Huffman), IDX2_SIG_SAMPLE (log2 of the brick sample, 4),
 IDX2_SIG_FULL=<masks> (count all bricks if the sample projects to fewer), IDX2_SIG_NOPRIOR, IDX2_SIG_SIGNS=0
 (no sign contexts), IDX2_GATHER_RASTER=0 / IDX2_SCATTER_RASTER=0 (subband gather / scatter in tree order, the
-old loops; same bits), IDX2_SIG_DEBUG
-(coded/escaped/raw mask counts, model size), IDX2_BRICK_GROUP, IDX2_CENTER=0, IDX2_F32_SHIFT / IDX2_F32_SHIFT64,
+old loops; same bits), IDX2_SIG_JREF=0 (no joint first refinement symbols), IDX2_SIG_SAMPLE_CAP=<bricks>
+(default 4096, 0 = no cap), IDX2_NORMS_EXACT=1 (boundary norms by the old O(N^2) loop; same values),
+IDX2_SIG_DEBUG (coded/escaped/raw mask counts, model contexts / size / decoding table KB), IDX2_BRICK_GROUP, IDX2_CENTER=0, IDX2_F32_SHIFT / IDX2_F32_SHIFT64,
 IDX2_SIG_STATS=<file> (v1.1-order decision statistics, bench/sig_study.py), IDX2_DUMP_STREAMS=<file>
 (per-unit stream bits, bench/container_study.py).
 
 ## Retraining the default significance model (changes the format: model files record its hash)
-1. `bench/sig_train.sh <bin> results/sigtrain 40-47` (count dumps, all bricks, every field except the 4 eval ones).
-2. `IDX2_SIG_TRAIN=results/sigtrain:results/sigprior.bin <bin>` (script file: csh mangles env prefixes in ssh).
-3. Copy the .bin back (`ssh ... cat`), `python bench/sig_prior.py <bin file> Source/Core/idx2SigPrior.cpp "<desc>"`.
+1. `bench/sig_train.sh <bin> results/sigtrain 40-55` (count dumps of the mask + joint first refinement contexts,
+   all bricks, every field except the 4 eval ones; 182 encodes, ~1 min on 16 cores).
+2. `IDX2_SIG_TRAIN=results/sigtrain:results/sigprior.bin <bin>` (script file: csh mangles env prefixes in ssh);
+   writes a version 4 model (JointRef) without sign codes.
+3. Run `python3 -I bench/sig_prior.py <bin file> <out .cpp> "<desc>"` on marie, `cat` the .cpp back (text; drop
+   the csh banner lines before the first `/*`) into Source/Core/idx2SigPrior.cpp; check the array has SigPriorSize
+   bytes and starts with `IDXM`.
+4. v1.2 files written with the previous default model are then refused ("written with another built-in default
+   model"); measure sizes against the previous build (bench/sizes.sh) and decodes with xdec-style A/B
+   (each build decodes its own files: identical data).
 
 ## Pitfalls seen
 - Bit reader positions: a reader must keep advancing its pointer past the end of its buffer (zeros), else the end
@@ -75,6 +83,15 @@ IDX2_SIG_STATS=<file> (v1.1-order decision statistics, bench/sig_study.py), IDX2
   untouched pages costs ~30k page faults (~25 ms). Use the per-context `Used` flags of sig_counts. The first
   brick of each pool thread costs ~20 ms (one-time warm-up: workspaces, mmap), paid by main too; time a phase
   twice before blaming it. `IDX2_PROF=1` prints `sigprof: count sums model write`.
+- The decoder's leaf loop (DecPlaneJ) is very tight: two extra per-plane tests cost 5-7% of the decode at high
+  rates. Special planes (the top plane, the joint plane) are peeled off the loop as template instantiations; keep
+  new per-plane cases out of the main loop. Time decode with byte-identical files (IDX2_SIG_NOPRIOR=1 + the same
+  knobs in both builds) to separate code from model effects.
+- The `count` time of `sigprof` (and the first coding pass of a v1.1 encode) includes one-time setup: the
+  per-level boundary norms (GetLineNorms, now O(N)) and per-thread warm-up. Time a phase twice or vary the sample
+  before attributing it to counting.
+- Large-data tests: stack fields along z (e.g. the 6 Nyx fields -> 512x512x3072, 3.2 GB in /tmp/idx2bench/big);
+  name files `<name>-<field>-[X-Y-Z]-Float32.raw` so idx2 parses the dims.
 - Old main crashed (SIGSEGV) in coarse-tolerance decodes: Dealloc(file_cache) iterated an uninitialized table
   (fixed: guarded).
 - Python patch scripts through a Git Bash heredoc turn `\\n` into real newlines inside C strings: write patch

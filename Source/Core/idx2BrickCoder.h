@@ -213,7 +213,6 @@ SigCtxCandidates(int Ctx)
 as one symbol; context: how many (1..8), the sign of the group's last leaf that became significant before (none,
 +, -) */
 constexpr int SignNCtx = 8 * 3;
-constexpr int SigNCtxAll = SigNCtx + SignNCtx;
 
 idx2_Inline int
 SignCtx(int NNew, int Prev)
@@ -221,11 +220,32 @@ SignCtx(int NNew, int Prev)
   return SigNCtx + (NNew - 1) * 3 + Prev;
 }
 
-/* the number of bits of a context's symbols (candidates of a mask, signs) */
+/* Joint first refinement contexts (after the sign contexts; model files version 4): in a leaf group, at the plane
+below the group's top plane Ps, the mask of the candidates and the first refinement bits of the leaves significant
+at Ps form one symbol (candidates' bits low, refinement bits high; <= 8 bits). Context: the number of candidates,
+the bucket of Ps. (A leaf that becomes significant at its group's top plane is usually in the lower half of its
+range: p(1) ~ 0.25-0.3 for that bit.) */
+constexpr int RefJCtx0 = SigNCtx + SignNCtx;
+constexpr int RefJNCtx = 9 * 6;
+constexpr int SigNCtxAll = RefJCtx0 + RefJNCtx;
+
+idx2_Inline int
+RefJCtx(int NCand, int Psb)
+{
+  return RefJCtx0 + NCand * 6 + Psb;
+}
+
+idx2_Inline bool
+IsSignCtx(int Ctx)
+{
+  return Ctx >= SigNCtx && Ctx < RefJCtx0;
+}
+
+/* the number of bits of a context's symbols (candidates of a mask, signs; joint first refinement: up to 8) */
 idx2_Inline int
 SigCtxBits(int Ctx)
 {
-  return Ctx < SigNCtx ? SigCtxCandidates(Ctx) : (Ctx - SigNCtx) / 3 + 1;
+  return Ctx < SigNCtx ? SigCtxCandidates(Ctx) : Ctx < RefJCtx0 ? (Ctx - SigNCtx) / 3 + 1 : 8;
 }
 
 struct sig_counts
@@ -244,7 +264,12 @@ struct sig_model
   u32 TabOff[SigNCtxAll] = {};
   std::vector<u16> Tab;           // decoding tables: entry = symbol | length << 9
   bool AnySign = false;           // a sign context has codes (else the signs are raw bits)
+  bool JointRef = false;          // joint first refinement symbols (model file version 4)
 };
+
+/* (encoder) joint first refinement symbols in new models (IDX2_SIG_JREF=0: off) */
+bool
+SigJointRefEnabled();
 
 struct sig_coder
 {

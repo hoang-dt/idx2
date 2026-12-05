@@ -129,7 +129,8 @@ LoadSigModel(const idx2_file& Idx2)
     fclose(Fp);
     std::unique_ptr<sig_model> Mo(new sig_model());
     if (!DecodeSigModel12(Bytes.data(), i64(Bytes.size()), Mo.get(), GetSigPrior(), SigPriorHash()))
-      return idx2_Error(idx2_err_code::SyntaxError, "bad significance model %s\n", Path);
+      return idx2_Error(idx2_err_code::SyntaxError,
+                        "bad significance model %s (or written with another built-in default model)\n", Path);
     FinishSigModel(Mo.get());
     M = std::move(Mo);
   }

@@ -731,8 +731,7 @@ GetLineNorms(wavelet_kind Kind, int N, int D)
   {
     Out.resize(N);
     std::vector<f64> X(N);
-    for (int K = 0; K < N; ++K)
-    {
+    auto Exact = [&](int K) { // the norm of the synthesis of an impulse at K
       std::fill(X.begin(), X.end(), 0.0);
       X[K] = 1;
       for (int Ps = D - 1; Ps >= 0; --Ps)
@@ -743,8 +742,29 @@ GetLineNorms(wavelet_kind Kind, int N, int D)
       f64 Sum = 0;
       for (int I = 0; I < N; ++I)
         Sum += X[I] * X[I];
-      Out[K] = sqrt(Sum);
+      return sqrt(Sum);
+    };
+    /* away from the ends the basis functions are translates of each other (period 2^D): the same operations on
+    the same nonzero values (zeros add exactly 0), so the same norms bit for bit. Exact norms within a margin of
+    64 * 2^D (far beyond the filters' reach) of each end and for one period, copies inside; checked against exact
+    norms at a few positions (any difference: all exact). Was O(N^2): ~0.2 s, serial, for N = 3072. */
+    const i64 P = i64(1) << D, Mg = i64(64) << D;
+    bool Done = false;
+    if (N >= 2 * Mg + 4 * P && !getenv("IDX2_NORMS_EXACT"))
+    {
+      for (i64 K = 0; K < Mg + P; ++K)
+        Out[K] = Exact(int(K));
+      for (i64 K = N - Mg; K < N; ++K)
+        Out[K] = Exact(int(K));
+      for (i64 K = Mg + P; K < N - Mg; ++K)
+        Out[K] = Out[K - P];
+      Done = true;
+      for (i64 K : { i64(N / 2), i64(N / 2 + 1), i64(N - Mg - 1), i64(Mg + P + 1) })
+        Done = Done && Exact(int(K)) == Out[K];
     }
+    if (!Done)
+      for (int K = 0; K < N; ++K)
+        Out[K] = Exact(K);
   }
   return Out.data();
 }
@@ -2057,6 +2077,14 @@ Tzcnt(u32 V)
 
 /* IDX2_SIG_SIGNS=0: signs never coded (not counted, so no sign context gets codes) */
 static bool SigSigns_ = !(getenv("IDX2_SIG_SIGNS") && atoi(getenv("IDX2_SIG_SIGNS")) == 0);
+/* IDX2_SIG_JREF=0: no joint first refinement symbols in new models */
+static bool SigJointRef_ = !(getenv("IDX2_SIG_JREF") && atoi(getenv("IDX2_SIG_JREF")) == 0);
+
+bool
+SigJointRefEnabled()
+{
+  return SigJointRef_;
+}
 
 /* (debug, IDX2_SIG_DEBUG, 1 thread) masks and bits coded with codes / escaped / raw */
 static bool SigDebug_ = getenv("IDX2_SIG_DEBUG") != nullptr;
@@ -2212,10 +2240,13 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
       SignBits |= u32(C.Signs[Ch[K]]) << K;
   int LastSign = 0; // the sign of the group's last leaf that became significant (0: none, 1: +, 2: -)
   u32 Sig = 0; // the children significant above the current plane
+  /* (leaves) joint first refinement at Ps - 1 (counting: decided by the encoder's setting; the model is not built) */
+  const bool JR = Leaves && (Count ? SigJointRef_ : (M && M->JointRef));
   for (int B = Ps; B >= 0; --B)
   {
     const u32 Bv = Pb[B];
-    if (Sig == All)
+    const bool Joint = JR && B == Ps - 1;
+    if (Sig == All && !Joint)
     {
       if (!Leaves || Count)
         break; // nothing more to code (internal) or to count
@@ -2224,8 +2255,16 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
     }
     const u32 Cand = All & ~Sig, Newly = Bv & Cand; // (a leaf not significant above B: bit B = significance)
     const int NCand = Popcnt(Cand);
-    const int Ctx = SigCtx(Hc, Min(Ps - B, 7), NCand, Psb);
-    const u32 Mask = Bt.Compress[Cand][Newly];
+    int Ctx, Width = NCand;
+    u32 Mask = Bt.Compress[Cand][Newly];
+    if (Joint)
+    { // + the first refinement bits of the leaves significant at Ps (all of Sig)
+      Ctx = RefJCtx(NCand, Psb);
+      Mask |= u32(Bt.Compress[Sig][Bv]) << NCand;
+      Width += Popcnt(Sig);
+    }
+    else
+      Ctx = SigCtx(Hc, Min(Ps - B, 7), NCand, Psb);
     if constexpr (Count)
     {
       ++Sc->Counts->N[Ctx][Mask];
@@ -2240,7 +2279,7 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
     else
     {
       bit_writer* W = &C.W[C.Group[B]];
-      EmitMask(M, W, Ctx, Mask, NCand, B == Ps);
+      EmitMask(M, W, Ctx, Mask, Width, B == Ps);
       if (Leaves)
       {
         if (Newly)
@@ -2251,7 +2290,7 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
           else
             PutBits(W, Bt.Compress[Newly][SignBits], Nn);
         }
-        if (Sig)
+        if (Sig && !Joint)
           PutBits(W, Bt.Compress[Sig][Bv], Popcnt(Sig));
       }
     }
@@ -2266,95 +2305,156 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
 }
 
 
+/* (decoder) the state of one node's children over the planes */
+struct dec_group
+{
+  tree_ctx* C;
+  const sig_model* M;
+  const bit_tables* Bt;
+  int Ps, Hc, Psb, Ne;
+  u32 All;
+  u32 Sig = 0, SignBits = 0;
+  int LastSign = 0;
+  u8 Pb[64]; // (leaves) the leaves with bit B set
+  int Pl[8] = { -1, -1, -1, -1, -1, -1, -1, -1 }; // (internal) the children's significance planes
+};
+
+
+/* One plane B of a group. AtPs: B = Ps (nothing significant yet; the last candidate may be implied); Joint
+(leaves, B = Ps - 1, joint first refinement): the symbol also holds the first refinement bits of the leaves
+significant at Ps. The first two planes are peeled off the loop: the other planes test neither. Returns false
+when an internal group has nothing more to decode. */
+template <bool Leaves, bool AtPs, bool Joint>
+static idx2_Inline bool
+DecPlaneJ(dec_group& G, int B)
+{
+  const bit_tables& Bt = *G.Bt;
+  bit_reader* R = &G.C->R[G.C->Group[B]];
+  if (!AtPs && !Joint && G.Sig == G.All)
+  {
+    if (!Leaves)
+      return false;
+    G.Pb[B] = u8(Peek(R, G.Ne)); // refinement bits only
+    Consume(R, G.Ne);
+    return true;
+  }
+  const u32 Cand = G.All & ~G.Sig;
+  const int NCand = Popcnt(Cand);
+  u32 Mask, Ref = 0;
+  if constexpr (Joint)
+  {
+    const u32 Sym = ReadMask(G.M, R, RefJCtx(NCand, G.Psb), NCand + Popcnt(G.Sig), false);
+    Mask = Sym & ((1u << NCand) - 1);
+    Ref = Bt.Expand[G.Sig][Sym >> NCand];
+  }
+  else
+    Mask = ReadMask(G.M, R, SigCtx(G.Hc, Min(G.Ps - B, 7), NCand, G.Psb), NCand, AtPs);
+  const u32 Newly = Bt.Expand[Cand][Mask];
+  if constexpr (Leaves)
+  {
+    if (Newly)
+    {
+      const int Nn = Popcnt(Newly);
+      if (G.M && G.M->AnySign)
+      {
+        G.SignBits |= Bt.Expand[Newly][ReadMask(G.M, R, SignCtx(Nn, G.LastSign), Nn, false)];
+        G.LastSign = ((G.SignBits >> Msb(u32(Newly))) & 1) ? 2 : 1;
+      }
+      else
+      {
+        G.SignBits |= Bt.Expand[Newly][u32(Peek(R, Nn))];
+        Consume(R, Nn);
+      }
+    }
+    if constexpr (!AtPs && !Joint)
+      if (G.Sig)
+      {
+        const int Ns = Popcnt(G.Sig);
+        Ref = Bt.Expand[G.Sig][u32(Peek(R, Ns))];
+        Consume(R, Ns);
+      }
+    G.Pb[B] = u8(Newly | Ref);
+  }
+  else
+  {
+    for (u32 Nm = Newly; Nm; Nm &= Nm - 1)
+      G.Pl[Tzcnt(Nm)] = B;
+  }
+  G.Sig |= Newly;
+  return true;
+}
+
+
+static void
+DecNodeJ(tree_ctx& C, const sig_model* M, int Depth, int Node, int Ps);
+
+
+template <bool Leaves>
+static void
+DecGroupJ(tree_ctx& C, const sig_model* M, int Depth, int Ps, const int* Ch, int Ne)
+{
+  const subband_tree& T = *C.T;
+  dec_group G;
+  G.C = &C;
+  G.M = M;
+  G.Bt = &GetBitTables();
+  G.Ps = Ps;
+  G.Hc = Min(T.Height - (Depth + 1), 7);
+  G.Psb = PlaneBucket(Ps);
+  G.Ne = Ne;
+  G.All = (1u << Ne) - 1;
+  const int Low = C.Low;
+  int B = Ps;
+  if (B >= Low)
+    DecPlaneJ<Leaves, true, false>(G, B--);
+  if constexpr (Leaves)
+    if (B >= Low && M && M->JointRef)
+      DecPlaneJ<true, false, true>(G, B--);
+  for (; B >= Low; --B)
+    if (!DecPlaneJ<Leaves, false, false>(G, B))
+      break;
+  if constexpr (Leaves)
+  { /* magnitudes from the plane bytes (8 planes at a time) */
+    u64 Mg[8] = {};
+    for (int B1 = Low; B1 <= Ps;)
+    {
+      const int B0 = B1, N8 = Min(8, Ps - B1 + 1);
+      u64 X = 0;
+      memcpy(&X, G.Pb + B0, size_t(N8));
+      X = Transpose8x8(X); // byte K: the bits of leaf K for planes B0 .. B0 + 7
+      for (int K = 0; K < Ne; ++K)
+        Mg[K] |= ((X >> (8 * K)) & 0xFF) << B0;
+      B1 += N8;
+    }
+    for (int K = 0; K < Ne; ++K)
+    {
+      C.Mags[Ch[K]] = Mg[K];
+      C.Signs[Ch[K]] = u8((G.SignBits >> K) & 1);
+    }
+  }
+  else
+  {
+    for (int K = 0; K < Ne; ++K)
+      if (G.Pl[K] >= 0)
+        DecNodeJ(C, M, Depth + 1, Ch[K], G.Pl[K]);
+  }
+}
+
+
 static void
 DecNodeJ(tree_ctx& C, const sig_model* M, int Depth, int Node, int Ps)
 {
   const subband_tree& T = *C.T;
-  const bit_tables& Bt = GetBitTables();
   const int Nc = T.NChildren[Depth];
   const int C0 = Node * Nc;
   int Ch[8], Ne = 0;
   for (int I = 0; I < Nc; ++I)
     if (C.Full || NodeExists(C, Depth + 1, C0 + I))
       Ch[Ne++] = C0 + I;
-  const bool Leaves = Depth + 1 == T.Height;
-  const int Hc = Min(T.Height - (Depth + 1), 7), Psb = PlaneBucket(Ps);
-  const u32 All = (1u << Ne) - 1;
-  int Pl[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-  u8 Pb[64]; // (leaves) the leaves with bit B set
-  u32 Sig = 0, SignBits = 0;
-  int LastSign = 0;
-  const int Low = C.Low;
-  for (int B = Ps; B >= Low; --B)
-  {
-    bit_reader* R = &C.R[C.Group[B]];
-    if (Sig == All)
-    {
-      if (!Leaves)
-        break;
-      Pb[B] = u8(Peek(R, Ne));
-      Consume(R, Ne);
-      continue;
-    }
-    const u32 Cand = All & ~Sig;
-    const int NCand = Popcnt(Cand);
-    const u32 Mask = ReadMask(M, R, SigCtx(Hc, Min(Ps - B, 7), NCand, Psb), NCand, B == Ps);
-    const u32 Newly = Bt.Expand[Cand][Mask];
-    if (Leaves)
-    {
-      u32 Ref = 0;
-      if (Newly)
-      {
-        const int Nn = Popcnt(Newly);
-        if (M && M->AnySign)
-        {
-          SignBits |= Bt.Expand[Newly][ReadMask(M, R, SignCtx(Nn, LastSign), Nn, false)];
-          LastSign = ((SignBits >> Msb(u32(Newly))) & 1) ? 2 : 1;
-        }
-        else
-        {
-          SignBits |= Bt.Expand[Newly][u32(Peek(R, Nn))];
-          Consume(R, Nn);
-        }
-      }
-      if (Sig)
-      {
-        const int Ns = Popcnt(Sig);
-        Ref = Bt.Expand[Sig][u32(Peek(R, Ns))];
-        Consume(R, Ns);
-      }
-      Pb[B] = u8(Newly | Ref);
-    }
-    else
-    {
-      for (u32 Nm = Newly; Nm; Nm &= Nm - 1)
-        Pl[Tzcnt(Nm)] = B;
-    }
-    Sig |= Newly;
-  }
-  if (Leaves)
-  { /* magnitudes from the plane bytes (8 planes at a time) */
-    u64 Mg[8] = {};
-    for (int B = Low; B <= Ps;)
-    {
-      const int B0 = B, N8 = Min(8, Ps - B + 1);
-      u64 X = 0;
-      memcpy(&X, Pb + B0, size_t(N8));
-      X = Transpose8x8(X); // byte K: the bits of leaf K for planes B0 .. B0 + 7
-      for (int K = 0; K < Ne; ++K)
-        Mg[K] |= ((X >> (8 * K)) & 0xFF) << B0;
-      B += N8;
-    }
-    for (int K = 0; K < Ne; ++K)
-    {
-      C.Mags[Ch[K]] = Mg[K];
-      C.Signs[Ch[K]] = u8((SignBits >> K) & 1);
-    }
-    return;
-  }
-  for (int K = 0; K < Ne; ++K)
-    if (Pl[K] >= 0)
-      DecNodeJ(C, M, Depth + 1, Ch[K], Pl[K]);
+  if (Depth + 1 == T.Height)
+    DecGroupJ<true>(C, M, Depth, Ps, Ch, Ne);
+  else
+    DecGroupJ<false>(C, M, Depth, Ps, Ch, Ne);
 }
 
 
@@ -2432,7 +2532,7 @@ FinishSigModel(sig_model* Mo)
 {
   Mo->Tab.clear();
   Mo->AnySign = false;
-  for (int Ctx = SigNCtx; Ctx < SigNCtxAll; ++Ctx)
+  for (int Ctx = SigNCtx; Ctx < RefJCtx0; ++Ctx)
     Mo->AnySign = Mo->AnySign || Mo->Has[Ctx];
   for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
@@ -2570,12 +2670,12 @@ BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo
     }
     /* signs: coded only for a real gain (>= 3%): coded signs cost encoding and decoding time (raw signs are written
     in one go when no sign context has codes) */
-    const f64 RawRef = Ctx >= SigNCtx ? Raw * 0.97 : Raw;
-    if (Ctx >= SigNCtx)
+    const f64 RawRef = IsSignCtx(Ctx) ? Raw * 0.97 : Raw;
+    if (IsSignCtx(Ctx))
       SignRaw += Raw;
     if (RawRef <= Stored && RawRef <= ByPrior)
       continue;
-    if (Ctx >= SigNCtx)
+    if (IsSignCtx(Ctx))
       SignSaved += Raw - Min(Stored, ByPrior);
     Mo->Has[Ctx] = true;
     if (ByPrior <= Stored)
@@ -2594,7 +2694,7 @@ BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo
   /* sign coding is all or nothing: once a sign context has codes, every sign goes through the model (slower); it
   must save >= 2% of the sign bits (Miranda: 10-20%; most other data: ~0) */
   if (SignSaved < 0.02 * SignRaw)
-    for (int Ctx = SigNCtx; Ctx < SigNCtxAll; ++Ctx)
+    for (int Ctx = SigNCtx; Ctx < RefJCtx0; ++Ctx)
     {
       Mo->Has[Ctx] = false;
       Mo->Choice[Ctx] = 0;
@@ -2606,9 +2706,12 @@ BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo
 bool
 TrainSigPrior(const char* Dir, const char* Out)
 {
-  /* every dump counts the same (normalized to its total), then scaled to integers */
-  std::vector<f64> Sum(size_t(SigNCtx) * 257, 0.0); // (dumps: the mask contexts only)
-  std::vector<u32> N(size_t(SigNCtx) * 257);
+  /* every dump counts the same (normalized to its total), then scaled to integers. Dumps: the mask contexts, then
+  the joint first refinement contexts (IDX2_SIG_DUMP); the model is written with joint first refinement
+  (version 4: the coder uses it, the signs have no codes). */
+  const int NC = SigNCtx + RefJNCtx;
+  std::vector<f64> Sum(size_t(NC) * 257, 0.0);
+  std::vector<u32> N(size_t(NC) * 257);
   int NFiles = 0;
   std::vector<std::string> Files;
   for (const auto& Ent : std::filesystem::directory_iterator(Dir))
@@ -2640,14 +2743,18 @@ TrainSigPrior(const char* Dir, const char* Out)
   f64 Tot = 0;
   for (f64 V : Sum)
     Tot += V;
-  for (int C = 0; C < SigNCtx; ++C)
+  for (int I = 0; I < NC; ++I)
+  {
+    const int C = I < SigNCtx ? I : RefJCtx0 + (I - SigNCtx);
     for (int S = 0; S < 257; ++S)
     {
-      f64 V = Sum[size_t(C) * 257 + S] / Tot * 2147483648.0;
+      f64 V = Sum[size_t(I) * 257 + S] / Tot * 2147483648.0;
       Cnt->N[C][S] = V > 0 ? u32(Max(1.0, V + 0.5)) : 0;
     }
+  }
   std::unique_ptr<sig_model> Mo(new sig_model());
   BuildSigModel(*Cnt, nullptr, 1e9, Mo.get());
+  Mo->JointRef = true;
   std::vector<u8> Bytes;
   EncodeSigModel12(*Mo, &Bytes, 0);
   FILE* Fp = fopen(Out, "wb");
@@ -2656,7 +2763,7 @@ TrainSigPrior(const char* Dir, const char* Out)
   fwrite(Bytes.data(), 1, Bytes.size(), Fp);
   fclose(Fp);
   int NHas = 0;
-  for (int C = 0; C < SigNCtx; ++C)
+  for (int C = 0; C < SigNCtxAll; ++C)
     NHas += Mo->Has[C];
   printf("default significance model: %d dumps, %d contexts, %zu bytes -> %s\n", NFiles, NHas, Bytes.size(), Out);
   return true;
