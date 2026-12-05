@@ -433,6 +433,18 @@ decompress = process; best of 5 after a warm-up.
           identical, but KScatterRec 161 / 431 us vs KRecordV 204 / 431 (Nyx 1e-4 / 1e-6: KRecordV's time is the per-unit
           chain of dependent loads, not the frame derivation; the histogram atomics are ~45 us) and KEncode5 +95..+260 us
           (the extra pass and register pressure). Reverted.
+  - [-] G12o. More KEncode5 / coding / transform attempts (all byte-identical, none faster; source left at fccfe9f):
+        KEncode5 at 3 blocks/SM (79 regs, -2..-5%) or 5 (48 regs, 112 B of spills, -3..-7%): 4 stays; leaf planes
+        recomputed from the magnitudes (31 - clz(M), no 16-register array): neutral; tails packed through a 64-bit
+        accumulator (whole words stored, only the 2 end words ORed): neutral; the coder stream at the highest priority
+        (with or without slabs): Nyx -4%; Hurricane bands re-tested after G12j (EBANDL2X=0, 10/20/40 MB): -2..-5%.
+        Profiles: KRecordV at Nyx 1e-6 is 74% DRAM + IPC 2.65 (~250 MB of planes in, records out): near its floor.
+        Hurricane's level-0 z pass (KSepAll 262 us) and XY pass (KLift2DW 243 us) move ~200 MB each at ~800 GB/s; the
+        GPU is busy end to end (kernel time ~1240 us in a 1180 us Compress).
+  - Checkpoint g12e (sweep gpu_idx2_g12e, bytes identical to g12d): encode vs g12d geomean 1.017. Nyx 232.2 / 211.1 /
+    198.2 / 176.4 beat hitp at 1e-2 .. 3e-4 (was 1e-3), 1e-4 157.4 (factor still needed 1.06), 3e-5 150.2 (1.10), 1e-5
+    134.7 (1.20), 3e-6 127.6 (1.25), 1e-6 122.3 (1.27); SCALE 172.1 / 156.1 / 147.1 beat 1e-2 .. 1e-3, 3e-4 1.09 ..
+    3e-6 1.32, 1e-6 2.50; Hurricane 1.08 (1e-2) .. 1.35, 1e-6 1.97; Miranda 279.4 .. 105.9.
   - Open (G12): KLift3F's XY halos + lifting (~0.38 ms on Nyx over the z-only DRAM floor; segment split and 8-slice
     batches lost; a register Z ring for steady chunks would free 32 KB of shared memory per block), the band kernels
     (KSepAll / KLift2DW reach ~420 GB/s on bands: latency bound), KEncode5 (~190 instructions per leaf, IPC 2.6,
@@ -478,9 +490,12 @@ GPU idx2 v1.1 (branch gpu-codec): same transform and quantizer as the CPU versio
 warp decoded breadth-first), raw leaf tails. Rate-distortion: 1-3.5% fewer bits than the CPU v1.1 files (BD), 56-94%
 fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s (v15): Nyx 85-177 / 96-208, SCALE 48-143 /
 50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225 (cuSZ lrz 113-350 / 150-234: still faster) (cuSZ hicr 52-78 / 49-94).
-G12 (gpu-enc3, checkpoint g12d): compress +26% geomean over v15 (Nyx 118-216, SCALE 50-171, Hurricane 48-104,
-Miranda 100-275 GB/s): faster than every non-lrz cuSZ pipeline on Nyx and SCALE at 1e-2 .. 1e-3; 1.03-1.32x short
-elsewhere at 3e-4 .. 3e-6, Hurricane 1.08-1.36x, the df64 1e-6 points 2-2.5x; high-precision transform in
+G12 (gpu-enc3, checkpoint g12e): compress +28% geomean over v15 (Nyx 122-232, SCALE 51-172, Hurricane 49-105,
+Miranda 106-279 GB/s): faster than every non-lrz cuSZ pipeline on Nyx at 1e-2 .. 3e-4 and SCALE at 1e-2 .. 1e-3;
+1.06-1.32x short elsewhere at 1e-4 .. 3e-6, Hurricane 1.08-1.35x, the df64 1e-6 points 2-2.5x. KLift3F is within ~15%
+of its DRAM floor, KEncode5 is DRAM + issue bound, the coding stage (KRecordV, KRansEncR) is near its traffic floor:
+the remaining gaps need less DRAM traffic per value (a fused transform + coder, or a cheaper format at the leaf level).
+High-precision transform in
 double-float on GPUs with slow FP64. v4 streams still decode
 (IDX2GPU_V4=1 encodes them). Remaining gaps: Hurricane/SCALE at 3e-6 and 1e-6 (extended-precision transform);
 the 3D lifting kernels are issue-bound.
