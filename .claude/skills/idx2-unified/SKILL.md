@@ -30,6 +30,16 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
 - Debug dumps: IDX2V6_DUMPL=<prefix> (coefficients per level, enc + dec; bench/uni/lvcmp.py / lvcmp2.py: wrong units
   per subband), IDX2V6_DUMPU=<prefix> (per unit E, tail bits, leaf-plane / tail hashes; bench/uni/ucmp.py).
 
+- GPU A/B: `bench/uni/v6test.sh <bin>` (v6 vs v5 of one binary; V6ENV="VAR=x" for the v6 run only),
+  `bench/uni/v6master.sh <bin v6> bin/idx2GpuBench-m868` (vs master b868a51, the speed baseline; NOT
+  bin/idx2GpuBench.master: a differently built, slower binary), `bench/uni/gpuident.sh <binA> <binB>` (streams
+  identical), `bench/uni/etrace6.sh nyx:<eb>,...` (encoder kernel times), `bench/uni/envk6.sh <cases> <regex> VAR=a
+  VAR=b`, `bench/uni/ncuk.sh` / `hot6.sh` (BYINST=1: by executed instructions), bench/gpu/gpu_trace.sh /
+  gpu_dtrace.sh with B=<binary> (timelines).
+- App: `idx2App --encode <raw> --tolerance <abs> --out_dir D --progressive 0 [--threads N]` writes D/<name>/<field>.idx2
+  (the v6 stream); `--decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw` detects v6 by its magic.
+  `bench/uni/appspeed.sh <idx2App> [<idx2App for v1.2>]`: progressive on vs off, wall times.
+
 ## Pitfalls
 - rANS renormalization: the GPU stores `(F << 20) - 1`, which wraps to 0xFFFFFFFF for F = 4096 (never renormalize).
   A CPU `X >= (F << 20)` in 32 bits wraps to 0 (always): compare in 64 bits. Symptom: some warps desync (runs of
@@ -42,4 +52,7 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
 - CPU encoder speed lessons: a per-key table > L2 (684 KB) slowed rANS; brick-major unit order was slower than
   chunk-major (keep LevelUnits order 0); computing leaf planes inside the gather loop doubled its time (separate pass);
   branchless tails were slower at high rates (most leaves significant: the branch predicts).
+- GPU v6 encoder: KRecordV6 runs 1024 threads x 64 regs per SM (the whole register file): nothing overlaps it.
+  KRecordV6 knobs: IDX2GPU_V6KEYS=0 (no recorded keys: KRansEncR6 derives them), IDX2GPU_RECFLAT (1: a lane per
+  (frame, step)), IDX2GPU_RECAHEAD (unit grab one ahead: slower). IDX2GPU_HOSTT=1: host model parse time.
 - machine noise on marie (load ~5, other users): interleave A/B runs, compare stage profiles, not single totals.

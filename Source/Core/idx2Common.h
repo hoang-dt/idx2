@@ -114,6 +114,8 @@ struct params
   out_mode OutMode = out_mode::RegularGridMem;
   bool ParallelDecode = false;
   int NThreads = 1; // (v1.1) number of threads for encoding / parallel decoding
+  int Progressive = 1; // 1: bit-plane progressive files (v1.2); 0: one stream file (v6, the GPU codec's format: fastest,
+                       // no precision / resolution / region decoding)
 };
 
 

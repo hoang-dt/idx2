@@ -9,8 +9,122 @@
 #endif
 
 #include "../idx2.h"
+#include "../Core/idx2V6Codec.h"
+
+#include <stdio.h>
+#include <string>
+#include <vector>
 
 using namespace idx2;
+
+
+/* ---------------- progressive off: stream v6 (Source/Core/idx2V6Codec.h) ---------------- */
+
+/* the whole stream in <out_dir>/<name>/<field>.idx2 */
+static int
+EncodeV6(const params& P)
+{
+  mmap_volume Vol;
+  if (ErrorExists(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, &Vol, map_mode::Read)))
+  {
+    fprintf(stderr, "cannot map %s\n", P.InputFile);
+    return 1;
+  }
+  idx2v6::cpu_options O;
+  O.NThreads = P.NThreads > 1 ? P.NThreads : 1;
+  O.SepAxes = P.SeparableAxes;
+  O.NLevels = P.NLevels;
+  const int Dims[3] = { P.Meta.Dims3.X, P.Meta.Dims3.Y, P.Meta.Dims3.Z };
+  std::vector<uint8_t> S;
+  std::string Err;
+  const bool Ok = idx2v6::Compress(Vol.Vol.Buffer.Data, Dims, P.Meta.DType == dtype::float64, P.Tolerance, O, &S, &Err);
+  Unmap(&Vol);
+  if (!Ok)
+  {
+    fprintf(stderr, "compress: %s\n", Err.c_str());
+    return 1;
+  }
+  CreateFullDir(idx2_PrintScratch("%s/%s", P.OutDir, P.Meta.Name));
+  cstr Fn = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
+  FILE* F = fopen(Fn, "wb");
+  const bool Wr = F && fwrite(S.data(), 1, S.size(), F) == S.size();
+  if (F)
+    fclose(F);
+  if (!Wr)
+  {
+    fprintf(stderr, "cannot write %s\n", Fn);
+    return 1;
+  }
+  printf("progressive off (stream v6): %zu bytes -> %s\n", S.size(), Fn);
+  return 0;
+}
+
+/* whether a file is a stream v6 (its header) rather than v1 metadata (text) */
+static bool
+IsV6Stream(cstr File, std::vector<uint8_t>* Bytes)
+{
+  FILE* F = fopen(File, "rb");
+  if (!F)
+    return false;
+  uint8_t M[4] = {};
+  const bool Magic = fread(M, 1, 4, F) == 4 && M[0] == 'I' && M[1] == 'D' && M[2] == 'X' && M[3] == '2';
+  if (Magic)
+  {
+    fseek(F, 0, SEEK_END);
+    const long N = ftell(F);
+    fseek(F, 0, SEEK_SET);
+    Bytes->resize(size_t(N));
+    if (fread(Bytes->data(), 1, Bytes->size(), F) != Bytes->size())
+      Bytes->clear();
+  }
+  fclose(F);
+  int Dims[3];
+  bool F64;
+  return Magic && idx2v6::Peek(Bytes->data(), Bytes->size(), Dims, &F64);
+}
+
+static int
+DecodeV6(const params& P, const std::vector<uint8_t>& S)
+{
+  int Dims[3];
+  bool F64;
+  idx2v6::Peek(S.data(), S.size(), Dims, &F64);
+  if (P.DecodeTolerance > 0 || P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
+    fprintf(stderr, "progressive off (stream v6): --tolerance / --first / --last / --downsampling are ignored\n");
+  const dtype DType = F64 ? dtype::float64 : dtype::float32;
+  std::string Err;
+  if (P.OutMode == params::out_mode::RegularGridFile)
+  {
+    std::string Stem = P.InputFile;
+    const size_t Sl = Stem.find_last_of("/\\"), Dt = Stem.rfind('.');
+    Stem = Stem.substr(Sl == std::string::npos ? 0 : Sl + 1, Dt == std::string::npos || (Sl != std::string::npos && Dt < Sl) ? std::string::npos : Dt - (Sl == std::string::npos ? 0 : Sl + 1));
+    cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                             : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), Dims[0], Dims[1], Dims[2],
+                                                 F64 ? "Float64" : "Float32");
+    mmap_volume OutVol;
+    if (ErrorExists(MapVolume(OutFile, v3i(Dims[0], Dims[1], Dims[2]), DType, &OutVol, map_mode::Write)))
+    {
+      fprintf(stderr, "cannot map %s\n", OutFile);
+      return 1;
+    }
+    printf("writing output volume to %s\n", OutFile);
+    const bool Ok = idx2v6::Decompress(S.data(), S.size(), OutVol.Vol.Buffer.Data, P.NThreads > 1 ? P.NThreads : 1, &Err);
+    Unmap(&OutVol);
+    if (!Ok)
+    {
+      fprintf(stderr, "decompress: %s\n", Err.c_str());
+      return 1;
+    }
+    return 0;
+  }
+  std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
+  if (!idx2v6::Decompress(S.data(), S.size(), Out.data(), P.NThreads > 1 ? P.NThreads : 1, &Err))
+  {
+    fprintf(stderr, "decompress: %s\n", Err.c_str());
+    return 1;
+  }
+  return 0;
+}
 
 /* Parse the decode options */
 static void
@@ -165,6 +279,9 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
 
   // Parse the optional version (--version)
   OptVal(Argc, Argv, "--version", &P->Version);
+
+  // Bit-plane progressive files (1, default: v1.2) or one stream file (0: stream v6, the GPU codec's format)
+  OptVal(Argc, Argv, "--progressive", &P->Progressive);
   // Parse the wavelet (--wavelet cdf53|cdf97), only used by format version 1.1
   char Wavelet[16] = {};
   if (OptVal(Argc, Argv, "--wavelet", Wavelet))
@@ -288,6 +405,8 @@ Idx2App(int Argc, const char* Argv[])
   if (P.Action == action::Encode)
   {
     RemoveDir(idx2_PrintScratch("%s/%s/%s", P.OutDir, P.Meta.Name, P.Meta.Field));
+    if (P.Progressive == 0)
+      return EncodeV6(P);
     idx2_ExitIfError(SetParams(&Idx2, &P));
 
 #if VISUS_IDX2
@@ -339,6 +458,9 @@ Idx2App(int Argc, const char* Argv[])
   }
   else if (P.Action == action::Decode)
   {
+    std::vector<uint8_t> V6Bytes;
+    if (IsV6Stream(P.InputFile, &V6Bytes))
+      return DecodeV6(P, V6Bytes);
     idx2_ExitIfError(Init(&Idx2, P));
 
 #if VISUS_IDX2

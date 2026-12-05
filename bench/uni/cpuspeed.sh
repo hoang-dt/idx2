@@ -31,8 +31,11 @@ for TH in ${TH:-1 16}; do
       SZ=$(du -sb $T/w/$N | cut -f1)
       E6=(); D6=()
       for r in $(seq $R); do
+        rm -f $T/v6.bin $T/v6.raw
         t0=$(date +%s.%N)
         taskset -c $CS $CT e "$FILE" $NX $NY $NZ $TY $TOL $T/v6.bin $TH
+        t1=$(date +%s.%N)
+        rm -f $T/v6.raw
         t1=$(date +%s.%N)
         taskset -c $CS $CT d $T/v6.bin $T/v6.raw $TH > /dev/null
         t2=$(date +%s.%N)

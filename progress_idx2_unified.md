@@ -60,7 +60,13 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
       IDX2V6_DUMPU=<prefix> (per-unit exponent / tail bits / leaf-plane and tail hashes; bench/uni/ucmp.py).
   - [x] exponents: v5 BIC tables (kept). model: default model from the v1.2 training counts (bench/uni/v6prior.py ->
         Source/Core/idx2V6Prior.cpp), per-context absent / default (+ patched symbols) / stored by exact cost.
-  - [ ] CPU speed (1 / 16 threads) vs v1.2.
+  - [~] CPU speed vs v1.2 (idx2App --progressive 0 vs 1, same binary and mmap I/O, bench/uni/appspeed.sh,
+        results/uni/appspeed1.txt): 1 thread enc 0.84-1.04x, dec 0.97-1.16x; 16 threads enc 0.91-1.44x, dec 0.88-1.24x.
+        Weak: k12 1-thread encodes (Nyx 0.84, SCALE 0.86: the unit gather), SCALE 16-thread decode (0.88-0.93).
+        Done: one symbol pass per unit (keys replayed by the rANS pass), byte tables, SSE2 leaf frames, empty-unit
+        pre-pass, reciprocal rANS division, word-shifted payload copy, decoder lane bitmasks / 64-bit child-plane
+        updates / reciprocal weights; deterministic statistics. Rejected: brick-major unit order (slower), branchless
+        tails (slower at high rates), leaf planes inside the gather loop (2x slower gather).
   - [ ] sign symbols (Miranda).
 - [~] U3. GPU v6 encoder + decoder (Source/Cuda/idx2GpuV6.cuh + idx2GpuV6Frame.cuh, IDX2GPU_V6=0: v5). Every test
       point decodes to exactly v5's array (bench/uni/v6test.sh: 4 fields x k = 6..20). With the default model: sizes
@@ -74,13 +80,18 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         branch-free keys, entries two steps / records two rounds ahead, a byte record format, and no lambdas
         capturing the frame by reference (nvcc had put it on the stack: STACK 48). Rejected: a 64 KB global pext
         table (latency on the key chain: 2.4x slower).
-        Decode vs v5 0.93-1.06 (pinned single-copy model upload, prebuilt default-model tables); encode 0.82 (Nyx
-        k20) .. 0.99 (Hurricane / SCALE k16-20 ~0.88-0.92). Open: per-unit plane-sorted frames (study: -10..31%
-        warp steps, a format change), more chains (WARPFILL 4544: +3-8% at high rates), KEncode5 stack (80 B),
-        KRecordV6 histogram (326 of 687 us).
+        Baseline: bin/idx2GpuBench-m868 = master b868a51 built with ugpu_build.sh (bin/idx2GpuBench.master is a
+        differently built, slower binary: do not use). bench/uni/v6master.sh (v6 vs master v5, interleaved).
+        Recorded keys (KRecordV6 writes every symbol's compact key from the unit's symbol base B.Base[U], records =
+        key offset | last step | S0; KRansEncK6 streams them, keys / entries pipelined across rounds): rANS kernel
+        1323 -> 730 us (Nyx k20; v5 638), KRecordV6 645 -> 880 us. Decoder: the model bytes copied async and parsed
+        while the unit tables decode (host parse 125-270 us). vs master v5 (m868): encode 0.84 (Nyx k20) .. 0.99,
+        decode ~0.92 .. 1.09. Rejected: deeper in-round prefetch, unit-grab lookahead (slower), flat (frame, step)
+        key pass (same time), more warps (WARPFILL 3408/4544: mixed, +0.2% bytes). KRecordV6 is instruction bound
+        (647M warp instr vs v5 328M); KEncode5 L0 saturates the GPU (no overlap with the next level's lifting).
 - [ ] U4. GPU encoder + decoder of the v1.2 (progressive) format.
-- [ ] U5. One API / app: idx2App `--progressive 0|1` (CPU), GPU bench / library with the same switch; cross-decode
-      tests (CPU <-> GPU, both modes).
+- [~] U5. One API / app: idx2App `--progressive 0|1` (CPU; 0 writes the v6 stream as <field>.idx2, --decode sniffs
+      the magic "IDX2" vs v1 metadata text) [done]; GPU library switch; cross-decode tests (CPU <-> GPU, both modes).
 - [ ] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5; figures; PR.
 
 ## Log

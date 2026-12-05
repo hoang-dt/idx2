@@ -36,8 +36,33 @@ framed 32 at a time) and the histogram by compact key: 16-bit counters, two per 
 block per SM); a carry out of a counter (a returned 0xFFFF) is moved to the global histogram */
 constexpr int V6HistWords = (v6::NHKeys + 1) / 2;
 
+/* the key of step S of a frame (S0 <= S <= Last: a coded step) straight from its children's planes: the
+candidates (existing, not significant above B = Ps - S), the new ones (plane B) and, at the joint step, the refinement
+bits of those significant at Ps */
+__device__ __forceinline__ int
+V6StepKey(const v6_bits& Tb, uint32_t Lo, uint32_t Hi, uint32_t Ex, uint32_t Ref, int Ps, int Hc, int S, bool JR)
+{
+  const int B = Ps - S;
+  const uint32_t B4 = uint32_t(B + 1) * 0x01010101u; // (bytes: plane + 1)
+  const uint32_t SigA = (V6Bits4(__vcmpgtu4(Lo, B4)) | (V6Bits4(__vcmpgtu4(Hi, B4)) << 4)) & Ex;
+  const uint32_t New = (V6Bits4(__vcmpeq4(Lo, B4)) | (V6Bits4(__vcmpeq4(Hi, B4)) << 4)) & Ex;
+  const uint32_t Cand = Ex & ~SigA;
+  const int NC = __popc(Cand), Psb = v6::PlaneBucket(Ps);
+  const uint32_t V = V6Pext8(Tb, Cand, New);
+  if (JR && Hc == 0 && S == 1)
+    return v6::NHKeyS0 + v6::NHKeyS1 + (NC * v6::NPsb + Psb) * 256 + int(V | (V6Pext8(Tb, SigA, Ref) << NC));
+  if (S == 0)
+    return (Hc * v6::NPsb + Psb) * 508 + (1 << NC) - 4 + int(V);
+  return v6::NHKeyS0 + (((min(S, 3) - 1) * v6::NHc + Hc) * v6::NPsb + Psb) * 254 + (1 << NC) - 2 + int(V);
+}
+
+/* Keys != null: every frame's symbols (compact keys, steps S0 .. Last in order) go to Keys, a unit's from its symbol
+base B.Base[U] (KEncode5's counts) depth by depth; nothing is written past KeyCap (the host compares the total), and
+the record is the key offset | (Last + 1) << 32 | S0 << 39 (S0: the first step is implied) for KRansEncK6. Units are
+grabbed one ahead (the next grab's atomic in flight while a unit is processed). */
 __global__ void __launch_bounds__(1024)
-KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ctr, int JR)
+KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ctr, int JR, uint16_t* Keys,
+          uint64_t KeyCap, int Ahead, int Flat)
 {
   __shared__ int WQ[32][64];
   extern __shared__ unsigned Sm6[];
@@ -52,14 +77,18 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
   __syncthreads();
   const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
   const unsigned LtM = (1u << Lane) - 1u;
+  int Nx = 0;
+  if (Lane == 0 && Ahead)
+    Nx = atomicAdd(Ctr, 1);
   for (;;)
   {
-    int Ub = 0;
-    if (Lane == 0)
-      Ub = atomicAdd(Ctr, 1);
-    Ub = __shfl_sync(0xFFFFFFFFu, Ub, 0);
+    if (!Ahead && Lane == 0)
+      Nx = atomicAdd(Ctr, 1);
+    const int Ub = __shfl_sync(0xFFFFFFFFu, Nx, 0);
     if (Ub >= B.NU)
       break;
+    if (Lane == 0 && Ahead)
+      Nx = atomicAdd(Ctr, 1); // (the next unit)
     const int U = Ub;
     const int E = B.Exps[U];
     if (!E)
@@ -67,6 +96,7 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
     const uinfo Ui = B.UI[U];
     const tree_desc& T = Trees[Ui.Tree];
     const int H = T.Height;
+    uint64_t KRun = Keys ? B.Base[U] : 0; // the unit's next key
     for (int D = 0; D < H; ++D)
     {
       const uint64_t Base = GS[int64_t(D) * B.NU + U];
@@ -76,13 +106,97 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
       int* Qw = WQ[Wi];
       int Qn = 0;
       auto Frame = [&](int Cnt) {
+        v6_frame F;
+        int NK = 0, Last = -1, S0 = 0;
         if (Lane < Cnt)
         {
           const int Pk = Qw[Lane], N = Pk >> 8;
-          const v6_frame F = V6FrameOf(B, T, Ui, D, N);
-          Rec[Base + Run + Lane] = V6PackRec(F);
-          if (Hist)
-            V6HistFrame(*Tb, F, JR != 0, [&](int Key, uint32_t Ln) {
+          F = V6FrameOf(B, T, Ui, D, N);
+          if (!Keys)
+            Rec[Base + Run + Lane] = V6PackRec(F);
+          else
+          {
+            Last = V6Last(F, JR != 0);
+            S0 = __popc(F.Ex) == 1 ? 1 : 0;
+            NK = max(0, Last - S0 + 1);
+          }
+        }
+        uint32_t KO = 0;
+        bool WK = false;
+        int Inc = NK, TotK = 0;
+        uint64_t KB = KRun; // (the batch's first key)
+        if (Keys)
+        { // the frame's keys: after the batch's earlier frames
+#pragma unroll
+          for (int O = 1; O < 32; O <<= 1)
+          {
+            const int Y = __shfl_up_sync(0xFFFFFFFFu, Inc, O);
+            if (Lane >= O)
+              Inc += Y;
+          }
+          TotK = __shfl_sync(0xFFFFFFFFu, Inc, 31);
+          const uint64_t Ko = KRun + uint64_t(Inc - NK);
+          KO = uint32_t(Ko);
+          WK = Ko + uint64_t(NK) <= KeyCap;
+          KRun += uint64_t(TotK);
+          if (Lane < Cnt)
+            Rec[Base + Run + Lane] = uint64_t(KO) | (uint64_t(Last + 1) << 32) | (uint64_t(S0) << 39);
+        }
+        if (Flat && Keys)
+        { /* a lane per (frame, step) of the batch: keys coalesced, a run of equal keys counted once */
+          const bool WB = KB + uint64_t(TotK) <= KeyCap;
+          const uint32_t FLo = Lane < Cnt ? F.Lo : 0u, FHi = Lane < Cnt ? F.Hi : 0u, FEx = Lane < Cnt ? F.Ex : 0u;
+          const uint32_t FRef = Lane < Cnt ? F.Ref : 0u;
+          const int FPsHc = Lane < Cnt ? (F.Ps | (F.Hc << 8) | (S0 << 16)) : 0;
+          const int FSt = Inc - NK; // the frame's first key in the batch
+          for (int I0 = 0; I0 < TotK; I0 += 32)
+          {
+            const int I = I0 + Lane;
+            int Fo = 0; // the owner: the number of frames whose keys end at or before key I
+#pragma unroll
+            for (int St = 16; St > 0; St >>= 1)
+            {
+              const int C = __shfl_sync(0xFFFFFFFFu, Inc, Fo + St - 1);
+              if (C <= I)
+                Fo += St;
+            }
+            Fo = min(Fo, 31);
+            const uint32_t Lo = __shfl_sync(0xFFFFFFFFu, FLo, Fo), Hi = __shfl_sync(0xFFFFFFFFu, FHi, Fo);
+            const uint32_t Ex = __shfl_sync(0xFFFFFFFFu, FEx, Fo), Rf = __shfl_sync(0xFFFFFFFFu, FRef, Fo);
+            const int PsHc = __shfl_sync(0xFFFFFFFFu, FPsHc, Fo), St0 = __shfl_sync(0xFFFFFFFFu, FSt, Fo);
+            const bool Act = I < TotK;
+            const int S = ((PsHc >> 16) & 1) + (I - St0);
+            const int Key = Act ? V6StepKey(*Tb, Lo, Hi, Ex, Rf, PsHc & 0xFF, (PsHc >> 8) & 0xFF, S, JR != 0) : -1;
+            if (Act && WB)
+              Keys[KB + uint64_t(I)] = uint16_t(Key);
+            if (Hist)
+            {
+              const int Kp = __shfl_up_sync(0xFFFFFFFFu, Key, 1);
+              const bool Head = Act && (Lane == 0 || Key != Kp);
+              const unsigned Hm = __ballot_sync(0xFFFFFFFFu, Head);
+              if (Head)
+              {
+                const unsigned Above = Lane == 31 ? 0u : (Hm & ~((2u << Lane) - 1u));
+                const int End = Above ? __ffs(Above) - 1 : min(32, TotK - I0);
+                const uint32_t Ln = uint32_t(End - Lane);
+                const uint32_t Sh = 16u * uint32_t(Key & 1);
+                const uint32_t Old = atomicAdd(&Hw[Key >> 1], Ln << Sh);
+                if (((Old >> Sh) & 0xFFFFu) + Ln > 0xFFFFu)
+                {
+                  if (!Sh)
+                    atomicSub(&Hw[Key >> 1], 1u << 16);
+                  atomicAdd(&Hist[Key], 65536u);
+                }
+              }
+            }
+          }
+        }
+        if (!(Flat && Keys) && Lane < Cnt && (Hist || WK))
+        {
+          uint32_t Kw = KO;
+          V6HistFrame(*Tb, F, JR != 0, [&](int Key, uint32_t Ln) {
+            if (Hist)
+            {
               const uint32_t Sh = 16u * uint32_t(Key & 1);
               const uint32_t Old = atomicAdd(&Hw[Key >> 1], Ln << Sh);
               if (((Old >> Sh) & 0xFFFFu) + Ln > 0xFFFFu)
@@ -91,7 +205,11 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
                   atomicSub(&Hw[Key >> 1], 1u << 16);
                 atomicAdd(&Hist[Key], 65536u);
               }
-            });
+            }
+            if (WK)
+              for (uint32_t J = 0; J < Ln; ++J)
+                Keys[Kw++] = uint16_t(Key);
+          });
         }
         Run += Cnt;
       };
@@ -566,6 +684,133 @@ KRansEncR6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uin
     Pb = Pc;
     HasB = HasC;
     RecB = RecC;
+  }
+  States[int64_t(Wp) * 32 + Lane] = X;
+  int SbT;
+  WarpExcl(31 - __clz(X), &SbT);
+  if (Lane == 0)
+  {
+    NWords[Wp] = uint32_t((Words + S1) - WP);
+    B.NSteps[Wp] = uint32_t(SbT);
+    if (B.Dbg)
+    {
+      B.Dbg[int64_t(Wp) * 3 + 1] = (unsigned long long)(clock64() - C0);
+      B.Dbg[int64_t(Wp) * 3] = NStepW | (NRound << 32);
+    }
+  }
+}
+
+/* the key of step S of a lane's frame (keys KO .. KO + Last - S0 for the steps S0 .. Last), -1: no symbol */
+__device__ __forceinline__ int
+V6KeyAt(const uint16_t* Keys, uint32_t KO, int S0, int Last, int S)
+{
+  return (S >= S0 && S <= Last) ? int(__ldg(&Keys[KO + uint32_t(S - S0)])) : -1;
+}
+
+/* rANS encoder over recorded keys (KRecordV6 with Keys): KRansEncR6's order. Rounds are short (a few steps), so the
+loads are pipelined across rounds: the records two rounds ahead, the next round's first keys during this round, the
+table entries of a round's first steps at its start and the later steps' keys / entries a few steps ahead */
+__global__ void __launch_bounds__(128)
+KRansEncK6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
+           int NDepth, const uint64_t* Rec, const uint16_t* Keys)
+{
+  constexpr int KD = 8, ED = 4;
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= B.NW)
+    return;
+  const long long C0 = clock64();
+  const int U0 = B.WarpU[Wp], U1 = B.WarpU[Wp + 1];
+  const uint64_t S1 = ChainSym(B.Base, B.Tot, B.NU, U1);
+  uint16_t* WP = Words + S1;
+  uint32_t X = 0x80000000u | GetRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
+  const uint32_t BaseL = Lane < NDepth ? GS[int64_t(Lane) * B.NU + U0] : 0;
+  const int NfL = Lane < NDepth ? int(GS[int64_t(Lane) * B.NU + U1] - BaseL) : 0;
+  int2 Pa = V6PrevRound(make_int2(NDepth, 0), NfL);
+  int2 Pb = Pa.x >= 0 ? V6PrevRound(Pa, NfL) : make_int2(-1, 0);
+  uint64_t RecA = 0, RecB = 0;
+  bool HasA = false, HasB = false;
+  if (Pa.x >= 0)
+  {
+    const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, Pa.x);
+    const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, BaseL, Pa.x);
+    HasA = 32 * Pa.y + Lane < Nf;
+    RecA = HasA ? __ldg(&Rec[uint64_t(Bs) + 32 * Pa.y + Lane]) : 0;
+  }
+  if (Pb.x >= 0)
+  {
+    const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, Pb.x);
+    const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, BaseL, Pb.x);
+    HasB = 32 * Pb.y + Lane < Nf;
+    RecB = HasB ? __ldg(&Rec[uint64_t(Bs) + 32 * Pb.y + Lane]) : 0;
+  }
+  /* round A (being coded) and round B (next): key offset, first step, last step, longest frame, first keys */
+  uint32_t KOa = uint32_t(RecA), KOb = uint32_t(RecB);
+  int La = HasA ? int((RecA >> 32) & 63u) - 1 : -1, S0a = int((RecA >> 39) & 1u);
+  int Lb = HasB ? int((RecB >> 32) & 63u) - 1 : -1, S0b = int((RecB >> 39) & 1u);
+  int MLa = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(La + 1))) - 1;
+  int MLb = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Lb + 1))) - 1;
+  int Ka[KD], Kb[KD];
+  uint4 Ea[ED];
+#pragma unroll
+  for (int J = 0; J < KD; ++J)
+    Ka[J] = V6KeyAt(Keys, KOa, S0a, La, MLa - J);
+#pragma unroll
+  for (int J = 0; J < KD; ++J)
+    Kb[J] = V6KeyAt(Keys, KOb, S0b, Lb, MLb - J);
+#pragma unroll
+  for (int J = 0; J < ED; ++J)
+    Ea[J] = __ldg(&ETab[max(Ka[J], 0)]);
+  unsigned long long NStepW = 0, NRound = 0; // (debug: IDX2GPU_WARPSTAT)
+  while (Pa.x >= 0)
+  {
+    const int2 Pc = Pb.x >= 0 ? V6PrevRound(Pb, NfL) : make_int2(-1, 0);
+    uint64_t RecC = 0;
+    bool HasC = false;
+    if (Pc.x >= 0)
+    { // two rounds ahead
+      const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, Pc.x);
+      const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, BaseL, Pc.x);
+      HasC = 32 * Pc.y + Lane < Nf;
+      RecC = HasC ? __ldg(&Rec[uint64_t(Bs) + 32 * Pc.y + Lane]) : 0;
+    }
+    NStepW += unsigned(MLa + 1);
+    ++NRound;
+    for (int S = MLa; S >= 0; --S)
+    {
+      const uint4 En = __ldg(&ETab[max(Ka[ED], 0)]);
+      const int Kn = V6KeyAt(Keys, KOa, S0a, La, S - KD);
+      RansStepE(Ka[0] >= 0, Ea[0], X, WP, LtM);
+#pragma unroll
+      for (int J = 0; J + 1 < KD; ++J)
+        Ka[J] = Ka[J + 1];
+      Ka[KD - 1] = Kn;
+#pragma unroll
+      for (int J = 0; J + 1 < ED; ++J)
+        Ea[J] = Ea[J + 1];
+      Ea[ED - 1] = En;
+    }
+    /* B becomes the coded round (its first keys are loaded), C the next */
+    KOa = KOb;
+    La = Lb;
+    S0a = S0b;
+    MLa = MLb;
+#pragma unroll
+    for (int J = 0; J < KD; ++J)
+      Ka[J] = Kb[J];
+#pragma unroll
+    for (int J = 0; J < ED; ++J)
+      Ea[J] = __ldg(&ETab[max(Ka[J], 0)]);
+    KOb = uint32_t(RecC);
+    Lb = HasC ? int((RecC >> 32) & 63u) - 1 : -1;
+    S0b = int((RecC >> 39) & 1u);
+    MLb = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Lb + 1))) - 1;
+#pragma unroll
+    for (int J = 0; J < KD; ++J)
+      Kb[J] = V6KeyAt(Keys, KOb, S0b, Lb, MLb - J);
+    Pa = Pb;
+    Pb = Pc;
   }
   States[int64_t(Wp) * 32 + Lane] = X;
   int SbT;

@@ -8736,6 +8736,12 @@ struct codec_impl
   uint32_t* DNSteps = nullptr;
   uint32_t* DGS = nullptr;     // encoder: exclusive scan of NFu (depth-major): a unit's first record of a depth
   uint64_t* DRec = nullptr;    // one record per frame
+  uint16_t* DKeys6 = nullptr;  // v6: every symbol's compact key (KRecordV6 -> KRansEncK6)
+  size_t KeyCap6 = 0;
+  uint32_t* DKeyCtr6 = nullptr;
+  bool V6Keys = !(getenv("IDX2GPU_V6KEYS") && atoi(getenv("IDX2GPU_V6KEYS")) == 0);
+  int RecAhead = getenv("IDX2GPU_RECAHEAD") ? atoi(getenv("IDX2GPU_RECAHEAD")) : 0; // KRecordV6: grab units one ahead
+  int RecFlat = getenv("IDX2GPU_RECFLAT") ? atoi(getenv("IDX2GPU_RECFLAT")) : 1; // KRecordV6: a lane per (frame, step)
   int* DRecCtr = nullptr;      // KRecordV's unit counter
   uint32_t* DNFu = nullptr;    // frames per depth of each unit, depth-major (KEncode5)
   int NFuDepths = 0;           // the trees' largest height (depths with internal nodes)
@@ -8876,7 +8882,37 @@ struct codec_impl
     CK(cudaMalloc(&DRecCtr, 4));
     return true;
   }
-  bool LaunchRecordV(cudaStream_t S)
+  /* KRecordV6 (Hist null: the records and keys only, a second run when the first's keys did not fit) */
+  bool LaunchRecordV6(cudaStream_t S, unsigned* Hist, uint64_t NeedKeys)
+  {
+    static int NSMv = 0;
+    if (!NSMv)
+    {
+      int Dev = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&NSMv, cudaDevAttrMultiProcessorCount, Dev);
+    }
+    const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
+    if (V6Keys)
+    {
+      const size_t Want = std::max<size_t>(size_t(NeedKeys), RecCap * 2) + 1024;
+      if (Want > KeyCap6 && (NeedKeys || !DKeys6))
+      {
+        cudaFree(DKeys6);
+        KeyCap6 = std::max(Want, KeyCap6 + KeyCap6 / 4);
+        CK(cudaMalloc(&DKeys6, KeyCap6 * 2));
+      }
+    }
+    if (!Hist)
+      CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+    const size_t Sm6 = size_t(V6HistWords) * 4 + V6Pad16(sizeof(v6_bits)) + TS;
+    CK(cudaFuncSetAttribute(KRecordV6, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm6)));
+    KRecordV6<<<unsigned(NSMv), 1024, Sm6, S>>>(BfsArgs(), Hist, DGS, DRec, DRecCtr, V6JR, V6Keys ? DKeys6 : nullptr,
+                                                  uint64_t(KeyCap6), RecAhead, RecFlat);
+    CK(cudaGetLastError());
+    return true;
+  }
+  bool LaunchRecordV(cudaStream_t S, uint64_t NeedKeys = 0)
   {
     const int NU = Plan.Desc.NUnits;
     const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
@@ -8907,14 +8943,9 @@ struct codec_impl
     GSReady = false;
     if (!RecZeroed)
       CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+    static const bool V6NoHist = getenv("IDX2GPU_V6NOHIST") != nullptr; // (debug: KRecordV6 timing without the histogram)
     if (V6)
-    {
-      const size_t Sm6 = size_t(V6HistWords) * 4 + V6Pad16(sizeof(v6_bits)) + TS;
-      CK(cudaFuncSetAttribute(KRecordV6, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm6)));
-      KRecordV6<<<unsigned(NSMv), 1024, Sm6, S>>>(BfsArgs(), DHist6, DGS, DRec, DRecCtr, V6JR);
-      CK(cudaGetLastError());
-      return true;
-    }
+      return LaunchRecordV6(S, V6NoHist ? nullptr : DHist6, NeedKeys);
     const size_t Sm = HistN * 4 + TS;
     CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
@@ -9068,8 +9099,10 @@ struct codec_impl
       }
       if (RansV)
       { // the frames from the node planes: lists per (warp, depth), records, histogram (no recorded symbols)
-        if (!PreRec && !LaunchRecordV(S))
+        if (!PreRec && !LaunchRecordV(S, Tot))
           return false;
+        if (PreRec && V6 && V6Keys && Tot > KeyCap6 && !LaunchRecordV6(S, nullptr, Tot))
+          return false; // (the keys did not fit: records and keys again)
       }
       else if (OldRec)
         KBfs<false><<<unsigned((NW + 3) / 4), 128, TS, S>>>(Ba);
@@ -9165,7 +9198,10 @@ struct codec_impl
       bfs_args Ba = BfsArgs();
       Ba.Carry = Payload;
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
-      if (V6)
+      if (V6 && V6Keys)
+        KRansEncK6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
+                                                          DKeys6);
+      else if (V6)
         KRansEncR6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
                                                           V6JR);
       else if (RansV)
@@ -9540,8 +9576,46 @@ struct codec_impl
     }
   }
   /* decoder: the model region of a v6 stream (v5's warp directory, then per possible context a table: idx2V6.h) */
-  bool ParseModel6(const std::vector<uint8_t>& M, cudaStream_t S)
+  bool ParseModel6(const std::vector<uint8_t>& Mv, cudaStream_t S)
   {
+    return ParseModel6(Mv.data(), Mv.size(), S);
+  }
+  /* the model bytes of a v6 stream copied to pinned memory on S (Decompress parses them while the unit tables decode) */
+  uint8_t* HPinM6 = nullptr;
+  size_t HPinM6Cap = 0;
+  cudaEvent_t EvM6 = nullptr;
+  bool CopyModel6(const uint8_t* DM, size_t Bytes, cudaStream_t S)
+  {
+    if (Bytes > HPinM6Cap)
+    {
+      if (HPinM6)
+        cudaFreeHost(HPinM6);
+      HPinM6Cap = Bytes + (64 << 10);
+      if (cudaMallocHost(&HPinM6, HPinM6Cap) != cudaSuccess)
+      {
+        HPinM6 = nullptr;
+        HPinM6Cap = 0;
+        Err = "pinned allocation failed";
+        return false;
+      }
+    }
+    if (!EvM6)
+      CK(cudaEventCreateWithFlags(&EvM6, cudaEventDisableTiming));
+    if (Bytes)
+      CK(cudaMemcpyAsync(HPinM6, DM, Bytes, cudaMemcpyDeviceToHost, S));
+    CK(cudaEventRecord(EvM6, S));
+    return true;
+  }
+  bool ParseModel6(const uint8_t* MData, size_t MSize, cudaStream_t S)
+  {
+    struct model_bytes
+    {
+      const uint8_t* D;
+      size_t N;
+      size_t size() const { return N; }
+      const uint8_t* data() const { return D; }
+      uint8_t operator[](size_t I) const { return D[I]; }
+    } M{ MData, MSize };
     static const bool HostT = getenv("IDX2GPU_HOSTT") != nullptr;
     const double T0 = HostT ? NowS() : 0;
     size_t Pos = 0;
@@ -10489,16 +10563,13 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
       return false;
   }
   else if (Hd.Version == 6)
-  {
+  { /* the model bytes to the host now, parsed below while the unit tables decode */
     if (uint32_t(Hd.Reserved6[0]) != v6::PriorHash)
     {
       C.Err = "v6 stream coded with another default model";
       return false;
     }
-    std::vector<uint8_t> M(Hd.ModelBytes);
-    if (Hd.ModelBytes && cudaMemcpy(M.data(), DComp + Hd.ModelOffset, Hd.ModelBytes, cudaMemcpyDeviceToHost) != cudaSuccess)
-      return false;
-    if (!C.ParseModel6(M, S))
+    if (!C.CopyModel6(DComp + Hd.ModelOffset, size_t(Hd.ModelBytes), S))
       return false;
   }
   else if (Hd.Version != 4)
@@ -10549,6 +10620,11 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
   KSegTablesDec<<<(NSeg + 127) / 128, 128, 0, S>>>(Tab, C.DTopBits, C.DSegOff, NU, NSeg, C.DExps, C.DTot);
   TmpBytes = C.CubTmpBytes;
   cub::DeviceScan::ExclusiveScan(C.DCubTmp, TmpBytes, C.DTot, C.DUnitOff, cuda::std::plus<>{}, uint64_t(0), NU, S);
+  if (Hd.Version == 6)
+  { // (the unit tables are decoding on S meanwhile)
+    if (cudaEventSynchronize(C.EvM6) != cudaSuccess || !C.ParseModel6(C.HPinM6, size_t(Hd.ModelBytes), S))
+      return false;
+  }
   bool Ok = Hd.F32Transform ? C.DecodeT<float>(DOut, DComp, S)
           : C.UseDf64(getenv("IDX2GPU_DF64D")) ? C.DecodeT<df64>(DOut, DComp, S)
                              : C.DecodeT<double>(DOut, DComp, S);

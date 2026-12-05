@@ -1,5 +1,6 @@
 #!/bin/bash
-# v6 vs v5 on the GPU: decoded arrays identical, bytes, enc/dec GB/s: v6test.sh <idx2GpuBench> [reps] (env KS, FIELDS)
+# v6 vs v5 on the GPU: decoded arrays identical, bytes, enc/dec GB/s: v6test.sh <idx2GpuBench> [reps] (env KS, FIELDS;
+# V6ENV="VAR=x ...": env of the v6 run only)
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; B=$1; R=${2:-3}
 KS=${KS:-"6 12 20"}
 EB=$(python3 -I -c "print(' '.join(repr(2.0**-k) for k in [$(echo $KS | tr ' ' ',')]))")
@@ -12,7 +13,7 @@ F_s="$D/scale-T-[1200-1200-98]-Float32.raw 1200 1200 98 f32"
 for F in ${FIELDS:-h m n s}; do
   eval A=\$F_$F
   IDX2GPU_V6=0 IDX2GPU_DUMP=$T/a $B $A $R -1 $EB > $T/a.json
-  IDX2GPU_DUMP=$T/b $B $A $R -1 $EB > $T/b.json
+  env $V6ENV IDX2GPU_DUMP=$T/b $B $A $R -1 $EB > $T/b.json
   python3 -I - $T $F <<'PY'
 import json, sys, filecmp
 T, F = sys.argv[1], sys.argv[2]
