@@ -133,8 +133,11 @@ struct uni_study
   u64 Signs = 0, Ref = 0, RefJ = 0, NUnits = 0, NFrames = 0;
   u64 StepsA = 0, StepsA0 = 0, StepsB = 0;
   /* warp simulation */
-  std::vector<std::vector<u8>> WA, WA0, WB;
+  std::vector<std::vector<u8>> WA, WA0, WB, WEp;
   u64 WarpSyms = 0, RoundA = 0, RoundA0 = 0, RoundB = 0, NWarps = 0;
+  u64 RoundAEp = 0, RoundAIdeal = 0, LaneStepsA = 0; // A with the frames of a depth sorted by plane / by steps
+  u64 RoundAUnit = 0;                                 // ... sorted by plane within each unit
+  std::vector<std::vector<u32>> WSeg;                 // per depth: the start of each unit's frames
   int Level = 0;
   std::array<u64, 16> UnitsPerLevel = {};
 
@@ -155,6 +158,49 @@ struct uni_study
     };
     if (WarpSyms)
       ++NWarps;
+    for (size_t D = 0; D < WA.size(); ++D)
+    { /* sorted by plane (descending, stable), and by steps (descending: the best packing) */
+      std::vector<std::pair<int, int>> V; // (key, steps)
+      for (size_t I = 0; I < WA[D].size(); ++I)
+      {
+        V.push_back({ -int(WEp[D][I]), int(WA[D][I]) });
+        LaneStepsA += WA[D][I];
+      }
+      std::stable_sort(V.begin(), V.end(), [](const std::pair<int, int>& X, const std::pair<int, int>& Y) { return X.first < Y.first; });
+      for (size_t I = 0; I < V.size(); I += 32)
+      {
+        int M = 0;
+        for (size_t J = I; J < Min(V.size(), I + 32); ++J)
+          M = Max(M, V[J].second);
+        RoundAEp += u64(M);
+      }
+      { /* sorted by plane within each unit */
+        std::vector<std::pair<int, int>> U2;
+        const std::vector<u32>& Sg = WSeg[D];
+        for (size_t K = 0; K < Sg.size(); ++K)
+        {
+          const size_t A0 = Sg[K], A1 = K + 1 < Sg.size() ? Sg[K + 1] : WA[D].size();
+          std::vector<std::pair<int, int>> Seg;
+          for (size_t I = A0; I < A1; ++I)
+            Seg.push_back({ -int(WEp[D][I]), int(WA[D][I]) });
+          std::stable_sort(Seg.begin(), Seg.end(), [](const std::pair<int, int>& X, const std::pair<int, int>& Y) { return X.first < Y.first; });
+          U2.insert(U2.end(), Seg.begin(), Seg.end());
+        }
+        for (size_t I = 0; I < U2.size(); I += 32)
+        {
+          int M = 0;
+          for (size_t J = I; J < Min(U2.size(), I + 32); ++J)
+            M = Max(M, U2[J].second);
+          RoundAUnit += u64(M);
+        }
+        WSeg[D].clear();
+      }
+      std::vector<int> W(WA[D].begin(), WA[D].end());
+      std::sort(W.begin(), W.end(), [](int X, int Y) { return X > Y; });
+      for (size_t I = 0; I < W.size(); I += 32)
+        RoundAIdeal += u64(W[I]);
+      WEp[D].clear();
+    }
     Rounds(WA, &RoundA);
     Rounds(WA0, &RoundA0);
     Rounds(WB, &RoundB);
@@ -175,6 +221,9 @@ struct uni_study
     A.Cost(&E, &H, &S, &Nc, &Tb);
     fprintf(Out, "A  syms %llu ent %.0f huf %.0f ctx %d tab %lld steps %llu rounds %llu\n", (unsigned long long)S, E,
             H, Nc, (long long)Tb, (unsigned long long)StepsA, (unsigned long long)RoundA);
+    fprintf(Out, "AR rounds %llu byplane %llu ideal %llu lanesteps %llu unitplane %llu\n", (unsigned long long)RoundA,
+            (unsigned long long)RoundAEp, (unsigned long long)RoundAIdeal, (unsigned long long)LaneStepsA,
+            (unsigned long long)RoundAUnit);
     A0.Cost(&E, &H, &S, &Nc, &Tb);
     fprintf(Out, "A0 syms %llu ent %.0f huf %.0f ctx %d tab %lld steps %llu rounds %llu\n", (unsigned long long)S, E,
             H, Nc, (long long)Tb, (unsigned long long)StepsA0, (unsigned long long)RoundA0);
@@ -338,10 +387,13 @@ UniStudyNode(tree_ctx& C, int Depth, int Node, int Ps)
   if (int(U.WA.size()) <= Depth)
   {
     U.WA.resize(Depth + 1);
+    U.WEp.resize(Depth + 1);
+    U.WSeg.resize(Depth + 1);
     U.WA0.resize(Depth + 1);
     U.WB.resize(Depth + 1);
   }
   U.WA[Depth].push_back(u8(Min(StA, 255)));
+  U.WEp[Depth].push_back(u8(Ps));
   U.WA0[Depth].push_back(u8(Min(StA0, 255)));
   U.WB[Depth].push_back(u8(Min(StB, 255)));
   U.WarpSyms += StB;
@@ -371,6 +423,19 @@ UniStudyUnit(tree_ctx& C, int P)
     ++U.Signs;
     U.Ref += u64(P);
     return;
+  }
+  for (size_t D = 0; D < U.WA.size(); ++D)
+    U.WSeg[D].push_back(u32(U.WA[D].size()));
+  if (U.WA.size() < 12)
+  { // (depths not seen yet: their segment lists start with this unit)
+    const size_t D0 = U.WA.size();
+    U.WA.resize(12);
+    U.WA0.resize(12);
+    U.WB.resize(12);
+    U.WEp.resize(12);
+    U.WSeg.resize(12);
+    for (size_t D = D0; D < 12; ++D)
+      U.WSeg[D].push_back(0);
   }
   UniStudyNode(C, 0, 0, P);
   if (U.WarpSyms >= 3600)
