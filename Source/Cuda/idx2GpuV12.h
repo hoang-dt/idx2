@@ -22,4 +22,10 @@ namespace idx2gpu
 bool
 EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& P, cudaStream_t S, std::string* Err);
 
+/* Idx2 read from the metadata (Init); decodes the whole volume (P.DecodeTolerance: coarser precision) into DOut
+(device, Idx2->DType samples). Times (ms, optional): reading the chunks on the host, the GPU work. */
+bool
+DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DOut, cudaStream_t S, std::string* Err,
+          double* HostMs = nullptr, double* GpuMs = nullptr);
+
 } // namespace idx2gpu

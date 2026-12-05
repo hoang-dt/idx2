@@ -5,9 +5,11 @@
 #include "../Core/idx2BrickCoder.h"
 #include "../Core/idx2Common.h"
 #include "../Core/idx2Container12.h"
+#include "../Core/idx2Decode.h"
 #include "../Core/idx2Encode.h"
 #include "../Core/idx2Lookup.h"
 
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <vector>
@@ -171,6 +173,111 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
     return false;
   }
   return true;
+}
+
+bool
+DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DOut, cudaStream_t S, std::string* Err,
+          double* HostMs, double* GpuMs)
+{
+  using namespace idx2;
+  if (!IsV12(Idx2) || Idx2.SigCoder != 2 || !Idx2.GlobalTransform || Idx2.BitPlanesPerChunk != 1)
+  {
+    *Err = "GPU progressive decoding: v1.2 with Huffman significance coding, the global transform and 1 bit plane per "
+           "chunk only";
+    return false;
+  }
+  const auto T0 = std::chrono::steady_clock::now();
+  v12_decode_job Jb;
+  Jb.AllocBytes = [&](size_t N) { return (u8*)C.V12HostBuffer(N); }; // (pinned, reused)
+  if (ErrorExists(V12DecodeJob(Idx2, P, &Jb)))
+  {
+    *Err = "reading the chunks failed";
+    return false;
+  }
+  const sig_model* M = Idx2.SigModel;
+  if (!M)
+  {
+    *Err = "no significance model";
+    return false;
+  }
+  v12_dec_desc J;
+  J.Dims[0] = Idx2.Dims3.X;
+  J.Dims[1] = Idx2.Dims3.Y;
+  J.Dims[2] = Idx2.Dims3.Z;
+  J.F64 = Idx2.DType == dtype::float64;
+  /* the transform precision: the encoder's at the encoded precision, else decided again (DecodeV11Global) */
+  const f64 Tolerance = Max(Idx2.Tolerance, P.DecodeTolerance);
+  J.F32 = (Idx2.F32Transform >= 0 && !(P.DecodeTolerance > Idx2.Tolerance))
+            ? Idx2.F32Transform == 1
+            : UseF32Transform(Tolerance, Idx2.ValueRange.Max - Idx2.ValueRange.Min, J.F64, true);
+  J.SepAxes = Idx2.SeparableAxes;
+  J.SepPasses = Idx2.SeparablePasses;
+  J.NLevels = Idx2.NLevels;
+  J.SepBrick = 32;
+  for (int A = 0; A < 3; ++A)
+  {
+    J.BrickDims[A] = Idx2.BrickDims3[A];
+    if (Idx2.SeparableAxes & (1 << A))
+      J.SepBrick = Idx2.BrickDims3[A];
+  }
+  J.Center = Idx2.Center;
+  J.RecOffset = Idx2.RecOffset;
+  J.Rounding64 = Idx2.Rounding64;
+  J.MinBitPlane = Idx2.MinBitPlane;
+  J.CutDec = Jb.CutDec;
+  std::vector<uint8_t> Has(SigNCtxAll), MaxLen(SigNCtxAll);
+  for (int Cx = 0; Cx < SigNCtxAll; ++Cx)
+  {
+    Has[size_t(Cx)] = M->Has[Cx] ? 1 : 0;
+    MaxLen[size_t(Cx)] = M->MaxLen[Cx];
+  }
+  J.Has = Has.data();
+  J.MaxLen = MaxLen.data();
+  J.TabOff = M->TabOff;
+  J.Tab = M->Tab.data();
+  J.NTab = M->Tab.size();
+  J.AnySign = M->AnySign ? 1 : 0;
+  J.JointRef = M->JointRef ? 1 : 0;
+  J.Bytes = Jb.BytesPtr;
+  J.NBytes = Jb.NBytes;
+  const size_t NU = Jb.Units.size();
+  std::vector<int8_t> UL(NU), US(NU);
+  std::vector<int> UB(3 * NU);
+  std::vector<uint16_t> UV(NU);
+  for (size_t I = 0; I < NU; ++I)
+  {
+    const v12_decode_job::unit& U = Jb.Units[I];
+    UL[I] = U.Level;
+    US[I] = U.Subband;
+    UB[3 * I] = U.Brick3.X;
+    UB[3 * I + 1] = U.Brick3.Y;
+    UB[3 * I + 2] = U.Brick3.Z;
+    UV[I] = U.V;
+  }
+  J.NUnits = int(NU);
+  J.ULevel = UL.data();
+  J.USb = US.data();
+  J.UBrick3 = UB.data();
+  J.UV = UV.data();
+  J.NTasks = int(Jb.TaskKeyHi.size());
+  J.TaskUnit0 = Jb.TaskUnit0.data();
+  J.TaskKeyHi = Jb.TaskKeyHi.data();
+  J.TaskKeyLo = Jb.TaskKeyLo.data();
+  J.TaskKey0 = Jb.TaskKey0.data();
+  J.KeyOff = Jb.KeyOff.data();
+  J.KeyBit = Jb.KeyBit.data();
+  J.NKeys = int(Jb.KeyOff.size());
+  const auto T1 = std::chrono::steady_clock::now();
+  const bool Ok = C.V12Decode(J, DOut, S);
+  cudaStreamSynchronize(S);
+  const auto T2 = std::chrono::steady_clock::now();
+  if (HostMs)
+    *HostMs = std::chrono::duration<double, std::milli>(T1 - T0).count();
+  if (GpuMs)
+    *GpuMs = std::chrono::duration<double, std::milli>(T2 - T1).count();
+  if (!Ok)
+    *Err = C.Error();
+  return Ok;
 }
 
 } // namespace idx2gpu

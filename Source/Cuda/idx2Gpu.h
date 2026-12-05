@@ -23,6 +23,46 @@ namespace idx2gpu
 
 struct codec_impl;
 
+/* progressive (v1.2) decoding (DecodeV12 in idx2GpuV12.h builds it from the files): the layout, the
+dequantization, the significance model and the work (v12_decode_job of idx2Decode.h: tasks = brick groups whose
+bricks continue each other's plane streams) */
+struct v12_dec_desc
+{
+  int Dims[3] = { 0, 0, 0 };
+  bool F64 = false;      // float64 samples
+  bool F32 = true;       // the encoder's transform precision (F32Transform)
+  int SepAxes = 0, SepPasses = 0, NLevels = 0, SepBrick = 0;
+  int BrickDims[3] = { 0, 0, 0 };
+  double Center = 0, RecOffset = 0;
+  int Rounding64 = 0, MinBitPlane = 0, CutDec = 0;
+  /* the model: per context (SigNCtxAll) codes or raw, the longest code, the decoding table's offset; the tables */
+  const uint8_t* Has = nullptr;
+  const uint8_t* MaxLen = nullptr;
+  const uint32_t* TabOff = nullptr;
+  const uint16_t* Tab = nullptr;
+  size_t NTab = 0;
+  int AnySign = 0, JointRef = 0;
+  /* the chunks (8-aligned, 16 zero bytes at the end) */
+  const uint8_t* Bytes = nullptr;
+  size_t NBytes = 0;
+  /* the units (bricks of a level's subband) in task order: level, subband (the CPU's index), brick, exponent */
+  int NUnits = 0;
+  const int8_t* ULevel = nullptr;
+  const int8_t* USb = nullptr;
+  const int* UBrick3 = nullptr; // x, y, z per unit
+  const uint16_t* UV = nullptr;
+  /* tasks: first unit (NTasks + 1), plane keys KeyHi .. KeyLo, first key entry (NTasks + 1); per key entry the
+  chunk's offset in Bytes and the group's first bit (-1: none) */
+  int NTasks = 0;
+  const int* TaskUnit0 = nullptr;
+  const int16_t* TaskKeyHi = nullptr;
+  const int16_t* TaskKeyLo = nullptr;
+  const int* TaskKey0 = nullptr;
+  const uint64_t* KeyOff = nullptr;
+  const int64_t* KeyBit = nullptr;
+  int NKeys = 0;
+};
+
 class codec
 {
 public:
@@ -52,6 +92,10 @@ public:
   bool V12Code(const uint8_t* Has, const uint8_t* Len, const uint16_t* Code, int AnySign, int JointRef,
                const uint8_t* ULevel, const uint8_t* USb, const uint64_t* UBrick, const int* Order,
                std::vector<uint8_t>* Rec, std::vector<uint64_t>* Off, cudaStream_t S);
+  /* progressive (v1.2) decoding into DOut (device, float or double samples); V12HostBuffer: a pinned buffer of at
+  least N bytes for the chunks (owned by the codec, reused) */
+  bool V12Decode(const v12_dec_desc& J, void* DOut, cudaStream_t S);
+  uint8_t* V12HostBuffer(size_t N);
 
 private:
   codec_impl* I;

@@ -184,6 +184,120 @@ EncodeGpuV12(idx2_file* Idx2, params P)
 }
 #endif
 
+#if IDX2_HAVE_GPU
+/* --gpu --decode: device output -> the file of the CPU decoder (OutFile) */
+static int
+WriteGpuOutput(const void* DOut, const v3i& Dims3, dtype DType, cstr OutFile)
+{
+  mmap_volume OutVol;
+  if (ErrorExists(MapVolume(OutFile, Dims3, DType, &OutVol, map_mode::Write)))
+  {
+    fprintf(stderr, "cannot map %s\n", OutFile);
+    return 1;
+  }
+  printf("writing output volume to %s\n", OutFile);
+  const size_t Bytes = size_t(Prod<i64>(Dims3)) * size_t(SizeOf(DType));
+  const bool Ok = cudaMemcpy(OutVol.Vol.Buffer.Data, DOut, Bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+  Unmap(&OutVol);
+  return Ok ? 0 : 1;
+}
+
+/* --gpu --decode, progressive on: v1.2 files decoded on the GPU (whole volume) */
+static int
+DecodeGpuV12(const idx2_file& Idx2, const params& P)
+{
+  if (P.OutMode != params::out_mode::RegularGridFile)
+  {
+    fprintf(stderr, "--gpu decoding writes a raw file only\n");
+    return 1;
+  }
+  const v3i D3 = Idx2.Dims3;
+  if (P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
+    fprintf(stderr, "--gpu: --downsampling is ignored (full resolution)\n");
+  const size_t Bytes = size_t(Prod<i64>(D3)) * size_t(SizeOf(Idx2.DType));
+  void* DOut = nullptr;
+  if (cudaMalloc(&DOut, Bytes) != cudaSuccess)
+  {
+    fprintf(stderr, "cudaMalloc failed\n");
+    return 1;
+  }
+  idx2gpu::codec C;
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  std::string Err;
+  double HostMs = 0, GpuMs = 0;
+  const bool Ok = idx2gpu::DecodeV12(C, Idx2, P, DOut, S, &Err, &HostMs, &GpuMs);
+  if (!Ok)
+  {
+    cudaFree(DOut);
+    fprintf(stderr, "GPU progressive decode: %s\n", Err.c_str());
+    return 1;
+  }
+  if (getenv("IDX2GPU_V12REPS"))
+  { // timing: decode again (the plan and the files are cached)
+    const int Reps = atoi(getenv("IDX2GPU_V12REPS"));
+    for (int R = 0; R < Reps; ++R)
+    {
+      double H = 0, G = 0;
+      idx2gpu::DecodeV12(C, Idx2, P, DOut, S, &Err, &H, &G);
+      HostMs = std::min(HostMs, H);
+      GpuMs = std::min(GpuMs, G);
+    }
+  }
+  printf("gpu v1.2 decode: host (chunks) %.3f ms, gpu %.3f ms\n", HostMs, GpuMs);
+  metadata Met;
+  memcpy(Met.Name, Idx2.Name, sizeof(Met.Name));
+  memcpy(Met.Field, Idx2.Field, sizeof(Met.Field));
+  Met.Dims3 = D3;
+  Met.DType = Idx2.DType;
+  cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                           : idx2_PrintScratch("%s/%s-tolerance-%f.raw", P.OutDir, ToRawFileName(Met), P.DecodeTolerance);
+  const int Rc = WriteGpuOutput(DOut, D3, Idx2.DType, OutFile);
+  cudaFree(DOut);
+  return Rc;
+}
+
+/* --gpu --decode, progressive off: the stream v6 decoded on the GPU */
+static int
+DecodeGpuV6(const params& P, const std::vector<uint8_t>& Sb)
+{
+  int Dims[3];
+  bool F64;
+  idx2v6::Peek(Sb.data(), Sb.size(), Dims, &F64);
+  const dtype DType = F64 ? dtype::float64 : dtype::float32;
+  const size_t Bytes = size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4);
+  uint8_t* DComp = nullptr;
+  void* DOut = nullptr;
+  if (cudaMalloc(&DComp, Sb.size()) != cudaSuccess || cudaMalloc(&DOut, Bytes) != cudaSuccess ||
+      cudaMemcpy(DComp, Sb.data(), Sb.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+  {
+    fprintf(stderr, "cannot copy the stream to the GPU\n");
+    return 1;
+  }
+  idx2gpu::codec C;
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  const bool Ok = C.Decompress(DComp, Sb.size(), DOut, S);
+  cudaStreamSynchronize(S);
+  cudaFree(DComp);
+  if (!Ok)
+  {
+    cudaFree(DOut);
+    fprintf(stderr, "GPU decompress: %s\n", C.Error().c_str());
+    return 1;
+  }
+  std::string Stem = P.InputFile;
+  const size_t Sl = Stem.find_last_of("/\\"), Dt = Stem.rfind('.');
+  Stem = Stem.substr(Sl == std::string::npos ? 0 : Sl + 1, Dt == std::string::npos || (Sl != std::string::npos && Dt < Sl) ? std::string::npos : Dt - (Sl == std::string::npos ? 0 : Sl + 1));
+  cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                           : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), Dims[0], Dims[1], Dims[2],
+                                               F64 ? "Float64" : "Float32");
+  const int Rc = WriteGpuOutput(DOut, v3i(Dims[0], Dims[1], Dims[2]), DType, OutFile);
+  cudaFree(DOut);
+  return Rc;
+}
+#endif
+
 /* whether a file is a stream v6 (its header) rather than v1 metadata (text) */
 static bool
 IsV6Stream(cstr File, std::vector<uint8_t>* Bytes)
@@ -596,8 +710,18 @@ Idx2App(int Argc, const char* Argv[])
   {
     std::vector<uint8_t> V6Bytes;
     if (IsV6Stream(P.InputFile, &V6Bytes))
+    {
+#if IDX2_HAVE_GPU
+      if (P.Gpu)
+        return DecodeGpuV6(P, V6Bytes);
+#endif
       return DecodeV6(P, V6Bytes);
+    }
     idx2_ExitIfError(Init(&Idx2, P));
+#if IDX2_HAVE_GPU
+    if (P.Gpu)
+      return DecodeGpuV12(Idx2, P);
+#endif
 
 #if VISUS_IDX2
     // make sure these instances are alive for encoding/decoding operations

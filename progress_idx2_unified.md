@@ -106,7 +106,24 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         (EncodeV12Records: replay, flush, metadata). Bricks along separable axes: 16 (the GPU units are <= 16^3;
         the metadata records it). bench/uni/gpu12test.sh: 4 fields x k 6/12/20 decoded by the CPU at the CPU's PSNR
         (full and 16x coarser decode), sizes -0.001..-0.48% vs the CPU encoder with the same bricks.
-  - [ ] decoder.
+  - [x] decoder (KDecode12 in idx2GpuV12.cuh, codec::V12Decode, idx2gpu::DecodeV12; `idx2App --decode ... --gpu`).
+        Host: V12DecodeJob (idx2Decode.cpp) lists the tasks = brick groups of one (level, subband, chunk) (their
+        bricks continue each other's plane streams) with, per plane key, the chunk and the group's first bit; reads
+        the chunks in parallel (ParallelReadChunk, which now reads the file outside its lock: the CPU parallel
+        decoder gains too) into a pinned buffer the codec reuses. GPU: a warp per task, a lane per plane stream
+        (key; 2 keys per lane for spans of 33-64 planes); items = internal nodes in preorder concatenated over the
+        task's bricks; lane v decodes plane KeyHi - v of item i at step i + v (the node's state after the plane above
+        comes from lane v - 1 by a shuffle; children's significance planes in a ring by item; child K of item n is
+        item n + 1 + K x subtree size). Leaf groups: per-lane plane bytes in a ring, ballots give the magnitudes once
+        the last lane is past, lanes 0..7 dequantize (v1.2 bias / scale, reciprocal weights) into the level arrays;
+        then the existing inverse lifting (DecodeFused, dense off). Coarser decodes re-decide the transform precision
+        like the CPU (f32 at tol >= range 2^-16). bench/uni/gpu12dec.sh: 4 fields x k 6/12/20, CPU- and GPU-encoded
+        files, full and 16x coarser: GPU decode = CPU decode to 128-292 dB (same PSNR to 0.001 dB); CPU 16-thread
+        decode still identical to 1 thread. Speed (steady state, IDX2GPU_V12PROF=1 IDX2GPU_V12REPS=3): Nyx k6/12/20
+        host 8/10/20 ms + GPU 10/14/35 ms; SCALE 7/9/15 + 20/27/51; Miranda 6/7/10 + 6/8/13. CPU v1.2 decoder, 16
+        threads, whole process: 270-880 ms. KDecode12 is issue bound (Nyx k20: 875 warp instructions per step, 10.6
+        active lanes per instruction); done: 4 KB pdep table in shared memory, one 8-byte descriptor per tree item,
+        current brick in registers, ballots without per-lane shifts (-10..-28%).
 - [~] U5. One API / app: idx2App `--progressive 0|1` (CPU; 0 writes the v6 stream as <field>.idx2, --decode sniffs
       the magic "IDX2" vs v1 metadata text) [done]; GPU library switch; cross-decode tests (CPU <-> GPU, both modes).
 - [ ] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5; figures; PR.

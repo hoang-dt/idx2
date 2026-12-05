@@ -36,6 +36,12 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   identical), `bench/uni/etrace6.sh nyx:<eb>,...` (encoder kernel times), `bench/uni/envk6.sh <cases> <regex> VAR=a
   VAR=b`, `bench/uni/ncuk.sh` / `hot6.sh` (BYINST=1: by executed instructions), bench/gpu/gpu_trace.sh /
   gpu_dtrace.sh with B=<binary> (timelines).
+- Progressive (v1.2) on the GPU: `idx2App --encode ... --gpu` (GPU encoder, CPU file format; bench/uni/gpu12test.sh)
+  and `idx2App --decode <D/name/field.idx2> --in_dir D --out_dir O --out_file f.raw --gpu [--tolerance t]` (whole
+  volume; also decodes v6 streams on the GPU). Check: `bench/uni/gpu12dec.sh <idx2App>` (GENC=1: GPU-encoded files
+  too; GPU vs CPU decode in dB, CPU 16-thread == 1-thread). Timing: IDX2GPU_V12PROF=1 (v12job: host phases; v12dec:
+  memset / KDecode12 / inverse) and IDX2GPU_V12REPS=N (repeat with the codec warm; the first decode pays ~75 ms
+  of plan setup). Build: `bench/uni/ugpu_build.sh srcuni idx2App` (build-gpu/Source/Applications/idx2App).
 - App: `idx2App --encode <raw> --tolerance <abs> --out_dir D --progressive 0 [--threads N]` writes D/<name>/<field>.idx2
   (the v6 stream); `--decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw` detects v6 by its magic.
   `bench/uni/appspeed.sh <idx2App> [<idx2App for v1.2>]`: progressive on vs off, wall times.
@@ -56,3 +62,8 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   KRecordV6 knobs: IDX2GPU_V6KEYS=0 (no recorded keys: KRansEncR6 derives them), IDX2GPU_RECFLAT (1: a lane per
   (frame, step)), IDX2GPU_RECAHEAD (unit grab one ahead: slower). IDX2GPU_HOSTT=1: host model parse time.
 - machine noise on marie (load ~5, other users): interleave A/B runs, compare stage profiles, not single totals.
+- GPU v1.2 decoder (KDecode12): the CPU decoder re-decides the transform precision for coarser decodes
+  (UseF32Transform with the decode tolerance): mirror it or the decodes differ by ~0.03 dB. The chunk buffer must
+  end with 8-aligned zero padding (the bit readers prefetch 32-bit words: "misaligned address" otherwise).
+  ParallelReadChunk held its mutex during fopen/fread (reads serialized): it now reads outside the lock (Loading
+  flag); a 95 MB k20 file's chunks: 46 -> 8 ms with 16 threads.

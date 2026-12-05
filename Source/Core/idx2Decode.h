@@ -9,7 +9,9 @@
 #include "thread-pool/BS_thread_pool.hpp"
 #include <atomic>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
+#include <vector>
 
 
 namespace idx2
@@ -110,6 +112,34 @@ DecompressChunk12(const idx2_file& Idx2, const chunk_exp_cache& Exps, i16 BpKey,
 /* (v1.2) load the significance model of a file (sig-coder 2: <dir>/<name>/<field>/model.bin) */
 error<idx2_err_code>
 LoadSigModel(const idx2_file& Idx2);
+
+/* (v1.2 with an external decoder, e.g. the GPU) the work of a whole-volume decode. A task is a brick group of one
+(level, subband, chunk): its bricks are decoded in order, each continuing the streams where the previous one ended.
+Per task: its bricks (Units) and, per plane key KeyHi .. KeyLo that one of them has, the chunk (decompressed, at
+KeyOff in Bytes) and the group's first bit (KeyBit, -1: no brick of the group has that key). */
+struct v12_decode_job
+{
+  struct unit
+  {
+    i8 Level = 0, Subband = 0;
+    v3i Brick3 = v3i(0);
+    u16 V = 0; // exponent (0: empty)
+  };
+  std::vector<u8> Bytes; // the chunks (each 8-aligned), 16 zero bytes at the end (unless AllocBytes is set)
+  std::function<u8*(size_t)> AllocBytes; // (optional, set by the caller) the buffer of the chunks, e.g. pinned memory
+  u8* BytesPtr = nullptr;                // the chunks (Bytes or AllocBytes's buffer)
+  size_t NBytes = 0;
+  std::vector<unit> Units;
+  std::vector<i32> TaskUnit0; // per task + 1: its first unit
+  std::vector<i16> TaskKeyHi, TaskKeyLo;
+  std::vector<i32> TaskKey0;  // per task + 1: its first key entry (KeyHi first)
+  std::vector<u64> KeyOff;
+  std::vector<i64> KeyBit;
+  int CutDec = 0;
+};
+
+error<idx2_err_code>
+V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J);
 
 /* (v1.2) start a new decoding pass: the per-thread brick group cursors are reset */
 void

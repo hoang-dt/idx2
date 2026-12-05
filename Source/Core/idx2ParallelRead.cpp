@@ -186,16 +186,24 @@ Retry:
   }
   if (Size(ChunkCache->ChunkStream.Stream) == 0) // chunk has not been loaded
   {
+    /* read, parse (and decompress) without holding the lock; other threads that need this chunk wait */
+    const i32 ChunkPos = ChunkCache->ChunkPos;
+    const i64 ChunkOffset = ChunkPos > 0 ? FileCache->ChunkOffsets[ChunkPos - 1] : 0;
+    const i64 ChunkSize = FileCache->ChunkOffsets[ChunkPos] - ChunkOffset;
+    ChunkCache->Loading = true;
+    Lock.unlock();
     timer IOTimer;
     StartTimer(&IOTimer);
     bitstream ChunkStream;
     {
       idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
       if (!Fp)
+      {
+        Lock.lock();
+        ChunkCache->Loading = false;
+        D->ChunkLoaded.notify_all();
         return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
-      i32 ChunkPos = ChunkCache->ChunkPos;
-      i64 ChunkOffset = ChunkPos > 0 ? FileCache->ChunkOffsets[ChunkPos - 1] : 0;
-      i64 ChunkSize = FileCache->ChunkOffsets[ChunkPos] - ChunkOffset;
+      }
       idx2_FSeek(Fp, ChunkOffset, SEEK_SET);
       // NOTE: not a memory leak since we will keep track of this in ChunkCache
       InitWrite(&ChunkStream, ChunkSize);
@@ -203,9 +211,6 @@ Retry:
     }
     D->BytesData_ += Size(ChunkStream.Stream);
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);
-    /* parse (and decompress) without holding the lock; other threads that need this chunk wait */
-    ChunkCache->Loading = true;
-    Lock.unlock();
     // TODO: check for error
     if (IsV12(Idx2))
       DecompressChunk12(Idx2, Exps, BpKey, &ChunkStream, ChunkCache);

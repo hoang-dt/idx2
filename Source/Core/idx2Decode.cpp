@@ -1,4 +1,6 @@
 #include "idx2Decode.h"
+#include <chrono>
+#include <omp.h>
 #include "Array.h"
 #include "BitStream.h"
 #include "Expected.h"
@@ -1268,6 +1270,188 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   return idx2_Error(err_code::NoError);
 }
 
+
+
+error<idx2_err_code>
+V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
+{
+  if (!IsV12(Idx2) || !Idx2.GlobalTransform || Idx2.BitPlanesPerChunk != 1)
+    return idx2_Error(idx2_err_code::NotSupportedInVersion, "external v1.2 decoding: global transform, 1 plane per chunk\n");
+  const auto T0 = std::chrono::steady_clock::now();
+  idx2_RAII(decode_data, D, Init(&D, &Idx2, &Mallocator()));
+  idx2_PropagateIfError(LoadSigModel(Idx2));
+  const f64 Tolerance = Max(Idx2.Tolerance, P.DecodeTolerance);
+  J->CutDec = DecodeCutV11(Idx2, Tolerance);
+  const int Bpc = Idx2.BitPlanesPerChunk, Gs = Idx2.BrickGroup;
+  const i8 Lc = Idx2.NLevels - 1;
+  J->Bytes.clear();
+  J->Units.clear();
+  J->TaskUnit0.assign(1, 0);
+  J->TaskKey0.assign(1, 0);
+  J->TaskKeyHi.clear();
+  J->TaskKeyLo.clear();
+  J->KeyOff.clear();
+  J->KeyBit.clear();
+  /* 1. the tasks and the chunks they need (from the exponents) */
+  struct chunk_ref
+  {
+    i8 Level, Subband;
+    i16 Key;
+    u64 Brick;
+    const u8* Data = nullptr;
+    i64 Bytes = 0;
+    std::vector<i64> GroupBits;
+    u64 Off = 0;
+  };
+  std::vector<chunk_ref> Chunks;
+  std::map<std::tuple<int, int, int, u64>, int> ChunkId; // (level, subband, key, chunk)
+  std::vector<int> EntryChunk, EntryGroup;              // per key entry: the chunk (-1: none), the brick group
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    std::vector<decode_state> Bricks;
+    CollectBricks(Idx2, L, extent(v3i(0), Idx2.NBricks3[L]), &Bricks);
+    const int Lbpc = Log2Ceil(Idx2.BricksPerChunk[L]);
+    const array<subband>& Sbs = LevelSubbands(Idx2, L);
+    auto Gid = [&](size_t K) { return std::make_pair(Bricks[K].Brick >> Lbpc, Bricks[K].BrickInChunk / Gs); };
+    for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
+    {
+      if (Sb == 0 && L != Lc)
+        continue;
+      for (size_t I = 0; I < Bricks.size();)
+      {
+        size_t E = I + 1;
+        while (E < Bricks.size() && Gid(E) == Gid(I))
+          ++E;
+        auto Er = ReadChunkExponents(Idx2, &D, Bricks[I].Brick, L, Sb);
+        if (!Er)
+          return Error(Er);
+        const u16* Ex = (const u16*)Value(Er)->ChunkExpStream.Stream.Data;
+        int KeyHi = -32768, KeyLo = 32767;
+        bool Need[128] = {};
+        for (size_t K = I; K < E; ++K)
+        {
+          v12_decode_job::unit Un;
+          Un.Level = L;
+          Un.Subband = Sb;
+          Un.Brick3 = Bricks[K].Brick3;
+          Un.V = Ex[Bricks[K].BrickInChunk];
+          J->Units.push_back(Un);
+          if (!Un.V)
+            continue;
+          const int TopAbs = Idx2.MinBitPlane - 1 + Un.V, CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
+          const int LowKey = PlaneKey(Max(J->CutDec, CutAbs), Bpc), LowAbs = Max(CutAbs, LowKey * Bpc - 1024);
+          if (LowAbs > TopAbs)
+            continue;
+          const int TopKey = PlaneKey(TopAbs, Bpc);
+          KeyHi = Max(KeyHi, TopKey);
+          KeyLo = Min(KeyLo, LowKey);
+          for (int Key = LowKey; Key <= TopKey; ++Key)
+            Need[Key & 127] = true;
+        }
+        if (KeyHi < KeyLo)
+          KeyHi = KeyLo = 0;
+        else if (KeyHi - KeyLo >= 128)
+          return idx2_Error(idx2_err_code::NotSupportedInVersion, "a brick group spans more than 128 plane keys\n");
+        J->TaskKeyHi.push_back(i16(KeyHi));
+        J->TaskKeyLo.push_back(i16(KeyLo));
+        for (int Key = KeyHi; Key >= KeyLo; --Key)
+        {
+          int C = -1;
+          if (Need[Key & 127])
+          {
+            const auto Id = std::make_tuple(int(L), int(Sb), Key, Bricks[I].Brick >> Lbpc);
+            auto It = ChunkId.find(Id);
+            if (It == ChunkId.end())
+            {
+              C = int(Chunks.size());
+              chunk_ref Cr;
+              Cr.Level = L;
+              Cr.Subband = Sb;
+              Cr.Key = i16(Key);
+              Cr.Brick = Bricks[I].Brick;
+              Chunks.push_back(std::move(Cr));
+              ChunkId[Id] = C;
+            }
+            else
+              C = It->second;
+          }
+          EntryChunk.push_back(C);
+          EntryGroup.push_back(Bricks[I].BrickInChunk / Gs);
+        }
+        J->TaskUnit0.push_back(i32(J->Units.size()));
+        J->TaskKey0.push_back(i32(EntryChunk.size()));
+        I = E;
+      }
+    }
+  }
+  const auto T1 = std::chrono::steady_clock::now();
+  /* 2. the chunks (read and parsed in parallel; the decode data keeps them) */
+  const int NT = P.NThreads > 1 ? P.NThreads : Min(16, omp_get_num_procs());
+  std::atomic<int> Failed{ -1 };
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+  for (int C = 0; C < int(Chunks.size()); ++C)
+  {
+    chunk_ref& Cr = Chunks[size_t(C)];
+    auto Rr = ParallelReadChunk(Idx2, &D, Cr.Brick, Cr.Level, Cr.Subband, Cr.Key);
+    if (!Rr)
+    {
+      Failed = C;
+      continue;
+    }
+    const chunk_cache Cc = Value(Rr);
+    Cr.Data = Cc.ChunkStream.Stream.Data;
+    Cr.Bytes = Size(Cc.ChunkStream.Stream);
+    Cr.GroupBits.assign(Begin(Cc.GroupBits), End(Cc.GroupBits));
+  }
+  if (Failed >= 0)
+    return idx2_Error(idx2_err_code::ChunkNotFound);
+  const auto T2 = std::chrono::steady_clock::now();
+  /* 3. the chunks' bytes in one buffer (8-aligned, zeros at the end); the entries */
+  u64 Tot = 0;
+  for (chunk_ref& Cr : Chunks)
+  {
+    Cr.Off = Tot;
+    Tot += (u64(Cr.Bytes) + 7) / 8 * 8;
+  }
+  J->NBytes = size_t(Tot) + 16;
+  if (J->AllocBytes)
+    J->BytesPtr = J->AllocBytes(J->NBytes);
+  else
+  {
+    J->Bytes.resize(J->NBytes);
+    J->BytesPtr = J->Bytes.data();
+  }
+  if (!J->BytesPtr)
+    return idx2_Error(idx2_err_code::OutOfMemory);
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 4) if (NT > 1)
+  for (int C = 0; C < int(Chunks.size()); ++C)
+  {
+    const chunk_ref& Cr = Chunks[size_t(C)];
+    u8* Dst = J->BytesPtr + Cr.Off;
+    if (Cr.Bytes)
+      memcpy(Dst, Cr.Data, size_t(Cr.Bytes));
+    memset(Dst + Cr.Bytes, 0, size_t((u64(Cr.Bytes) + 7) / 8 * 8 - u64(Cr.Bytes)));
+  }
+  memset(J->BytesPtr + Tot, 0, 16);
+  J->KeyOff.resize(EntryChunk.size());
+  J->KeyBit.resize(EntryChunk.size());
+  for (size_t K = 0; K < EntryChunk.size(); ++K)
+  {
+    const int C = EntryChunk[K];
+    J->KeyOff[K] = C >= 0 ? Chunks[size_t(C)].Off : 0;
+    J->KeyBit[K] = -1;
+    if (C >= 0 && EntryGroup[K] < int(Chunks[size_t(C)].GroupBits.size()))
+      J->KeyBit[K] = Chunks[size_t(C)].GroupBits[size_t(EntryGroup[K])];
+  }
+  if (getenv("IDX2GPU_V12PROF"))
+  {
+    const auto T3 = std::chrono::steady_clock::now();
+    auto Ms = [](auto A, auto B) { return std::chrono::duration<double, std::milli>(B - A).count(); };
+    fprintf(stderr, "v12job: tasks %.3f ms, %zu chunks read (%d threads) %.3f ms, %.1f MB assembled %.3f ms\n",
+            Ms(T0, T1), Chunks.size(), NT, Ms(T1, T2), double(Tot) / 1048576.0, Ms(T2, T3));
+  }
+  return idx2_Error(idx2_err_code::NoError);
+}
 
 
 /* TODO: dealloc chunks after we are done with them */

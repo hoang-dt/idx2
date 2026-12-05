@@ -7919,7 +7919,7 @@ struct codec_impl
     const Real* Low = nullptr;
     const int* LL = nullptr;
     static const bool OvlEnv = !(getenv("IDX2GPU_DECOVL") && atoi(getenv("IDX2GPU_DECOVL")) == 0);
-    const bool Ovl = OvlEnv && Hdr.Version >= 5 && !ReconSplit && OvlInit();
+    const bool Ovl = OvlEnv && Hdr.Version >= 5 && !ReconSplit && !V12Dec && OvlInit();
     if (Ovl)
     { // the per-level reconstructions (coarse to fine) on the second stream, overlapping the lifting
       CK(cudaEventRecord(EvJoin, S));
@@ -7940,6 +7940,8 @@ struct codec_impl
         CK(cudaStreamWaitEvent(S, EvLev[L], 0));
         UseLevelDense(L);
       }
+      else if (V12Dec)
+        UseLevelDense(L); // (KDecode12 wrote the level arrays)
       else if (!DecodeLevel<Real>(L, A, In, S))
         return false;
       if (L + 1 == D.NLevels)
@@ -10108,6 +10110,305 @@ struct codec_impl
     cudaFree(DBits); cudaFree(DPre); cudaFree(DPB); cudaFree(DRec);
     return true;
   }
+  /* ---------------- progressive (v1.2) decoding ---------------- */
+  bool V12Dec = false; // DecodeFused: the level arrays are written (KDecode12)
+  uint8_t* V12Pinned = nullptr; // the chunks on the host (pinned, reused)
+  size_t V12PinnedBytes = 0;
+  uint8_t* V12DBytes = nullptr; // ... on the device
+  size_t V12DBytesCap = 0;
+  uint8_t* V12HostBuffer(size_t N)
+  {
+    if (N > V12PinnedBytes)
+    {
+      cudaFreeHost(V12Pinned);
+      V12Pinned = nullptr;
+      V12PinnedBytes = 0;
+      const size_t Cap = N + N / 4;
+      if (cudaHostAlloc((void**)&V12Pinned, Cap, cudaHostAllocDefault) != cudaSuccess)
+        return nullptr;
+      V12PinnedBytes = Cap;
+    }
+    return V12Pinned;
+  }
+  template <typename T> bool V12Up(T** D, const T* H, size_t N, cudaStream_t S)
+  {
+    CK(cudaMalloc(D, std::max<size_t>(N, 1) * sizeof(T)));
+    if (N)
+      CK(cudaMemcpyAsync(*D, H, N * sizeof(T), cudaMemcpyHostToDevice, S));
+    return true;
+  }
+  bool V12Decode(const v12_dec_desc& J, void* DOut, cudaStream_t S)
+  {
+    if (!SetupPlan(J.Dims, J.F64, J.SepAxes, J.NLevels, J.SepBrick))
+      return false;
+    if (!Fused)
+    {
+      Err = "v1.2 decoding needs the fused pipeline";
+      return false;
+    }
+    const plan_desc& D = Plan.Desc;
+    if (D.NLevels != J.NLevels || D.BrickD[0] != J.BrickDims[0] || D.BrickD[1] != J.BrickDims[1] ||
+        D.BrickD[2] != J.BrickDims[2] || (D.SepAxes && D.SepPasses != J.SepPasses))
+    {
+      Err = "v1.2 decoding: the GPU layout differs from the file's (levels, brick size or separable passes)";
+      return false;
+    }
+    Hdr = stream_header();
+    for (int A = 0; A < 3; ++A)
+      Hdr.Dims[A] = D.Dims[A];
+    Hdr.F64Input = D.F64Input;
+    Hdr.Center = J.Center;
+    Hdr.F32Transform = J.F32 ? 1 : 0;
+    Hdr.SepAxes = PlanSep;
+    Hdr.NLevels = PlanLevels;
+    Hdr.Rounding64 = J.Rounding64;
+    Hdr.RecOffset = J.RecOffset;
+    Hdr.NUnits = D.NUnits;
+    Hdr.NChunks = D.NChunks;
+    /* per tree: the internal nodes in preorder (D12ItemDesc) */
+    std::vector<uint64_t> ItemD;
+    std::vector<int> ItemB;
+    int MaxNI = 1;
+    for (const tree_desc& T : Plan.Trees)
+    {
+      ItemB.push_back(int(ItemD.size()));
+      if (T.Height == 0)
+        continue;
+      const int H = T.Height, NI = T.NodeBase[H];
+      MaxNI = std::max(MaxNI, NI);
+      int Sz[MaxDepth + 1] = {}; // items in the subtree of a node of depth d
+      Sz[H - 1] = 1;
+      for (int D = H - 2; D >= 0; --D)
+        Sz[D] = 1 + T.NChildren[D] * Sz[D + 1];
+      if (NI > 65535 || Sz[0] != NI)
+      {
+        Err = "v1.2 decoding: an unexpected tree";
+        return false;
+      }
+      std::vector<std::pair<int, int>> Stk(1, { 0, 0 });
+      while (!Stk.empty())
+      {
+        const std::pair<int, int> Nd = Stk.back();
+        Stk.pop_back();
+        const int D = Nd.first, Nc = T.NChildren[D];
+        ItemD.push_back(D12ItemDesc(Nd.second, D, Nc, D + 1 < H ? Sz[D + 1] : 0, D + 1 < H ? T.NodeLeaves[D + 1] : 1));
+        if (D + 1 < H)
+          for (int C = Nc - 1; C >= 0; --C)
+            Stk.push_back({ D + 1, Nd.second * Nc + C });
+      }
+    }
+    ItemD.push_back(0);
+    /* the tasks by key span: 32 or 64 keys (one or two per lane) */
+    std::vector<int> T1, T2;
+    int MaxTB = 1;
+    for (int T = 0; T < J.NTasks; ++T)
+    {
+      MaxTB = std::max(MaxTB, J.TaskUnit0[T + 1] - J.TaskUnit0[T]);
+      const int Span = J.TaskKeyHi[T] - J.TaskKeyLo[T] + 1;
+      if (Span <= 32)
+        T1.push_back(T);
+      else if (Span <= 64)
+        T2.push_back(T);
+      else
+      {
+        Err = "v1.2 decoding: a brick group spans more than 64 bit planes";
+        return false;
+      }
+    }
+    int R = 64;
+    while (R < MaxNI + 64 + 1)
+      R *= 2;
+    /* uploads */
+    uint8_t *DBytes = nullptr, *DHas = nullptr, *DMaxLen = nullptr;
+    int8_t *DUL = nullptr, *DUS = nullptr;
+    int *DB3 = nullptr, *DTU = nullptr, *DTK = nullptr, *DT1 = nullptr, *DT2 = nullptr, *DPB = nullptr, *DErr = nullptr;
+    uint16_t *DUV = nullptr, *DTab = nullptr;
+    int16_t *DKH = nullptr, *DKL = nullptr;
+    uint64_t* DKO = nullptr;
+    int64_t* DKB = nullptr;
+    uint32_t* DTabOff = nullptr;
+    uint64_t* DItemD = nullptr;
+    d12_unit* DUnits = nullptr;
+    auto FreeAll = [&]() {
+      cudaFree(DHas); cudaFree(DMaxLen); cudaFree(DUL); cudaFree(DUS); cudaFree(DB3); cudaFree(DTU);
+      cudaFree(DTK); cudaFree(DT1); cudaFree(DT2); cudaFree(DPB); cudaFree(DErr); cudaFree(DUV); cudaFree(DTab);
+      cudaFree(DKH); cudaFree(DKL); cudaFree(DKO); cudaFree(DKB); cudaFree(DTabOff); cudaFree(DItemD);
+      cudaFree(DUnits);
+    };
+    const size_t NU = size_t(J.NUnits), NT = size_t(J.NTasks), NK = size_t(J.NKeys);
+    if (J.NBytes > V12DBytesCap)
+    { // (reused)
+      cudaFree(V12DBytes);
+      V12DBytesCap = J.NBytes + J.NBytes / 4;
+      CK(cudaMalloc(&V12DBytes, V12DBytesCap));
+    }
+    CK(cudaMemcpyAsync(V12DBytes, J.Bytes, J.NBytes, cudaMemcpyHostToDevice, S));
+    DBytes = V12DBytes;
+    const bool Up = V12Up(&DHas, J.Has, size_t(v12::NCtxAll), S) &&
+                    V12Up(&DMaxLen, J.MaxLen, size_t(v12::NCtxAll), S) && V12Up(&DTabOff, J.TabOff, size_t(v12::NCtxAll), S) &&
+                    V12Up(&DTab, J.Tab, J.NTab, S) && V12Up(&DUL, J.ULevel, NU, S) && V12Up(&DUS, J.USb, NU, S) &&
+                    V12Up(&DB3, J.UBrick3, 3 * NU, S) && V12Up(&DUV, J.UV, NU, S) && V12Up(&DTU, J.TaskUnit0, NT + 1, S) &&
+                    V12Up(&DKH, J.TaskKeyHi, NT, S) && V12Up(&DKL, J.TaskKeyLo, NT, S) && V12Up(&DTK, J.TaskKey0, NT + 1, S) &&
+                    V12Up(&DKO, J.KeyOff, NK, S) && V12Up(&DKB, J.KeyBit, NK, S) && V12Up(&DT1, T1.data(), T1.size(), S) &&
+                    V12Up(&DT2, T2.data(), T2.size(), S) && V12Up(&DItemD, ItemD.data(), ItemD.size(), S) &&
+                    V12Up(&DPB, ItemB.data(), ItemB.size(), S);
+    if (!Up)
+    {
+      FreeAll();
+      return false;
+    }
+    CK(cudaMalloc(&DUnits, std::max<size_t>(NU, 1) * sizeof(d12_unit)));
+    CK(cudaMalloc(&DErr, 4));
+    CK(cudaMemsetAsync(DErr, 0, 4, S));
+    /* the units' geometry */
+    d12_geo_args G = {};
+    G.Tb = Tables();
+    for (int L = 0; L < D.NLevels; ++L)
+      G.La[L] = LevelArgs(L);
+    G.NLevels = D.NLevels;
+    G.NU = int(NU);
+    G.ULevel = DUL;
+    G.USb = DUS;
+    G.UBrick3 = DB3;
+    G.UV = DUV;
+    G.Out = DUnits;
+    G.Error = DErr;
+    if (NU)
+      KGeo12<<<unsigned((NU + 127) / 128), 128, 0, S>>>(G);
+    CK(cudaGetLastError());
+    const bool Ok = J.F32 ? V12DecodeT<float>(J, DOut, S, DUnits, DTU, DKH, DKL, DTK, DKO, DKB, DBytes, DHas, DMaxLen,
+                                                DTabOff, DTab, DItemD, DPB, DT1, int(T1.size()), DT2, int(T2.size()),
+                                                MaxNI, R, MaxTB)
+                  : UseDf64(getenv("IDX2GPU_DF64D"))
+                    ? V12DecodeT<df64>(J, DOut, S, DUnits, DTU, DKH, DKL, DTK, DKO, DKB, DBytes, DHas, DMaxLen, DTabOff,
+                                       DTab, DItemD, DPB, DT1, int(T1.size()), DT2, int(T2.size()), MaxNI, R, MaxTB)
+                    : V12DecodeT<double>(J, DOut, S, DUnits, DTU, DKH, DKL, DTK, DKO, DKB, DBytes, DHas, DMaxLen,
+                                         DTabOff, DTab, DItemD, DPB, DT1, int(T1.size()), DT2, int(T2.size()), MaxNI,
+                                         R, MaxTB);
+    int He = 0;
+    cudaMemcpyAsync(&He, DErr, 4, cudaMemcpyDeviceToHost, S);
+    cudaStreamSynchronize(S);
+    FreeAll();
+    if (Ok && He)
+    {
+      Err = "v1.2 decoding: a unit outside the GPU layout";
+      return false;
+    }
+    return Ok;
+  }
+  template <typename Real>
+  bool V12DecodeT(const v12_dec_desc& J, void* DOut, cudaStream_t S, const d12_unit* DUnits, const int* DTU,
+                  const int16_t* DKH, const int16_t* DKL, const int* DTK, const uint64_t* DKO, const int64_t* DKB,
+                  const uint8_t* DBytes, const uint8_t* DHas, const uint8_t* DMaxLen, const uint32_t* DTabOff,
+                  const uint16_t* DTab, const uint64_t* DItemD, const int* DPB, const int* DT1, int N1, const int* DT2,
+                  int N2, int MaxNI, int R, int MaxTB)
+  {
+    const plan_desc& D = Plan.Desc;
+    static const bool Prof = getenv("IDX2GPU_V12PROF") != nullptr;
+    cudaEvent_t Ev[4] = {};
+    if (Prof)
+    {
+      for (int K = 0; K < 4; ++K)
+        cudaEventCreate(&Ev[K]);
+      cudaEventRecord(Ev[0], S);
+    }
+    for (int L = 0; L < D.NLevels; ++L)
+    { // (units without data stay zero)
+      const int* LD = D.Levels[L].D;
+      CK(cudaMemsetAsync(Levels[L], 0, size_t(LD[0]) * LD[1] * LD[2] * sizeof(Real), S));
+      LvDense[L] = false;
+    }
+    d12_args A = {};
+    A.Bytes = DBytes;
+    A.NBytes = std::max<size_t>(J.NBytes, 16);
+    A.TaskUnit0 = DTU;
+    A.KeyHi = DKH;
+    A.KeyLo = DKL;
+    A.TaskKey0 = DTK;
+    A.KeyOff = DKO;
+    A.KeyBit = DKB;
+    A.Units = DUnits;
+    A.Trees = DTrees;
+    A.LeafPos = DLeafPos;
+    A.ItemD = DItemD;
+    A.ItemBase = DPB;
+    A.Has = DHas;
+    A.MaxLen = DMaxLen;
+    A.TabOff = DTabOff;
+    A.Tab = DTab;
+    A.AnySign = J.AnySign;
+    A.JointRef = J.JointRef;
+    A.MinBitPlane = J.MinBitPlane;
+    A.CutDec = J.CutDec;
+    A.MaxNI = MaxNI;
+    A.R = R;
+    A.MaxTB = MaxTB;
+    A.RecOffset = J.RecOffset;
+    A.Rounding = J.Rounding64 / 64.0;
+    A.Weights = DWeights;
+    A.InvWeightsF = DInvWeightsF;
+    A.InvWeightsD = DInvWeightsD;
+    for (int L = 0; L < D.NLevels; ++L)
+      A.Levels[L] = Levels[L];
+    if (Prof)
+      cudaEventRecord(Ev[1], S);
+    if (N1)
+    {
+      A.Tasks = DT1;
+      A.NTasks = N1;
+      A.PerWarp = D12WarpSmem(MaxTB, R, 1);
+      const size_t Sm = 4096 + 4 * size_t(A.PerWarp);
+      CK(cudaFuncSetAttribute(KDecode12<Real, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+      KDecode12<Real, 1><<<unsigned((N1 + 3) / 4), 128, Sm, S>>>(A);
+      CK(cudaGetLastError());
+    }
+    if (N2)
+    {
+      A.Tasks = DT2;
+      A.NTasks = N2;
+      A.PerWarp = D12WarpSmem(MaxTB, R, 2);
+      const size_t Sm = 4096 + 4 * size_t(A.PerWarp);
+      CK(cudaFuncSetAttribute(KDecode12<Real, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+      KDecode12<Real, 2><<<unsigned((N2 + 3) / 4), 128, Sm, S>>>(A);
+      CK(cudaGetLastError());
+    }
+    if (const char* Dump = getenv("IDX2GPU_DUMP_LEVELS"))
+    { // debug: the decoded coefficients of each level
+      for (int L = 0; L < D.NLevels; ++L)
+      {
+        const int* LD = D.Levels[L].D;
+        const size_t Nl = size_t(LD[0]) * LD[1] * LD[2];
+        std::vector<Real> Hb(Nl);
+        cudaMemcpyAsync(Hb.data(), Levels[L], Nl * sizeof(Real), cudaMemcpyDeviceToHost, S);
+        cudaStreamSynchronize(S);
+        std::string Fn = std::string(Dump) + ".dec." + std::to_string(L) + ".raw";
+        if (FILE* Fo = fopen(Fn.c_str(), "wb"))
+        {
+          fwrite(Hb.data(), sizeof(Real), Nl, Fo);
+          fclose(Fo);
+        }
+      }
+    }
+    if (Prof)
+      cudaEventRecord(Ev[2], S);
+    V12Dec = true;
+    dec_in In = {};
+    const bool Ok = DecodeFused<Real>(DOut, S, In);
+    V12Dec = false;
+    if (Prof)
+    {
+      cudaEventRecord(Ev[3], S);
+      cudaEventSynchronize(Ev[3]);
+      float T[3];
+      for (int K = 0; K < 3; ++K)
+        cudaEventElapsedTime(&T[K], Ev[K], Ev[K + 1]);
+      fprintf(stderr, "v12dec: memset %.3f ms, KDecode12 %.3f ms (%d + %d tasks, R %d, max NI %d), inverse %.3f ms\n",
+              T[0], T[1], N1, N2, R, MaxNI, T[2]);
+      for (int K = 0; K < 4; ++K)
+        cudaEventDestroy(Ev[K]);
+    }
+    return Ok;
+  }
   bool RecZeroed = false; // this Compress: KReset zeroed DHist and DRecCtr
   bool GSReady = false;   // this Compress: the fused tail computed DGS
   bool V5Rec = true;      // (DHist exists: SetupV5)
@@ -10357,6 +10658,8 @@ bool codec::V12Units(const void* DIn, const int Dims[3], bool F64, int SepAxes, 
   return I->V12Units(DIn, Dims, F64, SepAxes, NLevels, SepBrick, Tolerance, Cut, Center, Lo, Hi, F32, S);
 }
 const host_plan& codec::Plan() const { return I->Plan; }
+bool codec::V12Decode(const v12_dec_desc& J, void* DOut, cudaStream_t S) { return I->V12Decode(J, DOut, S); }
+uint8_t* codec::V12HostBuffer(size_t N) { return I->V12HostBuffer(N); }
 bool codec::V12Count(const uint8_t* SampleH, int JR, int Signs, uint32_t* Cnt, cudaStream_t S)
 {
   return I->V12Count(SampleH, JR, Signs, Cnt, S);

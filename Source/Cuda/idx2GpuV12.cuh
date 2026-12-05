@@ -438,3 +438,590 @@ KCode12(v12_args A)
     }
   }
 }
+
+/* ------------------------------------------------------------------------------------------------
+Progressive (v1.2) decoding (the CPU's DecodeTree12 / DecNodeJ / DecPlaneJ). A warp per task: a brick group of one
+(level, subband, chunk), whose bricks continue each other's plane streams. A lane per plane stream (key; NV keys per
+lane: virtual lanes v = lane + 32 r). The items are the bricks' internal nodes in preorder, concatenated over the
+task: virtual lane v decodes plane KeyHi - v of item i at step i + v, so the node's state after the plane above
+(significant children, the group's last sign) comes from lane v - 1 at the previous step by a shuffle. A node's
+significance plane: a ring of R bytes by item, written by the parent's lane. Leaf groups: each lane's bits of the
+group in a ring of bytes; when the last lane is past the item, ballots give the leaves' magnitudes (dequantized,
+weighted and written to the level arrays by lanes 0 .. 7).
+------------------------------------------------------------------------------------------------ */
+
+struct d12_unit
+{ // (KGeo12) a unit's place in its level array (UnitGeo)
+  int64_t Base, Sy, Sz;
+  int Sx;
+  int Wo[3]; // weight tables: offsets of subband index 0
+  int St[3];
+  int Tree;
+  int16_t SbV[3];
+  uint8_t Full;
+  int8_t Level;
+  uint16_t V;
+};
+
+struct d12_brick
+{ // (shared memory) a brick of the task
+  int ItemBase, ItemEnd, Unit;
+  int16_t Cut;
+  int8_t P, Low; // relative to Cut: the top plane, the lowest decoded plane
+  uint8_t Full, Pad;
+  int16_t SbV[3];
+  float BiasF, BiasLo, ScaleF; // RecOffset 2^Low - Rounding (as df64 hi, lo), 2^Cut
+};
+
+struct d12_args
+{
+  const uint8_t* Bytes;
+  size_t NBytes;
+  const int* TaskUnit0;
+  const int16_t* KeyHi;
+  const int16_t* KeyLo;
+  const int* TaskKey0;
+  const uint64_t* KeyOff;
+  const int64_t* KeyBit;
+  const int* Tasks; // the tasks of this launch
+  int NTasks;
+  const d12_unit* Units;
+  const tree_desc* Trees;
+  const uint32_t* LeafPos;
+  const uint64_t* ItemD; // per tree: per internal node in preorder, D12ItemDesc
+  const int* ItemBase;   // per tree: offset in ItemD
+  const uint8_t* Has;
+  const uint8_t* MaxLen;
+  const uint32_t* TabOff;
+  const uint16_t* Tab;
+  int AnySign, JointRef;
+  int MinBitPlane, CutDec;
+  int MaxNI, R, MaxTB, PerWarp;
+  double RecOffset, Rounding;
+  const double* Weights;
+  const float* InvWeightsF;
+  const df64* InvWeightsD;
+  void* Levels[MaxLevels];
+};
+
+/* a tree's internal node (preorder position n): J (index in its depth) | D << 16 | children << 20 | the items of a
+child's subtree << 24 (internal children: child K is item n + 1 + K Csz) | leaves under a child << 40 */
+__host__ __device__ __forceinline__ uint64_t
+D12ItemDesc(int J, int D, int Nc, int Csz, int Nl)
+{
+  return uint64_t(J) | (uint64_t(D) << 16) | (uint64_t(Nc) << 20) | (uint64_t(Csz) << 24) | (uint64_t(Nl) << 40);
+}
+
+__host__ __device__ __forceinline__ int
+D12WarpSmem(int MaxTB, int R, int NV)
+{ // bricks | signs [64] | ring [Wv][Wv] | planes [R]
+  return int((size_t(MaxTB) * sizeof(d12_brick) + 64 * 4 + size_t(32 * NV) * (32 * NV) + size_t(R) + 15) / 16 * 16);
+}
+
+struct d12_reader
+{
+  const uint32_t* W;
+  uint64_t Buf;
+  int N;
+  uint32_t Next; // the next word (prefetched)
+};
+
+__device__ __forceinline__ void
+D12Init(d12_reader& R, const uint8_t* Base, int64_t Bit)
+{
+  R.W = (const uint32_t*)Base + (Bit >> 5);
+  const int Sh = int(Bit & 31);
+  R.Buf = uint64_t(__ldg(R.W)) >> Sh;
+  R.N = 32 - Sh;
+  ++R.W;
+  R.Next = __ldg(R.W);
+}
+
+__device__ __forceinline__ void
+D12Ensure(d12_reader& R, int N)
+{ // N <= 32
+  if (R.N < N)
+  {
+    R.Buf |= uint64_t(R.Next) << R.N;
+    R.N += 32;
+    ++R.W;
+    R.Next = __ldg(R.W);
+  }
+}
+
+__device__ __forceinline__ uint32_t
+D12Peek(const d12_reader& R, int N)
+{ // N <= 31
+  return uint32_t(R.Buf) & ((1u << N) - 1u);
+}
+
+__device__ __forceinline__ void
+D12Skip(d12_reader& R, int N)
+{
+  R.Buf >>= N;
+  R.N -= N;
+}
+
+__device__ __forceinline__ uint32_t
+D12Read(d12_reader& R, int N)
+{
+  D12Ensure(R, N);
+  const uint32_t V = D12Peek(R, N);
+  D12Skip(R, N);
+  return V;
+}
+
+/* the low bits of X scattered to the positions set in M (pdep, 8 bits): T4[M][x] scatters 4 bits to the lowest 4 set
+bits of M (shared memory table) */
+__device__ __forceinline__ uint32_t
+D12Pdep(const uint8_t* T4, uint32_t M, uint32_t X)
+{
+  uint32_t Mh = M;
+  Mh &= Mh - 1u;
+  Mh &= Mh - 1u;
+  Mh &= Mh - 1u;
+  Mh &= Mh - 1u;
+  return uint32_t(T4[(M << 4) | (X & 15u)]) | uint32_t(T4[(Mh << 4) | ((X >> 4) & 15u)]);
+}
+
+/* ReadMask (idx2BrickCoder.cpp) */
+__device__ __forceinline__ uint32_t
+D12ReadMask(const d12_args& A, d12_reader& R, int Ctx, int NCand, bool AtPs)
+{
+  if (__ldg(&A.Has[Ctx]))
+  {
+    const int Ml = __ldg(&A.MaxLen[Ctx]);
+    D12Ensure(R, Ml);
+    const uint32_t E = __ldg(&A.Tab[__ldg(&A.TabOff[Ctx]) + D12Peek(R, Ml)]);
+    D12Skip(R, int(E >> 9));
+    const uint32_t Sym = E & 511u;
+    if (Sym != uint32_t(v12::Esc))
+      return Sym;
+    return D12Read(R, NCand);
+  }
+  if (AtPs)
+  { // the last candidate is implied when no other is set
+    D12Ensure(R, NCand);
+    const uint32_t V = D12Peek(R, NCand - 1);
+    D12Skip(R, NCand - 1);
+    if (!V)
+      return 1u << (NCand - 1);
+    const uint32_t T = D12Peek(R, 1);
+    D12Skip(R, 1);
+    return V | (T << (NCand - 1));
+  }
+  return D12Read(R, NCand);
+}
+
+/* the existing children of a node (partial bricks): the first leaf of each child inside the valid region */
+__device__ __forceinline__ uint32_t
+D12Exist(const d12_args& A, int64_t LeafPos0, const int16_t* SbV, int J, int Nc, int Nl)
+{
+  uint32_t Ex = 0;
+  for (int C = 0; C < Nc; ++C)
+  {
+    const uint32_t Pos = __ldg(&A.LeafPos[LeafPos0 + int64_t(J * Nc + C) * Nl]);
+    if (int(Pos & 0x3FF) < SbV[0] && int((Pos >> 10) & 0x3FF) < SbV[1] && int((Pos >> 20) & 0x3FF) < SbV[2])
+      Ex |= 1u << C;
+  }
+  return Ex;
+}
+
+/* the task's tree and the current brick of a virtual lane (registers) */
+struct d12_tree
+{
+  const uint64_t* ItemD;
+  int64_t LeafPos0;
+  int H;
+};
+
+struct d12_cur
+{
+  int J = 0, Base = 0, End = -1, Cut = 0, P = -1, Low = 0;
+  bool Full = true;
+};
+
+__device__ __forceinline__ void
+D12Load(const d12_brick* Br, int J, d12_cur& C)
+{
+  const d12_brick& B = Br[J];
+  C.J = J;
+  C.Base = B.ItemBase;
+  C.End = B.ItemEnd;
+  C.Cut = B.Cut;
+  C.P = B.P;
+  C.Low = B.Low;
+  C.Full = B.Full != 0;
+}
+
+/* plane Bp (relative) of item N of the current brick (DecPlaneJ); In: the node's state after the plane above
+(significant children | last sign << 8). Returns the state after this plane; Pb, Sg: (leaf groups) the leaves with
+bit Bp, the signs decoded */
+__device__ __forceinline__ int
+D12Item(const d12_args& A, const uint8_t* T4, const d12_tree& Tr, const d12_brick* Br, const d12_cur& Cu, int N,
+        int Bp, int In, d12_reader& R, int8_t* PlS, uint32_t& Pb, uint32_t& Sg)
+{
+  if (Tr.H == 0)
+  { // a single coefficient: its sign at its top plane, then its bits
+    if (Bp == Cu.P)
+    {
+      Sg = D12Read(R, 1);
+      Pb = 1;
+    }
+    else
+      Pb = D12Read(R, 1);
+    return 0;
+  }
+  const int Ps = N == 0 ? Cu.P : int(PlS[(Cu.Base + N) & (A.R - 1)]);
+  if (Ps < Bp)
+    return In; // (not significant at this plane: the state is the initial one)
+  const uint64_t Id = __ldg(&Tr.ItemD[N]);
+  const int J = int(Id & 0xFFFF), D = int((Id >> 16) & 15), Nc = int((Id >> 20) & 15);
+  const bool Leaves = D + 1 == Tr.H;
+  const uint32_t Ex = Cu.Full ? (1u << Nc) - 1u : D12Exist(A, Tr.LeafPos0, Br[Cu.J].SbV, J, Nc, int(Id >> 40));
+  const int Ne = __popc(Ex);
+  const uint32_t All = (1u << Ne) - 1u;
+  const uint32_t Sig = uint32_t(In) & 0xFFu;
+  int LastSign = In >> 8;
+  const bool AtPs = Bp == Ps, Joint = Leaves && A.JointRef && Bp == Ps - 1;
+  if (!AtPs && !Joint && Sig == All)
+  {
+    if (Leaves)
+      Pb = D12Read(R, Ne); // refinement bits only
+    return In;
+  }
+  const uint32_t Cand = All & ~Sig;
+  const int NCand = __popc(Cand), Psb = V12PlaneBucket(Ps);
+  uint32_t Mask, Ref = 0;
+  if (Joint)
+  {
+    const uint32_t Sym = D12ReadMask(A, R, v12::RefJCtx(NCand, Psb), NCand + __popc(Sig), false);
+    Mask = Sym & ((1u << NCand) - 1u);
+    Ref = D12Pdep(T4, Sig, Sym >> NCand);
+  }
+  else
+    Mask = D12ReadMask(A, R, v12::SigCtx(min(Tr.H - (D + 1), 7), min(Ps - Bp, 7), NCand, Psb), NCand, AtPs);
+  const uint32_t Newly = D12Pdep(T4, Cand, Mask);
+  if (Leaves)
+  {
+    if (Newly)
+    {
+      const int Nn = __popc(Newly);
+      uint32_t Sb;
+      if (A.AnySign)
+      {
+        Sb = D12Pdep(T4, Newly, D12ReadMask(A, R, v12::SignCtx(Nn, LastSign), Nn, false));
+        LastSign = ((Sb >> (31 - __clz(Newly))) & 1u) ? 2 : 1;
+      }
+      else
+        Sb = D12Pdep(T4, Newly, D12Read(R, Nn));
+      Sg = Sb;
+    }
+    if (!AtPs && !Joint && Sig)
+      Ref = D12Pdep(T4, Sig, D12Read(R, __popc(Sig)));
+    Pb = Newly | Ref;
+  }
+  else
+  { /* the children's significance plane (child K: item N + 1 + K Csz) */
+    const int Csz = int((Id >> 24) & 0xFFFF);
+    const uint32_t NewC = Cu.Full ? Newly : D12Pdep(T4, Ex, Newly); // (uncompacted)
+    for (uint32_t Nm = NewC; Nm; Nm &= Nm - 1u)
+      PlS[(Cu.Base + N + 1 + (__ffs(Nm) - 1) * Csz) & (A.R - 1)] = int8_t(Bp);
+  }
+  return int(Sig | Newly) | (LastSign << 8);
+}
+
+/* a leaf group's values from the lanes' plane bytes (all lanes; lanes 0 .. 7 write leaf = lane) */
+template <typename Real, int NV>
+__device__ __forceinline__ void
+D12Assemble(const d12_args& A, const uint8_t* T4, const d12_tree& Tr, const d12_brick& B, int Ia, int KeyHi,
+            int Lane, const uint8_t* Ring, const uint32_t* SignR)
+{
+  constexpr int Wv = 32 * NV;
+  int Nc = 1, J = 0;
+  uint32_t Ex = 1;
+  if (Tr.H > 0)
+  {
+    const uint64_t Id = __ldg(&Tr.ItemD[Ia - B.ItemBase]);
+    const int D = int((Id >> 16) & 15);
+    if (D + 1 != Tr.H)
+      return; // (an internal node above the leaf groups)
+    Nc = int((Id >> 20) & 15);
+    J = int(Id & 0xFFFF);
+    Ex = B.Full ? (1u << Nc) - 1u : D12Exist(A, Tr.LeafPos0, B.SbV, J, Nc, 1);
+  }
+  uint32_t Mine[NV];
+#pragma unroll
+  for (int Rr = 0; Rr < NV; ++Rr)
+  {
+    const uint32_t Byte = Ring[(Ia & (Wv - 1)) * Wv + Lane + 32 * Rr];
+    Mine[Rr] = 0;
+#pragma unroll
+    for (int K = 0; K < 8; ++K)
+      if (K < Nc)
+      { // (uniform)
+        const uint32_t Bal = __ballot_sync(0xFFFFFFFFu, (Byte >> K) & 1u);
+        Mine[Rr] = Lane == K ? Bal : Mine[Rr];
+      }
+  }
+  const int Ne = __popc(Ex);
+  if (Lane >= Ne)
+    return;
+  const int Q = KeyHi - 1024 - B.Cut; // the relative plane of virtual lane 0
+  uint64_t M = 0;
+#pragma unroll
+  for (int Rr = 0; Rr < NV; ++Rr)
+    if (Mine[Rr])
+    { // lane l's bit at 63 - l -> plane Q - 32 Rr - l
+      const uint64_t Rv = uint64_t(__brev(Mine[Rr])) << 32;
+      const int Sh = 63 - Q + 32 * Rr;
+      M |= Sh >= 0 ? (Sh < 64 ? Rv >> Sh : 0) : Rv << (-Sh);
+    }
+  if (!M)
+    return;
+  const int C = B.Full ? Lane : __ffs(D12Pdep(T4, Ex, 1u << Lane)) - 1;
+  const int Li = Tr.H == 0 ? 0 : J * Nc + C;
+  const uint32_t Pos = __ldg(&A.LeafPos[Tr.LeafPos0 + Li]);
+  const int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+  const bool Neg = (SignR[Ia & 63] >> Lane) & 1u;
+  const d12_unit& U = A.Units[B.Unit];
+  const int Ix = U.Wo[0] + X * U.St[0], Iy = U.Wo[1] + Y * U.St[1], Iz = U.Wo[2] + Z * U.St[2];
+  Real Val;
+  if (std::is_same<Real, float>::value && B.P <= 22)
+  { // float math (magnitudes < 2^23): ((m + bias) 2^cut) (1/wx 1/wy) 1/wz
+    const float Vv = (float(uint32_t(M)) + B.BiasF) * B.ScaleF;
+    const float W = (__ldg(&A.InvWeightsF[Ix]) * __ldg(&A.InvWeightsF[Iy])) * __ldg(&A.InvWeightsF[Iz]);
+    Val = Real(Neg ? -(Vv * W) : Vv * W);
+  }
+  else if constexpr (std::is_same<Real, df64>::value)
+  { // the magnitude split exactly into floats
+    df64 Md = M >> 24 ? df64(float(uint32_t(M >> 40)) * 0x1p40f) + df64(float(uint32_t(M >> 16) & 0xFFFFFFu) * 0x1p16f) +
+                          df64(float(uint32_t(M) & 0xFFFFu))
+                      : df64(float(uint32_t(M)));
+    df64 Vv = (Md + df64(B.BiasF, B.BiasLo)) * df64(B.ScaleF);
+    Vv = Vv * ((A.InvWeightsD[Ix] * A.InvWeightsD[Iy]) * A.InvWeightsD[Iz]);
+    Val = Neg ? -Vv : Vv;
+  }
+  else
+  {
+    const double Vv = (double(M) + (double(B.BiasF) + double(B.BiasLo))) * ldexp(1.0, int(B.Cut));
+    const double W = (__ldg(&A.Weights[Ix]) * __ldg(&A.Weights[Iy])) * __ldg(&A.Weights[Iz]);
+    Val = Real(Neg ? -(Vv / W) : Vv / W);
+  }
+  Real* Lv = (Real*)A.Levels[U.Level];
+  Lv[U.Base + X * U.Sx + Y * U.Sy + Z * U.Sz] = Val;
+}
+
+template <typename Real, int NV>
+__global__ void __launch_bounds__(128)
+KDecode12(d12_args A)
+{
+  constexpr int Wv = 32 * NV;
+  extern __shared__ __align__(16) uint8_t Sm12d[];
+  uint8_t* T4 = Sm12d; // [256][16]: 4 bits scattered to the lowest 4 set bits of a mask
+  for (int I = threadIdx.x; I < 4096; I += blockDim.x)
+  {
+    uint32_t M = uint32_t(I >> 4), X = uint32_t(I & 15), R = 0;
+    for (int K = 0; K < 4 && M; ++K, X >>= 1, M &= M - 1u)
+      if (X & 1u)
+        R |= M & (0u - M);
+    T4[I] = uint8_t(R);
+  }
+  __syncthreads();
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
+  const int Tk = blockIdx.x * 4 + Wi;
+  if (Tk >= A.NTasks)
+    return;
+  const int Task = A.Tasks[Tk];
+  uint8_t* Base = Sm12d + 4096 + Wi * A.PerWarp;
+  d12_brick* Br = (d12_brick*)Base;
+  uint32_t* SignR = (uint32_t*)(Base + A.MaxTB * int(sizeof(d12_brick)));
+  uint8_t* Ring = (uint8_t*)(SignR + 64);
+  int8_t* PlS = (int8_t*)(Ring + Wv * Wv);
+  const int U0 = A.TaskUnit0[Task], NB = A.TaskUnit0[Task + 1] - U0;
+  const int KeyHi = A.KeyHi[Task], KeyLo = A.KeyLo[Task], K0 = A.TaskKey0[Task];
+  /* the tree (one subband: the same for all bricks of the task) */
+  d12_tree Tr;
+  {
+    const int Tree = A.Units[U0].Tree;
+    const tree_desc& T = A.Trees[Tree];
+    Tr.ItemD = A.ItemD + A.ItemBase[Tree];
+    Tr.LeafPos0 = T.LeafPosBase;
+    Tr.H = T.Height;
+  }
+  const int NI = Tr.H == 0 ? 1 : A.Trees[A.Units[U0].Tree].NodeBase[Tr.H];
+  for (int J = Lane; J < NB; J += 32)
+  {
+    const d12_unit& U = A.Units[U0 + J];
+    d12_brick B;
+    B.Unit = U0 + J;
+    B.Full = U.Full;
+    B.Pad = 0;
+    for (int Ax = 0; Ax < 3; ++Ax)
+      B.SbV[Ax] = U.SbV[Ax];
+    B.Cut = 0;
+    B.P = -1;
+    B.Low = 0;
+    B.BiasF = B.BiasLo = B.ScaleF = 0.f;
+    int Items = 0;
+    if (U.V)
+    {
+      const int TopAbs = A.MinBitPlane - 1 + int(U.V), Cut = max(A.MinBitPlane, TopAbs - 61);
+      const int LowAbs = max(A.CutDec, Cut);
+      if (LowAbs <= TopAbs)
+      {
+        B.Cut = int16_t(Cut);
+        B.P = int8_t(TopAbs - Cut);
+        B.Low = int8_t(LowAbs - Cut);
+        const double Bias = A.RecOffset * double(uint64_t(1) << B.Low) - A.Rounding;
+        const df64 Bd(Bias);
+        B.BiasF = Bd.hi;
+        B.BiasLo = Bd.lo;
+        B.ScaleF = ldexpf(1.f, Cut);
+        Items = NI;
+      }
+    }
+    B.ItemBase = Items; // (a count until the prefix sum)
+    Br[J] = B;
+  }
+  for (int I = Lane; I < A.R; I += 32)
+    PlS[I] = -1;
+  __syncwarp();
+  if (Lane == 0)
+  {
+    int S = 0;
+    for (int J = 0; J < NB; ++J)
+    {
+      const int N = Br[J].ItemBase;
+      Br[J].ItemBase = S;
+      S += N;
+      Br[J].ItemEnd = S;
+    }
+  }
+  __syncwarp();
+  const int Total = NB ? Br[NB - 1].ItemEnd : 0;
+  if (Total == 0)
+    return;
+  d12_reader Rd[NV];
+  int StIn[NV];
+  d12_cur Cu[NV];
+#pragma unroll
+  for (int Rr = 0; Rr < NV; ++Rr)
+  {
+    const int V = Lane + 32 * Rr, Key = KeyHi - V;
+    int64_t Bit = -1;
+    if (Key >= KeyLo)
+      Bit = A.KeyBit[K0 + V];
+    if (Bit >= 0)
+      D12Init(Rd[Rr], A.Bytes + A.KeyOff[K0 + V], Bit);
+    else
+      D12Init(Rd[Rr], A.Bytes + (A.NBytes - 16), 0); // (zeros; never read in a valid file)
+    StIn[Rr] = 0;
+    D12Load(Br, 0, Cu[Rr]);
+  }
+  int Ja = 0;
+  const int Steps = Total + Wv - 1;
+  for (int S = 0; S < Steps; ++S)
+  {
+    int StOut[NV];
+#pragma unroll
+    for (int Rr = 0; Rr < NV; ++Rr)
+    {
+      const int V = Lane + 32 * Rr, I = S - V;
+      int Out = 0;
+      if (I >= 0 && I < Total)
+      {
+        while (I >= Cu[Rr].End)
+          D12Load(Br, Cu[Rr].J + 1, Cu[Rr]);
+        const int Bp = KeyHi - 1024 - V - Cu[Rr].Cut;
+        uint32_t Pb = 0, Sg = 0;
+        if (Bp > Cu[Rr].P)
+          Out = 0;
+        else if (Bp < Cu[Rr].Low)
+          Out = StIn[Rr];
+        else
+          Out = D12Item(A, T4, Tr, Br, Cu[Rr], I - Cu[Rr].Base, Bp, StIn[Rr], Rd[Rr], PlS, Pb, Sg);
+        Ring[(I & (Wv - 1)) * Wv + V] = uint8_t(Pb);
+        if (V == 0)
+          SignR[I & 63] = Sg;
+        else if (Sg)
+          atomicOr(&SignR[I & 63], Sg);
+      }
+      StOut[Rr] = Out;
+    }
+    if (Lane == 0)
+      PlS[(S + A.MaxNI) & (A.R - 1)] = -1; // (the ring entry of a future item)
+    __syncwarp();
+    const int Ia = S - (Wv - 1);
+    if (Ia >= 0)
+    {
+      while (Ia >= Br[Ja].ItemEnd)
+        ++Ja;
+      D12Assemble<Real, NV>(A, T4, Tr, Br[Ja], Ia, KeyHi, Lane, Ring, SignR);
+    }
+    __syncwarp();
+    if constexpr (NV == 1)
+    {
+      const int X = __shfl_up_sync(0xFFFFFFFFu, StOut[0], 1);
+      StIn[0] = Lane ? X : 0;
+    }
+    else
+    {
+      const int X0 = __shfl_sync(0xFFFFFFFFu, StOut[0], (Lane + 31) & 31);
+      const int X1 = __shfl_sync(0xFFFFFFFFu, StOut[1], (Lane + 31) & 31);
+      StIn[0] = Lane ? X0 : 0;
+      StIn[1] = Lane ? X1 : X0;
+    }
+  }
+}
+
+/* the units' geometry (job order) */
+struct d12_geo_args
+{
+  coder_tables Tb;
+  level_args La[MaxLevels];
+  int NLevels, NU;
+  const int8_t* ULevel;
+  const int8_t* USb;
+  const int* UBrick3;
+  const uint16_t* UV;
+  d12_unit* Out;
+  int* Error;
+};
+
+__global__ void
+KGeo12(d12_geo_args G)
+{
+  const int I = blockIdx.x * blockDim.x + threadIdx.x;
+  if (I >= G.NU)
+    return;
+  const int L = G.ULevel[I];
+  const level_args& La = G.La[L];
+  const int K = G.USb[I] - (L == G.NLevels - 1 ? 0 : 1);
+  const int Bx = G.UBrick3[3 * I], By = G.UBrick3[3 * I + 1], Bz = G.UBrick3[3 * I + 2];
+  if (K < 0 || K >= La.NSub || Bx >= La.NB.x || By >= La.NB.y || Bz >= La.NB.z)
+  {
+    atomicExch(G.Error, 1);
+    return;
+  }
+  unit_geo U;
+  UnitGeo(G.Tb, La, Bx + La.NB.x * (By + La.NB.y * Bz), K, &U);
+  d12_unit D;
+  D.Base = U.Base;
+  D.Sx = int(U.Sx);
+  D.Sy = U.Sy;
+  D.Sz = U.Sz;
+  D.Wo[0] = int(U.Wx - G.Tb.Weights);
+  D.Wo[1] = int(U.Wy - G.Tb.Weights);
+  D.Wo[2] = int(U.Wz - G.Tb.Weights);
+  D.St[0] = U.Stx;
+  D.St[1] = U.Sty;
+  D.St[2] = U.Stz;
+  D.Tree = int(U.T - G.Tb.Trees);
+  for (int A = 0; A < 3; ++A)
+    D.SbV[A] = int16_t(U.SbV[A]);
+  D.Full = U.Full ? 1 : 0;
+  D.Level = int8_t(L);
+  D.V = G.UV[I];
+  G.Out[I] = D;
+}
