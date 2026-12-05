@@ -17,6 +17,13 @@ Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scr
   (reps 0 crashes). Env: IDX2GPU_DUMP=<prefix> (decoded arrays), IDX2GPU_DUMP_STREAM, IDX2GPU_DUMP_SIZES.
 - Sweeps: `gpu_sweep.sh gpu <name>` -> results/<name>.jsonl (cuSZ error bounds on 4 fields);
   `gpu_cputol.sh` (the CPU v1.1 tolerances); `python bench/gpu/bd_gpu.py <gpu jsonl> <cusz jsonl> <rd.csv>`.
+- PR figures: measure the tree the PR produces, idx2 and cuSZ in one session. `marie:src` may hold another session's
+  uncommitted experiments, so never build a PR from it: `git merge-tree --write-tree origin/master <branch>` gives
+  the merge's tree id; `git archive --format=tar <tree or commit> CMakeLists.txt Source bench | gzip | ssh ...
+  "tar xz -C $S/<dir>"` per tree (the branch alone and the merge), cmake as gpu_build.sh into `<dir>/build-gpu`, then
+  `bench/gpu/prsession.sh <dir A> <dir B> <tag>` (stream identity A vs B, idx2 / cuSZ / idx2 sweeps; ~2 min).
+  `bench/gpu/cusz_sweep.sh <name>` re-times cuSZ without rebuilding it. The figure script and data live on an
+  orphan `<branch>-figures` branch (see `pr1-figures`, `gpu-enc3-figures`).
 - Profiling: `gpu_nsys.sh <nyx|hurricane|scale|miranda> <tol>` (kernel table; uses --force-export, a stale .sqlite
   otherwise gives old numbers); `gpu_ncu.sh <kernel regex> <launch-skip>`; `gpu_ncusass.sh` + `ncu_hot.py` for
   per-source-line stall samples.
@@ -115,3 +122,64 @@ IDX2GPU_WARPSTAT=<csv>.
   when the last Compress found more non-empty units), IDX2GPU_UMAXSTAT=1 (print the coded fraction), IDX2GPU_EBANDMB
   (40) / IDX2GPU_EBANDL2X (3: bands only if level 0 > 3x L2), IDX2GPU_EDENSE=0 (XY levels in the level array),
   IDX2GPU_RANSCS (116 = pipelined KRansEncP<16>; 16, 32: KRansEnc), IDX2GPU_HISTB/HISTAGG (KHist variants).
+- G12 encoder (gpu-enc3): the symbol stage is KEncode5 frame counts (NFu, depth-major) -> cub scan (GS) -> KRecordV
+  (8-byte record per frame + shared-memory histogram, units grabbed one at a time by an atomic counter) -> KNormFreq ->
+  KRansEncR (streams a warp's records backwards) -> KTailModel (segment offsets, model region, header sizes on the
+  device) -> KRansGather. Knobs: IDX2GPU_RANSV=0 (KRecord/KHist/KRansEncP), IDX2GPU_DEVTAIL=0 (host tail),
+  IDX2GPU_PREREC=0 (records after the scalars sync), IDX2GPU_L2DW=0 (KLift2D instead of KLift2DW), IDX2GPU_BAND2=0
+  (bands on one stream), IDX2GPU_HOSTT=1 (host phases of the symbol stage), IDX2GPU_STUDY=<file> (leaf statistics).
+- Byte identity is the check for pure speed changes: `bench/gpu/streq.sh "<envA>" "<envB>" [fields]` (20 streams,
+  EB colon-separated); same binary A/B with env toggles: `bench/gpu/envab.sh "<envA>" "<envB>" [rounds]`; vs master:
+  `encab.sh` with A=bin/idx2GpuBench.master (built from a `git archive master` tree by Z:\idx2bench\buildbase.sh).
+- RD of two configurations at equal PSNR: `bench/gpu/rdpair.sh <out> "<envA>" "<envB>"` + a log-bytes vs PSNR
+  interpolation (float transform at 1e-6: SCALE +4.6%, Hurricane +7.9% and cannot reach df64's 135 dB).
+- Host costs matter at small fields: cudaLaunchKernel ~3.5-4 us of host time each, pageable cudaMemcpyAsync blocks
+  ~5-30 us, every host sync leaves the GPU idle until the host re-launches. Find them with `gpu_trace.sh` (GPU gaps)
+  and `bench/gpu/apitrace2.sh <field> <tol>` (host API calls of the last Compress with kernel names). Use Pin()/PinUp()
+  pinned staging; enqueue independent work before a wait and wait on an event, not the stream.
+- Instruction count per element is the usual hidden cost of tile kernels (KLift2D ~134, KSepAll ~215 per output):
+  `hotk.sh` then `byinst.sh` lists instructions per source line. Fewer instructions only help if occupancy holds:
+  KSepAll per-line variants (shared or registers) lost to the barrier-heavy original at 8 warps/SM.
+- G12 tools (bench/gpu, also in Z:\idx2bench): `trenv.sh <field> <tol> [VAR=v,..]` (gpu_trace + per-kernel sums with
+  env; csh cannot prefix env, pass it here), `binab.sh "<envA>" "<envB>" [rounds] [fields]` (interleaved A/B of
+  BINA=idx2GpuBench.base vs the build), `streqb.sh "<fields>" [EB]` / `streqe.sh "<fields>" <envB> [EB]` (byte identity
+  base vs build), `ncuocc.sh <kernel> <skip> <field> <tol>` (ncux + waves, block limits, L2 hit), `resb.sh <binary>
+  <mangled part>` (registers/stack), `memsets.sh` (large memsets/copies with sizes), `sweepb.sh` (sweep with BIN=),
+  `gpuidle.sh` (waits until GPU 1 has no other compute process). Keep idx2GpuBench.base = the last commit's build
+  (cp after each commit). ONE.sh env strings can carry REPS=5.
+- marie is shared: before trusting an A/B check `nvidia-smi --query-compute-apps=pid,process_name --format=csv`; other
+  users' jobs on GPU 1 made both binaries 3-10x slower (numbers looked like noise, ratios 0.3-3.6).
+- Waves: long-lived blocks (KLift3F streams a whole z line) ran 1.8 waves on Nyx with SMs idle 26% of the kernel; z
+  chunks (8-sample warm-up inside the steady Z pattern; IDX2GPU_ZCHUNK) gave 2.15 -> 1.68 ms, Miranda 1.18 -> 0.78.
+  Check `Waves Per SM` and active-vs-elapsed pipe percentages in ncu for any grid of few long blocks.
+- Strided gathers: a 3D level read through the level array (x stride 2) cost KEncode5 ~2x in its gather; 3D levels
+  are written unit-major by KLift3F's DN instance (IDX2GPU_EDENSE3=0: old). KEncode5 is not DRAM-bound otherwise
+  (an L2-resident input made it only 4% faster).
+- Kernels can write small results straight into cudaMallocHost memory (UVA: device-accessible): the container scalars
+  (KTailTop) and the final sizes (KTailModel) need no D2H copy (each copy left the GPU idle 3-8 us). Not for many
+  blocks: 1024 blocks writing partials over PCIe delayed KMinMax's completion (slower than one copy).
+- Static __shared__ arrays count against the 99 KB per block together with the dynamic size the launch requests
+  (SepAll asks for 96 KB): cudaFuncSetAttribute fails with "invalid argument" when they add up past it.
+- The z ring must stay 16 slots: bench/gpu/zsched_test.py with RING = 8 fails for every N >= 9.
+- Tail order (v5, gpu-enc3): KSegCount -> KTailTop (1 block) -> KUnitOffsets replace 14 launches (IDX2GPU_TAILF=0);
+  KTables serializes the frequency tables on the device (IDX2GPU_DEVTAB=0: host writer + model read back); KReset
+  before KMinMax. Level 0 of banded fields is coded per band on SEnc (IDX2GPU_BANDENC=0).
+- Shared working tree: another session may hold the main checkout on a CPU branch (cpu-v12). Work on GPU branches in a
+  worktree (`git worktree add ../idx2-gpu gpu-enc3`); `bench/sync.sh` run from the worktree syncs that tree to
+  idx2bench/src (the CPU work uses idx2bench/srccpu). Check `git branch --show-current` before editing.
+- More tools (bench/gpu, also Z:\idx2bench): `bld3.sh [res pattern]` (build + errors + resource usage of matching
+  kernels), `ncuv.sh "<env1>" "<env2>" ..` (KLift3F memory/stall metrics per env setting), `ncul.sh <kernel> <count>
+  <field> <tol>` (each launch's duration and grid: find which launch is the level you want before `ncux.sh`).
+  `apitrace2.sh <field> <tol>` lists host API calls of the last Compress (host-vs-GPU enqueue timing).
+- Debug knobs (timing only): IDX2GPU_L3SKIP=1/2/3 (KLift3F skips X/Y lifting, halos still loaded),
+  IDX2GPU_E5STOP=k (KEncode5 returns after phase k: 1 gather, 2 quantize, 3 tree, 4 planes, 5 counts; -1 partial units
+  as full), IDX2GPU_PLANDUMP=1 (prints levels, bricks, chunks and trees). IDX2GPU_LIFTAXES=4 is NOT a DRAM floor: its
+  dense stores alias (298 MB written instead of 497).
+- Floors (Nyx, g12e): KLift3F 1.65 ms runs at 79% of DRAM peak (1.07 GB); ~1.41 ms (ncu clocks) is the floor. KEncode5
+  level 0: gather ~0.74 ms of ~0.9 at 75% DRAM. KRecordV at 1e-6: 74% DRAM, IPC 2.65. Overlapping transform and coder
+  fails: KLift3F's 2 blocks/SM take the whole register file (no co-residence), KRecordV's 1024-thread block too; a side
+  stream only helps beside kernels that leave room (KRansEncR), and only in a small persistent grid (a big grid's
+  blocks are dispatched first and starve the main stream).
+- Launch bounds: KLift3F float instances need (TX*TY, 2) to stay at 64 regs (min 1 gave 80-96 regs, 1 block/SM);
+  8-byte Real instances need 1 (capping them spilled: Miranda 1e-6 -7.6%). KEncode5 stays at (256, 4): 3 or 5
+  blocks/SM were 2-7% slower.

@@ -7,6 +7,10 @@ rate-distortion on SDRBench data, **without losing rate-distortion relative to t
 data resident on the GPU, timings without host<->device copies (same for cuSZ).
 Branch: `gpu-codec` (off `rd-brick-coder`).
 
+**G12 goal (2026-12-04, branch `gpu-enc3` off master):** compression faster than every cuSZ pipeline except lrz (spl,
+hicr, hitp; hitp is the fastest of them: Nyx 155-170, SCALE 126-148, Hurricane 96-112 GB/s; Miranda f64: only lrz
+exists) at every tolerance, losing at most 5% compression ratio at equal quality (PSNR) anywhere.
+
 ## Baseline: cuSZ 0.19 (bench/gpu/cusz_bench.cu, results/gpu_cusz.jsonl on marie)
 Built with CUDA 13.1 (`-DCMAKE_DISABLE_FIND_PACKAGE_PORTABLE=ON`, submodules, CUPTI include path).
 Timed: compress = process + archive on a reused context (abs error bound, range reduction not timed),
@@ -244,9 +248,225 @@ decompress = process; best of 5 after a warm-up.
   - [x] G11g. KLift (per-axis kernel): 64-bit div/mod per element -> per-line bases in shared memory, the stride-1
         LiftStepShS/ScaleShS (shift indexing): Nyx encoder KLift 310 -> 201 us, decoder 378 -> 294 us, Miranda 130 -> 82 us;
         byte-identical. 16 or 32 lines per block (instead of 8) slower.
+- [~] G12. Compression speed vs cuSZ spl/hicr/hitp (<= 5% ratio at equal PSNR). Targets (encode ms, v15 -> needed):
+  Nyx 1e-6 6.34 -> 3.46, 1e-5 5.53 -> 3.31, 1e-4 4.36 -> 3.21, 1e-3 3.53 -> 3.18, 1e-2 3.03 (ok); SCALE 1e-6 11.8 -> 4.48,
+  1e-5 6.61 -> 4.06, 1e-4 5.63 -> 3.95, 1e-2 3.95 -> 3.81; Hurricane 1e-6 2.37 -> 1.04, 1e-5 1.53 -> 0.94, 1e-4 1.41 ->
+  0.92, 1e-2 1.04 -> 0.89. Floors (RTX 6000 Ada, D2D copy 840 GB/s r+w): Nyx level-0 lifting (r+w 1.07 GB) ~1.28 ms.
+  v15 profile: Nyx 1e-6 = KLift3F 1.97 + KEncode5 1.34 + KRecord 0.93 + KRansEncP 0.70 + KHist 0.45 + rest 0.95 ms;
+  SCALE 1e-2 = KLift2D 1.57 + KSepAll 1.53 + KEncode5 0.58; Hurricane 1e-6 (df64) = KLift2D 0.80 + KEncode5 0.53 +
+  KSepAll 0.43 + KRecord 0.18 + KRansEncP 0.16. ncu: KLift3F DRAM 59% (long scoreboard 8.1, barrier 5.3, IPC 1.43);
+  KEncode5 DRAM 75%; KRecord 80%; KHist 96%; KLift2D 53%, KSepAll 40% (latency bound).
+  - [x] G12a. Float transform at 1e-6 (rd_f32hi.jsonl: forced df64 vs forced float, equal-PSNR bytes): Hurricane 3e-6
+        +0.96%, 2e-6 +3.1%, 1e-6 +7.9% (float cannot reach df64's 135.4 dB: ~133.4 dB ceiling), SCALE 3e-6 +1.6%,
+        1e-6 +4.6%; Nyx 0. Speed with float at 1e-6: SCALE 48 -> 76, Hurricane 42 -> 63 GB/s. The default
+        (tol >= std 2^-17) already picks float at 3e-6; Hurricane 1e-6 must keep df64 -> not a lever by itself.
+  - [x] G12b. Leaf-level exponents raw instead of rANS (study: KRecord instrumented, IDX2GPU_STUDY): raw costs
+        ~0.3 bits per significant leaf: +3.4% (Hurricane 1e-6) .. +9.5% (Nyx 1e-4) of the file. Rejected (budget 5%).
+        86% of the rANS symbols are leaf-level (class 0) d symbols and masks; ~2.17 coded bits per symbol (Nyx 1e-6).
+  - [x] G12c. Symbol stage from the node planes (byte-identical, IDX2GPU_RANSV=0: old path). In KRecord's BFS order the
+        frames of depth D of a rANS warp are its units' significant nodes of depth D in (unit, node) order, so no
+        recorded symbols are needed: KEncode5 also counts frames per depth per unit (NFu), KScanFr places each unit in
+        its warp's depth lists (scan), cub sum places the lists, KRecordV (unit-parallel, dynamic unit counter, 80 KB
+        shared histogram) writes one 8-byte record per frame (Ep, class, NeedM, mask, d count, 8 x 5-bit d) + the
+        histogram, KRansEncR streams a warp's records backwards (records 2 rounds and table entries 1 round ahead in
+        registers; uint4 encoder table: magic, emit threshold, cum, 4096 - f | shifts; branch-free step).
+        Nyx 1e-6: 2.08 ms (KRecord + KHist + KRansEncP) -> 1.03 (KRecordV 0.42 + KRansEncR 0.58 + scans 0.03);
+        Nyx 1e-4 0.49 -> 0.39; SCALE 1e-4 0.81 -> 0.57. Encode Nyx 1e-6 6.34 -> 5.35 ms.
+        Dead ends on the way: regenerating the frames inside the rANS kernel (KRansEncV: serial unit walks, 0.97 ms)
+        and a chain-warp histogram kernel (KHistV: 4.5 ms on SCALE 1e-4: warps owning thousands of near-empty units
+        walked them one dependent load at a time); frame counts by lane = unit (serial 16-byte loads per lane: 392 us
+        on SCALE) or by warp per unit (434 us): counting moved into KEncode5.
+  - [ ] G12d. KRansEncR (Nyx 1e-6 0.58 ms, ~17 warps/SM, issue/latency bound ~50 SASS per step): smem word staging,
+        fewer per-round instructions.
+  - [~] G12e. Transform kernels at the DRAM floor: KLift3F (Nyx 2.0 vs ~1.3 ms), KLift2D (even with no lifting it
+        takes 1.67 ms for Nyx-size data: load -> sync -> compute -> store per short block, no overlap) and KSepAll +
+        KLift2D bands on SCALE (3.1 ms for 2 x 565 MB of DRAM traffic; 84 short launches).
+        KLift2D executes ~134 instructions per output (divisions, 64-bit addressing, dense-layout and UMax math spread
+        over every line; the lifting itself ~10%); KSepAll ~215 per sample (index math, 20 barriers per block).
+    - [x] KLift2DW (XY levels, float, byte-identical; IDX2GPU_L2DW=0: old): a block = 120-column strip x 32-row tile of
+          one slice; window rows of 128 (one 16-byte load per lane), X lifted by a warp per row in registers (shuffles),
+          Y by a thread per column (40 values in registers), stores by warp rows (two 8-byte stores per lane: even x ->
+          one subband, odd x -> the other), UMax in 4 registers per lane flushed per brick row. Windows at a line end
+          are aligned to it so the polynomial extensions read fixed lanes / registers. 8.1M instructions per band launch
+          (KLift2D: 16.3M); SCALE bands 1.43 -> 1.31 ms. Still load-latency bound (30% occupancy: 20 KB of window per
+          4 warps). First version (stores fully unrolled over the 40 rows) thrashed the instruction cache (1.89 ms).
+    - [x] Bands double-buffered on two streams (SBand: the z transform of band b + 1 overlaps the XY lifting of band
+          b; IDX2GPU_BAND2=0: one stream): both kernels slow down ~20% when overlapped (SM issue shared), net -0.15 ms.
+          Larger bands (EBANDMB 60/80, 19-21 bands): no gain.
+    - [-] KLift2D forward with cp.async double buffering (persistent over z-batches): one block/SM with 4-slice
+          buffers (2.96 ms) or 2-slice batches (2.35 ms; +60% instructions: per-batch overhead doubles). Loads hidden,
+          but barrier/instruction bound.
+    - [-] Batching KLift2D's / KSepAll's loads before their shared stores: no change (the compiler already did).
+    - [-] KSepAll alternatives: a thread per line in shared memory (no barriers; 8 warps/SM: 2.23 ms vs 1.5), the
+          line in registers fully unrolled (199 registers, 8 warps/SM: 2.66 ms). Occupancy wins over instructions here.
+    - [-] KLift2DW with 16-row tiles (12 KB windows, 2x blocks/SM): slower (1.58 vs 1.32 ms; Y halo 1.5x).
+    - [-] KLift3F interior X/Y lifting by warps (rows of 40: 2 samples per lane; columns of 24: a lane per sample):
+          2.63 vs 2.02 ms (more instructions in total: 20 lanes x 2 samples per warp-instruction vs a thread per line).
+          KLift3F is issue-bound as much as latency-bound.
+    - [x] KLift3F in z chunks (IDX2GPU_ZCHUNK, default 96 then 64, 32): ncu showed 1.80 waves of whole-line blocks
+          (2 blocks/SM x 142 = 284 slots for 512 tiles; SMs active 74% of the kernel); Miranda 288 tiles = 1.01 waves.
+          A block lifts outputs [Z0, Z1) from inputs [Z0 - 8, Z1 + 5) in the steady range (outputs at >= Z0 depend on
+          samples >= Z0 - 5 only: bit-identical), UMax flushes and stores suppressed outside the chunk. KLift3F Nyx
+          2.15 -> 1.68 ms, Miranda 1.18 -> 0.78 ms; encode Nyx +9-10%, Miranda +15-31%.
+    - [x] KLift3F prefetch raw (sizeof(Ti) == sizeof(Real)), centring at the shared-memory store a batch later (the
+          offset add right after the load made the warp wait for DRAM there: 50% of stall samples): 1.68 -> 1.63 ms,
+          encode Nyx +1.4-5%. The stalls are now barriers: the XY phase runs 96 (X) / 128 (Y) of 512 threads.
+    - [x] KLift3F cost split (IDX2GPU_LIFTAXES timing): z only (no halos) 1.24 ms = the DRAM floor for r+w; X + Z
+          1.28, Y + Z 1.25, X + Y + Z 1.62: the XY halos (40 x 24 window per 32 x 16 tile) and their lifting cost ~0.38 ms.
+    - [-] KLift3F XY lifting split into segments of 8 outputs (16 samples with halos per thread, 384 / 256 threads
+          instead of 96 / 128, reads before writes): 1.67 vs 1.65 ms (2 more barriers, 2x the lifting work, 24 bytes of
+          stack at 64 registers; 100 registers without the cap).
+    - [-] Coder stream at the lowest priority (transform blocks dispatched first): no change (GPU saturated).
+    - [-] Z ring of 8 (for 8-slice batches at 2 blocks/SM): zsched_test.py fails for every N >= 9 (position 0 held for
+          the left extension, plus the steady lag).
+    - [-] KSepAll forward by warps in registers (lane: 4 consecutive samples, every pass with shuffles, polynomial
+          extensions by broadcast shuffles; byte-identical): 1.74 -> 2.89 ms (1 line per warp at a time), 2.91 (4
+          lines interleaved, 92 registers), 3.17 (2 lines, capped at 40 registers). The coarse passes keep all 32
+          lanes busy for a few positions and each step needs up to 6 broadcast shuffles: more instructions than the
+          shared-memory steps (6.7 warp instructions per sample).
+    - [-] KLift3F next batch by cp.async straight into the tile (issued after the X/Y lifting has read it, centring
+          as a pass over the thread's own samples): 2.39 ms (UMax instance) / unchanged (other); 16 bytes of stack.
+          54% of KLift3F's stall samples are on the register prefetch's offset add (it waits for DRAM right there).
+  - [ ] G12f. KEncode5 (Nyx 1.26-1.34 ms, DRAM 75%: reads 554 MB; 37% of stalls on the coefficient gather): fuse with
+        the lifting or narrower input. Fusion is blocked by the unit shape (a 3D level-0 unit is a parity class of a
+        32^3 brick: needs the whole brick; a SCALE XY unit spans 32 z-slices).
+    - [x] Study: KEncode5 with its input wrapped to an L2-sized window (debug knob) is barely faster (SCALE 1.57 -> 1.52
+          ms): not DRAM-bound, so fusing through L2 buys little. Gather-only (return after the gather): Nyx 0.80 ms
+          (strided level array: x stride 2), SCALE 0.41 ms (unit-major dense). ~160 instructions per leaf, IPC 1.9.
+    - [x] Gather with every load of the thread issued first (16 floats + packed Inv): Nyx KEncode5 1.30 -> 1.23 ms.
+    - [x] 3D levels unit-major (KLift3F DN instance: Store() by z parity into DnW, the low pass compact in z pairs;
+          IDX2GPU_EDENSE3=0: old): Nyx KEncode5 L0 1.05 -> 0.93 ms (DRAM 75%, IPC 2.57), level 1 now KLift2DW from the
+          compact low pass (KLift2D 280 -> 142 us). Encode Nyx +3-5.5%. Bytes identical.
+  - [x] G12g. Fixed costs per Compress (Hurricane 1e-2 was 1137 us of which ~200 us GPU idle: KMinMax round trip, 4 host
+        syncs, ~30 tiny kernels at ~4 us of host launch each). Same bytes throughout:
+        - pinned uploads (warp offsets, model, header); the model tables written through a 64-bit accumulator (the
+          bit_writer took 60-85 us per Compress, on the critical path when the rANS pass is short): 28-38 us;
+        - KTailModel: the end of Compress on the device (segment offsets, model region, header sizes; KRansGather
+          reads the symbol offset on the device and zeroes its own segment): no wait for the rANS pass;
+        - the KMinMax partials in one pinned read, the encoder's resets enqueued before it (transform starts at 53 us
+          instead of 71); KRecordV, KNormFreq and the model read enqueued before the container scalars are waited for.
+        Hurricane 1e-2 Compress 1137 -> ~1020 us. IDX2GPU_DEVTAIL=0, IDX2GPU_PREREC=0: previous paths.
+        Left: ~30 tiny kernels in the tail (~110 us: 4 cub scans + KPassTot x2, table passes, KUnitEnds/KMoveUnits2...).
+  - [x] G12h. Per-band level-0 coding (separable-z fields): KListBand + KEncode5 for a band's brick rows on SEnc right
+        after its XY lifting (units, maxima complete; coefficients in L2). The GPU is already saturated in the band
+        phase: SCALE +3% at 1e-2, neutral at 1e-4, df64 -3.8% (float only; IDX2GPU_BANDENC=0: level-wide).
+        Hurricane with bands (IDX2GPU_EBANDL2X=0) still loses (1.5-4%) even with per-band coding.
+  - [x] G12i. Tail (Hurricane 1e-4: ~136 us from the last KEncode5, ~11%): the host launches at ~3.5-4 us per call
+        while the GPU runs each tiny op in 1-2 us, so runs of tiny ops are host-bound, and every small D2H/H2D copy in
+        the stream leaves the GPU idle 3-8 us. Same bytes throughout:
+        - KSegCount + KTailTop (one block) + KUnitOffsets replace KUnitTotals, KSegTablesW, KTopTable, 4 cub scans, 2
+          KPassTot, KScalars (IDX2GPU_TAILF=0: old);
+        - KTables: the frequency tables serialized on the device in the host writer's format (one block, warp per
+          context, block scan, atomicOr of LSB-first Gamma codes), on SEnc; no model read back, no host wait
+          (IDX2GPU_DEVTAB=0: host);
+        - the container scalars and the final sizes written by the kernels into mapped pinned memory (cudaMallocHost
+          memory is device-accessible with UVA): no small copies;
+        - KMinMax with 4 loads in flight (no change: not loop-latency bound).
+        Hurricane encode +2-5%, SCALE 1e-2 +4%, Nyx +1-2%.
+  - [x] G12j. KSepAll 32-line path (LiftStepSh32 / ScaleSh32: a thread keeps line = lane and positions warp + 8 j,
+        pointer steps, peeled line ends; Mallat order from a 256-entry table): 31.7M -> 22.5M instructions per SCALE
+        band, 52 -> 46 us; SCALE encode +5.5%, decode +6-9.5%; Hurricane decode +3.5% (its KSepAll is DRAM bound).
+        Registers 37 -> 48 (5 blocks/SM); capping at 6 blocks/SM spills (-1.5%).
+  - [x] G12k. Startup and tail folding: statistics from a 1/64 sample (KMinMax 2x faster on Nyx; streams differ by
+        ~0.001%, same PSNR; +0.5%); KReset (6 memsets) before KMinMax and one statistics read; KRecordV's depth-major
+        frame offsets computed by the fused tail (cub scan + memset gone): +0.5%. Dead ends: KMinMax partials into
+        mapped pinned memory (1024 blocks of PCIe writes delay the kernel's completion: -1.5..-3% on Hurricane; small
+        single-block writes such as the scalars are fine); KEncode5 unit geometry by one thread per block (-1.7%:
+        the extra barrier and thread 0's serial latency); KLift3F with 8-slice batches (1 block/SM, spills: 2.02 vs
+        1.62 ms); bands on Hurricane after the KSepAll speed-up (band kernels reach ~420 GB/s: latency bound).
+  - Checkpoint g12c (sweep gpu_idx2_g12c, bytes identical to v15): encode vs v15 geomean 1.239, vs g12a 1.134. Best
+    non-lrz cuSZ beaten: Nyx 1e-2 .. 1e-3, SCALE 1e-2 .. 3e-3 (1e-3: 146.0 vs 146.6). Factor still needed: Nyx 3e-4
+    1.04, 1e-4 1.11, 3e-5 1.16, 1e-5 1.25, 3e-6 1.30, 1e-6 1.32; SCALE 3e-4 1.10 .. 3e-6 1.33, 1e-6 2.55; Hurricane
+    1e-2 1.08, 3e-3 1.18 .. 3e-6 1.36, 1e-6 2.01.
+  - Checkpoint (sweep gpu_idx2_g12b, bytes identical): encode vs g12a geomean 1.106; Nyx 207.7 / 191.4 / 179.3 /
+    160.9 / 149.7 / 142.1 / 128.8 / 122.2 / 117.4 GB/s (1e-2 .. 1e-6; hitp beaten up to 1e-3), SCALE 160.1 / 145.6 /
+    138.5 / 125.3 / 113.2 / 109.2 / 101.9 / 97.5 / 50.2 (beaten at 1e-2), Hurricane 100.0 / 91.6 / 87.5 / 84.3 / 79.7
+    / 77.1 / 75.3 / 74.0 / 46.9 (factor still needed 1.12 .. 1.41, 2.05 at 1e-6), Miranda 254 .. 101.
+  - Checkpoint (sweep gpu_idx2_g12a, bytes identical to v15 at all 36 points), encode GB/s v15 -> now (best non-lrz
+    cuSZ, factor still needed): Nyx 1e-2 177 -> 178 (170, ok), 1e-3 152 -> 153 (169, 1.10), 1e-4 123 -> 128 (167,
+    1.30), 1e-5 97 -> 113 (162, 1.43), 1e-6 85 -> 105 (155, 1.48); SCALE 1e-2 143 -> 155 (148, ok), 1e-3 124 -> 133 (147,
+    1.10), 1e-4 100 -> 112 (143, 1.29), 1e-5 85 -> 101 (139, 1.38), 1e-6 48 -> 50 (126, 2.51); Hurricane 1e-2 96 -> 99
+    (112, 1.14), 1e-4 71 -> 79 (109, 1.38), 1e-5 65 -> 75 (106, 1.42), 1e-6 43 -> 47 (96, 2.03); Miranda 80-194 ->
+    87-199 (only lrz exists for f64).
+  - [x] G12l. KRecordV per-warp queue of a depth's significant nodes, framed 32 at a time (Nyx 1e-4 233 -> 207 us;
+        unchanged at 1e-6: the dependent plane and child loads dominate; end to end within noise).
+  - Checkpoint g12d (sweep gpu_idx2_g12d; streams within +-0.01% of v15 after the 1/64 statistics sample): encode
+    vs v15 geomean 1.262 (vs g12c 1.018). Encode GB/s (best non-lrz cuSZ, factor still needed): Nyx 215.5 / 196.7 /
+    184.1 beat hitp at 1e-2 .. 1e-3, 3e-4 163.6 (1.03), 1e-4 153.2 (1.09), 3e-5 146.0 (1.13), 1e-5 131.5 (1.23), 3e-6
+    123.4 (1.29), 1e-6 117.7 (1.32); SCALE 171.2 / 156.8 / 147.7 beat 1e-2 .. 1e-3, 3e-4 133.5 (1.09), 1e-4 120.6
+    (1.19), 3e-5 115.7 (1.22), 1e-5 107.9 (1.29), 3e-6 102.7 (1.31), 1e-6 50.4 (2.51); Hurricane 1e-2 104.2 (1.08),
+    3e-3 95.5 (1.18), 1e-3 89.7 (1.24), 3e-4 87.9 (1.26), 1e-4 83.7 (1.31), 3e-5 .. 3e-6 (1.35), 1e-6 48.3 (1.99);
+    Miranda 274.5 .. 100.2 (only lrz exists for f64).
+  - [x] G12m. KLift3F restructure (byte-identical throughout):
+    - [-] Z window in registers for steady batches (5 carried values + the batch; the shared ring only for the table-
+          driven line ends): neutral to -0.8% (the Z phase is not on the critical path). Removed.
+    - [-] cp.async input in 3 stages (two batches in flight per block, 4-byte copies; the Z ring per thread in local
+          memory for the ends, the shared ring gone): 1735 vs 1689 us. Removed.
+    - [x] Cost split (IDX2GPU_L3SKIP=3: halos loaded, X/Y lifting skipped): 1.53-1.61 ms vs 1.65; the old "z only"
+          floor (LIFTAXES=4, 1.13-1.27 ms) writes only 298 MB (its debug stores alias): not a floor. ncu: full 1.60 ms
+          at 79% of DRAM peak (576 MB read, 497 MB written), SKIP=3 1.475 ms at 86%; ~1.41 ms is the floor for
+          1.07 GB at 90%. KLift3F is within ~15% of the DRAM floor; the X/Y lifting costs ~0.12 ms.
+    - [x] Window rows as float4 (V4 instance: x contiguous, rows 16-byte aligned; IDX2GPU_L3V4=0: scalar): 1697 ->
+          1650 us; encode Nyx +3.5% at 1e-2 / 1e-3, Miranda +2% (1e-6: launch bounds kept at 1 block for 8-byte Real).
+    - [-] Slab coding of 3D levels (IDX2GPU_SLAB=<slices>, off by default): KLift3F per slab, then KListBand (now a
+          y x z box of brick rows) + KEncode5 of the slab's units on SEnc reading L2: neutral at 1e-4 .. 1e-6, -15% at
+          1e-2 (each slab launch runs 1.8 waves; 13 warm-up slices per chunk). KLift3F's 2 blocks/SM fill the register
+          file, so KEncode5 blocks cannot co-reside: the kernels only time-share the SMs.
+  - Nyx 1e-6 timeline after the transform and KEncode5 (4.6 ms total): KRecordV 433 us, KMoveUnits2 189 (DRAM bound),
+    KRansEncR 583 (latency bound), KTables 87 (SEnc), KRansGather 75: the coding stage is 1.36 ms, serial.
+  - [x] G12n. Coding stage and small levels (byte-identical throughout):
+    - [x] Nyx's 256^3 level 1 through KLift3F (z chunks) instead of XY tiles + Z per axis: encoder small-level threshold
+          256 -> 100 tiles (IDX2GPU_SMALL; the decoder keeps 256, IDX2GPU_SMALLD: its KLift3I path lost 2-5%): Nyx
+          encode +2-4%, Miranda (72 tiles) unchanged.
+    - [x] KMoveUnits2 split: the carried words (part 1, read by KRansEncR) on S, the stored words (part 2) on a side
+          stream in a small persistent grid (4 blocks/SM, IDX2GPU_MOVEBLK) beside KChains + KRansEncR (IDX2GPU_MOVEOVL=0:
+          on S). First tries: beside KRecordV (it fills the register file: no co-residence) and a full-size grid (its
+          4096 blocks were dispatched before KRansEncR's). KRansEncR slows 584 -> 680 us while sharing DRAM: +0.5-1%.
+    - [-] More rANS chains (WARPFILL 4544 / 9088): +2% at Nyx 1e-6, -1..-2% elsewhere (+52 KB per 2272 chains).
+    - [x] KEncode5 phase costs (IDX2GPU_E5STOP=k returns after phase k; timing only): Nyx 1e-4 gather 738 us of 1071,
+          quantize +21, tree +13, node planes +163, counts +83, tails +53; Nyx 1e-6 tails +172. SCALE (level-wide,
+          IDX2GPU_BANDENC=0) 1425 us: gather 794, planes +133, counts +264. Partial units (forced full, -1): -8..-10%;
+          the FP64 quantize path (P > 22, forced float -2): no change. SCALE's in-band KEncode5 (2.5 ms) is inflated by
+          sharing the GPU with the band transforms. IDX2GPU_PLANDUMP prints the chunks and trees.
+    - [-] Records staged by KEncode5 (frame records at their unit-local rank from one packed per-depth scan; node
+          planes not written) + KScatterRec (copy to the depth-major lists + histogram) instead of KRecordV: bytes
+          identical, but KScatterRec 161 / 431 us vs KRecordV 204 / 431 (Nyx 1e-4 / 1e-6: KRecordV's time is the per-unit
+          chain of dependent loads, not the frame derivation; the histogram atomics are ~45 us) and KEncode5 +95..+260 us
+          (the extra pass and register pressure). Reverted.
+  - [-] G12o. More KEncode5 / coding / transform attempts (all byte-identical, none faster; source left at fccfe9f):
+        KEncode5 at 3 blocks/SM (79 regs, -2..-5%) or 5 (48 regs, 112 B of spills, -3..-7%): 4 stays; leaf planes
+        recomputed from the magnitudes (31 - clz(M), no 16-register array): neutral; tails packed through a 64-bit
+        accumulator (whole words stored, only the 2 end words ORed): neutral; the coder stream at the highest priority
+        (with or without slabs): Nyx -4%; Hurricane bands re-tested after G12j (EBANDL2X=0, 10/20/40 MB): -2..-5%.
+        Profiles: KRecordV at Nyx 1e-6 is 74% DRAM + IPC 2.65 (~250 MB of planes in, records out): near its floor.
+        Hurricane's level-0 z pass (KSepAll 262 us) and XY pass (KLift2DW 243 us) move ~200 MB each at ~800 GB/s; the
+        GPU is busy end to end (kernel time ~1240 us in a 1180 us Compress).
+  - Checkpoint g12e (sweep gpu_idx2_g12e, bytes identical to g12d): encode vs g12d geomean 1.017. Nyx 232.2 / 211.1 /
+    198.2 / 176.4 beat hitp at 1e-2 .. 3e-4 (was 1e-3), 1e-4 157.4 (factor still needed 1.06), 3e-5 150.2 (1.10), 1e-5
+    134.7 (1.20), 3e-6 127.6 (1.25), 1e-6 122.3 (1.27); SCALE 172.1 / 156.1 / 147.1 beat 1e-2 .. 1e-3, 3e-4 1.09 ..
+    3e-6 1.32, 1e-6 2.50; Hurricane 1.08 (1e-2) .. 1.35, 1e-6 1.97; Miranda 279.4 .. 105.9.
+  - PR sweep (2026-12-05, bench/gpu/prsession.sh; results/gpr/session.log, gpu_idx2_pr3 / gpu_cusz_pr3 /
+    gpu_idx2_pr3b): gpu-enc3 f9a78d9 merged with master 9bfa4bc (CPU v1.2; tree 03a161a, built from git archive in
+    srcgm, gpu-enc3 alone in srcge3): streams byte-identical to gpu-enc3's (streq, 4 fields x 5 tols) and to g12e (36
+    points). idx2 and cuSZ in one session (SM clock 2535 MHz throughout): idx2 sweep 1 vs 2 enc 0.98-1.01, dec
+    0.95-1.05; vs g12e 0.99 geomean; cuSZ vs its Nov 26 sweep 0.99 (hicr / hitp sizes vary <= 0.07% run to run).
+    vs v15: compress x1.275 geomean (x1.06 .. x1.48), decompress x1.02; bytes within +-0.009%, PSNR within 0.08 dB
+    (the 1/64 statistics sample moves the centre: float-transform points at 3e-6). Per idx2 point vs cuSZ (median,
+    points where idx2 is faster): compress hicr 1.98x (23/23), spl 1.17x (19/23), hitp 0.87x (7/23), lrz 0.75x (0/29);
+    decompress hicr 1.54x (23/23), spl 1.11x (15/23), hitp 0.99x (11/23), lrz 0.81x (2/29). Bits cuSZ needs / idx2:
+    hicr 2.42x, hitp 5.30x, spl 6.87x, lrz 12.8x (median). CPU v1.2 (master) needs 4.6-6.3% fewer bits than idx2 GPU
+    (BD; GPU vs CPU v1.1: -0.5..-2.8%). Figures: branch gpu-enc3-figures.
+  - Open (G12): KLift3F's XY halos + lifting (~0.38 ms on Nyx over the z-only DRAM floor; segment split and 8-slice
+    batches lost; a register Z ring for steady chunks would free 32 KB of shared memory per block), the band kernels
+    (KSepAll / KLift2DW reach ~420 GB/s on bands: latency bound), KEncode5 (~190 instructions per leaf, IPC 2.6,
+    DRAM 75% on Nyx), KRecordV's dependent loads, the 1e-6 points (df64 transform: 2-2.5x short; float at SCALE 1e-6
+    costs +4.6% bytes, inside the budget, but reaches only ~76 GB/s).
 - [ ] G5. Separable-axis trial on the GPU (CPU trial takes 0.05 s).
 - [ ] G6. Full RD + speed comparison vs cuSZ (all pipelines) and CPU v1.1; dashboard update.
-- [ ] G7. P > 31 planes per unit (SCALE T at 1e-6 fails).
+- [ ] G7. P > 31 planes per unit (error "more than 32 bit planes in a unit"). Rechecked at dd355e7: SCALE T 1e-6 works
+  since the data is centred on the mean (3e943e6); the tightest rel tol that works is 3e-7 on SCALE T and Hurricane TC
+  (2e-7 fails; ~142 dB), 1.5e-7 on Miranda (1e-7 fails; 154 dB), 7e-9 on Nyx (5e-9 fails; 174 dB). CPU v1.1 reaches
+  176 dB (Hurricane TC) and 188 dB (Miranda). Likely fix: 64-bit magnitudes (or a second 32-plane word) for units with P > 31.
 
 ## Log
 - v0 (5eda576): bit-exact; Nyx k=8 75.60 dB = CPU. Sizes table 290 KB vs payload 518 KB at low rate.
@@ -279,8 +499,17 @@ decompress = process; best of 5 after a warm-up.
 GPU idx2 v1.1 (branch gpu-codec): same transform and quantizer as the CPU version. Stream v5: per-unit exponent tables
 (BIC), each tree node's significance plane coded directly (split masks + plane deltas, static-context rANS, 32 chains per
 warp decoded breadth-first), raw leaf tails. Rate-distortion: 1-3.5% fewer bits than the CPU v1.1 files (BD), 56-94%
-fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s: Nyx 85-177 / 96-208, SCALE 48-143 /
-50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225 (cuSZ lrz 113-350 / 150-234: still faster) (cuSZ hicr 52-78 / 49-94); high-precision transform in
+fewer than every cuSZ pipeline. Speed (RTX 6000 Ada), compress / decompress GB/s (v15): Nyx 85-177 / 96-208, SCALE 48-143 /
+50-175, Hurricane 43-96 / 45-104, Miranda 80-194 / 79-225 (cuSZ lrz 113-350 / 150-234: still faster) (cuSZ hicr 52-78 / 49-94).
+G12 (gpu-enc3, checkpoint g12e): compress +28% geomean over v15 (Nyx 122-232, SCALE 51-172, Hurricane 49-105,
+Miranda 106-279 GB/s): faster than every non-lrz cuSZ pipeline on Nyx at 1e-2 .. 3e-4 and SCALE at 1e-2 .. 1e-3;
+1.06-1.32x short elsewhere at 1e-4 .. 3e-6, Hurricane 1.08-1.35x, the df64 1e-6 points 2-2.5x. KLift3F is within ~15%
+of its DRAM floor, KEncode5 is DRAM + issue bound, the coding stage (KRecordV, KRansEncR) is near its traffic floor:
+the remaining gaps need less DRAM traffic per value (a fused transform + coder, or a cheaper format at the leaf level).
+PR sweep (gpu-enc3 merged with master, idx2 and cuSZ in one session): compress x1.275 geomean over v15, decompress
+x1.02; per point vs cuSZ, compress faster than hicr at 23/23, spl 19/23, hitp 7/23, lrz 0/29. The CPU v1.2 format on
+master now needs 4.6-6.3% fewer bits than idx2 GPU (its significance coding and container are not on the GPU).
+High-precision transform in
 double-float on GPUs with slow FP64. v4 streams still decode
 (IDX2GPU_V4=1 encodes them). Remaining gaps: Hurricane/SCALE at 3e-6 and 1e-6 (extended-precision transform);
 the 3D lifting kernels are issue-bound.
