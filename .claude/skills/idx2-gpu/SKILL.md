@@ -157,3 +157,22 @@ IDX2GPU_WARPSTAT=<csv>.
 - Tail order (v5, gpu-enc3): KSegCount -> KTailTop (1 block) -> KUnitOffsets replace 14 launches (IDX2GPU_TAILF=0);
   KTables serializes the frequency tables on the device (IDX2GPU_DEVTAB=0: host writer + model read back); KReset
   before KMinMax. Level 0 of banded fields is coded per band on SEnc (IDX2GPU_BANDENC=0).
+- Shared working tree: another session may hold the main checkout on a CPU branch (cpu-v12). Work on GPU branches in a
+  worktree (`git worktree add ../idx2-gpu gpu-enc3`); `bench/sync.sh` run from the worktree syncs that tree to
+  idx2bench/src (the CPU work uses idx2bench/srccpu). Check `git branch --show-current` before editing.
+- More tools (bench/gpu, also Z:\idx2bench): `bld3.sh [res pattern]` (build + errors + resource usage of matching
+  kernels), `ncuv.sh "<env1>" "<env2>" ..` (KLift3F memory/stall metrics per env setting), `ncul.sh <kernel> <count>
+  <field> <tol>` (each launch's duration and grid: find which launch is the level you want before `ncux.sh`).
+  `apitrace2.sh <field> <tol>` lists host API calls of the last Compress (host-vs-GPU enqueue timing).
+- Debug knobs (timing only): IDX2GPU_L3SKIP=1/2/3 (KLift3F skips X/Y lifting, halos still loaded),
+  IDX2GPU_E5STOP=k (KEncode5 returns after phase k: 1 gather, 2 quantize, 3 tree, 4 planes, 5 counts; -1 partial units
+  as full), IDX2GPU_PLANDUMP=1 (prints levels, bricks, chunks and trees). IDX2GPU_LIFTAXES=4 is NOT a DRAM floor: its
+  dense stores alias (298 MB written instead of 497).
+- Floors (Nyx, g12e): KLift3F 1.65 ms runs at 79% of DRAM peak (1.07 GB); ~1.41 ms (ncu clocks) is the floor. KEncode5
+  level 0: gather ~0.74 ms of ~0.9 at 75% DRAM. KRecordV at 1e-6: 74% DRAM, IPC 2.65. Overlapping transform and coder
+  fails: KLift3F's 2 blocks/SM take the whole register file (no co-residence), KRecordV's 1024-thread block too; a side
+  stream only helps beside kernels that leave room (KRansEncR), and only in a small persistent grid (a big grid's
+  blocks are dispatched first and starve the main stream).
+- Launch bounds: KLift3F float instances need (TX*TY, 2) to stay at 64 regs (min 1 gave 80-96 regs, 1 block/SM);
+  8-byte Real instances need 1 (capping them spilled: Miranda 1e-6 -7.6%). KEncode5 stays at (256, 4): 3 or 5
+  blocks/SM were 2-7% slower.
