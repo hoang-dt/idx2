@@ -506,10 +506,13 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
   }
 }
 
-/* encoder model, one warp per context: normalized 12-bit frequencies (KNormFreq's rule) to F (256 per context), the
-presence flag, the KRansEncR6 table entries by compact key, the serialized length of the context's table (bits) */
+/* encoder model, one warp per context: the stored table (normalized 12-bit frequencies, KNormFreq's rule) or the
+default model (Prior, + patches: the symbols it lacks get frequency 1, taken from its most frequent symbol), whichever
+codes the context's symbols with fewer bits (tables included). Out: the chosen frequencies (Fq, 256 per context), the
+choice (Pres: 0 absent, 1 default, 2 stored), the KRansEncR6 entries by compact key, the serialized bits (Len). */
 __global__ void __launch_bounds__(32)
-KNormFreq6(const unsigned* Hist, uint16_t* Fq, uint8_t* Pres, uint4* ETab, uint32_t* Len)
+KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* Pres, uint4* ETab, uint32_t* Len,
+           int UsePrior)
 {
   const int Cx = blockIdx.x, Lane = threadIdx.x;
   const int KB = v6::HKeyBase(Cx);
@@ -525,26 +528,29 @@ KNormFreq6(const unsigned* Hist, uint16_t* Fq, uint8_t* Pres, uint4* ETab, uint3
   }
   const int N = 1 << v6::CtxBits(Cx);
   unsigned C[8];
-  int F[8];
+  int F[8], Fd[8];
   uint64_t Tot = 0;
 #pragma unroll
   for (int K = 0; K < 8; ++K)
   {
     const int Sy = Lane + 32 * K;
     C[K] = Sy < N ? Hist[KB + Sy] : 0u;
+    Fd[K] = (Sy < N && UsePrior) ? int(Prior[KB + Sy]) : 0;
     Tot += C[K];
   }
 #pragma unroll
   for (int D = 16; D > 0; D >>= 1)
     Tot += __shfl_xor_sync(0xFFFFFFFFu, Tot, D);
-  if (Lane == 0)
-  {
-    Pres[Cx] = Tot != 0;
-    if (!Tot)
-      Len[Cx] = 1;
-  }
   if (!Tot)
+  {
+    if (Lane == 0)
+    {
+      Pres[Cx] = 0;
+      Len[Cx] = 1;
+    }
     return;
+  }
+  /* the stored table */
   int Sum = 0;
   uint64_t BigKey = 0;
 #pragma unroll
@@ -585,38 +591,95 @@ KNormFreq6(const unsigned* Hist, uint16_t* Fq, uint8_t* Pres, uint4* ETab, uint3
   for (int K = 0; K < 8; ++K)
     if (Lane + 32 * K == Big)
       F[K] += (1 << RansQ) - Sum;
-  int Acc = 0, Nz = 0, Bits = 0, Prev = -1;
+  /* the default model, patched: its most frequent symbol (the first if tied) gives up one per missing symbol */
+  int NPatch = 0;
+  uint32_t DBig = 0; // (frequency << 16) | (0xFFFF - symbol)
 #pragma unroll
   for (int K = 0; K < 8; ++K)
   {
-    int Tk;
-    const int Ex = WarpExcl(F[K], &Tk);
+    NPatch += (C[K] && !Fd[K]) ? 1 : 0;
+    DBig = max(DBig, (uint32_t(Fd[K]) << 16) | (0xFFFFu - uint32_t(Lane + 32 * K)));
+  }
+#pragma unroll
+  for (int D = 16; D > 0; D >>= 1)
+  {
+    NPatch += __shfl_xor_sync(0xFFFFFFFFu, NPatch, D);
+    DBig = max(DBig, __shfl_xor_sync(0xFFFFFFFFu, DBig, D));
+  }
+  const int DBs = int(0xFFFFu - (DBig & 0xFFFFu)), DBf = int(DBig >> 16);
+  const bool DefOk = UsePrior && DBf > NPatch;
+  /* the costs (bits): symbols + tables */
+  float BitsS = 0.f, BitsD = 0.f;
+  int LenS = 0, LenD = 0, Nz = 0, Prev = -1, PrevP = -1;
+#pragma unroll
+  for (int K = 0; K < 8; ++K)
+  {
     const int Sy = Lane + 32 * K;
-    Fo[Sy] = uint16_t(F[K]);
-    if (F[K])
+    int Fdk = (C[K] && !Fd[K]) ? 1 : Fd[K];
+    if (Sy == DBs)
+      Fdk -= NPatch;
+    Fd[K] = Fdk;
+    if (C[K])
     {
-      const uint32_t Fd = uint32_t(F[K]);
-      const int L = Fd > 1 ? 32 - __clz(Fd - 1) : 0;
-      const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fd)) / Fd + 1);
-      ETab[KB + Sy] = make_uint4(Mg, (Fd << (32 - RansQ)) - 1u, uint32_t(Acc + Ex),
-                                 ((1u << RansQ) - Fd) | (uint32_t(min(L, 1)) << 16) | (uint32_t(max(L - 1, 0)) << 24));
+      BitsS += float(C[K]) * (float(RansQ) - __log2f(float(F[K])));
+      BitsD += float(C[K]) * (float(RansQ) - __log2f(float(max(Fdk, 1))));
     }
-    /* serialized length: gamma(gap to the previous nonzero symbol) + gamma(f) per nonzero symbol */
     const unsigned M = __ballot_sync(0xFFFFFFFFu, F[K] != 0);
     const uint32_t Below = M & ((1u << Lane) - 1u);
     const int Pv = Below ? 32 * K + (31 - __clz(Below)) : Prev;
     int Lb = F[K] ? GammaLen(uint32_t(Sy - Pv)) + GammaLen(uint32_t(F[K])) : 0;
+    const bool Pt = C[K] && !(UsePrior ? Prior[KB + Sy] : 0);
+    const unsigned MP = __ballot_sync(0xFFFFFFFFu, Pt);
+    const uint32_t BelowP = MP & ((1u << Lane) - 1u);
+    const int PvP = BelowP ? 32 * K + (31 - __clz(BelowP)) : PrevP;
+    int Lp = Pt ? GammaLen(uint32_t(Sy - PvP)) : 0;
 #pragma unroll
     for (int D = 16; D > 0; D >>= 1)
+    {
       Lb += __shfl_xor_sync(0xFFFFFFFFu, Lb, D);
-    Bits += Lb;
+      Lp += __shfl_xor_sync(0xFFFFFFFFu, Lp, D);
+    }
+    LenS += Lb;
+    LenD += Lp;
     Nz += __popc(M);
     if (M)
       Prev = 32 * K + (31 - __clz(M));
+    if (MP)
+      PrevP = 32 * K + (31 - __clz(MP));
+  }
+#pragma unroll
+  for (int D = 16; D > 0; D >>= 1)
+  {
+    BitsS += __shfl_xor_sync(0xFFFFFFFFu, BitsS, D);
+    BitsD += __shfl_xor_sync(0xFFFFFFFFu, BitsD, D);
+  }
+  LenS += 2 + GammaLen(uint32_t(Nz));
+  LenD += 2 + GammaLen(uint32_t(NPatch + 1));
+  const bool UseD = DefOk && BitsD + float(LenD) <= BitsS + float(LenS);
+  if (Lane == 0)
+  {
+    Pres[Cx] = UseD ? 1 : 2;
+    Len[Cx] = uint32_t(UseD ? LenD : LenS);
+  }
+  int Acc = 0;
+#pragma unroll
+  for (int K = 0; K < 8; ++K)
+  {
+    const int Fk = UseD ? Fd[K] : F[K];
+    int Tk;
+    const int Ex = WarpExcl(Fk, &Tk);
+    const int Sy = Lane + 32 * K;
+    Fo[Sy] = uint16_t(Fk);
+    if (Fk && C[K])
+    {
+      const uint32_t Fu = uint32_t(Fk);
+      const int L = Fu > 1 ? 32 - __clz(Fu - 1) : 0;
+      const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fu)) / Fu + 1);
+      ETab[KB + Sy] = make_uint4(Mg, (Fu << (32 - RansQ)) - 1u, uint32_t(Acc + Ex),
+                                 ((1u << RansQ) - Fu) | (uint32_t(min(L, 1)) << 16) | (uint32_t(max(L - 1, 0)) << 24));
+    }
     Acc += Tk;
   }
-  if (Lane == 0)
-    Len[Cx] = uint32_t(1 + GammaLen(uint32_t(Nz)) + Bits);
 }
 
 /* the tables' offsets (exclusive scan of the lengths), the zeroed output words, the size in bytes (-1: overflow).
@@ -649,30 +712,37 @@ KTabScan6(const uint32_t* Len, uint64_t* Off, uint32_t* Out, int TabCapWords, in
     *Bytes = NeedW <= uint64_t(TabCapWords) ? int((Total + 7) / 8) : -1;
 }
 
-/* one warp per context: its table at Off (per occurring context: a presence bit, then gamma(nonzero symbols),
-(gamma(gap to the previous one), gamma(f)) per nonzero symbol) */
+/* one warp per context: its table at Off (idx2V6.h: presence bit, stored / default bit, then the patches or the
+table) */
 __global__ void __launch_bounds__(256)
-KTabWrite6(const uint16_t* Fq, const uint8_t* Pres, const uint64_t* Off, uint32_t* Out, const int* Bytes)
+KTabWrite6(const uint16_t* Fq, const uint8_t* Pres, const uint64_t* Off, uint32_t* Out, const int* Bytes,
+           const uint16_t* Prior)
 {
   const int Cx = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), Lane = threadIdx.x & 31;
-  if (Cx >= v6::NCtx || *Bytes < 0 || v6::HKeyBase(Cx) < 0 || !Pres[Cx])
+  const int KB = Cx < v6::NCtx ? v6::HKeyBase(Cx) : -1;
+  if (Cx >= v6::NCtx || *Bytes < 0 || KB < 0 || !Pres[Cx])
     return;
   const uint64_t P0 = Off[Cx];
+  const bool Def = Pres[Cx] == 1;
   if (Lane == 0)
-    OrBits(Out, P0, 1u, 1);
+    OrBits(Out, P0, Def ? 1u : 3u, 2); // present, then stored (1) / default (0)
   const uint16_t* Fo = Fq + size_t(Cx) * 256;
+  const int N = 1 << v6::CtxBits(Cx);
   uint32_t M[8];
   int Nz = 0;
 #pragma unroll
   for (int K = 0; K < 8; ++K)
   {
-    M[K] = __ballot_sync(0xFFFFFFFFu, Fo[32 * K + Lane] != 0);
+    const int Sy = 32 * K + Lane;
+    const bool On = Def ? (Sy < N && Fo[Sy] && !Prior[KB + Sy]) : Fo[Sy] != 0;
+    M[K] = __ballot_sync(0xFFFFFFFFu, On);
     Nz += __popc(M[K]);
   }
-  uint64_t Pos = 1;
-  const int Lz = GammaLen(uint32_t(Nz));
+  uint64_t Pos = 2;
+  const uint32_t Hd = Def ? uint32_t(Nz + 1) : uint32_t(Nz);
+  const int Lz = GammaLen(Hd);
   if (Lane == 0)
-    OrBits(Out, P0 + Pos, GammaCode(uint32_t(Nz)), Lz);
+    OrBits(Out, P0 + Pos, GammaCode(Hd), Lz);
   Pos += uint64_t(Lz);
   int Prev = -1;
 #pragma unroll
@@ -683,13 +753,14 @@ KTabWrite6(const uint16_t* Fq, const uint8_t* Pres, const uint64_t* Off, uint32_
     const uint32_t Below = M[K] & ((1u << Lane) - 1u);
     const int Pv = Below ? 32 * K + (31 - __clz(Below)) : Prev;
     const uint32_t Gp = uint32_t(Sy - Pv), F = Fo[Sy];
-    const int L1 = On ? GammaLen(Gp) : 0, L2 = On ? GammaLen(F) : 0;
+    const int L1 = On ? GammaLen(Gp) : 0, L2 = (On && !Def) ? GammaLen(F) : 0;
     int Tl;
     const int Ex = WarpExcl(L1 + L2, &Tl);
     if (On)
     {
       OrBits(Out, P0 + Pos + uint64_t(Ex), GammaCode(Gp), L1);
-      OrBits(Out, P0 + Pos + uint64_t(Ex + L1), GammaCode(F), L2);
+      if (!Def)
+        OrBits(Out, P0 + Pos + uint64_t(Ex + L1), GammaCode(F), L2);
     }
     Pos += uint64_t(Tl);
     if (M[K])

@@ -102,6 +102,15 @@ HKeyBase(int Ctx)
   return NCand >= 1 && NCand <= 7 ? NHKeyS0 + (((S - 1) * NHc + Hc) * NPsb + Psb) * 254 + ((1 << NCand) - 2) : -1;
 }
 
+/* The default model (idx2V6Prior.cpp, bench/uni/v6prior.py): 12-bit frequencies by compact key, 0 for symbols never
+seen in training. A stream records the hash of the default model it was coded with. Model region, per context that can
+occur: a presence bit; present: a bit stored (1) / default (0); default: gamma(number of patched symbols + 1), then
+gamma(gap to the previous patched symbol + ... ) per patched symbol (frequency 1, a symbol the default model lacks;
+their total is taken from the default's most frequent symbol, the first one if tied); stored: gamma(nonzero symbols),
+then (gamma(gap to the previous nonzero symbol), gamma(frequency)) per nonzero symbol. */
+extern const uint32_t PriorHash;
+extern const uint16_t PriorFreq[];
+
 /* pext / pdep on 8 bits: the bits of V at the positions set in M, packed; the low bits of X at the positions of M */
 IDX2V6_HD uint32_t
 Compress8(uint32_t M, uint32_t V)

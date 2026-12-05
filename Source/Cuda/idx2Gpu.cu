@@ -8938,7 +8938,8 @@ struct codec_impl
     if (V6)
     {
       KTabScan6<<<1, 1024, 0, ST>>>(DLen6, DTabOff6, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
-      KTabWrite6<<<unsigned((v6::NCtx + 7) / 8), 256, 0, ST>>>(DCum6, DPres6, DTabOff6, (uint32_t*)DTabStage, DTabBytes);
+      KTabWrite6<<<unsigned((v6::NCtx + 7) / 8), 256, 0, ST>>>(DCum6, DPres6, DTabOff6, (uint32_t*)DTabStage, DTabBytes,
+                                                                DPrior6);
     }
     else
       KTables<<<1, 1024, 0, ST>>>(DCum, DPres, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
@@ -8956,7 +8957,7 @@ struct codec_impl
       CK(cudaMemsetAsync(DHist6, 0, size_t(v6::NHKeys) * 4, S));
       if (!LaunchRecordV(S))
         return false;
-      KNormFreq6<<<v6::NCtx, 32, 0, S>>>(DHist6, DCum6, DPres6, DETab6, DLen6);
+      KNormFreq6<<<v6::NCtx, 32, 0, S>>>(DHist6, DPrior6, DCum6, DPres6, DETab6, DLen6, V6Prior);
       DevTab = true;
       if (!LaunchTables(S))
         return false;
@@ -9421,10 +9422,14 @@ struct codec_impl
   v6_dec_tabs DecTabs6 = {};
   int SmBfs6 = 0;
   uint8_t* DPext64 = nullptr; // [mask * 256 + value] pext, then pdep (64 KB each)
+  uint16_t* DPrior6 = nullptr; // the default model's frequencies by compact key
+  int V6Prior = 1;             // encoder: the default model may be chosen (IDX2GPU_V6PRIOR=0: stored tables only)
   bool SetupV6()
   {
     if (DHist6)
       return true;
+    CK(cudaMalloc(&DPrior6, size_t(v6::NHKeys) * 2));
+    CK(cudaMemcpy(DPrior6, v6::PriorFreq, size_t(v6::NHKeys) * 2, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&DPext64, 2 * 65536));
     KBitTabs64<<<256, 256>>>(DPext64, DPext64 + 65536);
     CK(cudaDeviceSynchronize());
@@ -9442,6 +9447,7 @@ struct codec_impl
     cudaFree(DHist6); cudaFree(DCum6); cudaFree(DPres6); cudaFree(DETab6); cudaFree(DOff6); cudaFree(DDCum6); cudaFree(DLut6);
     cudaFree(DLen6); cudaFree(DTabOff6); DLen6 = nullptr; DTabOff6 = nullptr;
     cudaFree(DPext64); DPext64 = nullptr;
+    cudaFree(DPrior6); DPrior6 = nullptr;
     DHist6 = nullptr; DCum6 = nullptr; DPres6 = nullptr; DETab6 = nullptr; DOff6 = nullptr; DDCum6 = nullptr; DLut6 = nullptr;
     DCumCap6 = DLutCap6 = 0;
   }
@@ -9493,9 +9499,41 @@ struct codec_impl
       if (!V6CtxPossible(Cx))
         continue;
       const int N = 1 << v6::CtxBits(Cx);
-      uint16_t F[256];
-      if (!GetTable(Br, F, N, true))
-        continue;
+      uint16_t F[256] = {};
+      if (!Br.Get(1))
+        continue; // absent
+      const int KB = v6::HKeyBase(Cx);
+      if (Br.Get(1))
+      { // stored: gamma(nonzero), (gamma(gap), gamma(f)) per nonzero symbol
+        const int Nz = int(Br.Gamma());
+        int Prev = -1;
+        for (int I = 0; I < Nz; ++I)
+        {
+          Prev += int(Br.Gamma());
+          const uint32_t V = Br.Gamma();
+          if (Prev >= 0 && Prev < N)
+            F[Prev] = uint16_t(V);
+        }
+      }
+      else
+      { // the default model, patched
+        int Big = 0;
+        for (int Sy = 0; Sy < N; ++Sy)
+        {
+          F[Sy] = v6::PriorFreq[KB + Sy];
+          if (F[Sy] > F[Big])
+            Big = Sy;
+        }
+        const int Np = int(Br.Gamma()) - 1;
+        int Prev = -1;
+        for (int I = 0; I < Np; ++I)
+        {
+          Prev += int(Br.Gamma());
+          if (Prev >= 0 && Prev < N)
+            F[Prev] = 1;
+        }
+        F[Big] = uint16_t(F[Big] - Np);
+      }
       int Sum = 0;
       for (int Sy = 0; Sy < N; ++Sy)
         Sum += F[Sy];
@@ -9640,6 +9678,8 @@ struct codec_impl
       static const int V6JRE = getenv("IDX2GPU_V6JR") ? atoi(getenv("IDX2GPU_V6JR")) : 1;
       V6 = V5 && V6E;
       V6JR = V6JRE ? 1 : 0;
+      static const bool V6PriorE = !(getenv("IDX2GPU_V6PRIOR") && atoi(getenv("IDX2GPU_V6PRIOR")) == 0);
+      V6Prior = V6PriorE ? 1 : 0;
       EncOut.V6 = V6 ? 1 : 0;
       EncOut.JR = V6JR;
     }
@@ -9946,6 +9986,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
     return 0;
   Hd.Version = C.V6 ? 6 : C.V5 ? 5 : 4;
   Hd.Flags = C.V6 ? (C.V6JR ? 1 : 0) : 0;
+  Hd.Reserved6[0] = C.V6 ? int32_t(v6::PriorHash) : 0; // the default model (stream v6)
   if (HistFile)
   {
     std::vector<unsigned long long> Hh(8 * 64 * 64);
@@ -10346,6 +10387,11 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
   }
   else if (Hd.Version == 6)
   {
+    if (uint32_t(Hd.Reserved6[0]) != v6::PriorHash)
+    {
+      C.Err = "v6 stream coded with another default model";
+      return false;
+    }
     std::vector<uint8_t> M(Hd.ModelBytes);
     if (Hd.ModelBytes && cudaMemcpy(M.data(), DComp + Hd.ModelOffset, Hd.ModelBytes, cudaMemcpyDeviceToHost) != cudaSuccess)
       return false;
