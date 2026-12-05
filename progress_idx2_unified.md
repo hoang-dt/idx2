@@ -171,5 +171,7 @@ One codec, two bitstreams, both on both platforms:
   codes the signs).
 Speed vs the baselines: GPU v6 decode 0.93-1.07 of v5 (noise +-4%), GPU v6 encode 0.96-0.99 at k6, 0.92-0.99 at k12,
 0.87-0.97 at k16-20 (below 0.95: Hurricane k12-20, Nyx k16-20, SCALE k16-20): the v6 symbols halve the symbol count
-but cost ~2x per symbol to record and rANS-code on the GPU (see U3 for what was tried). CPU v6 vs CPU v1.2: see
-appspeed_u11.txt.
+but cost ~2x per symbol to record and rANS-code on the GPU (see U3 for what was tried). CPU, progressive off (v6) vs
+on (v1.2), same binary, whole process (results/uni/appspeed_u11.txt): 1 thread encode 0.84-1.04, decode 0.94-1.17;
+16 threads encode 0.93-1.40, decode 0.89-1.22 (slowest: Nyx k12 1-thread encode 0.84, SCALE k20 16-thread decode
+0.89). v1.2 itself is unchanged (identical files).
