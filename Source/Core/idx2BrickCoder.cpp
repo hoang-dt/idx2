@@ -2772,7 +2772,11 @@ TrainSigPrior(const char* Dir, const char* Out)
 }
 
 
+/* the significance-coding study of the unified codec's design (bench/uni/study.sh): build with -DIDX2_UNI_STUDY.
+Not in default builds: the hook in EncodeSubbandTree made the encoder's subband coding ~40% slower at low rates. */
+#if defined(IDX2_UNI_STUDY)
 #include "idx2UniStudy.inc"
+#endif
 
 subband_code
 EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
@@ -2832,8 +2836,10 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
     C.Ors[Dp] = Dst;
   }
   idx2_Assert(Msb(C.Ors[0][0]) == P);
+#if defined(IDX2_UNI_STUDY)
   if (UniStudy_ && !(Sc && Sc->Counts))
     UniStudyUnit(C, P);
+#endif
 
   if (Sc && Sc->Counts)
   { /* count the masks only */

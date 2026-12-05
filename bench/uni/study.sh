@@ -1,5 +1,6 @@
 #!/bin/bash
 # Significance-coding study (IDX2_UNI_STUDY, see Source/Core/idx2UniStudy.inc): study.sh <idx2App> <out dir>
+# (the idx2App must be built with -DCMAKE_CXX_FLAGS=-DIDX2_UNI_STUDY: the study hook is not in default builds)
 # env FIELDS, KS. One thread. Per (field, k): <out>/<name>_k<k>.txt (scheme costs) + the v1.2 size line.
 X=$1; O=$2; mkdir -p $O
 FIELDS=${FIELDS:-"hurricane/TC miranda/velocityx nyx/temperature scale/T"}
