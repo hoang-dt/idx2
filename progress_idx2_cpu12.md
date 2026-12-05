@@ -173,9 +173,10 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     | SCALE T | -12/-4/-18/-1% | -9/-10/-23/-4% | -7.9/-6.3/-4.4/-3.3% |
     Before S4 (build f3h): encode +8..+12% at k8/k12 (float32) and k16/k20 (Miranda): the sample count + model
     (~5%) and the Huffman emission; S4's cheaper gather pays for them.
-  - 16 threads vs main (best of 3, enc / dec seconds, k = 8/14/20): Nyx T enc 0.224/0.250/0.503 vs
-    0.203/0.242/0.481, dec 0.483/0.591/0.850 vs 0.444/0.588/0.913; SCALE T enc 0.258/0.329/0.581 vs
-    0.257/0.351/0.654, dec 0.540/0.630/0.820 vs 0.534/0.663/0.867 (machine shared: +-5%).
+  - 16 threads vs main (build f3t, best of 3, enc / dec seconds, k = 8/14/20): Nyx T enc 0.202/0.268/0.505 vs
+    0.200/0.268/0.498, dec 0.489/0.580/0.843 vs 0.444/0.600/0.912; SCALE T enc 0.255/0.314/0.557 vs
+    0.238/0.342/0.569, dec 0.534/0.616/0.852 vs 0.517/0.666/0.902 (machine shared: +-5-10%; Nyx k8 decode
+    re-timed with 2 runs each: 0.49-0.51 s both).
 
 ## Log
 - fbc6509, 26fc4f5: v1.2 container (C1-C4) + speed fixes; coarse-decode crash fix.
@@ -205,5 +206,5 @@ CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progre
   field better; held-out fields -2.6..-6.7%); lowest rates -8..-48%.
 - Speed vs main, 1 thread (4 fields x k = 8/12/16/20): decode faster everywhere (-2..-27%), encode -29..+3.4%
   (the f32 reach, and subband gather / scatter in raster order, which also speeds up v1.1 coding by the same
-  bits). 16 threads (before S4): within about +-10% both ways.
+  bits). 16 threads: encode -8..+7%, decode -8..+3% (Nyx k8 decode equal when re-timed).
 - Open: E5 (refinement-bit context), cheaper sample count for big data (cap on the sampled bricks).
