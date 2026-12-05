@@ -120,6 +120,16 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
         v1.2 model step at 16 threads now ~11 ms (count 5, sums 1, model 5).
   - [-] packed encoder table (code | length in one u32 per symbol, 3.6 MB): slower (cache); out-of-line sign
         helpers: slower.
+  - [x] S4. subband gather / scatter in raster order (v1.1 and v1.2, bit-identical): the 1-thread profile showed
+        the encoder's "gather" (brick copy + per-subband gather in tree order) at 0.30 s of Nyx T's 0.84 s encode
+        at k8 (as much as the transform; main too). The source is now read row by row and written to tree order
+        through an inverse table (subband_tree::RasterLeaf; Vals fits in L1): gather 0.314 -> 0.225 s (Nyx),
+        0.080 -> 0.052 s (Miranda). Decoder: the window written row by row, read from tree order the same way:
+        scatter Miranda k20 0.058 -> 0.039 s, Nyx unchanged. Knobs IDX2_GATHER_RASTER=0 / IDX2_SCATTER_RASTER=0.
+        Checked: bench/ident12.sh (every encoded file identical, v1.2 + v1.1, 1 + 8 threads, 4 fields x k6/12/20)
+        and bench/dident12.sh (decodes identical: full, coarse, coarser, 8 threads, region).
+        Rejected: gathering straight from the level array in raster order (no brick copy): gather 0.49 s (2x);
+        row weights precomputed then one product per value: slower (0.259 vs 0.234 s).
 - [x] F. f32 transform reach (v1.2): the data minus a sample mean (f32 value, `(center-bits N)` in the metadata;
       subtracted in the input copy, added in the output copy), f32 working arrays for float32 data down to
       tol = range 2^-16 (was 2^-15) and for float64 data down to range 2^-12 (was never); the encoder's choice is
@@ -153,11 +163,16 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     | hurricane/TC* | -4.8% | hurricane/U | -4.2% | hurricane/V / W | -4.2 / -4.6% |
     Mean -7.0%, every field better. (* not in the default model's training set: -2.6..-6.7%, close to the rest.)
     Per point: lowest rates -8..-48%, highest -1..-9%; PSNR at equal tolerance within 0.007 dB of v1.1.
-  - 1-thread speed vs main (bench/abtime.sh, best of 3, build f3h = f3p's coder; enc / dec change, k = 8/12/16/20):
-    Miranda vx enc -17/-13/+12/+12%, dec -27/-24/-3/0%; Hurricane TC enc +11/+10/-4/+5%, dec -2/-1/-13/+3%;
-    Nyx T enc +10/+10/-9/+3%, dec -20/-13/-22/-5%; SCALE T enc +8/+8/-10/+4%, dec -6/-4/-17/+2%.
-    The f32 reach makes the k16 (float32) and k <= 12 (float64) points faster; elsewhere the encoder pays the
-    sample count + model (~5-6%) and the Huffman emission.
+  - 1-thread speed vs main (bench/abtime.sh, best of 3, interleaved, build f3t = with S4; change in enc / dec /
+    size, k = 8/12/16/20):
+    | field | encode | decode | size |
+    |---|---|---|---|
+    | Miranda vx (f64) | -29/-24/+2/+3% | -27/-24/-6/-4% | -9.6/-8.2/-7.6/-6.7% |
+    | Hurricane TC | -4/0/-11/+2% | -8/-8/-17/-2% | -7.0/-4.7/-3.5/-2.6% |
+    | Nyx T | -5/-2/-14/+2% | -20/-11/-21/-4% | -10.2/-6.0/-4.7/-2.6% |
+    | SCALE T | -12/-4/-18/-1% | -9/-10/-23/-4% | -7.9/-6.3/-4.4/-3.3% |
+    Before S4 (build f3h): encode +8..+12% at k8/k12 (float32) and k16/k20 (Miranda): the sample count + model
+    (~5%) and the Huffman emission; S4's cheaper gather pays for them.
   - 16 threads vs main (best of 3, enc / dec seconds, k = 8/14/20): Nyx T enc 0.224/0.250/0.503 vs
     0.203/0.242/0.481, dec 0.483/0.591/0.850 vs 0.444/0.588/0.913; SCALE T enc 0.258/0.329/0.581 vs
     0.257/0.351/0.654, dec 0.540/0.630/0.820 vs 0.534/0.663/0.867 (machine shared: +-5%).
@@ -167,8 +182,9 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
 - 34cd957: joint Huffman-coded significance masks (E1, E2).
 - 677e0df: default significance model + cross-validated per-context choice (E3).
 - 6fd18dd: centering + f32 transform reach (F); brick sample 1/16.
-- (next commit) decoder direct scatter, reciprocal weights (S1, S2); sign contexts (E4); 16-thread model step (S3);
+- 8c80ff9: decoder direct scatter, reciprocal weights (S1, S2); sign contexts (E4); 16-thread model step (S3);
   verification (V); skill .claude/skills/idx2-v12.
+- (next commit) subband gather / scatter in raster order (S4), bench/ident12.sh + dident12.sh, final timing.
 
 ## Summary (kept up to date)
 CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progressive decoding.
@@ -187,6 +203,7 @@ CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progre
   decode, v1.0/v1.1 files decode identically (v1.1 output of the new binary is byte-identical to main's).
 - RD sweep, 31 SDRBench fields: BD-rate -7.0% mean vs v1.1 (-2.6% QMCPack .. -20.2% Nyx baryon density, every
   field better; held-out fields -2.6..-6.7%); lowest rates -8..-48%.
-- Speed vs main, 1 thread: decode -27..+3% (faster at most points), encode -17..+12% (faster where the f32 reach
-  applies, +3..+12% elsewhere: sample count + model + Huffman). 16 threads: within about +-10% both ways.
+- Speed vs main, 1 thread (4 fields x k = 8/12/16/20): decode faster everywhere (-2..-27%), encode -29..+3.4%
+  (the f32 reach, and subband gather / scatter in raster order, which also speeds up v1.1 coding by the same
+  bits). 16 threads (before S4): within about +-10% both ways.
 - Open: E5 (refinement-bit context), cheaper sample count for big data (cap on the sampled bricks).

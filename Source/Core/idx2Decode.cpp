@@ -463,6 +463,8 @@ struct dprof_scope
 };
 static f64 DProfExp_ = 0, DProfLocate_ = 0, DProfTree_ = 0, DProfScatter_ = 0, DProfLift_ = 0,
            DProfParent_ = 0, DProfBrick_ = 0, DProfOut_ = 0, DProfAll_ = 0;
+/* IDX2_SCATTER_RASTER=0: scatter each subband in tree order (writes at scattered positions) */
+static bool ScatterRaster_ = !(getenv("IDX2_SCATTER_RASTER") && atoi(getenv("IDX2_SCATTER_RASTER")) == 0);
 
 
 /* The lowest absolute bit plane to decode for a given decode tolerance */
@@ -775,6 +777,35 @@ DecodeSubbandV11(const idx2_file& Idx2,
           for (int X = 0; X < SbValid3.X; ++X)
             Dst[Base + X * Sx + Y * Sy + Z * Sz] =
               real(R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] / (W3[0][X] * W3[1][Y] * W3[2][Z]));
+    }
+    else if (ScatterRaster_)
+    { /* the destination in raster order (rows), read from tree order through the inverse table (Vals fits in L1:
+      cheaper than writing the destination at the tree's scattered positions); same values as below */
+      const u32* Inv = Begin(T->RasterLeaf);
+      const bool V12 = IsV12(Idx2);
+      f64 Rbuf[3][256];
+      if (V12)
+        for (int A = 0; A < 3; ++A)
+          for (int I = 0; I < D3[A]; ++I)
+            Rbuf[A][I] = 1.0 / W3[A][I];
+      for (int Z = 0; Z < SbValid3.Z; ++Z)
+        for (int Y = 0; Y < SbValid3.Y; ++Y)
+        {
+          real* Row = Dst + Base + Y * Sy + Z * Sz;
+          const u32* InvRow = Inv + (i64(Z) * D3.Y + Y) * D3.X;
+          if (V12)
+          {
+            const f64 Ry = Rbuf[1][Y], Rz = Rbuf[2][Z];
+            for (int X = 0; X < SbValid3.X; ++X)
+              Row[X * Sx] = real(Vals[InvRow[X]] * ((Rbuf[0][X] * Ry) * Rz));
+          }
+          else
+          {
+            const f64 Wy = W3[1][Y], Wz = W3[2][Z];
+            for (int X = 0; X < SbValid3.X; ++X)
+              Row[X * Sx] = real(Vals[InvRow[X]] / (W3[0][X] * Wy * Wz));
+          }
+        }
     }
     else if (IsV12(Idx2))
     { /* (v1.2) multiplications by the reciprocal weights (a division per value was most of this loop's time;

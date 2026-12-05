@@ -121,6 +121,7 @@ struct subband_tree
   stack_array<int, 10> NChildren;        // number of children of a node at each depth
   array<u32> LeafPos;                    // packed (x | y << 10 | z << 20) of each leaf
   array<i32> LeafOffset;                 // x + y * Dims.X + z * Dims.X * Dims.Y
+  array<u32> RasterLeaf;                 // inverse of LeafOffset: the leaf at each raster position
 };
 
 /* Thread-safe; trees are built once per distinct shape and never freed */

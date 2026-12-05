@@ -1333,6 +1333,9 @@ BuildTree(const v3i& D3)
   Reserve(&T->LeafPos, T->NLeaves);
   Reserve(&T->LeafOffset, T->NLeaves);
   EnumerateLeaves(T, 0, 0, 0, D3);
+  Resize(&T->RasterLeaf, T->NLeaves);
+  for (int I = 0; I < T->NLeaves; ++I)
+    T->RasterLeaf[T->LeafOffset[I]] = u32(I);
   return T;
 }
 

@@ -39,11 +39,15 @@ Timing is meaningless while a sweep runs on the machine (page cache / memory ban
 - `bench/sizes.sh <bin> "tag:ENV=1,ENV2=3" ...`: sizes per env variant; `bench/psnr_ab.sh`: PSNR/size/time per
   variant; `bench/abtime.sh "tag:bin:args"`: 1-thread enc/dec best of 3 (pick an idle core with pick_cores.sh).
 - Unit test of the container pieces: `bench/test_container12.cpp` (see its header for the g++ line).
+- Speed change that must not change bits: `bench/ident12.sh <old bin> <new bin>` (every encoded file, v1.2 + v1.1,
+  1 + 8 threads) and `bench/dident12.sh <old bin> <new bin>` (decodes: full / coarse / coarser / 8 threads /
+  region). Stage profiles: `IDX2_PROF=1` (encoder `prof:` + `sigprof:`, decoder `dprof:`), 1 thread, pinned.
 
 ## Knobs (env)
 IDX2_SIG_CODER (0 v1.1 bit order, 1 joint raw, 2 Huffman), IDX2_SIG_SAMPLE (log2 of the brick sample, 4),
 IDX2_SIG_FULL=<masks> (count all bricks if the sample projects to fewer), IDX2_SIG_NOPRIOR, IDX2_SIG_SIGNS=0
-(no sign contexts), IDX2_SIG_DEBUG
+(no sign contexts), IDX2_GATHER_RASTER=0 / IDX2_SCATTER_RASTER=0 (subband gather / scatter in tree order, the
+old loops; same bits), IDX2_SIG_DEBUG
 (coded/escaped/raw mask counts, model size), IDX2_BRICK_GROUP, IDX2_CENTER=0, IDX2_F32_SHIFT / IDX2_F32_SHIFT64,
 IDX2_SIG_STATS=<file> (v1.1-order decision statistics, bench/sig_study.py), IDX2_DUMP_STREAMS=<file>
 (per-unit stream bits, bench/container_study.py).

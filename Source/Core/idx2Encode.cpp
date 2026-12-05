@@ -371,6 +371,8 @@ struct brick_coder_ws_holder
   ~brick_coder_ws_holder() { Dealloc(&Ws); }
 };
 static thread_local brick_coder_ws_holder EncWs_;
+/* IDX2_GATHER_RASTER=0: gather each subband in tree order (reads at scattered positions) */
+static bool GatherRaster_ = !(getenv("IDX2_GATHER_RASTER") && atoi(getenv("IDX2_GATHER_RASTER")) == 0);
 
 
 /* Append the data of one brick (Bits bits) to a channel (level, subband, bit plane key), writing the
@@ -505,6 +507,25 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
         PacketTransform(true, wavelet_kind(Idx2->WaveletKind), R, D3, SbValid3, PktAxes);
         for (int I = 0; I < T->NLeaves; ++I)
           Vals[I] = R[T->LeafOffset[I]];
+      }
+      else if (GatherRaster_)
+      { /* source in raster order (rows), written to tree order through the inverse table (Vals fits in L1:
+        cheaper than reading the source at the tree's scattered positions); same products, same order */
+        if (!Full)
+          memset(Vals, 0, sizeof(f64) * T->NLeaves);
+        const u32* Inv = Begin(T->RasterLeaf);
+        for (int Z = 0; Z < SbValid3.Z; ++Z)
+        {
+          const f64 Wz = W3[2][Z];
+          for (int Y = 0; Y < SbValid3.Y; ++Y)
+          {
+            const f64 Wy = W3[1][Y];
+            const auto* Row = Src + Base + Y * Sy + Z * Sz;
+            const u32* InvRow = Inv + (i64(Z) * D3.Y + Y) * D3.X;
+            for (int X = 0; X < SbValid3.X; ++X)
+              Vals[InvRow[X]] = (W3[0][X] * Wy * Wz) * f64(Row[X * Sx]);
+          }
+        }
       }
       else
       {
