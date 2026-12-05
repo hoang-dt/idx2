@@ -6,6 +6,7 @@
 #include "Expected.h"
 #include "Function.h"
 #include "HashTable.h"
+#include "InputOutput.h"
 #include "Memory.h"
 #include "Timer.h"
 #include "VarInt.h"
@@ -108,20 +109,33 @@ DecompressExponentChunk(const idx2_file& Idx2, const buffer& Input, chunk_exp_ca
 }
 
 
+/* the significance models read by the decoders, by file name */
+static std::mutex SigModelsMutex_;
+static std::map<std::string, std::unique_ptr<sig_model>> SigModels_;
+
+
+void
+ClearSigModels()
+{
+  std::lock_guard<std::mutex> Lock(SigModelsMutex_);
+  SigModels_.clear();
+}
+
+
 error<idx2_err_code>
 LoadSigModel(const idx2_file& Idx2)
 {
   if (!(IsV12(Idx2) && Idx2.SigCoder == 2) || Idx2.SigModel)
     return idx2_Error(idx2_err_code::NoError);
-  static std::mutex Mutex;
-  static std::map<std::string, std::unique_ptr<sig_model>> Models;
+  std::mutex& Mutex = SigModelsMutex_;
+  std::map<std::string, std::unique_ptr<sig_model>>& Models = SigModels_;
   char Path[1024];
   snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2.Dir.Size), Idx2.Dir.ConstPtr, Idx2.Name, Idx2.Field);
   std::lock_guard<std::mutex> Lock(Mutex);
   auto& M = Models[Path];
   if (!M)
   {
-    FILE* Fp = fopen(Path, "rb");
+    FILE* Fp = FOpen(Path, "rb");
     if (!Fp)
       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", Path);
     std::vector<u8> Bytes;

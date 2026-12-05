@@ -113,6 +113,10 @@ DecompressChunk12(const idx2_file& Idx2, const chunk_exp_cache& Exps, i16 BpKey,
 error<idx2_err_code>
 LoadSigModel(const idx2_file& Idx2);
 
+/* forget the significance models read so far (benchmarks: a decode then reads its model again) */
+void
+ClearSigModels();
+
 /* (v1.2 with an external decoder, e.g. the GPU) the work of a whole-volume decode. A task is a brick group of one
 (level, subband, chunk): its bricks are decoded in order, each continuing the streams where the previous one ended.
 Per task: its bricks (Units) and, per plane key KeyHi .. KeyLo that one of them has, the chunk (decompressed, at

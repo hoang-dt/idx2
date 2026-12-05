@@ -12,6 +12,14 @@ if (TARGET idx2Gpu)
   target_compile_definitions(idx2App PRIVATE IDX2_HAVE_GPU=1)
 endif()
 
+# sizes and encode / decode times with the data in memory (bench/uni/membench.sh)
+add_executable(idx2Bench idx2Bench.cpp)
+target_link_libraries(idx2Bench idx2 Threads::Threads)
+if (TARGET idx2Gpu)
+  target_link_libraries(idx2Bench idx2Gpu)
+  target_compile_definitions(idx2Bench PRIVATE IDX2_HAVE_GPU=1)
+endif()
+
 add_executable(idx2App_v2 idx2App_v2.cpp)
 target_link_libraries(idx2App_v2 idx2 Threads::Threads)
 

@@ -44,6 +44,7 @@ set(IDX2_CORE_HEADER_FILES
   Logger.h
   Macros.h
   Math.h
+  MemFiles.h
   Memory.h
   MemoryMap.h
   Mutex.h

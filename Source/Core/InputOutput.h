@@ -54,14 +54,24 @@ namespace idx2
 {
 
 
-#define idx2_OpenExistingFile(Fp, FileName, Mode) FILE* Fp = fopen(FileName, Mode)
+/* In-memory files (benchmarks: encoders and decoders timed without file system calls). While a store is set
+(SetMemFiles, MemFiles.h), FOpen opens the store's files instead of the file system's: "r" needs an existing
+file, "w" truncates, "a" appends; names are normalized (repeated separators and "." parts removed). Linux only
+(fopencookie): elsewhere SetMemFiles returns false and FOpen is fopen. */
+struct mem_files;
+bool SetMemFiles(mem_files* Files);
+mem_files* GetMemFiles();
+FILE* FOpen(cstr FileName, cstr Mode);
+
+
+#define idx2_OpenExistingFile(Fp, FileName, Mode) FILE* Fp = idx2::FOpen(FileName, Mode)
 
 #define idx2_OpenMaybeExistingFile(Fp, FileName, Mode)                                             \
-  idx2_RAII(FILE*, Fp = fopen(FileName, Mode), , if (Fp) fclose(Fp));                              \
+  idx2_RAII(FILE*, Fp = idx2::FOpen(FileName, Mode), , if (Fp) fclose(Fp));                     \
   if (!Fp)                                                                                         \
   {                                                                                                \
     CreateFullDir(GetParentPath(FileName));                                                           \
-    Fp = fopen(FileName, Mode);                                                                    \
+    Fp = idx2::FOpen(FileName, Mode);                                                           \
     idx2_Assert(Fp);                                                                               \
   }
 
