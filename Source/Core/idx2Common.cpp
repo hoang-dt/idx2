@@ -183,6 +183,8 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
     fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
     fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
   }
+  if (IsV12(Idx2))
+    fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
   fclose(Fp);
@@ -364,6 +366,11 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         {
           idx2_Assert(Expr->type == SE_INT);
           Idx2->MinBitPlane = int(Expr->i);
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "brick-group"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->BrickGroup = Max(1, int(Expr->i));
         }
       }
       if (Expr->type == SE_ID)
@@ -871,6 +878,14 @@ Finalize(idx2_file* Idx2, params* P)
     Idx2->Rounding64 = 21;
     if (cstr Env = getenv("IDX2_ROUND64"))
       Idx2->Rounding64 = atoi(Env);
+  }
+  if (IsV12(*Idx2) && P->Action == action::Encode)
+  { /* bricks per group of the chunk offset tables: the decoder decodes a group's bricks in order (region
+    decoding decodes the earlier bricks of the group too). The brick-local transform: one brick per group. */
+    int G = P->BrickGroup > 0 ? P->BrickGroup : 8;
+    if (cstr Env = getenv("IDX2_BRICK_GROUP"))
+      G = Max(1, atoi(Env));
+    Idx2->BrickGroup = Idx2->GlobalTransform ? G : 1;
   }
   if (cstr Env = getenv("IDX2_REC_OFFSET"))
     Idx2->RecOffset = atof(Env);

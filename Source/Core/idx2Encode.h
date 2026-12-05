@@ -49,6 +49,10 @@ struct channel
   u64 LastBrick = 0;
   i32 NBricks = 0;
   array<u8> Ready;       // (v1.1) the assembled (and possibly compressed) chunk, prepared in parallel
+  /* (v1.2) per brick of the current chunk: its index in the chunk and the bits of its stream (the streams
+  are bit-packed in BrickStream) */
+  array<u32> BrickIdx;
+  array<u64> BrickBits;
 };
 
 
@@ -123,6 +127,8 @@ struct encode_data
   i8 StopLevel = -1;
   array<f64>* TopLLL = nullptr;
   v3i TopLLLDims = v3i(0);
+  /* (v1.2) index in its chunk of the brick whose exponent was written last */
+  i32 CurBrickInChunk = 0;
 };
 
 

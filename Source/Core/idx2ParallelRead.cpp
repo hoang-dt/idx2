@@ -118,6 +118,14 @@ ParallelReadFile(const idx2_file& Idx2,
 expected<chunk_cache, idx2_err_code>
 ParallelReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband, i16 BpKey)
 {
+  chunk_exp_cache Exps; // (v1.2) the exponents of the chunk's bricks tell where their streams are
+  if (IsV12(Idx2))
+  { // (takes the lock itself, so before the lock below)
+    auto ExpResult = ParallelReadChunkExponents(Idx2, D, Brick, Level, Subband);
+    if (!ExpResult)
+      return Error(ExpResult);
+    Exps = Value(ExpResult);
+  }
 #if VISUS_IDX2
   if (Idx2.external_read)
   {
@@ -133,7 +141,10 @@ ParallelReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8
 
     // decompress part
     chunk_cache ChunkCache;
-    DecompressChunk(&ChunkStream, &ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
+    if (IsV12(Idx2))
+      DecompressChunk12(Idx2, Exps, BpKey, &ChunkStream, &ChunkCache);
+    else
+      DecompressChunk(&ChunkStream, &ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
     Insert(&ChunkCacheIt, ChunkAddress, ChunkCache);
     return *ChunkCacheIt.Val;
   }
@@ -183,7 +194,10 @@ ParallelReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8
     ChunkCache->Loading = true;
     Lock.unlock();
     // TODO: check for error
-    DecompressChunk(&ChunkStream, ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
+    if (IsV12(Idx2))
+      DecompressChunk12(Idx2, Exps, BpKey, &ChunkStream, ChunkCache);
+    else
+      DecompressChunk(&ChunkStream, ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
     Lock.lock();
     ChunkCache->Loading = false;
     D->ChunkLoaded.notify_all();
@@ -338,7 +352,7 @@ ParallelReadChunkExponents(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 
     // decompress the block
     chunk_exp_cache ChunkExpCache;
     bitstream& ChunkExpStream = ChunkExpCache.ChunkExpStream;
-    DecompressBufZstd(buff, &ChunkExpStream);
+    DecompressExponentChunk(Idx2, buff, &ChunkExpCache);
     InitRead(&ChunkExpCache.ChunkExpStream, ChunkExpStream.Stream);
     Insert(&ChunkExpCacheIt, ChunkAddress, ChunkExpCache);
     return *ChunkExpCacheIt.Val;
@@ -381,7 +395,7 @@ ParallelReadChunkExponents(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 
     bitstream& ChunkExpStream = ChunkExpCache->ChunkExpStream;
     idx2_ScopeBuffer(CompressedChunkExpsBuf, ChunkExpSize);
     ReadBuffer(Fp, &CompressedChunkExpsBuf, ChunkExpSize);
-    DecompressBufZstd(CompressedChunkExpsBuf, &ChunkExpStream);
+    DecompressExponentChunk(Idx2, CompressedChunkExpsBuf, ChunkExpCache);
     D->BytesDecoded_ += ChunkExpSize;
     D->BytesExps_ += ChunkExpSize;
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);

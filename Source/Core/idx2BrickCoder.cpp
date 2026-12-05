@@ -1425,13 +1425,27 @@ Refill(bit_reader* R)
     R->NBits += Bytes * 8;
   }
   else
-  {
+  { // past the end, Ptr keeps advancing (never dereferenced) so that ReaderBitPos stays exact
     while (R->NBits <= 56)
     {
-      u64 B = R->Ptr < R->End ? *R->Ptr++ : 0;
+      u64 B = R->Ptr < R->End ? *R->Ptr : 0;
+      ++R->Ptr;
       R->Buf |= B << R->NBits;
       R->NBits += 8;
     }
+  }
+}
+
+
+void
+InitReadAt(bit_reader* Br, const u8* Base, const u8* End, i64 BitPos)
+{
+  InitRead(Br, Base + (BitPos >> 3), End);
+  if (int Skip = int(BitPos & 7))
+  {
+    Refill(Br);
+    Br->Buf >>= Skip;
+    Br->NBits -= Skip;
   }
 }
 
@@ -1835,6 +1849,141 @@ PrintCoderStats()
 #endif
 
 
+/* Measurement (IDX2_SIG_STATS=<file>, 1 thread): histograms of the coded decisions with candidate contexts,
+written at exit, for the entropy-coding study (bench/sig_study.py). The contexts only use what a decoder
+working plane by plane knows: the planes of every sibling above the current plane, and the decisions of the
+earlier siblings at the current plane.
+B hc r ps ns na last bit n : significance decision of a child (height hc above the leaves) at plane B,
+  r = Ps - B (planes since the parent became significant), ps = Ps (parent plane above the cut),
+  ns / na = earlier siblings significant at >= B / all siblings significant above B (clipped 3)
+J hc r ncand mask psb n    : the same decisions of one node's candidates at one plane as a joint mask
+S prev bit n               : sign of a newly significant leaf (prev: sign of the group's last new leaf, 0 none)
+R d q bit n                : refinement bit d planes below the leaf's top (clipped 3), q = Ps - leaf plane */
+struct sig_stats
+{
+  std::map<u64, u64> B, J, S, R;
+  u64 Implied = 0;
+  FILE* Fp = nullptr;
+  ~sig_stats()
+  {
+    if (!Fp)
+      return;
+    for (auto& [K, N] : B)
+      fprintf(Fp, "B %d %d %d %d %d %d %d %llu\n", int(K & 7), int((K >> 3) & 15), int((K >> 7) & 63),
+              int((K >> 13) & 3), int((K >> 15) & 3), int((K >> 17) & 1), int((K >> 18) & 1), (unsigned long long)N);
+    for (auto& [K, N] : J)
+      fprintf(Fp, "J %d %d %d %d %d %llu\n", int(K & 7), int((K >> 3) & 7), int((K >> 6) & 15), int((K >> 10) & 255),
+              int((K >> 18) & 7), (unsigned long long)N);
+    for (auto& [K, N] : S)
+      fprintf(Fp, "S %d %d %llu\n", int(K & 3), int((K >> 2) & 1), (unsigned long long)N);
+    for (auto& [K, N] : R)
+      fprintf(Fp, "R %d %d %d %llu\n", int(K & 3), int((K >> 2) & 3), int((K >> 4) & 1), (unsigned long long)N);
+    fprintf(Fp, "I %llu\n", (unsigned long long)Implied);
+    fclose(Fp);
+  }
+};
+
+static sig_stats* SigStats_ = []() -> sig_stats* {
+  const char* E = getenv("IDX2_SIG_STATS");
+  if (!E)
+    return nullptr;
+  static sig_stats S;
+  S.Fp = fopen(E, "w");
+  return S.Fp ? &S : nullptr;
+}();
+
+
+static idx2_Inline int
+PlaneBucket(int Ep)
+{
+  return Ep <= 2 ? Ep : Ep <= 4 ? 3 : Ep <= 7 ? 4 : 5;
+}
+
+
+/* node (Depth, Node) is significant from plane Ps (relative to the cut) */
+static void
+SigStatsNode(const tree_ctx& C, int Depth, int Node, int Ps)
+{
+  sig_stats& St = *SigStats_;
+  const subband_tree& T = *C.T;
+  int Nc = T.NChildren[Depth];
+  int C0 = Node * Nc;
+  int Ch[8], Pl[8], Ne = 0;
+  for (int I = 0; I < Nc; ++I)
+    if (C.Full || NodeExists(C, Depth + 1, C0 + I))
+    {
+      Ch[Ne] = C0 + I;
+      u64 Or = C.Ors[Depth + 1][C0 + I];
+      Pl[Ne] = Or ? Msb(Or) : -1;
+      ++Ne;
+    }
+  const bool Leaves = Depth + 1 == T.Height;
+  const u64 Hc = u64(Min(T.Height - (Depth + 1), 7));
+  bool AnyAtPs = false;
+  for (int K = 0; K + 1 < Ne; ++K)
+    AnyAtPs = AnyAtPs || Pl[K] == Ps;
+  int LastSign = 0;
+  for (int B = Ps; B >= 0; --B)
+  {
+    const u64 R = u64(Min(Ps - B, 15)), Pc = u64(Min(Ps, 63));
+    int Na = 0;
+    for (int K = 0; K < Ne; ++K)
+      Na += Pl[K] > B;
+    u32 Mask = 0;
+    int NCand = 0;
+    int NsB = 0; // earlier siblings significant at >= B
+    for (int K = 0; K < Ne; ++K)
+    {
+      if (Pl[K] > B)
+      {
+        ++NsB;
+        continue;
+      }
+      const bool Bit = Pl[K] == B;
+      Mask |= u32(Bit) << NCand;
+      ++NCand;
+      const bool Implied = B == Ps && K == Ne - 1 && !AnyAtPs;
+      if (Implied)
+        ++St.Implied;
+      else
+      {
+        u64 Key = Hc | (R << 3) | (Pc << 7) | (u64(Min(NsB, 3)) << 13) | (u64(Min(Na, 3)) << 15) |
+                  (u64(K == Ne - 1) << 17) | (u64(Bit) << 18);
+        ++St.B[Key];
+      }
+      if (Bit)
+      {
+        ++NsB;
+        if (Leaves)
+        {
+          int Sg = C.Signs[Ch[K]];
+          ++St.S[u64(LastSign) | (u64(Sg) << 2)];
+          LastSign = Sg ? 2 : 1;
+        }
+      }
+    }
+    if (NCand > 0)
+    {
+      u64 Key = Hc | (u64(Min(Ps - B, 7)) << 3) | (u64(NCand) << 6) | (u64(Mask) << 10) | (u64(PlaneBucket(Ps)) << 18);
+      ++St.J[Key];
+    }
+  }
+  for (int K = 0; K < Ne; ++K)
+  {
+    if (Pl[K] < 0)
+      continue;
+    if (Leaves)
+    {
+      u64 M = C.Mags[Ch[K]];
+      for (int B = Pl[K] - 1; B >= 0; --B)
+        ++St.R[u64(Min(Pl[K] - 1 - B, 3)) | (u64(Min(Ps - Pl[K], 3)) << 2) | (((M >> B) & 1) << 4)];
+    }
+    else
+      SigStatsNode(C, Depth + 1, Ch[K], Pl[K]);
+  }
+}
+
+
 subband_code
 EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
                   f64 Rounding)
@@ -1916,10 +2065,18 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
     Put(&C.W[C.Group[P]], Signs[0]);
     for (int B = P - 1; B >= 0; --B)
       Put(&C.W[C.Group[B]], (Mags[0] >> B) & 1);
+    if (SigStats_)
+    {
+      ++SigStats_->S[u64(Signs[0]) << 2];
+      for (int B = P - 1; B >= 0; --B)
+        ++SigStats_->R[u64(Min(P - 1 - B, 3)) | (((Mags[0] >> B) & 1) << 4)];
+    }
   }
   else
   {
     EncChildren(C, 0, 0, P);
+    if (SigStats_)
+      SigStatsNode(C, 0, 0, P);
 #if defined(IDX2_CODER_STATS)
     StatsNode(C, 0, 0, P, true, nullptr, 0, 0);
 #endif

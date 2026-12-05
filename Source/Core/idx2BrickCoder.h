@@ -148,6 +148,17 @@ struct bit_reader
 void
 InitRead(bit_reader* Br, const u8* Begin, const u8* End);
 
+/* Start reading at bit BitPos of the stream that begins at Base */
+void
+InitReadAt(bit_reader* Br, const u8* Base, const u8* End, i64 BitPos);
+
+/* Number of bits consumed from the stream that begins at Base */
+idx2_Inline i64
+ReaderBitPos(const bit_reader& Br, const u8* Base)
+{
+  return i64(Br.Ptr - Base) * 8 - Br.NBits;
+}
+
 
 /* Per-thread scratch space for the coder */
 struct brick_coder_ws

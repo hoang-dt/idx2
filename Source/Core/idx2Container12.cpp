@@ -1,0 +1,370 @@
+#include "idx2Container12.h"
+#include "Assert.h"
+#include "BitOps.h"
+#include "Memory.h"
+#include "VarInt.h"
+#include <string.h>
+
+
+namespace idx2
+{
+
+
+/* ------------------------------------------------------------------------------------------------
+Adaptive binary range coder (LZMA style: 11-bit probabilities, shift-5 adaptation, carry through a
+cached byte). The first byte the LZMA encoder emits is always zero: it is not stored.
+------------------------------------------------------------------------------------------------ */
+struct rc_encoder
+{
+  u64 Low = 0;
+  u32 Range = 0xFFFFFFFFu;
+  u8 Cache = 0;
+  u64 CacheSize = 1;
+  bool First = true;
+  std::vector<u8>* Out = nullptr;
+};
+
+
+static void
+ShiftLow(rc_encoder* E)
+{
+  if (u32(E->Low) < 0xFF000000u || (E->Low >> 32) != 0)
+  {
+    u8 Carry = u8(E->Low >> 32);
+    u8 Temp = E->Cache;
+    do
+    {
+      if (!E->First)
+        E->Out->push_back(u8(Temp + Carry));
+      E->First = false;
+      Temp = 0xFF;
+    } while (--E->CacheSize != 0);
+    E->Cache = u8(E->Low >> 24);
+  }
+  ++E->CacheSize;
+  E->Low = (E->Low & 0x00FFFFFFu) << 8;
+}
+
+
+static idx2_Inline void
+EncodeBit(rc_encoder* E, u16* P, int Bit)
+{
+  u32 Bound = (E->Range >> 11) * u32(*P);
+  if (Bit == 0)
+  {
+    E->Range = Bound;
+    *P = u16(*P + ((2048 - *P) >> 5));
+  }
+  else
+  {
+    E->Low += Bound;
+    E->Range -= Bound;
+    *P = u16(*P - (*P >> 5));
+  }
+  while (E->Range < (1u << 24))
+  {
+    E->Range <<= 8;
+    ShiftLow(E);
+  }
+}
+
+
+static void
+EncodeDirect(rc_encoder* E, u32 Bits, int N)
+{
+  for (int I = N - 1; I >= 0; --I)
+  {
+    E->Range >>= 1;
+    if ((Bits >> I) & 1)
+      E->Low += E->Range;
+    while (E->Range < (1u << 24))
+    {
+      E->Range <<= 8;
+      ShiftLow(E);
+    }
+  }
+}
+
+
+static void
+FlushEncoder(rc_encoder* E)
+{
+  for (int I = 0; I < 5; ++I)
+    ShiftLow(E);
+}
+
+
+struct rc_decoder
+{
+  u32 Range = 0xFFFFFFFFu;
+  u32 Code = 0;
+  const u8* P = nullptr;
+  const u8* End = nullptr;
+};
+
+
+static idx2_Inline u32
+NextByte(rc_decoder* D)
+{
+  return D->P < D->End ? *D->P++ : 0u;
+}
+
+
+static void
+InitDecoder(rc_decoder* D, const u8* Begin, const u8* End)
+{
+  D->P = Begin;
+  D->End = End;
+  D->Range = 0xFFFFFFFFu;
+  D->Code = 0;
+  for (int I = 0; I < 4; ++I) // the first (zero) byte is not stored
+    D->Code = (D->Code << 8) | NextByte(D);
+}
+
+
+static idx2_Inline int
+DecodeBit(rc_decoder* D, u16* P)
+{
+  u32 Bound = (D->Range >> 11) * u32(*P);
+  int Bit;
+  if (D->Code < Bound)
+  {
+    D->Range = Bound;
+    *P = u16(*P + ((2048 - *P) >> 5));
+    Bit = 0;
+  }
+  else
+  {
+    D->Code -= Bound;
+    D->Range -= Bound;
+    *P = u16(*P - (*P >> 5));
+    Bit = 1;
+  }
+  while (D->Range < (1u << 24))
+  {
+    D->Range <<= 8;
+    D->Code = (D->Code << 8) | NextByte(D);
+  }
+  return Bit;
+}
+
+
+static u32
+DecodeDirect(rc_decoder* D, int N)
+{
+  u32 R = 0;
+  for (int I = 0; I < N; ++I)
+  {
+    D->Range >>= 1;
+    u32 Bit = D->Code >= D->Range;
+    if (Bit)
+      D->Code -= D->Range;
+    R = (R << 1) | Bit;
+    while (D->Range < (1u << 24))
+    {
+      D->Range <<= 8;
+      D->Code = (D->Code << 8) | NextByte(D);
+    }
+  }
+  return R;
+}
+
+
+/* ------------------------------------------------------------------------------------------------
+Exponents: per brick "V == 0?" (context: whether the previous brick's V is 0), then V - 1 with a 6-bit
+adaptive bit tree (63 = escape: V - 64 follows as a 5-bit length and that many direct bits).
+------------------------------------------------------------------------------------------------ */
+struct exp_model
+{
+  u16 Zero[2];
+  u16 Tree[64];
+  exp_model()
+  {
+    for (u16& P : Zero)
+      P = 1024;
+    for (u16& P : Tree)
+      P = 1024;
+  }
+};
+
+
+void
+EncodeExponentChunk12(const u16* Exps, i64 N, std::vector<u8>* Out)
+{
+  Out->clear();
+  u8 Vb[10];
+  int NVb = 0;
+  for (u64 X = u64(N);; X >>= 7)
+  { // varint (7 bits per byte, high bit = more)
+    Vb[NVb++] = u8((X & 0x7F) | (X >= 0x80 ? 0x80 : 0));
+    if (X < 0x80)
+      break;
+  }
+  Out->insert(Out->end(), Vb, Vb + NVb);
+  rc_encoder E;
+  E.Out = Out;
+  exp_model M;
+  int Prev = 0;
+  for (i64 I = 0; I < N; ++I)
+  {
+    const int V = Exps[I];
+    EncodeBit(&E, &M.Zero[Prev != 0], V != 0);
+    Prev = V;
+    if (V == 0)
+      continue;
+    const int S = Min(V - 1, 63);
+    int Node = 1;
+    for (int B = 5; B >= 0; --B)
+    {
+      int Bit = (S >> B) & 1;
+      EncodeBit(&E, &M.Tree[Node], Bit);
+      Node = (Node << 1) | Bit;
+    }
+    if (S == 63)
+    {
+      u32 R = u32(V - 64);
+      int L = R ? int(Msb(u64(R))) + 1 : 0;
+      EncodeDirect(&E, u32(L), 5);
+      EncodeDirect(&E, R, L);
+    }
+  }
+  FlushEncoder(&E);
+}
+
+
+void
+DecodeExponentChunk12(const u8* In, i64 Bytes, bitstream* Out)
+{
+  const u8* P = In;
+  const u8* End = In + Bytes;
+  u64 N = 0;
+  for (int Shift = 0; P < End; Shift += 7)
+  {
+    u8 B = *P++;
+    N |= u64(B & 0x7F) << Shift;
+    if (!(B & 0x80))
+      break;
+  }
+  buffer Buf;
+  AllocBuf(&Buf, i64(N) * 2 + 16);
+  memset(Buf.Data, 0, size_t(Buf.Bytes));
+  u16* Exps = (u16*)Buf.Data;
+  rc_decoder D;
+  InitDecoder(&D, P, End);
+  exp_model M;
+  int Prev = 0;
+  for (u64 I = 0; I < N; ++I)
+  {
+    int V = 0;
+    if (DecodeBit(&D, &M.Zero[Prev != 0]))
+    {
+      int Node = 1;
+      for (int B = 0; B < 6; ++B)
+        Node = (Node << 1) | DecodeBit(&D, &M.Tree[Node]);
+      int S = Node - 64;
+      V = S + 1;
+      if (S == 63)
+      {
+        int L = int(DecodeDirect(&D, 5));
+        V = 64 + int(DecodeDirect(&D, L));
+      }
+    }
+    Exps[I] = u16(V);
+    Prev = V;
+  }
+  Out->Stream = Buf;
+  InitRead(Out, Out->Stream);
+}
+
+
+/* ------------------------------------------------------------------------------------------------
+Group sizes: Rice code with the best parameter K for the list (5 bits); quotients >= 20 escape to 20 ones
+followed by the value in 48 bits
+------------------------------------------------------------------------------------------------ */
+static constexpr int RiceEscape12 = 20;
+
+
+void
+WriteGroupSizes12(bitstream* Bs, const u64* Sizes, int N)
+{
+  if (N <= 0)
+    return;
+  int BestK = 0;
+  u64 BestCost = ~u64(0);
+  for (int K = 0; K < 31; ++K)
+  {
+    u64 Cost = 0;
+    for (int I = 0; I < N; ++I)
+    {
+      u64 Q = Sizes[I] >> K;
+      Cost += Q < RiceEscape12 ? Q + 1 + K : RiceEscape12 + 48;
+    }
+    if (Cost < BestCost)
+    {
+      BestCost = Cost;
+      BestK = K;
+    }
+  }
+  GrowToAccomodate(Bs, i64(BestCost / 8) + 16);
+  Write(Bs, u64(BestK), 5);
+  for (int I = 0; I < N; ++I)
+  {
+    u64 Q = Sizes[I] >> BestK;
+    if (Q < RiceEscape12)
+    {
+      Write(Bs, (u64(1) << Q) - 1, int(Q) + 1); // Q ones then a zero
+      if (BestK)
+        Write(Bs, Sizes[I] & ((u64(1) << BestK) - 1), BestK);
+    }
+    else
+    {
+      Write(Bs, (u64(1) << RiceEscape12) - 1, RiceEscape12);
+      WriteLong(Bs, Sizes[I], 48);
+    }
+  }
+}
+
+
+void
+ReadGroupSizes12(bitstream* Bs, u64* Sizes, int N)
+{
+  if (N <= 0)
+    return;
+  int K = int(Read(Bs, 5));
+  for (int I = 0; I < N; ++I)
+  {
+    u64 Q = 0;
+    while (Q < RiceEscape12 && Read(Bs, 1))
+      ++Q;
+    if (Q < RiceEscape12)
+      Sizes[I] = (Q << K) | (K ? Read(Bs, K) : 0);
+    else
+    {
+      Refill(Bs);
+      Sizes[I] = ReadLong(Bs, 48);
+    }
+  }
+}
+
+
+void
+AppendBits(bitstream* Bs, const u8* Data, i64 NBits)
+{
+  i64 I = 0;
+  for (; I + 32 <= NBits; I += 32)
+  {
+    u32 W;
+    memcpy(&W, Data + (I >> 3), 4);
+    Write(Bs, W, 32);
+  }
+  if (I < NBits)
+  {
+    int R = int(NBits - I);
+    u64 W = 0;
+    memcpy(&W, Data + (I >> 3), size_t((R + 7) >> 3));
+    Write(Bs, W & ((u64(1) << R) - 1), R);
+  }
+}
+
+
+} // namespace idx2

@@ -8,6 +8,7 @@
 #include "Zfp.h"
 #include "idx2BrickCoder.h"
 #include "idx2Common.h"
+#include "idx2Container12.h"
 #include "idx2Lookup.h"
 #include "idx2SparseBricks.h"
 #include "idx2Write.h"
@@ -370,12 +371,13 @@ struct brick_coder_ws_holder
 static thread_local brick_coder_ws_holder EncWs_;
 
 
-/* Append the data of one brick to a channel (level, subband, bit plane key), writing the previous
-chunk of the channel out if the brick starts a new chunk */
+/* Append the data of one brick (Bits bits) to a channel (level, subband, bit plane key), writing the
+previous chunk of the channel out if the brick starts a new chunk */
 static void
 WriteBrickToChannel(idx2_file* Idx2, encode_data* E, i8 Level, i8 Subband, i16 BpKey, u64 Brick,
-                    const u8* Data, i64 Bytes)
+                    const u8* Data, i64 Bits)
 {
+  const i64 Bytes = (Bits + 7) / 8;
   u32 ChannelKey = GetChannelKey(BpKey, Level, Subband);
   auto ChannelIt = Lookup(E->Channels, ChannelKey);
   if (!ChannelIt)
@@ -388,10 +390,20 @@ WriteBrickToChannel(idx2_file* Idx2, encode_data* E, i8 Level, i8 Subband, i16 B
   bool NewChunk = Brick >= (C->LastChunk + 1) * Idx2->BricksPerChunk[Level];
   if (NewChunk)
   {
-    if (Size(C->BrickStream) > 0)
+    if (Size(C->BrickStream) > 0 || (IsV12(*Idx2) && C->NBricks > 0))
       WriteChunk(*Idx2, E, C, Level, Subband, BpKey);
     C->NBricks = 0;
     C->LastChunk = Brick >> Log2Ceil(Idx2->BricksPerChunk[Level]);
+  }
+  if (IsV12(*Idx2))
+  { // (v1.2) the brick's index in the chunk (implied by the exponents) and its bits, bit-packed
+    GrowToAccomodate(&C->BrickStream, Bytes + 16);
+    AppendBits(&C->BrickStream, Data, Bits);
+    PushBack(&C->BrickIdx, u32(E->CurBrickInChunk));
+    PushBack(&C->BrickBits, u64(Bits));
+    ++C->NBricks;
+    C->LastBrick = Brick;
+    return;
   }
   /* brick delta */
   if (C->NBricks == 0)
@@ -434,6 +446,7 @@ WriteBrickSubbandExponentV11(idx2_file* Idx2, encode_data* E, u64 Brick, u16 Val
     WriteChunkExponents(*Idx2, E, Sc, E->Level, E->Subband);
     Sc->LastChunk = Brick >> Log2Ceil(Idx2->BricksPerChunk[E->Level]);
   }
+  E->CurBrickInChunk = i32(BitSize(Sc->BrickExpStream) / 16);
   GrowToAccomodate(&Sc->BrickExpStream, 8);
   Write(&Sc->BrickExpStream, Val, 16);
   Sc->LastBrick = Brick;
@@ -515,7 +528,7 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
     int V = Code.Empty ? 0 : Code.TopAbs - Idx2->MinBitPlane + 1;
     idx2_Assert(V >= 0 && V < 65536);
     if (E->Recorder)
-    { // serialize: level, subband, brick, exponent, groups, top key, then (size, bytes) per group
+    { // serialize: level, subband, brick, exponent, groups, top key, then (bits, bytes) per group
       array<u8>* R = E->Recorder;
       u8 Lv = u8(E->Level), SbU = u8(Sb), Ng = u8(Code.Empty ? 0 : Code.NGroups);
       u16 Vu = u16(V);
@@ -530,9 +543,9 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
       {
         bit_writer* Wr = &Ws->Writers[Gr];
         const u8* Data = WriterData(Wr);
-        u32 Sz = u32(WriterBytes(*Wr));
-        PushBack(R, (const u8*)&Sz, 4);
-        PushBack(R, Data, Sz);
+        u32 Bits = u32(Wr->NWords * 64 + Wr->NBits);
+        PushBack(R, (const u8*)&Bits, 4);
+        PushBack(R, Data, (Bits + 7) / 8);
       }
       return;
     }
@@ -554,6 +567,13 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
                 Idx2->SeparablePasses, LevelDims3 ? LevelDims3->X : -1, LevelDims3 ? LevelDims3->Y : -1,
                 LevelDims3 ? LevelDims3->Z : -1);
     }
+    if (static FILE* DumpStreams = getenv("IDX2_DUMP_STREAMS") ? fopen(getenv("IDX2_DUMP_STREAMS"), "w") : nullptr; DumpStreams)
+    { // measurement (container study, 1 thread only): level, subband, brick, exponent, top key, bits per plane group
+      fprintf(DumpStreams, "%d %d %llu %d %d", int(E->Level), int(Sb), (unsigned long long)Brick, V, int(Code.TopKey));
+      for (int Gr = 0; !Code.Empty && Gr < Code.NGroups; ++Gr)
+        fprintf(DumpStreams, " %lld", (long long)(Ws->Writers[Gr].NWords * 64 + Ws->Writers[Gr].NBits));
+      fprintf(DumpStreams, "\n");
+    }
     WriteBrickSubbandExponentV11(Idx2, E, Brick, u16(V));
     if (!Code.Empty)
     {
@@ -561,7 +581,7 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
       {
         bit_writer* Wr = &Ws->Writers[Gr];
         const u8* Data = WriterData(Wr);
-        WriteBrickToChannel(Idx2, E, E->Level, Sb, i16(Code.TopKey - Gr), Brick, Data, WriterBytes(*Wr));
+        WriteBrickToChannel(Idx2, E, E->Level, Sb, i16(Code.TopKey - Gr), Brick, Data, Wr->NWords * 64 + Wr->NBits);
       }
     }
   }
@@ -683,11 +703,11 @@ ReplayV11(idx2_file* Idx2, encode_data* E, const array<u8>& R)
     WriteBrickSubbandExponentV11(Idx2, E, Brick, V);
     for (int Gr = 0; Gr < Ng; ++Gr)
     {
-      u32 Sz;
-      memcpy(&Sz, B + Pos, 4);
+      u32 Bits;
+      memcpy(&Bits, B + Pos, 4);
       Pos += 4;
-      WriteBrickToChannel(Idx2, E, i8(Lv), i8(Sb), i16(Tk - Gr), Brick, B + Pos, Sz);
-      Pos += Sz;
+      WriteBrickToChannel(Idx2, E, i8(Lv), i8(Sb), i16(Tk - Gr), Brick, B + Pos, Bits);
+      Pos += (Bits + 7) / 8;
     }
   }
 }
@@ -1401,6 +1421,8 @@ Dealloc(channel* C)
   Dealloc(&C->BrickStream);
   Dealloc(&C->BlockStream);
   Dealloc(&C->Ready);
+  Dealloc(&C->BrickIdx);
+  Dealloc(&C->BrickBits);
 }
 
 

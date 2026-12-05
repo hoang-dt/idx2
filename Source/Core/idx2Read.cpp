@@ -16,6 +16,7 @@ Dealloc(chunk_cache* ChunkCache)
 {
   Dealloc(&ChunkCache->Bricks);
   Dealloc(&ChunkCache->BrickOffsets);
+  Dealloc(&ChunkCache->GroupBits);
   Dealloc(&ChunkCache->ChunkStream);
 }
 
@@ -38,11 +39,15 @@ void
 Dealloc(file_cache* FileCache)
 {
   Dealloc(&FileCache->ChunkOffsets);
-  idx2_ForEach (CIt, FileCache->ChunkCaches)
-    Dealloc(&*CIt);
+  /* a file whose bit plane chunks (or exponents) were never read has an uninitialized table (iterating it
+  would dereference its null bucket array: coarse-tolerance decodes read only exponents of some files) */
+  if (FileCache->ChunkCaches.Stats)
+    idx2_ForEach (CIt, FileCache->ChunkCaches)
+      Dealloc(&*CIt);
   Dealloc(&FileCache->ChunkCaches);
-  idx2_ForEach (CeIt, FileCache->ChunkExpCaches)
-    Dealloc(&*CeIt);
+  if (FileCache->ChunkExpCaches.Stats)
+    idx2_ForEach (CeIt, FileCache->ChunkExpCaches)
+      Dealloc(&*CeIt);
   Dealloc(&FileCache->ChunkExpCaches);
   Dealloc(&FileCache->ChunkExpOffsets);
 }
@@ -163,6 +168,14 @@ ReadFile(const idx2_file& Idx2,
 expected<const chunk_cache*, idx2_err_code>
 ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband, i16 BpKey)
 {
+  chunk_exp_cache Exps; // (v1.2) the exponents of the chunk's bricks tell where their streams are
+  if (IsV12(Idx2))
+  {
+    auto ExpResult = ReadChunkExponents(Idx2, D, Brick, Level, Subband);
+    if (!ExpResult)
+      return Error(ExpResult);
+    Exps = *Value(ExpResult);
+  }
 #if VISUS_IDX2
   if (Idx2.external_read)
   {
@@ -177,7 +190,10 @@ ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband
 
     //decompress part
     chunk_cache ChunkCache;
-    DecompressChunk(&ChunkStream, &ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
+    if (IsV12(Idx2))
+      DecompressChunk12(Idx2, Exps, BpKey, &ChunkStream, &ChunkCache);
+    else
+      DecompressChunk(&ChunkStream, &ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
     Insert(&ChunkCacheIt, ChunkAddress, ChunkCache);
     return ChunkCacheIt.Val;
   }
@@ -216,7 +232,10 @@ ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband
     D->BytesData_ += Size(ChunkStream.Stream);
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);
     // TODO: check for error
-    DecompressChunk(&ChunkStream, ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
+    if (IsV12(Idx2))
+      DecompressChunk12(Idx2, Exps, BpKey, &ChunkStream, ChunkCache);
+    else
+      DecompressChunk(&ChunkStream, ChunkCache, ChunkAddress, Log2Ceil(Idx2.BricksPerChunk[Level]));
   }
 
   return ChunkCacheIt.Val;
@@ -365,7 +384,7 @@ ReadChunkExponents(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i
     //decompress the block
     chunk_exp_cache ChunkExpCache;
     bitstream& ChunkExpStream = ChunkExpCache.ChunkExpStream;
-    DecompressBufZstd(buff, &ChunkExpStream);
+    DecompressExponentChunk(Idx2, buff, &ChunkExpCache);
     DeallocBuf(&buff);
     InitRead(&ChunkExpCache.ChunkExpStream, ChunkExpStream.Stream);
     Insert(&ChunkExpCacheIt, ChunkAddress, ChunkExpCache);
@@ -408,7 +427,7 @@ ReadChunkExponents(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i
     bitstream& ChunkExpStream = ChunkExpCache->ChunkExpStream;
     idx2_ScopeBuffer(CompressedChunkExpsBuf, ChunkExpSize);
     ReadBuffer(Fp, &CompressedChunkExpsBuf, ChunkExpSize);
-    DecompressBufZstd(CompressedChunkExpsBuf, &ChunkExpStream);
+    DecompressExponentChunk(Idx2, CompressedChunkExpsBuf, ChunkExpCache);
     D->BytesDecoded_ += ChunkExpSize;
     D->BytesExps_ += ChunkExpSize;
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);

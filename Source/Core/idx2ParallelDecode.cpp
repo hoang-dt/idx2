@@ -537,6 +537,7 @@ TraverseFirstLevel(const idx2_file& Idx2,
 error<idx2_err_code>
 ParallelDecode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 {
+  NewDecodeEpoch12();
   if (IsV11(Idx2) && Idx2.GlobalTransform)
     return DecodeV11Global(Idx2, P, OutBuf);
   timer DecodeTimer;
