@@ -4,6 +4,7 @@
 #include "Memory.h"
 #include "VarInt.h"
 #include <string.h>
+#include <stdlib.h>
 
 
 namespace idx2
@@ -285,11 +286,15 @@ number of candidates, whether the previous length was 0)
 struct sig_model_coder
 {
   u16 Has[9];
+  u16 Choice[9][4];
   u16 Tree[9][2][16];
   sig_model_coder()
   {
     for (u16& P : Has)
       P = 1024;
+    for (auto& A : Choice)
+      for (u16& P : A)
+        P = 1024;
     for (auto& A : Tree)
       for (auto& B : A)
         for (u16& P : B)
@@ -298,10 +303,16 @@ struct sig_model_coder
 };
 
 
+/* version 1: per context "has codes" and the lengths; version 2 (PriorHash != 0): per context a choice
+(0 raw, 1 the default model, 2 stored lengths, 2-bit tree) and the lengths of the stored ones */
 void
-EncodeSigModel12(const sig_model& M, std::vector<u8>* Out)
+EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 {
-  Out->assign({ 'I', 'D', 'X', 'M', 1 });
+  const u8 Version = PriorHash ? 2 : 1;
+  Out->assign({ 'I', 'D', 'X', 'M', Version });
+  if (Version == 2)
+    for (int B = 0; B < 4; ++B)
+      Out->push_back(u8(PriorHash >> (8 * B)));
   rc_encoder E;
   E.Out = Out;
   sig_model_coder Mc;
@@ -310,9 +321,20 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out)
     const int NCand = SigCtxCandidates(Ctx);
     if (NCand == 0)
       continue;
-    EncodeBit(&E, &Mc.Has[NCand], M.Has[Ctx]);
-    if (!M.Has[Ctx])
-      continue;
+    if (Version == 2)
+    {
+      const int Ch = M.Choice[Ctx];
+      EncodeBit(&E, &Mc.Choice[NCand][1], Ch >> 1);
+      EncodeBit(&E, &Mc.Choice[NCand][2 + (Ch >> 1)], Ch & 1);
+      if (Ch != 2)
+        continue;
+    }
+    else
+    {
+      EncodeBit(&E, &Mc.Has[NCand], M.Has[Ctx]);
+      if (!M.Has[Ctx])
+        continue;
+    }
     int Prev0 = 0;
     for (int S = 0; S <= (1 << NCand); ++S)
     {
@@ -332,22 +354,54 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out)
 
 
 bool
-DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M)
+DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, u32 PriorHash)
 {
-  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || In[4] != 1)
+  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || (In[4] != 1 && In[4] != 2))
     return false;
+  const int Version = In[4];
+  i64 Pos = 5;
+  if (Version == 2)
+  {
+    if (Bytes < 9)
+      return false;
+    u32 H = u32(In[5]) | (u32(In[6]) << 8) | (u32(In[7]) << 16) | (u32(In[8]) << 24);
+    if (!Prior || H != PriorHash)
+      return false; // written with another default model
+    Pos = 9;
+  }
   rc_decoder D;
-  InitDecoder(&D, In + 5, In + Bytes);
+  InitDecoder(&D, In + Pos, In + Bytes);
   sig_model_coder Mc;
   for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
   {
     const int NCand = SigCtxCandidates(Ctx);
     M->Has[Ctx] = false;
+    M->Choice[Ctx] = 0;
     if (NCand == 0)
       continue;
-    M->Has[Ctx] = DecodeBit(&D, &Mc.Has[NCand]) != 0;
-    if (!M->Has[Ctx])
-      continue;
+    if (Version == 2)
+    {
+      const int Hi = DecodeBit(&D, &Mc.Choice[NCand][1]);
+      const int Ch = (Hi << 1) | DecodeBit(&D, &Mc.Choice[NCand][2 + Hi]);
+      M->Choice[Ctx] = u8(Ch);
+      M->Has[Ctx] = Ch != 0;
+      if (Ch == 1)
+      {
+        if (!Prior->Has[Ctx])
+          return false;
+        for (int S = 0; S < 257; ++S)
+          M->Len[Ctx][S] = Prior->Len[Ctx][S];
+      }
+      if (Ch != 2)
+        continue;
+    }
+    else
+    {
+      M->Has[Ctx] = DecodeBit(&D, &Mc.Has[NCand]) != 0;
+      M->Choice[Ctx] = M->Has[Ctx] ? 2 : 0;
+      if (!M->Has[Ctx])
+        continue;
+    }
     int Prev0 = 0;
     for (int S = 0; S <= (1 << NCand); ++S)
     {
@@ -430,6 +484,40 @@ ReadGroupSizes12(bitstream* Bs, u64* Sizes, int N)
       Sizes[I] = ReadLong(Bs, 48);
     }
   }
+}
+
+
+/* ------------------------------------------------------------------------------------------------
+The default significance model (idx2SigPrior.cpp)
+------------------------------------------------------------------------------------------------ */
+extern const u8 SigPriorData[];
+extern const u32 SigPriorSize;
+
+u32
+SigPriorHash()
+{
+  u32 H = 2166136261u; // FNV-1a
+  for (u32 I = 0; I < SigPriorSize; ++I)
+    H = (H ^ SigPriorData[I]) * 16777619u;
+  return SigPriorSize ? (H | 1u) : 0;
+}
+
+const sig_model*
+GetSigPrior()
+{
+  static const sig_model* Prior = []() -> const sig_model* {
+    if (SigPriorSize == 0 || getenv("IDX2_SIG_NOPRIOR"))
+      return nullptr;
+    sig_model* M = new sig_model();
+    if (!DecodeSigModel12(SigPriorData, SigPriorSize, M))
+    {
+      delete M;
+      return nullptr;
+    }
+    FinishSigModel(M);
+    return M;
+  }();
+  return Prior;
 }
 
 

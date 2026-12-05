@@ -16,6 +16,10 @@
 #include <x86intrin.h>
 #endif
 #include <string.h>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include "idx2Container12.h"
 
 
 namespace idx2
@@ -2435,43 +2439,169 @@ FinishSigModel(sig_model* Mo)
 }
 
 
+/* Huffman code lengths of NSym symbols plus an escape (index NSym) from counts; the escape's weight is the
+number of symbols seen once (Good-Turing estimate of the mass of the unseen ones) */
+static void
+CodeLengths(const f64* Cnt, int NSym, u8* L)
+{
+  f64 W[257] = {};
+  int NUsed = 0, N1 = 0;
+  for (int S = 0; S < NSym; ++S)
+  {
+    W[S] = Cnt[S];
+    NUsed += Cnt[S] > 0;
+    N1 += Cnt[S] == 1;
+  }
+  W[NSym] = NUsed < NSym ? Max(1.0, f64(N1)) : 0;
+  for (int S = 0; S <= NSym; ++S)
+    L[S] = 0;
+  HuffmanLengths(W, NSym + 1, SigMaxLen, L);
+}
+
+
+/* bits to code the counts Cnt with lengths L (escaped symbols: escape + raw mask) */
+static f64
+CostWith(const u8* L, int NSym, int NCand, const f64* Cnt)
+{
+  f64 C = 0;
+  for (int S = 0; S < NSym; ++S)
+    if (Cnt[S] > 0)
+      C += Cnt[S] * (L[S] ? f64(L[S]) : L[NSym] ? f64(L[NSym] + NCand) : 1e30);
+  return C;
+}
+
+
 void
-BuildSigModel(const sig_counts& Counts, f64 EscFrac, f64 Scale, sig_model* Mo)
+BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo, const sig_model* Prior)
 {
   for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
   {
     Mo->Has[Ctx] = false;
+    Mo->Choice[Ctx] = 0;
     const int NCand = SigCtxCandidates(Ctx);
     if (NCand == 0)
       continue;
     const int NSym = 1 << NCand;
-    f64 W[257] = {};
+    f64 Ca[257] = {}, Cb[257] = {}, Ct[257] = {};
     f64 Tot = 0;
     int NUsed = 0;
     for (int S = 0; S < NSym; ++S)
     {
-      W[S] = f64(Counts.N[Ctx][S]);
-      Tot += W[S];
-      NUsed += Counts.N[Ctx][S] > 0;
+      Ca[S] = f64(A.N[Ctx][S]);
+      Cb[S] = B ? f64(B->N[Ctx][S]) : 0;
+      Ct[S] = Ca[S] + Cb[S];
+      Tot += Ct[S];
+      NUsed += Ct[S] > 0;
     }
     if (Tot == 0)
       continue;
-    W[NSym] = NUsed < NSym ? Max(1.0, Tot * EscFrac) : 0; // the escape (at index NSym here)
-    u8 L[257] = {};
-    HuffmanLengths(W, NSym + 1, SigMaxLen, L);
-    /* raw cost vs coded cost + table (~5 bits per code length); the counts are of a sample (1 / Scale) */
-    f64 Raw = Tot * NCand * Scale, Coded = 0;
-    for (int S = 0; S < NSym; ++S)
-      Coded += W[S] * L[S] * Scale;
-    Coded += 5.0 * (NUsed + 1) + 8;
-    if (Coded >= Raw)
+    u8 L[257];
+    CodeLengths(Ct, NSym, L);
+    /* the cost of each choice on the whole data (the counts are of a sample of 1 / Scale): raw bits, the default
+    model's codes, codes made from the sample + their table (~5 bits per code length). With two halves of a
+    sample, stored codes are judged by cross validation (codes from one half on the other half): judged on the
+    counts they come from, they look better than they are on the rest of the data. */
+    const f64 Raw = Tot * NCand * Scale;
+    f64 Stored = 0;
+    if (B)
+    {
+      u8 La[257], Lb[257];
+      CodeLengths(Ca, NSym, La);
+      CodeLengths(Cb, NSym, Lb);
+      Stored = CostWith(La, NSym, NCand, Cb) + CostWith(Lb, NSym, NCand, Ca);
+    }
+    else
+      Stored = CostWith(L, NSym, NCand, Ct);
+    Stored = Stored * Scale + 5.0 * (NUsed + 1) + 8;
+    f64 ByPrior = 1e300;
+    if (Prior && Prior->Has[Ctx])
+      ByPrior = CostWith(Prior->Len[Ctx], NSym, NCand, Ct) * Scale + 1;
+    /* the prior's escape is at SigEsc, not NSym: */
+    if (Prior && Prior->Has[Ctx] && NSym != SigEsc)
+    {
+      u8 Lp[257];
+      for (int S = 0; S < NSym; ++S)
+        Lp[S] = Prior->Len[Ctx][S];
+      Lp[NSym] = Prior->Len[Ctx][SigEsc];
+      ByPrior = CostWith(Lp, NSym, NCand, Ct) * Scale + 1;
+    }
+    if (Raw <= Stored && Raw <= ByPrior)
       continue;
     Mo->Has[Ctx] = true;
+    if (ByPrior <= Stored)
+    {
+      Mo->Choice[Ctx] = 1;
+      for (int S = 0; S < NSym; ++S)
+        Mo->Len[Ctx][S] = Prior->Len[Ctx][S];
+      Mo->Len[Ctx][SigEsc] = Prior->Len[Ctx][SigEsc];
+      continue;
+    }
+    Mo->Choice[Ctx] = 2;
     for (int S = 0; S < NSym; ++S)
       Mo->Len[Ctx][S] = L[S];
     Mo->Len[Ctx][SigEsc] = L[NSym];
   }
   FinishSigModel(Mo);
+}
+
+
+bool
+TrainSigPrior(const char* Dir, const char* Out)
+{
+  /* every dump counts the same (normalized to its total), then scaled to integers */
+  std::vector<f64> Sum(size_t(SigNCtx) * 257, 0.0);
+  std::vector<u32> N(size_t(SigNCtx) * 257);
+  int NFiles = 0;
+  std::vector<std::string> Files;
+  for (const auto& Ent : std::filesystem::directory_iterator(Dir))
+    if (Ent.path().extension() == ".cnt")
+      Files.push_back(Ent.path().string());
+  std::sort(Files.begin(), Files.end());
+  for (const std::string& F : Files)
+  {
+    FILE* Fp = fopen(F.c_str(), "rb");
+    if (!Fp)
+      continue;
+    f64 Scale = 1;
+    bool Ok = fread(&Scale, sizeof(Scale), 1, Fp) == 1 && fread(N.data(), sizeof(u32), N.size(), Fp) == N.size();
+    fclose(Fp);
+    if (!Ok)
+      continue;
+    f64 Tot = 0;
+    for (u32 V : N)
+      Tot += V;
+    if (Tot <= 0)
+      continue;
+    for (size_t I = 0; I < N.size(); ++I)
+      Sum[I] += f64(N[I]) / Tot;
+    ++NFiles;
+  }
+  if (!NFiles)
+    return false;
+  std::unique_ptr<sig_counts> Cnt(new sig_counts());
+  f64 Tot = 0;
+  for (f64 V : Sum)
+    Tot += V;
+  for (int C = 0; C < SigNCtx; ++C)
+    for (int S = 0; S < 257; ++S)
+    {
+      f64 V = Sum[size_t(C) * 257 + S] / Tot * 2147483648.0;
+      Cnt->N[C][S] = V > 0 ? u32(Max(1.0, V + 0.5)) : 0;
+    }
+  std::unique_ptr<sig_model> Mo(new sig_model());
+  BuildSigModel(*Cnt, nullptr, 1e9, Mo.get());
+  std::vector<u8> Bytes;
+  EncodeSigModel12(*Mo, &Bytes, 0);
+  FILE* Fp = fopen(Out, "wb");
+  if (!Fp)
+    return false;
+  fwrite(Bytes.data(), 1, Bytes.size(), Fp);
+  fclose(Fp);
+  int NHas = 0;
+  for (int C = 0; C < SigNCtx; ++C)
+    NHas += Mo->Has[C];
+  printf("default significance model: %d dumps, %d contexts, %zu bytes -> %s\n", NFiles, NHas, Bytes.size(), Out);
+  return true;
 }
 
 

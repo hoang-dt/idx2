@@ -1107,7 +1107,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     if (cstr Env = getenv("IDX2_SIG_FULL"))
       FullMasks = u64(atoll(Env));
     const int NT = Pool ? P.NThreads : 1;
-    std::vector<std::unique_ptr<sig_counts>> Cnt(NT);
+    std::vector<std::unique_ptr<sig_counts>> Cnt(2 * NT); // per thread: two halves of the bricks
     for (auto& Cp : Cnt)
       Cp.reset(new sig_counts());
     std::vector<std::vector<v3i>> Sample(Lc + 1), Rest(Lc + 1);
@@ -1136,9 +1136,12 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
         auto Task = [&](int T) {
           encode_data Et;
           Init(&Et, &Mallocator());
-          Et.SigCounts = Cnt[T].get();
           for (i64 I = NB * T / NT; I < NB * (T + 1) / NT; ++I)
+          {
+            const u64 Lin = GetLinearBrick(*Idx2, L, Bricks[I]);
+            Et.SigCounts = Cnt[2 * T + int((Lin * 0xD6E8FEB86659FD93ull) >> 63)].get();
             CodeBrick(&Et, L, Lvs[L].Vol, LDs[L], Bricks[I]);
+          }
           Dealloc(&Et);
         };
         if (!Pool)
@@ -1155,7 +1158,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     };
     CountBricks(Sample);
     u64 NMasks = 0;
-    for (int T = 0; T < NT; ++T)
+    for (int T = 0; T < 2 * NT; ++T)
       for (int C = 0; C < SigNCtx; ++C)
         for (int S = 0; S < 257; ++S)
           NMasks += Cnt[T]->N[C][S];
@@ -1168,16 +1171,36 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     if (getenv("IDX2_SIG_DEBUG"))
       printf("sigdbg: sample 1/%d counted %llu masks -> %s\n", 1 << SampleShift, (unsigned long long)NMasks,
              Scale == 1 ? "all bricks counted" : "sample only");
-    for (int T = 1; T < NT; ++T)
+    for (int T = 2; T < 2 * NT; ++T) // halves: Cnt[0] (even), Cnt[1] (odd)
       for (int C = 0; C < SigNCtx; ++C)
         for (int S = 0; S < 257; ++S)
-          Cnt[0]->N[C][S] += Cnt[T]->N[C][S];
+          Cnt[T & 1]->N[C][S] += Cnt[T]->N[C][S];
+    if (Scale == 1) // every brick counted: the counts are the data
+      for (int C = 0; C < SigNCtx; ++C)
+        for (int S = 0; S < 257; ++S)
+        {
+          Cnt[0]->N[C][S] += Cnt[1]->N[C][S];
+          Cnt[1]->N[C][S] = 0;
+        }
+    if (cstr Env = getenv("IDX2_SIG_DUMP"))
+    { // (training the default model) the counts: u32 [SigNCtx][257], scaled to the whole data
+      if (FILE* Fd = fopen(Env, "wb"))
+      {
+        fwrite(&Scale, sizeof(Scale), 1, Fd);
+        std::vector<u32> Sum(size_t(SigNCtx) * 257);
+        for (int C = 0; C < SigNCtx; ++C)
+          for (int S = 0; S < 257; ++S)
+            Sum[size_t(C) * 257 + S] = Cnt[0]->N[C][S] + Cnt[1]->N[C][S];
+        fwrite(Sum.data(), sizeof(u32), Sum.size(), Fd);
+        fclose(Fd);
+      }
+    }
     static std::unique_ptr<sig_model> Model;
     Model.reset(new sig_model());
-    BuildSigModel(*Cnt[0], EscFrac, Scale, Model.get());
+    BuildSigModel(*Cnt[0], Scale == 1 ? nullptr : Cnt[1].get(), Scale, Model.get(), GetSigPrior());
     Idx2->SigModel = Model.get();
     std::vector<u8> Bytes;
-    EncodeSigModel12(*Model, &Bytes);
+    EncodeSigModel12(*Model, &Bytes, GetSigPrior() ? SigPriorHash() : 0);
     if (getenv("IDX2_SIG_DEBUG"))
     {
       int NHas = 0;

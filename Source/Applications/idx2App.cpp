@@ -375,6 +375,8 @@ Idx2App(int Argc, const char* Argv[])
 }
 
 #if !VISUS_IDX2 // visus will have a different entry point
+#include "../Core/idx2BrickCoder.h"
+#include <string>
 #if defined(__linux__)
 #include <stdlib.h>
 #include <string.h>
@@ -405,6 +407,12 @@ SetPassiveWaitPolicy(int Argc, const char* Argv[])
 #endif
 
 int main(int Argc, const char* Argv[]) {
+  if (const char* Env = getenv("IDX2_SIG_TRAIN"))
+  { // (developer tool) IDX2_SIG_TRAIN=<dir of count dumps>:<output file>: build the default significance model
+    std::string S = Env;
+    size_t C = S.rfind(':');
+    return (C != std::string::npos && idx2::TrainSigPrior(S.substr(0, C).c_str(), S.substr(C + 1).c_str())) ? 0 : 1;
+  }
 #if defined(__linux__)
   SetPassiveWaitPolicy(Argc, Argv);
 #endif

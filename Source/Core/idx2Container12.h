@@ -55,10 +55,11 @@ HasPlaneStream12(int V, int MinBitPlane, int Bpc, int Key)
 
 /* The significance model (Huffman code lengths per context) <-> bytes (after decoding: FinishSigModel) */
 void
-EncodeSigModel12(const sig_model& M, std::vector<u8>* Out);
+EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash);
 
+/* (v2 files whose contexts use the default model: Prior must be the default model with hash PriorHash) */
 bool
-DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M);
+DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior = nullptr, u32 PriorHash = 0);
 
 
 /* Append NBits bits (LSB first) from Data to a bitstream (which must have room) */

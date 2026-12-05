@@ -215,6 +215,7 @@ struct sig_counts
 struct sig_model
 {
   bool Has[SigNCtx] = {};      // the context has codes (else: raw mask bits)
+  u8 Choice[SigNCtx] = {};     // (model file) 0: raw, 1: the default model's codes, 2: stored code lengths
   u8 Len[SigNCtx][257] = {};   // code lengths (0: the symbol has no code and escapes)
   u16 Code[SigNCtx][257] = {}; // codes, bit-reversed (the first bit is the LSB)
   u8 MaxLen[SigNCtx] = {};
@@ -228,11 +229,23 @@ struct sig_coder
   sig_counts* Counts = nullptr;     // set: only count the masks (nothing is written)
 };
 
-/* Huffman codes (length <= SigMaxLen) per context from counts (of a sample of 1 / Scale of the data);
-contexts where codes do not pay for their table stay raw. EscFrac: weight of the escape symbol (relative to the
-context's total). */
+/* Huffman codes (length <= SigMaxLen) per context from the counts A (+ B) of a sample of 1 / Scale of the data:
+per context the cheapest of raw masks, the default model's codes (Prior), codes made from the counts (with B, two
+halves of the sample, judged by cross validation). */
 void
-BuildSigModel(const sig_counts& Counts, f64 EscFrac, f64 Scale, sig_model* Model);
+BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Model, const sig_model* Prior = nullptr);
+
+/* The default model compiled in (idx2SigPrior.cpp; null if none) and its identifier (stored in model files that
+use it) */
+const sig_model*
+GetSigPrior();
+
+u32
+SigPriorHash();
+
+/* Build the default model from count dumps (IDX2_SIG_DUMP files) in Dir, write it (model file format) to Out */
+bool
+TrainSigPrior(const char* Dir, const char* Out);
 
 /* Fill the codes and decoding tables from Has / Len */
 void

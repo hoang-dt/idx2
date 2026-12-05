@@ -87,8 +87,17 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
         -3.1/-3.6/-3.2%, Nyx -5.6/-4.3/-2.1%, SCALE -5.7/-5.6/-3.0%; all bricks counted: -8.2/-4.4/-2.3, -6.1/-4.4/-3.3,
         -9.1/-4.6/-2.1, -7.6/-5.8/-3.0. The sample loses 1.7-3.5% at the lowest rates only (small sample, table cost).
         Speed vs v1.1 (1 thread): encode +5..8% (counting pass + Huffman), decode -4..+2%.
-  - [ ] E3. fixed default model (prior, trained offline, no table cost) + per-context choice prior / stored table /
-        raw from the sample counts: the study showed the prior beats per-file tables at low rates.
+  - [x] E3. fixed default model (Source/Core/idx2SigPrior.cpp, 8.6 KB, 552 contexts) trained on 26 fields (all of
+        Miranda, Hurricane, Nyx, SCALE except the 4 evaluation fields) x k = 6..24 step 3, all bricks counted
+        (bench/sig_train.sh -> IDX2_SIG_DUMP count dumps -> IDX2_SIG_TRAIN=<dir>:<file> idx2App -> bench/sig_prior.py).
+        model.bin v2: per context 0 raw / 1 default model / 2 stored lengths, + the default model's hash (a file
+        only decodes with the same default model).
+        First try: no gain (stored tables judged on the sample they were made from look better than they are).
+        Fixed by cross validation: the sample counted in two halves (brick hash), stored tables judged by the codes
+        of one half on the other half; escape weight = number of masks seen once (Good-Turing).
+        Held-out sizes vs v1.2 with the v1.1 bit order (k = 6 / 12 / 20): Hurricane -7.1/-4.2/-2.3%, Miranda
+        -6.9/-4.2/-3.2%, Nyx -10.0/-4.4/-2.1%, SCALE -7.2/-5.7/-3.0%; counting all bricks would add only
+        0.1-1.4% at k6 (Hurricane), 0.1-0.3% at k12.
   - [ ] E4. sign context (Miranda signs 81-89% of raw with the previous sign), first refinement bit.
 - [ ] F. f32 transform reach: subtract the mean, std-relative threshold, f64 inputs (GPU: <= 0.03 dB at std 2^-15,
       2^-12 for doubles).
