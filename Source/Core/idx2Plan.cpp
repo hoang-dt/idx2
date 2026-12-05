@@ -1,11 +1,11 @@
 /* Host plan of the GPU codec, built with the idx2 core so that the layout (levels, subbands, octrees,
 weights) is exactly the CPU v1.1 one. */
 
-#include "idx2GpuTypes.h"
+#include "idx2Plan.h"
 
-#include "../Core/idx2Common.h"
-#include "../Core/idx2BrickCoder.h"
-#include "../Core/Math.h"
+#include "idx2Common.h"
+#include "idx2BrickCoder.h"
+#include "Math.h"
 
 #include <cstring>
 #include <map>
@@ -15,6 +15,13 @@ namespace idx2gpu
 
 using namespace idx2;
 
+
+int
+DefaultSepBrick()
+{
+  static const int SepBrickEnv = getenv("IDX2GPU_SEPBRICK") ? atoi(getenv("IDX2GPU_SEPBRICK")) : 16;
+  return SepBrickEnv;
+}
 
 int
 CutFromTolerance(double Tolerance)
@@ -33,12 +40,12 @@ UseF32(double Tolerance, double Range)
 static bool BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan, int SepBrick);
 
 bool
-BuildPlan(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan)
+BuildPlan(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan, int SepBrickIn)
 {
   /* bricks along the separable axes: SepBrick samples (default 16: the units of level 0 are then 16^3 like the
-  others, which suits the GPU coder; the CPU layout uses 32) */
-  static const int SepBrick = getenv("IDX2GPU_SEPBRICK") ? atoi(getenv("IDX2GPU_SEPBRICK")) : 16;
-  return BuildPlanB(InDims, F64Input, SepAxes, NLevels, Plan, SepBrick);
+  others, which suits the GPU coder; the CPU layout uses 32). SepBrickIn > 0: as given (a stream's header) */
+  static const int SepBrickEnv = getenv("IDX2GPU_SEPBRICK") ? atoi(getenv("IDX2GPU_SEPBRICK")) : 16;
+  return BuildPlanB(InDims, F64Input, SepAxes, NLevels, Plan, SepBrickIn > 0 ? SepBrickIn : SepBrickEnv);
 }
 
 static bool

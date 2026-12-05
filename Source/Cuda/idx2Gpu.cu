@@ -12,7 +12,7 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 #if IDX2_GPU_NVCOMP
 #include <nvcomp/ans.h>
 #endif
-#include "idx2GpuTypes.h"
+#include "../Core/idx2Plan.h"
 #include "../Core/idx2V6.h"
 namespace v6 = idx2v6;
 
@@ -6900,14 +6900,18 @@ struct codec_impl
     return true;
   }
 
-  bool SetupPlan(const int Dims[3], bool F64, int Sep, int NLevels)
+  int PlanSepBrick = 0; // the brick size along separable axes (v6 streams record it)
+  bool SetupPlan(const int Dims[3], bool F64, int Sep, int NLevels, int SepBrick = 0)
   {
+    if (SepBrick <= 0)
+      SepBrick = DefaultSepBrick();
     if (HavePlan && PlanDims[0] == Dims[0] && PlanDims[1] == Dims[1] && PlanDims[2] == Dims[2] && PlanSep == Sep &&
-        PlanLevels == NLevels && PlanF64 == int(F64))
+        PlanLevels == NLevels && PlanF64 == int(F64) && PlanSepBrick == SepBrick)
       return true;
     Free();
     HavePlan = false;
-    if (!BuildPlan(Dims, F64, Sep, NLevels, &Plan))
+    PlanSepBrick = SepBrick;
+    if (!BuildPlan(Dims, F64, Sep, NLevels, &Plan, SepBrick))
     {
       Err = "BuildPlan failed";
       return false;
@@ -10085,6 +10089,7 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   Hd.Version = C.V6 ? 6 : C.V5 ? 5 : 4;
   Hd.Flags = C.V6 ? (C.V6JR ? 1 : 0) : 0;
   Hd.Reserved6[0] = C.V6 ? int32_t(v6::PriorHash) : 0; // the default model (stream v6)
+  Hd.Reserved6[1] = C.V6 ? C.PlanSepBrick : 0;              // the brick size along separable axes
   if (HistFile)
   {
     std::vector<unsigned long long> Hh(8 * 64 * 64);
@@ -10470,7 +10475,7 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     C.Err = "bad header";
     return false;
   }
-  if (!C.SetupPlan(Hd.Dims, Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels))
+  if (!C.SetupPlan(Hd.Dims, Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels, Hd.Version == 6 ? Hd.Reserved6[1] : 0))
     return false;
   C.Hdr = Hd;
   const plan_desc& D = C.Plan.Desc;

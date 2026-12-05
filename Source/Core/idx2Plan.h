@@ -85,7 +85,11 @@ struct host_plan
 /* Build the plan (layout only: independent of the data and of the tolerance). SepAxes: -1 = automatic
 (the CPU's proposal rule, without its data-dependent trial), otherwise a mask. */
 bool
-BuildPlan(const int Dims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan);
+BuildPlan(const int Dims[3], bool F64Input, int SepAxes, int NLevels, host_plan* Plan, int SepBrick = 0);
+
+/* the brick size along separable axes that BuildPlan uses when not given (IDX2GPU_SEPBRICK, 16) */
+int
+DefaultSepBrick();
 
 /* Lowest coded bit plane for a tolerance (same rule as the CPU: largest power of two <= tolerance) */
 int

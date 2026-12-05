@@ -79,6 +79,7 @@ set(IDX2_CORE_SOURCE_FILES
   idx2Container12.cpp
   idx2SigPrior.cpp
   idx2V6Prior.cpp
+  idx2Plan.cpp
   idx2Common.cpp
   idx2Decode.cpp
   idx2ParallelDecode.cpp
