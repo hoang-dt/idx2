@@ -3,6 +3,8 @@
 // read-backs), decompress = Decompress() with the header on the host; best of <reps> after a warm-up.
 // Usage: idx2GpuBench <file> <nx> <ny> <nz> <f32|f64> <reps> <sep: -1|mask> <rel tol> [<rel tol> ...]
 //        env IDX2GPU_DUMP=<prefix>: write the decoded array of each tolerance to <prefix>.<k>.raw
+//        env IDX2GPU_DUMP_STREAM=<prefix>: write each stream to <prefix>.<k>.bin
+//        idx2GpuBench d <stream.bin> <out.raw> [reps]: decode a stream file (from the CPU or the GPU codec)
 #include "idx2Gpu.h"
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -147,9 +150,67 @@ Run(const char* File, int Nx, int Ny, int Nz, int Reps, int Sep, const std::vect
   return 0;
 }
 
+/* idx2GpuBench d <stream.bin> <out.raw> [reps]: decode a stream file (e.g. written by the CPU codec) on the GPU */
+static int
+DecodeFile(const char* In, const char* Out, int Reps)
+{
+  FILE* F = fopen(In, "rb");
+  if (!F)
+    return 1;
+  fseek(F, 0, SEEK_END);
+  const size_t Bytes = size_t(ftell(F));
+  fseek(F, 0, SEEK_SET);
+  std::vector<uint8_t> Hs(Bytes);
+  const bool Rd = fread(Hs.data(), 1, Bytes, F) == Bytes;
+  fclose(F);
+  idx2gpu::stream_header Hdr;
+  if (!Rd || Bytes < sizeof(Hdr))
+    return 1;
+  memcpy(&Hdr, Hs.data(), sizeof(Hdr));
+  const size_t N = size_t(Hdr.Dims[0]) * Hdr.Dims[1] * Hdr.Dims[2], Es = Hdr.F64Input ? 8 : 4;
+  uint8_t *DArch, *DOut;
+  cudaMalloc(&DArch, Bytes);
+  cudaMalloc(&DOut, N * Es);
+  cudaMemcpy(DArch, Hs.data(), Bytes, cudaMemcpyHostToDevice);
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  idx2gpu::codec C;
+  std::vector<double> Td;
+  bool Ok = true;
+  for (int R = 0; R < Reps + 1 && Ok; ++R)
+  {
+    cudaDeviceSynchronize();
+    const double T0 = Now();
+    Ok = C.Decompress(DArch, Bytes, DOut, S, &Hdr);
+    cudaStreamSynchronize(S);
+    if (R > 0 || Reps == 0)
+      Td.push_back(Now() - T0);
+  }
+  const cudaError_t E = cudaGetLastError();
+  if (!Ok || E != cudaSuccess)
+  {
+    fprintf(stderr, "decompress failed: %s %s\n", C.Error().c_str(), cudaGetErrorString(E));
+    return 1;
+  }
+  std::vector<uint8_t> Hd(N * Es);
+  cudaMemcpy(Hd.data(), DOut, N * Es, cudaMemcpyDeviceToHost);
+  FILE* Fo = fopen(Out, "wb");
+  if (!Fo || fwrite(Hd.data(), 1, Hd.size(), Fo) != Hd.size())
+    return 1;
+  fclose(Fo);
+  std::sort(Td.begin(), Td.end());
+  printf("{\"codec\":\"idx2-gpu\",\"decode\":\"%s\",\"version\":%d,\"bytes\":%zu,\"dec_s\":%.6f,\"dec_gbs\":%.3f}\n", In,
+         int(Hdr.Version), Bytes, Td[0], N * Es / 1e9 / Td[0]);
+  cudaFree(DArch);
+  cudaFree(DOut);
+  return 0;
+}
+
 int
 main(int Argc, char** Argv)
 {
+  if (Argc >= 4 && std::string(Argv[1]) == "d")
+    return DecodeFile(Argv[2], Argv[3], Argc > 4 ? atoi(Argv[4]) : 0);
   if (Argc < 9)
   {
     fprintf(stderr, "usage: idx2GpuBench file nx ny nz f32|f64 reps sep reltol [reltol...]\n");

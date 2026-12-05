@@ -1,0 +1,45 @@
+---
+name: idx2-unified
+description: Work on the unified idx2 codec (branch `unified`, progress_idx2_unified.md) - stream v6 (progressive off) on CPU (Source/Core/idx2V6Codec.cpp, idx2V6Tool) and GPU (Source/Cuda/idx2GpuV6*.cuh), CPU<->GPU cross decoding, CPU v6 speed vs v1.2. Use when the user mentions "v6", "progressive on/off", "unified codec", "idx2V6Tool", "cross decode CPU GPU", or changes idx2V6*.{h,cpp,cuh}.
+---
+
+# idx2 unified codec (stream v6 on CPU + GPU)
+
+Format: Source/Core/idx2V6.h (symbols, contexts, compact keys, default model) + idx2Stream.h (header: Version 6,
+Flags bit 0 = joint refinement, Reserved6[0] = default-model hash, Reserved6[1] = brick size along separable axes).
+Plan/layout shared by both sides: Source/Core/idx2Plan.{h,cpp} (BuildPlan). CPU codec: Source/Core/idx2V6Codec.{h,cpp}
+(idx2v6::Compress / Decompress / Peek, OpenMP). GPU codec: Source/Cuda/idx2Gpu.cu (V6 paths) + idx2GpuV6.cuh +
+idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
+
+## Build / run (marie, tree `srcuni`; never build in `src`)
+- `bash bench/sync.sh marie /home/scratch.duongh_ent/idx2bench/srcuni`
+- CPU: `bench/uni/tbuild.sh srcuni idx2V6Tool` (-> bin/idx2V6Tool-srcuni; "Text file busy" when a run uses it: copy
+  build-marie/Source/Applications/idx2V6Tool to another name). GPU: `bench/uni/ugpu_build.sh srcuni`.
+- Tool: `idx2V6Tool c <raw> nx ny nz f32|f64 <rel tol> [out.bin|""] [threads] [reps]` (JSON), `e <raw> nx ny nz
+  f32|f64 <abs tol> <out.bin> [threads]`, `d <bin> <out.raw> [threads]`, `cmp <a> <b> f32|f64`.
+  GPU bench: `idx2GpuBench d <stream.bin> <out.raw> [reps]` decodes a stream file (CPU-written too);
+  IDX2GPU_DUMP_STREAM=<prefix> writes the GPU's streams.
+
+## Checks
+- `bench/uni/xtest.sh <idx2GpuBench> <idx2V6Tool>`: GPU streams decoded on the CPU and CPU streams on the GPU
+  (decodes agree to float rounding: 130-290 dB), bytes / PSNR of both encoders (within +-0.003%).
+- `bench/uni/cpuab.sh <toolA> <toolB>` (env PROF=1, TH): identical streams + decodes, enc/dec times, stage profile
+  (IDX2V6_PROF=1: stage ms + unit-encoder cycles gather/planes/frames/tails).
+- `bench/uni/detcheck.sh <tool> [threads] [runs]`: stream at N threads == 1 thread.
+- `bench/uni/cpuspeed.sh <idx2App v1.2> <idx2V6Tool>`: whole-process wall times (file I/O both), 1 and 16 threads.
+- Debug dumps: IDX2V6_DUMPL=<prefix> (coefficients per level, enc + dec; bench/uni/lvcmp.py / lvcmp2.py: wrong units
+  per subband), IDX2V6_DUMPU=<prefix> (per unit E, tail bits, leaf-plane / tail hashes; bench/uni/ucmp.py).
+
+## Pitfalls
+- rANS renormalization: the GPU stores `(F << 20) - 1`, which wraps to 0xFFFFFFFF for F = 4096 (never renormalize).
+  A CPU `X >= (F << 20)` in 32 bits wraps to 0 (always): compare in 64 bits. Symptom: some warps desync (runs of
+  units with wrong planes + wrong bits-back tails of early units).
+- Floating-point reductions (center, std) must not depend on the thread count: fixed blocks, summed in order.
+- `std::vector<T> X(size_t(N));` is a function declaration (most vexing parse): use static_cast<size_t>(N).
+  Scratchpad vexfix.py-style regex sweep after patches.
+- Zen 2 (marie): pext/pdep microcoded -> 64 KB compress/expand tables (sym_tabs); perf is not allowed
+  (perf_event_paranoid 4): time stages with rdtsc counters.
+- CPU encoder speed lessons: a per-key table > L2 (684 KB) slowed rANS; brick-major unit order was slower than
+  chunk-major (keep LevelUnits order 0); computing leaf planes inside the gather loop doubled its time (separate pass);
+  branchless tails were slower at high rates (most leaves significant: the branch predicts).
+- machine noise on marie (load ~5, other users): interleave A/B runs, compare stage profiles, not single totals.

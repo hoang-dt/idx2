@@ -48,15 +48,23 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
 ## Idea tree
 (status: [ ] todo, [~] in progress, [x] done, [-] rejected)
 - [x] U0. Diagnosis: where v5 loses vs v1.2 (above).
-- [ ] U1. Stream v6 spec (header with the layout, exponents, warp directory, model, symbols, tails).
-- [ ] U2. CPU reference v6 encoder + decoder (single thread, then multi-threaded); exact sizes vs v1.2 and v5.
-  - [ ] exponents: v5 BIC tables vs rANS symbols vs range coding; tail sizes implied by the decoded planes.
-  - [ ] model: default model frequencies from the v1.2 training counts; per-context stored / default; precision.
-  - [ ] sign symbols (Miranda), warp size / directory cost.
-- [~] U3. GPU v6 encoder + decoder (Source/Cuda/idx2GpuV6.cuh, IDX2GPU_V6=0: v5). Every test point decodes to
-      exactly v5's array (bench/uni/v6test.sh: 4 fields x k = 6..20). Sizes vs v5: -1.0..-2.7% at k >= 9 (the stored
-      model costs +0.3..+5.6% at k6: no default model yet). vs CPU v1.2 (bytes, same PSNR): k20 -0.07..-0.31%,
-      k12 +0.1..+0.9%, Miranda +3.8% (signs).
+- [x] U1. Stream v6 spec: Source/Core/idx2V6.h (contexts, compact keys, frame steps, default model) +
+      Source/Core/idx2Stream.h (header: Version 6, Flags bit 0 = joint refinement, Reserved6[0] = default-model hash,
+      Reserved6[1] = brick size along separable axes). Plan builder in the core (Source/Core/idx2Plan.{h,cpp}).
+- [x] U2. CPU v6 encoder + decoder (Source/Core/idx2V6Codec.{h,cpp}, OpenMP; tool idx2V6Tool c/d/cmp).
+      Cross decoding (bench/uni/xtest.sh, 4 fields x k 6/12/20): GPU streams decode on the CPU and CPU streams on
+      the GPU, decodes agree to float rounding (130-290 dB); CPU-encoded bytes within +-0.003% of the GPU's, same PSNR.
+      Bug found on the way: rANS renormalization threshold `F << 20` overflows for F = 4096 (the GPU stores
+      `(F << 20) - 1` = 0xFFFFFFFF: never renormalize); the CPU encoder must compare in 64 bits.
+      Debug tools: IDX2V6_DUMPL=<prefix> (coefficients per level, enc/dec; bench/uni/lvcmp*.py),
+      IDX2V6_DUMPU=<prefix> (per-unit exponent / tail bits / leaf-plane and tail hashes; bench/uni/ucmp.py).
+  - [x] exponents: v5 BIC tables (kept). model: default model from the v1.2 training counts (bench/uni/v6prior.py ->
+        Source/Core/idx2V6Prior.cpp), per-context absent / default (+ patched symbols) / stored by exact cost.
+  - [ ] CPU speed (1 / 16 threads) vs v1.2.
+  - [ ] sign symbols (Miranda).
+- [~] U3. GPU v6 encoder + decoder (Source/Cuda/idx2GpuV6.cuh + idx2GpuV6Frame.cuh, IDX2GPU_V6=0: v5). Every test
+      point decodes to exactly v5's array (bench/uni/v6test.sh: 4 fields x k = 6..20). With the default model: sizes
+      vs v5 -1.3..-3.8% everywhere; vs CPU v1.2 about equal except Miranda +2.8..3.2% (v1.2 codes the signs).
   - [x] kernels: KEncode5 V6 (counts, JR flags in the leaf planes, tails without the JR bits), KRecordV6 (records +
         histogram by compact key, 16-bit counters x2 per word in shared memory with exact carries), KNormFreq6,
         KTabScan6 + KTabWrite6, KRansEncR6, KBfs6 (tables packed in shared memory, ~85 KB), ReconUnit V6.
@@ -66,14 +74,18 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         branch-free keys, entries two steps / records two rounds ahead, a byte record format, and no lambdas
         capturing the frame by reference (nvcc had put it on the stack: STACK 48). Rejected: a 64 KB global pext
         table (latency on the key chain: 2.4x slower).
-        Encode vs v5: 0.82 (Nyx k20) .. 0.99; decode 0.78 (Hurricane) .. 0.96 (+ ~0.3 ms host model parse).
+        Decode vs v5 0.93-1.06 (pinned single-copy model upload, prebuilt default-model tables); encode 0.82 (Nyx
+        k20) .. 0.99 (Hurricane / SCALE k16-20 ~0.88-0.92). Open: per-unit plane-sorted frames (study: -10..31%
+        warp steps, a format change), more chains (WARPFILL 4544: +3-8% at high rates), KEncode5 stack (80 B),
+        KRecordV6 histogram (326 of 687 us).
 - [ ] U4. GPU encoder + decoder of the v1.2 (progressive) format.
 - [ ] U5. One API / app: idx2App `--progressive 0|1` (CPU), GPU bench / library with the same switch; cross-decode
       tests (CPU <-> GPU, both modes).
 - [ ] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5; figures; PR.
 
 ## Log
-- 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni).
+- 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,
+  9884e1f), plan + header to the core (7f1d2b8), CPU v6 codec + cross decoding.
 
 ## Summary (kept up to date)
 (in progress) Diagnosis: v5's RD gap to v1.2 at equal tolerance is 1.2-3.8% (Miranda up to 6.4%), mostly its
