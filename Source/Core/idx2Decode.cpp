@@ -20,6 +20,10 @@
 #include <future>
 #include <vector>
 #include <unordered_map>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <stdlib.h>
 
 
@@ -98,6 +102,38 @@ DecompressExponentChunk(const idx2_file& Idx2, const buffer& Input, chunk_exp_ca
   {
     DecompressBufZstd(Input, &Cache->ChunkExpStream);
   }
+}
+
+
+error<idx2_err_code>
+LoadSigModel(const idx2_file& Idx2)
+{
+  if (!(IsV12(Idx2) && Idx2.SigCoder == 2) || Idx2.SigModel)
+    return idx2_Error(idx2_err_code::NoError);
+  static std::mutex Mutex;
+  static std::map<std::string, std::unique_ptr<sig_model>> Models;
+  char Path[1024];
+  snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2.Dir.Size), Idx2.Dir.ConstPtr, Idx2.Name, Idx2.Field);
+  std::lock_guard<std::mutex> Lock(Mutex);
+  auto& M = Models[Path];
+  if (!M)
+  {
+    FILE* Fp = fopen(Path, "rb");
+    if (!Fp)
+      return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", Path);
+    std::vector<u8> Bytes;
+    u8 Buf[65536];
+    for (size_t N; (N = fread(Buf, 1, sizeof(Buf), Fp)) > 0;)
+      Bytes.insert(Bytes.end(), Buf, Buf + N);
+    fclose(Fp);
+    std::unique_ptr<sig_model> Mo(new sig_model());
+    if (!DecodeSigModel12(Bytes.data(), i64(Bytes.size()), Mo.get()))
+      return idx2_Error(idx2_err_code::SyntaxError, "bad significance model %s\n", Path);
+    FinishSigModel(Mo.get());
+    M = std::move(Mo);
+  }
+  Idx2.SigModel = M.get();
+  return idx2_Error(idx2_err_code::NoError);
 }
 
 
@@ -526,8 +562,10 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
   const v3i SbValid3 = SubbandValidDims(S.Grid, Valid3);
   {
     dprof_scope Ps(&DProfTree_);
+    sig_coder Sc;
+    Sc.Model = Idx2.SigModel;
     DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset,
-                      Idx2.Rounding64 / 64.0);
+                      Idx2.Rounding64 / 64.0, Idx2.SigCoder > 0 ? &Sc : nullptr);
   }
   for (int Gr = 0; Gr < NGroups; ++Gr)
   {
@@ -923,6 +961,7 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   }
 
   idx2_RAII(decode_data, D, Init(&D, &Idx2, &Mallocator()));
+  idx2_PropagateIfError(LoadSigModel(Idx2));
   const bool Parallel = P.NThreads > 1;
   if (Parallel)
     D.ThreadPool.reset(P.NThreads);
@@ -1221,6 +1260,7 @@ error<idx2_err_code>
 Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 {
   NewDecodeEpoch12();
+  idx2_PropagateIfError(LoadSigModel(Idx2));
   if (IsV11(Idx2) && Idx2.GlobalTransform)
     return DecodeV11Global(Idx2, P, OutBuf);
   timer DecodeTimer;

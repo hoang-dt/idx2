@@ -107,6 +107,10 @@ void
 DecompressChunk12(const idx2_file& Idx2, const chunk_exp_cache& Exps, i16 BpKey, bitstream* ChunkStream,
                   chunk_cache* ChunkCache);
 
+/* (v1.2) load the significance model of a file (sig-coder 2: <dir>/<name>/<field>/model.bin) */
+error<idx2_err_code>
+LoadSigModel(const idx2_file& Idx2);
+
 /* (v1.2) start a new decoding pass: the per-thread brick group cursors are reset */
 void
 NewDecodeEpoch12();

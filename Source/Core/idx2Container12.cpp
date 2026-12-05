@@ -278,6 +278,92 @@ DecodeExponentChunk12(const u8* In, i64 Bytes, bitstream* Out)
 
 
 /* ------------------------------------------------------------------------------------------------
+Significance model (sig_model): "IDXM", a version byte, then range coded: per context (with candidates) a
+"has codes" bit, and for those, the code length (0..15) of every mask and of the escape (4-bit tree; context:
+number of candidates, whether the previous length was 0)
+------------------------------------------------------------------------------------------------ */
+struct sig_model_coder
+{
+  u16 Has[9];
+  u16 Tree[9][2][16];
+  sig_model_coder()
+  {
+    for (u16& P : Has)
+      P = 1024;
+    for (auto& A : Tree)
+      for (auto& B : A)
+        for (u16& P : B)
+          P = 1024;
+  }
+};
+
+
+void
+EncodeSigModel12(const sig_model& M, std::vector<u8>* Out)
+{
+  Out->assign({ 'I', 'D', 'X', 'M', 1 });
+  rc_encoder E;
+  E.Out = Out;
+  sig_model_coder Mc;
+  for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
+  {
+    const int NCand = SigCtxCandidates(Ctx);
+    if (NCand == 0)
+      continue;
+    EncodeBit(&E, &Mc.Has[NCand], M.Has[Ctx]);
+    if (!M.Has[Ctx])
+      continue;
+    int Prev0 = 0;
+    for (int S = 0; S <= (1 << NCand); ++S)
+    {
+      const int L = M.Len[Ctx][S == (1 << NCand) ? SigEsc : S];
+      int Node = 1;
+      for (int B = 3; B >= 0; --B)
+      {
+        int Bit = (L >> B) & 1;
+        EncodeBit(&E, &Mc.Tree[NCand][Prev0][Node], Bit);
+        Node = (Node << 1) | Bit;
+      }
+      Prev0 = L == 0;
+    }
+  }
+  FlushEncoder(&E);
+}
+
+
+bool
+DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M)
+{
+  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || In[4] != 1)
+    return false;
+  rc_decoder D;
+  InitDecoder(&D, In + 5, In + Bytes);
+  sig_model_coder Mc;
+  for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
+  {
+    const int NCand = SigCtxCandidates(Ctx);
+    M->Has[Ctx] = false;
+    if (NCand == 0)
+      continue;
+    M->Has[Ctx] = DecodeBit(&D, &Mc.Has[NCand]) != 0;
+    if (!M->Has[Ctx])
+      continue;
+    int Prev0 = 0;
+    for (int S = 0; S <= (1 << NCand); ++S)
+    {
+      int Node = 1;
+      for (int B = 0; B < 4; ++B)
+        Node = (Node << 1) | DecodeBit(&D, &Mc.Tree[NCand][Prev0][Node]);
+      const int L = Node - 16;
+      M->Len[Ctx][S == (1 << NCand) ? SigEsc : S] = u8(L);
+      Prev0 = L == 0;
+    }
+  }
+  return true; // (the caller fills the codes and tables: FinishSigModel)
+}
+
+
+/* ------------------------------------------------------------------------------------------------
 Group sizes: Rice code with the best parameter K for the list (5 bits); quotients >= 20 escape to 20 ones
 followed by the value in 48 bits
 ------------------------------------------------------------------------------------------------ */

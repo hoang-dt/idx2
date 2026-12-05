@@ -15,6 +15,7 @@ Format v1.2 container (same files, chunks and plane groups as v1.1; see idx2Bric
 
 #include "Common.h"
 #include "BitStream.h"
+#include "idx2BrickCoder.h"
 #include <vector>
 
 
@@ -50,6 +51,14 @@ HasPlaneStream12(int V, int MinBitPlane, int Bpc, int Key)
   const int TopKey = (TopAbs + 1024) / Bpc, LowKey = (CutAbs + 1024) / Bpc;
   return LowKey <= Key && Key <= TopKey;
 }
+
+
+/* The significance model (Huffman code lengths per context) <-> bytes (after decoding: FinishSigModel) */
+void
+EncodeSigModel12(const sig_model& M, std::vector<u8>* Out);
+
+bool
+DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M);
 
 
 /* Append NBits bits (LSB first) from Data to a bitstream (which must have room) */

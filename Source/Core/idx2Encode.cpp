@@ -35,6 +35,7 @@ struct prof_scope
   prof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
   ~prof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
 };
+static thread_local f64 ProfSig_ = 0;
 static thread_local f64 ProfChoose_ = 0, ProfGather_ = 0, ProfCopy_ = 0, ProfExtrap_ = 0, ProfTform_ = 0, ProfBlocks_ = 0, ProfExps_ = 0, ProfMeta_ = 0, ProfParent_ = 0, ProfFlush_ = 0;
 
 
@@ -520,9 +521,15 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
   subband_code Code;
   {
     prof_scope Ps(&ProfBlocks_);
+    SetSigStatsUnit(E->Level, Brick);
+    sig_coder Sc;
+    Sc.Model = Idx2->SigModel;
+    Sc.Counts = E->SigCounts;
     Code = EncodeSubbandTree(Ws, *T, SbValid3, Idx2->MinBitPlane, Idx2->BitPlanesPerChunk,
-                             Idx2->Rounding64 / 64.0);
+                             Idx2->Rounding64 / 64.0, IsV12(*Idx2) && Idx2->SigCoder > 0 ? &Sc : nullptr);
   }
+  if (E->SigCounts) // counting pass: nothing is written
+    return;
   {
     prof_scope Ps(&ProfMeta_);
     int V = Code.Empty ? 0 : Code.TopAbs - Idx2->MinBitPlane + 1;
@@ -948,15 +955,8 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
   std::unique_ptr<BS::thread_pool> Pool;
   if (P.NThreads > 1)
     Pool.reset(new BS::thread_pool(P.NThreads));
-  for (i8 L = 0; L <= Lc; ++L)
-  {
-    {
-      prof_scope Ps(&ProfTform_);
-      ForwardBrickLift(&A.Vol, D3, LevelPasses(*Idx2, L), Kind, Axes);
-    }
-    const bool Coarsest = L == Lc;
-    const array<subband>& Sbs = LevelSubbands(*Idx2, L);
-    /* the bricks of this level, in traversal order */
+  /* the bricks of a level, in traversal order */
+  auto LevelBricks = [&](i8 L) {
     std::vector<v3i> Bricks;
     v3i NB3 = Idx2->NBricks3[L];
     idx2_BrickTraverse(
@@ -968,93 +968,233 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       NB3,
       extent(NB3),
       extent(NB3));
-    auto CodeBrick = [&](encode_data* Ed, const v3i& B3) {
-      Ed->Level = L;
-      Ed->Bricks3[L] = B3;
-      Ed->Brick[L] = GetLinearBrick(*Idx2, L, B3);
-      v3i Origin3 = B3 * Idx2->BrickDims3;
-      v3i Valid3 = Min(Idx2->BrickDims3, D3 - Origin3);
-      /* copy the brick out of the level array once (contiguous rows), then gather from the copy */
-      static thread_local brick_volume Local;
-      if (!Local.Vol.Buffer)
-        Resize(&Local.Vol, Idx2->BrickDims3, dtype::float64, &Mallocator());
+    return Bricks;
+  };
+  /* code (or, with Ed->SigCounts, count) one brick of level L (transformed level array LA, dims LD3) */
+  auto CodeBrick = [&](encode_data* Ed, i8 L, const volume& LA, const v3i& LD3, const v3i& B3) {
+    const bool Coarsest = L == Lc;
+    const array<subband>& Sbs = LevelSubbands(*Idx2, L);
+    Ed->Level = L;
+    Ed->Bricks3[L] = B3;
+    Ed->Brick[L] = GetLinearBrick(*Idx2, L, B3);
+    v3i Origin3 = B3 * Idx2->BrickDims3;
+    v3i Valid3 = Min(Idx2->BrickDims3, LD3 - Origin3);
+    /* copy the brick out of the level array once (contiguous rows), then gather from the copy */
+    static thread_local brick_volume Local;
+    if (!Local.Vol.Buffer)
+      Resize(&Local.Vol, Idx2->BrickDims3, dtype::float64, &Mallocator());
+    {
+      prof_scope Ps(&ProfGather_);
+      v3i BD3 = Idx2->BrickDims3;
+      f64* Dst = (f64*)Local.Vol.Buffer.Data;
+      if (F32)
       {
-        prof_scope Ps(&ProfGather_);
-        v3i BD3 = Idx2->BrickDims3;
-        f64* Dst = (f64*)Local.Vol.Buffer.Data;
-        if (F32)
-        {
-          const f32* Src = (const f32*)A.Vol.Buffer.Data;
-          for (int Z = 0; Z < Valid3.Z; ++Z)
-            for (int Y = 0; Y < Valid3.Y; ++Y)
-            {
-              f64* D = Dst + (i64(Z) * BD3.Y + Y) * BD3.X;
-              const f32* S = Src + (i64(Origin3.Z + Z) * D3.Y + Origin3.Y + Y) * D3.X + Origin3.X;
-              for (int X = 0; X < Valid3.X; ++X)
-                D[X] = S[X];
-            }
-        }
-        else
-        {
-          const f64* Src = (const f64*)A.Vol.Buffer.Data;
-          for (int Z = 0; Z < Valid3.Z; ++Z)
-            for (int Y = 0; Y < Valid3.Y; ++Y)
-              memcpy(Dst + (i64(Z) * BD3.Y + Y) * BD3.X,
-                     Src + (i64(Origin3.Z + Z) * D3.Y + Origin3.Y + Y) * D3.X + Origin3.X,
-                     Valid3.X * sizeof(f64));
-        }
+        const f32* Src = (const f32*)LA.Buffer.Data;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+          {
+            f64* D = Dst + (i64(Z) * BD3.Y + Y) * BD3.X;
+            const f32* S = Src + (i64(Origin3.Z + Z) * LD3.Y + Origin3.Y + Y) * LD3.X + Origin3.X;
+            for (int X = 0; X < Valid3.X; ++X)
+              D[X] = S[X];
+          }
       }
-      idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+      else
       {
-        if (Sb == 0 && !Coarsest)
-          continue;
-        Ed->Subband = Sb;
-        EncodeSubbandV11(Idx2, Ed, Sbs[Sb], Sb, Local.Vol, Valid3, v3i(0), &D3, &Origin3);
+        const f64* Src = (const f64*)LA.Buffer.Data;
+        for (int Z = 0; Z < Valid3.Z; ++Z)
+          for (int Y = 0; Y < Valid3.Y; ++Y)
+            memcpy(Dst + (i64(Z) * BD3.Y + Y) * BD3.X,
+                   Src + (i64(Origin3.Z + Z) * LD3.Y + Origin3.Y + Y) * LD3.X + Origin3.X,
+                   Valid3.X * sizeof(f64));
       }
-    };
+    }
+    idx2_For (i8, Sb, 0, (i8)Size(Sbs))
+    {
+      if (Sb == 0 && !Coarsest)
+        continue;
+      Ed->Subband = Sb;
+      EncodeSubbandV11(Idx2, Ed, Sbs[Sb], Sb, Local.Vol, Valid3, v3i(0), &LD3, &Origin3);
+    }
+  };
+  /* code the bricks of level L, in parallel (recorded, then replayed in order) if there is a pool */
+  auto CodeLevel = [&](i8 L, const volume& LA, const v3i& LD3) {
+    std::vector<v3i> Bricks = LevelBricks(L);
     if (!Pool)
     {
       for (const v3i& B3 : Bricks)
-        CodeBrick(E, B3);
+        CodeBrick(E, L, LA, LD3, B3);
+      return;
     }
-    else
-    { // code groups of bricks in parallel, replay the recordings in order
-      const i64 NB = i64(Bricks.size());
-      const i64 Group = Max(i64(1), NB / (8 * i64(P.NThreads)));
-      const i64 NG = (NB + Group - 1) / Group;
-      std::vector<array<u8>> Records(NG);
-      std::vector<std::future<void>> Futures(NG);
-      for (i64 G = 0; G < NG; ++G)
+    const i64 NB = i64(Bricks.size());
+    const i64 Group = Max(i64(1), NB / (8 * i64(P.NThreads)));
+    const i64 NG = (NB + Group - 1) / Group;
+    std::vector<array<u8>> Records(NG);
+    std::vector<std::future<void>> Futures(NG);
+    for (i64 G = 0; G < NG; ++G)
+    {
+      Futures[G] = Pool->submit([&, G]() {
+        encode_data Et;
+        Init(&Et, &Mallocator());
+        Et.Recorder = &Records[G];
+        for (i64 I = G * Group; I < Min(NB, (G + 1) * Group); ++I)
+          CodeBrick(&Et, L, LA, LD3, Bricks[I]);
+        Dealloc(&Et);
+      });
+    }
+    for (i64 G = 0; G < NG; ++G)
+    {
+      Futures[G].get();
+      ReplayV11(Idx2, E, Records[G]);
+      Dealloc(&Records[G]);
+    }
+  };
+  auto NextLevel = [&](brick_volume* Cur, v3i* CurD3, bool Free) {
+    prof_scope Ps(&ProfParent_);
+    v3i N3 = NextLevelDims(*Idx2, *CurD3);
+    brick_volume B;
+    Resize(&B.Vol, N3, Cur->Vol.Type, &Mallocator());
+    ExtractLowPass(*Idx2, Cur->Vol, &B.Vol);
+    if (Free)
+      Dealloc(&Cur->Vol);
+    *Cur = B;
+    *CurD3 = N3;
+  };
+
+  if (!(IsV12(*Idx2) && Idx2->SigCoder == 2))
+  {
+    for (i8 L = 0; L <= Lc; ++L)
+    {
       {
-        Futures[G] = Pool->submit([&, G]() {
+        prof_scope Ps(&ProfTform_);
+        ForwardBrickLift(&A.Vol, D3, LevelPasses(*Idx2, L), Kind, Axes);
+      }
+      CodeLevel(L, A.Vol, D3);
+      if (L < Lc)
+        NextLevel(&A, &D3, true);
+    }
+    Dealloc(&A.Vol);
+    return idx2_Error(idx2_err_code::NoError);
+  }
+
+  /* (v1.2, Huffman-coded significance masks) all the levels are transformed first (the finest dominates the
+  memory, so keeping the coarser ones costs little), the masks of a sample of the bricks are counted, the model
+  is built and stored, then the levels are coded */
+  std::vector<brick_volume> Lvs(Lc + 1);
+  std::vector<v3i> LDs(Lc + 1);
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    {
+      prof_scope Ps(&ProfTform_);
+      ForwardBrickLift(&A.Vol, D3, LevelPasses(*Idx2, L), Kind, Axes);
+    }
+    Lvs[L] = A;
+    LDs[L] = D3;
+    if (L < Lc)
+      NextLevel(&A, &D3, false);
+  }
+  {
+    prof_scope Ps(&ProfSig_);
+    int SampleShift = 3; // 1/8 of the bricks of each level (0: all)
+    if (cstr Env = getenv("IDX2_SIG_SAMPLE"))
+      SampleShift = Max(0, atoi(Env));
+    f64 EscFrac = 0.002;
+    if (cstr Env = getenv("IDX2_SIG_ESC"))
+      EscFrac = atof(Env);
+    /* a sample of 1 / 2^SampleShift of the bricks of each level is counted; if that projects to few masks
+    (low rates: cheap to count), the other bricks are counted too */
+    u64 FullMasks = 0; // (off by default: counting every brick costs ~30% of the encode time at low rates)
+    if (cstr Env = getenv("IDX2_SIG_FULL"))
+      FullMasks = u64(atoll(Env));
+    const int NT = Pool ? P.NThreads : 1;
+    std::vector<std::unique_ptr<sig_counts>> Cnt(NT);
+    for (auto& Cp : Cnt)
+      Cp.reset(new sig_counts());
+    std::vector<std::vector<v3i>> Sample(Lc + 1), Rest(Lc + 1);
+    for (i8 L = 0; L <= Lc; ++L)
+    {
+      std::vector<v3i> All = LevelBricks(L);
+      for (const v3i& B3 : All)
+      {
+        u64 Lin = GetLinearBrick(*Idx2, L, B3);
+        if (SampleShift == 0 || ((Lin * 0x9E3779B97F4A7C15ull) >> (64 - SampleShift)) == 0)
+          Sample[L].push_back(B3);
+        else
+          Rest[L].push_back(B3);
+      }
+      if (Sample[L].empty() && !Rest[L].empty())
+      { // a tiny level: at least one brick
+        Sample[L].push_back(Rest[L][Rest[L].size() / 2]);
+        Rest[L].erase(Rest[L].begin() + Rest[L].size() / 2);
+      }
+    }
+    auto CountBricks = [&](const std::vector<std::vector<v3i>>& Sets) {
+      for (i8 L = 0; L <= Lc; ++L)
+      {
+        const std::vector<v3i>& Bricks = Sets[L];
+        const i64 NB = i64(Bricks.size());
+        auto Task = [&](int T) {
           encode_data Et;
           Init(&Et, &Mallocator());
-          Et.Recorder = &Records[G];
-          for (i64 I = G * Group; I < Min(NB, (G + 1) * Group); ++I)
-            CodeBrick(&Et, Bricks[I]);
+          Et.SigCounts = Cnt[T].get();
+          for (i64 I = NB * T / NT; I < NB * (T + 1) / NT; ++I)
+            CodeBrick(&Et, L, Lvs[L].Vol, LDs[L], Bricks[I]);
           Dealloc(&Et);
-        });
+        };
+        if (!Pool)
+          Task(0);
+        else
+        {
+          std::vector<std::future<void>> Futures;
+          for (int T = 0; T < NT; ++T)
+            Futures.push_back(Pool->submit([&, T]() { Task(T); }));
+          for (auto& F : Futures)
+            F.get();
+        }
       }
-      for (i64 G = 0; G < NG; ++G)
-      {
-        Futures[G].get();
-        ReplayV11(Idx2, E, Records[G]);
-        Dealloc(&Records[G]);
-      }
-    }
-    if (!Coarsest)
+    };
+    CountBricks(Sample);
+    u64 NMasks = 0;
+    for (int T = 0; T < NT; ++T)
+      for (int C = 0; C < SigNCtx; ++C)
+        for (int S = 0; S < 257; ++S)
+          NMasks += Cnt[T]->N[C][S];
+    f64 Scale = f64(u64(1) << SampleShift);
+    if (SampleShift > 0 && (NMasks << SampleShift) < FullMasks)
     {
-      prof_scope Ps(&ProfParent_);
-      v3i N3 = NextLevelDims(*Idx2, D3);
-      brick_volume B;
-      Resize(&B.Vol, N3, A.Vol.Type, &Mallocator());
-      ExtractLowPass(*Idx2, A.Vol, &B.Vol);
-      Dealloc(&A.Vol);
-      A = B;
-      D3 = N3;
+      CountBricks(Rest);
+      Scale = 1;
     }
+    if (getenv("IDX2_SIG_DEBUG"))
+      printf("sigdbg: sample 1/%d counted %llu masks -> %s\n", 1 << SampleShift, (unsigned long long)NMasks,
+             Scale == 1 ? "all bricks counted" : "sample only");
+    for (int T = 1; T < NT; ++T)
+      for (int C = 0; C < SigNCtx; ++C)
+        for (int S = 0; S < 257; ++S)
+          Cnt[0]->N[C][S] += Cnt[T]->N[C][S];
+    static std::unique_ptr<sig_model> Model;
+    Model.reset(new sig_model());
+    BuildSigModel(*Cnt[0], EscFrac, Scale, Model.get());
+    Idx2->SigModel = Model.get();
+    std::vector<u8> Bytes;
+    EncodeSigModel12(*Model, &Bytes);
+    if (getenv("IDX2_SIG_DEBUG"))
+    {
+      int NHas = 0;
+      for (int C = 0; C < SigNCtx; ++C)
+        NHas += Model->Has[C];
+      printf("sigdbg: model %d contexts with codes, %zu bytes\n", NHas, Bytes.size());
+    }
+    char Path[1024];
+    snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2->Dir.Size), Idx2->Dir.ConstPtr, Idx2->Name, Idx2->Field);
+    idx2_OpenMaybeExistingFile(Fp, Path, "wb");
+    fwrite(Bytes.data(), 1, Bytes.size(), Fp);
   }
-  Dealloc(&A.Vol);
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    CodeLevel(L, Lvs[L].Vol, LDs[L]);
+    Dealloc(&Lvs[L].Vol);
+  }
   return idx2_Error(idx2_err_code::NoError);
 }
 
@@ -1339,9 +1479,11 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   }
   TotalTime_ += Seconds(ElapsedTime(&Timer));
   PrintCoderStats();
+  PrintSigDebug();
   if (getenv("IDX2_PROF"))
-    printf("prof: choose %.3f gather %.3f copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f\n",
-           ProfChoose_, ProfGather_, ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_);
+    printf("prof: choose %.3f gather %.3f copy %.3f extrap %.3f tform %.3f parent %.3f blocks %.3f exps %.3f meta %.3f flush %.3f sig %.3f\n",
+           ProfChoose_, ProfGather_, ProfCopy_, ProfExtrap_, ProfTform_, ProfParent_, ProfBlocks_, ProfExps_, ProfMeta_, ProfFlush_,
+           ProfSig_);
 
   cstr MetaFileName = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
   WriteMetaFile(*Idx2, P, MetaFileName);

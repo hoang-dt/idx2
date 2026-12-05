@@ -6,6 +6,7 @@
 #include "Memory.h"
 #include "idx2Common.h"
 #include "idx2SparseBricks.h"
+#include "idx2BrickCoder.h"
 
 
 namespace idx2
@@ -129,6 +130,8 @@ struct encode_data
   v3i TopLLLDims = v3i(0);
   /* (v1.2) index in its chunk of the brick whose exponent was written last */
   i32 CurBrickInChunk = 0;
+  /* (v1.2) counting pass of the significance masks: when set, the bricks are only counted (nothing written) */
+  sig_counts* SigCounts = nullptr;
 };
 
 

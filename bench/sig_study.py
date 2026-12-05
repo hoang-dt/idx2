@@ -72,6 +72,54 @@ def clip(v, m):
   return v if v < m else m
 
 
+def huff_lengths(counts):
+  """code lengths of a Huffman code for {symbol: count}"""
+  import heapq
+  if len(counts) == 1:
+    return {next(iter(counts)): 1}
+  h = [(c, i, [s]) for i, (s, c) in enumerate(counts.items())]
+  heapq.heapify(h)
+  L = {s: 0 for s in counts}
+  k = len(h)
+  while len(h) > 1:
+    a = heapq.heappop(h)
+    b = heapq.heappop(h)
+    for s in a[2] + b[2]:
+      L[s] += 1
+    heapq.heappush(h, (a[0] + b[0], k, a[2] + b[2]))
+    k += 1
+  return L
+
+
+def model_cost(J, ctx, train, esc_frac=0.002):
+  """cost (bits) of coding the joint masks of J (rows hc r ncand mask psb lv smp n) with static Huffman codes per
+  context built from the rows selected by train (unseen symbols: escape + raw mask bits; unseen contexts: raw
+  bits), plus the stored model (6 bits per code length)"""
+  tr = defaultdict(lambda: defaultdict(int))
+  for r in J:
+    if train(r):
+      tr[ctx(r)][r[3]] += r[-1]
+  codes = {}
+  model = 0
+  for c, d in tr.items():
+    tot = sum(d.values())
+    d2 = dict(d)
+    d2["esc"] = max(1, int(tot * esc_frac))
+    codes[c] = huff_lengths(d2)
+    model += 6 * len(d2)
+  bits = 0
+  for r in J:
+    c, m, n, nc = ctx(r), r[3], r[-1], r[2]
+    L = codes.get(c)
+    if L is None:
+      bits += n * nc
+    elif m in L:
+      bits += n * L[m]
+    else:
+      bits += n * (L["esc"] + nc)
+  return bits + model
+
+
 def study(path):
   B, J, S, R, implied = load(path)
   raw_b = sum(r[-1] for r in B)
@@ -100,6 +148,15 @@ def study(path):
   out["joint:hc,r,ncand,psb"] = cond_entropy(J, lambda r: (r[0], r[1], r[2], r[4]), jm)
   out["joint_huff:hc,r,ncand"] = huffman_cost(J, lambda r: (r[0], r[1], r[2]), jm)
   out["joint_huff:hc,r,ncand,psb"] = huffman_cost(J, lambda r: (r[0], r[1], r[2], r[4]), jm)
+  if J and len(J[0]) >= 8: # level and sample tags (hc r ncand mask psb lv smp n)
+    raw_j = sum(r[2] * r[-1] for r in J)
+    out["raw_joint"] = raw_j
+    cfile = lambda r: (r[0], r[1], r[2], r[4])
+    clev = lambda r: (r[0], r[1], r[2], r[4], r[5])
+    out["m:file,full"] = model_cost(J, cfile, lambda r: True)
+    out["m:level,full"] = model_cost(J, clev, lambda r: True)
+    out["m:file,sample"] = model_cost(J, cfile, lambda r: r[6] == 1)
+    out["m:level,sample"] = model_cost(J, clev, lambda r: r[6] == 1)
   out["sign:none"] = cond_entropy(S, lambda r: 0, lambda r: r[1])
   out["sign:prev"] = cond_entropy(S, lambda r: r[0], lambda r: r[1])
   out["ref:none"] = cond_entropy(R, lambda r: 0, lambda r: r[2])
@@ -108,8 +165,55 @@ def study(path):
   return out
 
 
+def universal_study(d):
+  """a fixed model (no stored table): Huffman codes per context from the joint-mask counts of the *other* fields
+  (each file weighted equally), applied to each file; unseen symbols escape"""
+  files = sorted(glob.glob(f"{d}/*_*.txt"))
+  data = {}
+  for p in files:
+    name, k = os.path.basename(p)[:-4].rsplit("_", 1)
+    J = load(p)[1]
+    if not J or len(J[0]) < 8:
+      return
+    data[(name, int(k))] = J
+  ctx = lambda r: (r[0], r[1], r[2], r[4])
+  norm = {}
+  for key, J in data.items():
+    tot = sum(r[-1] for r in J)
+    t = defaultdict(lambda: defaultdict(float))
+    for r in J:
+      t[ctx(r)][r[3]] += r[-1] / tot
+    norm[key] = t
+  print("field k | fixed model trained on the other fields, % of raw joint bits (no table stored) | per-file full")
+  for key, J in sorted(data.items()):
+    tr = defaultdict(lambda: defaultdict(float))
+    for k2, t in norm.items():
+      if k2[0] == key[0]:
+        continue
+      for c, dd in t.items():
+        for s, v in dd.items():
+          tr[c][s] += v
+    codes = {}
+    for c, dd in tr.items():
+      tot = sum(dd.values())
+      d2 = {s: max(v, 1e-12) for s, v in dd.items()}
+      d2["esc"] = tot * 0.001
+      codes[c] = huff_lengths(d2)
+    bits = 0
+    for r in J:
+      c, m, n, nc = ctx(r), r[3], r[-1], r[2]
+      L = codes.get(c)
+      bits += n * nc if L is None else n * (L[m] if m in L else L["esc"] + nc)
+    raw = sum(r[2] * r[-1] for r in J)
+    full = model_cost(J, ctx, lambda r: True)
+    print(f"{key[0]:18s} {key[1]:2d} | {100 * bits / raw:6.1f} | {100 * full / raw:6.1f}")
+
+
 def main():
   d = sys.argv[1]
+  if len(sys.argv) > 2 and sys.argv[2] == "--universal":
+    universal_study(d)
+    return
   cs_dirs = sys.argv[2:]
   sizes = {}
   for c in cs_dirs:
@@ -127,6 +231,14 @@ def main():
   json.dump(rows, open(f"{d}/sig_study.json", "w"), indent=1)
   print("field k | raw MB sig% sign% ref% | sig ctx (bits as % of raw sig): hc  hc,r  hc,r,ns,na  hc,r,ps,ns,na(,last) "
         "joint(psb) jhuff | sign%raw ref:d,q%raw | total best % of raw | v1.1 zstd % of raw")
+  if rows and "raw_joint" in rows[0]:
+    print("field k | joint masks: raw bits (incl. implied) MB | static Huffman model, % of raw: file/full level/full "
+          "file/sample(1/8) level/sample")
+    for o in rows:
+      rj = o["raw_joint"]
+      pc = lambda v: f"{100 * v / rj:6.1f}"
+      print(f"{o['name']:18s} {o['k']:2d} | {rj / 8e6:8.3f} | {pc(o['m:file,full'])} {pc(o['m:level,full'])} "
+            f"{pc(o['m:file,sample'])} {pc(o['m:level,sample'])}")
   for o in rows:
     rs = o["raw_sig"]
     pc = lambda v, base: f"{100 * v / base:5.1f}"

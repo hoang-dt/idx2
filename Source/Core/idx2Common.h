@@ -64,6 +64,8 @@ namespace idx2
 
 /* ---------------------- TYPES ----------------------*/
 
+struct sig_model;
+
 struct file_id
 {
   stref Name;
@@ -79,6 +81,7 @@ struct params
   v2i Version = v2i(1, 2); // 1.2 = v1.1 coder, compact container (idx2Container12.h); 1.1 = new brick coder
                            // (idx2BrickCoder.h); 1.0 = original format
   int BrickGroup = 0;      // (v1.2) bricks per group in the chunk offset tables (0 = automatic)
+  int SigCoder = -1;       // (v1.2) 0 = v1.1 bit order, 1 = joint masks (raw), 2 = joint masks, Huffman (-1 = auto)
   int WaveletKind = 1;      // (v1.1) 0 = CDF 5/3, 1 = CDF 9/7 (default)
   int GlobalTransform = 1;  // (v1.1) 1 = whole-level transform (default), 0 = brick-local transform
   int SeparableAxes = -1;   // (v1.1) mask of separable axes (-1 = automatic)
@@ -190,6 +193,8 @@ struct idx2_file
   int Rounding64 = 0;            // quantizer rounding offset, in 1/64 of the step (0 = truncation)
   int SeparablePasses = 0;       // number of 1D transform passes along the separable axes
   int BrickGroup = 1;             // (v1.2) bricks per group in the bit plane chunk offset tables
+  int SigCoder = 0;               // (v1.2) significance coding: 0 = v1.1, 1 = joint masks raw, 2 = Huffman
+  mutable const sig_model* SigModel = nullptr; // (v1.2, SigCoder 2) the Huffman codes (model.bin)
 
 #if VISUS_IDX2
 

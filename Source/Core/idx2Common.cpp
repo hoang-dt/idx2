@@ -184,7 +184,10 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
     fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
   }
   if (IsV12(Idx2))
+  {
     fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
+    fprintf(Fp, "    (sig-coder %d)\n", Idx2.SigCoder);
+  }
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
   fclose(Fp);
@@ -371,6 +374,11 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         {
           idx2_Assert(Expr->type == SE_INT);
           Idx2->BrickGroup = Max(1, int(Expr->i));
+        }
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "sig-coder"))
+        {
+          idx2_Assert(Expr->type == SE_INT);
+          Idx2->SigCoder = int(Expr->i);
         }
       }
       if (Expr->type == SE_ID)
@@ -886,6 +894,14 @@ Finalize(idx2_file* Idx2, params* P)
     if (cstr Env = getenv("IDX2_BRICK_GROUP"))
       G = Max(1, atoi(Env));
     Idx2->BrickGroup = Idx2->GlobalTransform ? G : 1;
+    /* significance coding: joint masks with Huffman codes need the global transform (the model comes from a
+    counting pass over all levels before any is coded) */
+    int Sig = P->SigCoder >= 0 ? P->SigCoder : 2;
+    if (cstr Env = getenv("IDX2_SIG_CODER"))
+      Sig = atoi(Env);
+    if (Sig == 2 && !Idx2->GlobalTransform)
+      Sig = 1;
+    Idx2->SigCoder = Sig;
   }
   if (cstr Env = getenv("IDX2_REC_OFFSET"))
     Idx2->RecOffset = atof(Env);

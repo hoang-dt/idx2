@@ -19,6 +19,7 @@ Format v1.1 brick coding:
 #include "Array.h"
 #include "Volume.h"
 #include "Wavelet.h"
+#include <vector>
 
 
 namespace idx2
@@ -188,11 +189,62 @@ struct subband_code
 };
 
 
+/* (v1.2) Joint significance coding (see "Joint significance coding" in idx2BrickCoder.cpp): the decisions of
+a node's children at one plane form one symbol (a mask), coded with static Huffman codes per context. */
+constexpr int SigNCtx = 8 * 8 * 9 * 6; // (children height, planes since the parent, candidates, parent plane bucket)
+constexpr int SigEsc = 256;            // escape symbol: the mask follows raw
+constexpr int SigMaxLen = 12;          // longest code
+
+idx2_Inline int
+SigCtx(int Hc, int R, int NCand, int Psb)
+{
+  return ((Hc * 8 + R) * 9 + NCand) * 6 + Psb;
+}
+
+idx2_Inline int
+SigCtxCandidates(int Ctx)
+{
+  return (Ctx / 6) % 9;
+}
+
+struct sig_counts
+{
+  u32 N[SigNCtx][257];
+};
+
+struct sig_model
+{
+  bool Has[SigNCtx] = {};      // the context has codes (else: raw mask bits)
+  u8 Len[SigNCtx][257] = {};   // code lengths (0: the symbol has no code and escapes)
+  u16 Code[SigNCtx][257] = {}; // codes, bit-reversed (the first bit is the LSB)
+  u8 MaxLen[SigNCtx] = {};
+  u32 TabOff[SigNCtx] = {};
+  std::vector<u16> Tab;        // decoding tables: entry = symbol | length << 9
+};
+
+struct sig_coder
+{
+  const sig_model* Model = nullptr; // null: raw masks
+  sig_counts* Counts = nullptr;     // set: only count the masks (nothing is written)
+};
+
+/* Huffman codes (length <= SigMaxLen) per context from counts (of a sample of 1 / Scale of the data);
+contexts where codes do not pay for their table stay raw. EscFrac: weight of the escape symbol (relative to the
+context's total). */
+void
+BuildSigModel(const sig_counts& Counts, f64 EscFrac, f64 Scale, sig_model* Model);
+
+/* Fill the codes and decoding tables from Has / Len */
+void
+FinishSigModel(sig_model* Model);
+
+
 /* Encode the values in Ws->Vals (tree order, already weighted; invalid leaves must be 0).
-Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group. */
+Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group.
+Sc (v1.2): joint significance coding (null: the v1.1 bit order). */
 subband_code
 EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
-                  f64 Rounding = 0);
+                  f64 Rounding = 0, const sig_coder* Sc = nullptr);
 
 /* Bytes of the stream of group G after EncodeSubbandTree */
 idx2_Inline i64
@@ -211,8 +263,16 @@ LowAbs is the absolute lowest plane to decode (>= the encoded cut, at a group bo
 Writes the reconstructed (still weighted) values into Ws->Vals (tree order). */
 void
 DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
-                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding = 0);
+                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding = 0, const sig_coder* Sc = nullptr);
 
+
+/* Measurement (IDX2_SIG_STATS): the level and brick of the next coded unit */
+void
+SetSigStatsUnit(int Level, u64 Brick);
+
+/* (debug, IDX2_SIG_DEBUG) mask coding statistics of the run */
+void
+PrintSigDebug();
 
 /* Print bit statistics (only when compiled with IDX2_CODER_STATS) */
 void

@@ -66,7 +66,30 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     been read -> SIGSEGV in coarse-tolerance decodes (main crashed at tol = range/2).
 - [ ] M2. Entropy study of the significance decisions in plane order (contexts: node height, planes since the
       parent became significant, sibling state; static per-file model; joint child masks), signs, first refinement.
-- [ ] E. Entropy-coded significance (static contexts, model in the metadata) if M2 shows >= ~2%.
+- [~] E. Entropy-coded significance (`(sig-coder N)` in the metadata: 0 = v1.1 bit order, 1 = joint masks raw,
+      2 = joint masks with static Huffman codes; v1.2 default 2, brick-local transform 1).
+  - [x] E1. joint-mask coding order (idx2BrickCoder.cpp "Joint significance coding"): per significant node all its
+        masks (one per plane, candidates = children not significant above the plane), then the children; leaf
+        groups per plane: mask, signs of the new leaves, refinement bits. Progressive: the decoder stopping at a
+        plane reads exactly the bits of the planes above. Same coded bits as v1.1 (sizes +-0.4% through zstd).
+        First version 4x slower (3 loops over 8 leaves per plane); rewritten with leaf groups bit-sliced into one
+        byte per plane (8x8 transposes) and 64 KB compress/expand tables (pext/pdep are microcoded on Zen 2):
+        now faster than v1.1 (Nyx T k20: coder 1.43 vs 1.54 s, decoder tree 1.32 vs 1.62 s).
+  - [x] E2. static Huffman codes per context (children height, Ps - B, candidates, bucket of Ps; escape for masks
+        unseen when the model was built; contexts that do not pay for a table stay raw), code length <= 12,
+        LSB-first canonical codes, decoding tables per context. Model in <field>/model.bin (range-coded code
+        lengths, ~3-6 KB). Encoder: all levels transformed first (memory ~ the finest level as before), the masks
+        of 1/8 of the bricks counted (IDX2_SIG_SAMPLE), model built, levels coded. IDX2_SIG_FULL=<masks>: count all
+        bricks when the sample projects to fewer masks (default off: ~+30% encode time at low rates).
+        Bug: length limiting by flattening all weights (sqrt) cost 2-5% of the mask bits; a floor on the rare
+        symbols' weights instead.
+        Sizes vs v1.2 with the v1.1 bit order (k = 6 / 12 / 20): sample 1/8: Hurricane -6.5/-4.1/-2.3%, Miranda
+        -3.1/-3.6/-3.2%, Nyx -5.6/-4.3/-2.1%, SCALE -5.7/-5.6/-3.0%; all bricks counted: -8.2/-4.4/-2.3, -6.1/-4.4/-3.3,
+        -9.1/-4.6/-2.1, -7.6/-5.8/-3.0. The sample loses 1.7-3.5% at the lowest rates only (small sample, table cost).
+        Speed vs v1.1 (1 thread): encode +5..8% (counting pass + Huffman), decode -4..+2%.
+  - [ ] E3. fixed default model (prior, trained offline, no table cost) + per-context choice prior / stored table /
+        raw from the sample counts: the study showed the prior beats per-file tables at low rates.
+  - [ ] E4. sign context (Miranda signs 81-89% of raw with the previous sign), first refinement bit.
 - [ ] F. f32 transform reach: subtract the mean, std-relative threshold, f64 inputs (GPU: <= 0.03 dB at std 2^-15,
       2^-12 for doubles).
 - [ ] V. Verification: feature_tests.sh (region, downsampled, progressive, parallel, v1.0/v1.1 decodes), RD sweep
