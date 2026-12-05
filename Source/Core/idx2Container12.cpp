@@ -350,19 +350,37 @@ ReadGroupSizes12(bitstream* Bs, u64* Sizes, int N)
 void
 AppendBits(bitstream* Bs, const u8* Data, i64 NBits)
 {
-  i64 I = 0;
-  for (; I + 32 <= NBits; I += 32)
+  /* whole 64-bit words: one store each (after Flush, BitBuf holds BitPos < 8 pending bits that go to BitPtr) */
+  Flush(Bs);
+  const int Pos = Bs->BitPos;
+  u8* P = Bs->BitPtr;
+  u64 Buf = Bs->BitBuf;
+  const i64 NW = NBits >> 6;
+  for (i64 I = 0; I < NW; ++I)
   {
-    u32 W;
-    memcpy(&W, Data + (I >> 3), 4);
-    Write(Bs, W, 32);
+    u64 W;
+    memcpy(&W, Data + I * 8, 8);
+    u64 Out = Buf | (W << Pos);
+    memcpy(P, &Out, 8);
+    P += 8;
+    Buf = Pos ? (W >> (64 - Pos)) : 0;
   }
-  if (I < NBits)
+  Bs->BitPtr = P;
+  Bs->BitBuf = Buf;
+  const int R = int(NBits & 63);
+  if (R)
   {
-    int R = int(NBits - I);
     u64 W = 0;
-    memcpy(&W, Data + (I >> 3), size_t((R + 7) >> 3));
-    Write(Bs, W & ((u64(1) << R) - 1), R);
+    memcpy(&W, Data + NW * 8, size_t((R + 7) >> 3));
+    if (R < 64)
+      W &= (u64(1) << R) - 1;
+    if (R > 32)
+    {
+      Write(Bs, W & 0xFFFFFFFFu, 32);
+      Write(Bs, W >> 32, R - 32);
+    }
+    else
+      Write(Bs, W, R);
   }
 }
 

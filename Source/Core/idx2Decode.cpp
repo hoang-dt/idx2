@@ -446,9 +446,13 @@ struct group_cursor
 {
   i32 Next = -1;       // index in the chunk of the next brick to decode (-1: not started)
   u64 PrevLinear = 0;  // linear index of the brick before it (the next one is the next existing brick)
-  int N = 0;           // positions known for these plane keys
-  i16 Keys[64];
-  i64 Pos[64];
+  i16 Tag[128];        // the plane key whose position is in Pos[Key & 127] (the keys of a group span < 128)
+  i64 Pos[128];
+  void Reset()
+  {
+    for (i16& T : Tag)
+      T = -32768;
+  }
 };
 
 struct cursor_table
@@ -505,10 +509,7 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
         return Error(ReadChunkResult);
       Cc = Value(ReadChunkResult);
     }
-    i64 Pos = -1;
-    for (int K = 0; K < Cur->N; ++K)
-      if (Cur->Keys[K] == Key)
-        Pos = Cur->Pos[K];
+    i64 Pos = Cur->Tag[Key & 127] == Key ? Cur->Pos[Key & 127] : -1;
     if (Pos < 0)
     {
       if (Gi >= Size(Cc->GroupBits) || Cc->GroupBits[Gi] < 0)
@@ -530,16 +531,9 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
   }
   for (int Gr = 0; Gr < NGroups; ++Gr)
   {
-    const i64 End = ReaderBitPos(Ws->Readers[Gr], Bases[Gr]);
-    int K = 0;
-    while (K < Cur->N && Cur->Keys[K] != Keys[Gr])
-      ++K;
-    if (K == Cur->N)
-    {
-      idx2_Assert(Cur->N < 64);
-      Cur->Keys[Cur->N++] = Keys[Gr];
-    }
-    Cur->Pos[K] = End;
+    const int Slot = Keys[Gr] & 127;
+    Cur->Tag[Slot] = Keys[Gr];
+    Cur->Pos[Slot] = ReaderBitPos(Ws->Readers[Gr], Bases[Gr]);
   }
   return true;
 }
@@ -621,7 +615,7 @@ DecodeSubbandV11(const idx2_file& Idx2,
           --Cnt;
       Cur.Next = G0;
       Cur.PrevLinear = Lin - 1;
-      Cur.N = 0;
+      Cur.Reset();
     }
     while (Cur.Next < Bi)
     {

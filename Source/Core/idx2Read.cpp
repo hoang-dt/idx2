@@ -169,13 +169,13 @@ expected<const chunk_cache*, idx2_err_code>
 ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband, i16 BpKey)
 {
   chunk_exp_cache Exps; // (v1.2) the exponents of the chunk's bricks tell where their streams are
-  if (IsV12(Idx2))
-  {
+  auto GetExps = [&]() -> error<idx2_err_code> {
     auto ExpResult = ReadChunkExponents(Idx2, D, Brick, Level, Subband);
     if (!ExpResult)
       return Error(ExpResult);
     Exps = *Value(ExpResult);
-  }
+    return idx2_Error(idx2_err_code::NoError);
+  };
 #if VISUS_IDX2
   if (Idx2.external_read)
   {
@@ -183,6 +183,8 @@ ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband
     auto ChunkCacheIt = Lookup(D->FileCache.ChunkCaches, ChunkAddress);
     if (ChunkCacheIt)
       return ChunkCacheIt.Val;
+    if (IsV12(Idx2))
+      idx2_PropagateIfError(GetExps());
 
     bitstream ChunkStream;
     bool Result = Idx2.external_read(Idx2, ChunkStream.Stream, ChunkAddress).get();
@@ -216,6 +218,14 @@ ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband
   chunk_cache* ChunkCache = ChunkCacheIt.Val;
   if (Size(ChunkCache->ChunkStream.Stream) == 0) // chunk has not been loaded
   {
+    if (IsV12(Idx2))
+    { // the exponents first (may add a file to the cache table: look the chunk up again)
+      idx2_PropagateIfError(GetExps());
+      FileCacheIt = Lookup(D->FileCacheTable, FileId.Id);
+      FileCache = FileCacheIt.Val;
+      ChunkCacheIt = Lookup(FileCache->ChunkCaches, ChunkAddress);
+      ChunkCache = ChunkCacheIt.Val;
+    }
     timer IOTimer;
     StartTimer(&IOTimer);
     idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));

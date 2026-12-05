@@ -57,6 +57,9 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     -5.69/-1.73/-0.97%, Nyx T -7.13/-1.77/-0.53%, SCALE T -2.38/-0.73/-0.35%. Checks: v1.2 decodes == v1.1 decodes
     (full, 2^3 and 2^(k-1) coarser tolerances, 8 threads, region serial/parallel), 8-thread encode == 1-thread,
     feature_tests.sh all pass, brick-local transform OK, unit test bench/test_container12.cpp.
+  - Speed (1 thread, bench/abtime.sh, best of 3, Miranda vx / Nyx T, k = 8 / 14 / 20): encode -0.4..+0.9% (noise),
+    decode -2.6..+2% (Nyx k14/k20 -1.7/-2.6%). Needed: exponents fetched only when a bit plane chunk is loaded
+    (not on every chunk lookup), cursor positions direct-mapped by plane key, bit packing one 64-bit store per word.
   - Bugs found: (1) the bit reader did not advance its pointer when padding zeros past the end of the buffer, so
     the position where a brick's stream ended was wrong near the end of an exactly-sized (zstd) chunk;
     (2) pre-existing: Dealloc(file_cache) iterated an uninitialized hash table when only a file's exponents had
