@@ -4709,8 +4709,10 @@ KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uin
     Dw[Nw] = 0;
 }
 
-/* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits) */
-template <typename Real> __global__ void __launch_bounds__(256, 4)
+/* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits).
+V6: stream v6 (counts of the v6 symbols, joint refinement flags, tails without those bits); a template parameter so
+that the v5 instance is master's code (no v6 branches, registers or stack) */
+template <typename Real, bool V6 = false> __global__ void __launch_bounds__(256, 4)
 KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
          uint32_t* Cnt, uint32_t* CntW, int SigBytes, const int* List, const int* ListCnt, const Real* Dense, int DenseFirst)
 { // Dense: the level's detail coefficients unit-major (raster over the subband grid), unit u at (u - DenseFirst) * leaves // List: the blocks (Bk * NSub + Sub) to code (the others are empty, written by KListEnc); block i codes List[i] // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
@@ -5092,7 +5094,7 @@ Gathered:
     return;
   /* v6: the leaves whose first refinement bit (bit plane - 1) goes into a joint symbol: plane == the parent's plane >= 1 */
   uint32_t JrM = 0;
-  if (Out.V6 && Out.JR && H > 0)
+  if (V6 && Out.JR && H > 0)
   {
     const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1;
     const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
@@ -5160,7 +5162,7 @@ Gathered:
               Msk |= 1u << C;
           }
         }
-        if (Out.V6)
+        if constexpr (V6)
         { // v6: one symbol per plane while a candidate is left (the single child's mask at Ps is implied)
           int MinP = 99;
           bool Ins = false;
@@ -5217,7 +5219,7 @@ Gathered:
           continue;
         const uint32_t Gm = ((1u << Ncp) - 1u) << (Gi * Ncp);
         const uint32_t Ex = Valid & Gm, Msk = SigM & Gm;
-        if (Out.V6)
+        if constexpr (V6)
         {
           int MinP = 99;
 #pragma unroll
@@ -5270,10 +5272,10 @@ Gathered:
     {
       Cnt[G.Unit] = uint32_t(T1);
       uint32_t W6 = 0; // v6: per depth, frames x (2 + the longest frame): ~ the warp steps (rounds take their longest frame)
-      if (Out.V6)
+      if constexpr (V6)
         for (int Dp = 0; Dp < H && Dp < MaxDepth; ++Dp)
           W6 += uint32_t(SFrD[Dp]) * uint32_t(2 + SMxD[Dp]);
-      CntW[G.Unit] = Out.V6 ? W6 : uint32_t(SFr * (WFr + SMxd)) + uint32_t(T1) * WSy; // ~ decoder cycles (fit: steps, symbols, frames)
+      CntW[G.Unit] = V6 ? W6 : uint32_t(SFr * (WFr + SMxd)) + uint32_t(T1) * WSy; // ~ decoder cycles (fit: steps, symbols, frames)
     }
     if (Out.NFu && Tid < Out.NFuDepths)
       Out.NFu[int64_t(Tid) * Out.NFuStride + G.Unit] = uint32_t(SFrD[Tid]);
@@ -5323,7 +5325,7 @@ Gathered:
 }
 
 /* Decoder v5: the magnitudes of a unit from its leaf planes and tails, dequantized and scattered */
-template <typename Real> __device__ __forceinline__ void
+template <typename Real, bool V6 = false> __device__ __forceinline__ void
 ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double Rounding, const dec_in& In,
           const int8_t* VAll, int Mode, Real* Dense, int DenseFirst, int Bi)
 { // Dense: unit-major raster output (empty units are not written) // Mode 0: every unit; 1: the empty units only (zeros); 2: the non-empty units only // dynamic shared memory: the unit's values by leaf index (padded), written out leaf by leaf (coalesced)
@@ -5395,7 +5397,7 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
     {
       const uint32_t Bv = (Ws[K >> 2] >> (8 * (K & 3))) & 0xFFu;
       Lv[K] = ((Ok >> K) & 1) ? int(int8_t(uint8_t(Bv))) : -1;
-      if (In.V6 && Lv[K] >= 0)
+      if (V6 && Lv[K] >= 0)
       { // v6: bit 6: the first refinement bit came in a joint symbol, its value in bit 5
         Jr |= ((Bv >> 6) & 1u) << K;
         JrB |= ((Bv >> 5) & 1u) << K;
@@ -5494,19 +5496,19 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
 
 /* one block per unit (List == nullptr), or blocks looping over the listed blocks (the non-empty units of a dense
 level: an empty unit writes nothing there) */
-template <typename Real> __global__ void
+template <typename Real, bool V6 = false> __global__ void
 KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In, const int8_t* VAll, int Mode,
        Real* Dense, int DenseFirst, const int* List, const int* ListCnt)
 {
   if (!List)
   {
-    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, int(blockIdx.x));
+    ReconUnit<Real, V6>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, int(blockIdx.x));
     return;
   }
   const int N = *ListCnt;
   for (int I = blockIdx.x; I < N; I += gridDim.x)
   {
-    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, __ldg(&List[I]));
+    ReconUnit<Real, V6>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, __ldg(&List[I]));
     __syncthreads(); // shared memory reused by the next unit
   }
 }
@@ -8071,7 +8073,8 @@ struct codec_impl
     const double Thr = 0.999 * (1.0 - Rd) * std::ldexp(1.0, Hdr.Cut);
     if (Band == 0)
     {
-      CK(cudaFuncSetAttribute(KEncode5<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
       if (!DList)
       {
         CK(cudaMalloc(&DList, size_t(std::max(1, Plan.Desc.NUnits)) * 4));
@@ -8104,7 +8107,7 @@ struct codec_impl
     Eo.NFuDepths = NFuDepths;
     static const int E5Stop = getenv("IDX2GPU_E5STOP") ? atoi(getenv("IDX2GPU_E5STOP")) : 0; // debug (timing only)
     Eo.Stop = E5Stop;
-    KEncode5<Real><<<unsigned(NBlk), BS, SmE, SE>>>(
+    (Eo.V6 ? KEncode5<Real, true> : KEncode5<Real, false>)<<<unsigned(NBlk), BS, SmE, SE>>>(
       (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List,
       DBandCnt + Band, (const Real*)DDenseL[L], EncDenseFirst[L]);
     CK(cudaGetLastError());
@@ -8130,7 +8133,8 @@ struct codec_impl
       if (std::is_same<Real, df64>::value && Hdr.Cut > -120 && Hdr.Cut < 120) // KEncode5's QG layout
         SmE = size_t(SigBytes) + 4 * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32) +
               4 * (size_t(Plan.Desc.MaxLeaves) / 32 + 1);
-      CK(cudaFuncSetAttribute(KEncode5<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
       const int* List = nullptr;
       const int* ListCnt = nullptr;
       const double Rd = Plan.Desc.Rounding64 / 64.0;
@@ -8165,7 +8169,7 @@ struct codec_impl
       Eo.NFuDepths = NFuDepths;
       static const int E5Stop = getenv("IDX2GPU_E5STOP") ? atoi(getenv("IDX2GPU_E5STOP")) : 0; // debug (timing only)
       Eo.Stop = E5Stop;
-      KEncode5<Real><<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
+      (Eo.V6 ? KEncode5<Real, true> : KEncode5<Real, false>)<<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
         (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt,
         LvEncDense[L] ? (const Real*)DDenseL[L] : nullptr, EncDenseFirst[L]);
       CK(cudaGetLastError());
@@ -8340,7 +8344,9 @@ struct codec_impl
     CoderLaunch(L, &BS, &Smem);
     const int NBk = La.NB.x * La.NB.y * La.NB.z;
     const size_t SmR = Mode == 1 ? 0 : sizeof(Real) * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32);
-    CK(cudaFuncSetAttribute(KRecon<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(std::max<size_t>(SmR, 1))));
+    CK(cudaFuncSetAttribute(KRecon<Real, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(std::max<size_t>(SmR, 1))));
+    CK(cudaFuncSetAttribute(KRecon<Real, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(std::max<size_t>(SmR, 1))));
+    auto* KRec = In.V6 ? KRecon<Real, true> : KRecon<Real, false>;
     Real* Dense = nullptr;
     int First = 0;
     LvDense[L] = false;
@@ -8375,12 +8381,12 @@ struct codec_impl
         cudaGetDevice(&Dev);
         cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
       }
-      KRecon<Real><<<unsigned(std::min(NBl, 8 * NSM)), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In,
-                                                                     DV, Mode, Dense, First, DList, DListCnt + L);
+      KRec<<<unsigned(std::min(NBl, 8 * NSM)), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In,
+                                                             DV, Mode, Dense, First, DList, DListCnt + L);
     }
     else
-      KRecon<Real><<<unsigned(NBk * La.NSub), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV, Mode,
-                                                            Dense, First, nullptr, nullptr);
+      KRec<<<unsigned(NBk * La.NSub), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV, Mode,
+                                                    Dense, First, nullptr, nullptr);
     CK(cudaGetLastError());
     return true;
   }

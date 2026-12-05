@@ -89,6 +89,14 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         decode ~0.92 .. 1.09. Rejected: deeper in-round prefetch, unit-grab lookahead (slower), flat (frame, step)
         key pass (same time), more warps (WARPFILL 3408/4544: mixed, +0.2% bytes). KRecordV6 is instruction bound
         (647M warp instr vs v5 328M); KEncode5 L0 saturates the GPU (no overlap with the next level's lifting).
+        KEncode5 / KRecon: v6 is a template parameter (the v5 instance is master's code again: 788M vs master 783M
+        instructions; it was 859M with the runtime v6 branches). Official (results/uni/v6master_u4.txt, vs m868):
+        encode 0.84-0.99 (< 0.95 at k16-20 on Hurricane / Nyx / SCALE, Hurricane k12 0.91), decode 0.91-1.07
+        (< 0.95: Hurricane k16, Nyx k16-20). KRecordV6 split (Nyx k20, ncu): records only 374 us / 186M instr,
+        + histogram walk 741 / 626M, + flat keys 811 / 647M, all 904 / 741M: the per-step key work (~180 thread
+        instructions per key: frame setup ~77, steps + histogram ~100) is the irreducible part with this design;
+        moving it into KEncode5 saves little. Rejected: interleaved (stride-32) key layout (KRecordV6 1146 us).
+        OPEN: GPU v6 encode at k16-20 is 5-16% behind v5 (1.5-2.3% smaller output).
 - [ ] U4. GPU encoder + decoder of the v1.2 (progressive) format.
 - [~] U5. One API / app: idx2App `--progressive 0|1` (CPU; 0 writes the v6 stream as <field>.idx2, --decode sniffs
       the magic "IDX2" vs v1 metadata text) [done]; GPU library switch; cross-decode tests (CPU <-> GPU, both modes).
