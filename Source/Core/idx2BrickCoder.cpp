@@ -2052,6 +2052,9 @@ Tzcnt(u32 V)
 #endif
 
 
+/* IDX2_SIG_SIGNS=0: signs never coded (not counted, so no sign context gets codes) */
+static bool SigSigns_ = !(getenv("IDX2_SIG_SIGNS") && atoi(getenv("IDX2_SIG_SIGNS")) == 0);
+
 /* (debug, IDX2_SIG_DEBUG, 1 thread) masks and bits coded with codes / escaped / raw */
 static bool SigDebug_ = getenv("IDX2_SIG_DEBUG") != nullptr;
 u64 SigDbg_[6] = {};
@@ -2201,9 +2204,10 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
     }
   }
   u32 SignBits = 0;
-  if (Leaves && !Count)
+  if (Leaves)
     for (int K = 0; K < Ne; ++K)
       SignBits |= u32(C.Signs[Ch[K]]) << K;
+  int LastSign = 0; // the sign of the group's last leaf that became significant (0: none, 1: +, 2: -)
   u32 Sig = 0; // the children significant above the current plane
   for (int B = Ps; B >= 0; --B)
   {
@@ -2220,7 +2224,16 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
     const int Ctx = SigCtx(Hc, Min(Ps - B, 7), NCand, Psb);
     const u32 Mask = Bt.Compress[Cand][Newly];
     if constexpr (Count)
+    {
       ++Sc->Counts->N[Ctx][Mask];
+      Sc->Counts->Used[Ctx] = 1;
+      if (Leaves && Newly && SigSigns_)
+      {
+        const int SCtx = SignCtx(Popcnt(Newly), LastSign);
+        ++Sc->Counts->N[SCtx][Bt.Compress[Newly][SignBits]];
+        Sc->Counts->Used[SCtx] = 1;
+      }
+    }
     else
     {
       bit_writer* W = &C.W[C.Group[B]];
@@ -2228,11 +2241,19 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
       if (Leaves)
       {
         if (Newly)
-          PutBits(W, Bt.Compress[Newly][SignBits], Popcnt(Newly));
+        {
+          const int Nn = Popcnt(Newly);
+          if (M && M->AnySign)
+            EmitMask(M, W, SignCtx(Nn, LastSign), Bt.Compress[Newly][SignBits], Nn, false);
+          else
+            PutBits(W, Bt.Compress[Newly][SignBits], Nn);
+        }
         if (Sig)
           PutBits(W, Bt.Compress[Sig][Bv], Popcnt(Sig));
       }
     }
+    if (Leaves && Newly && (Count || (M && M->AnySign)))
+      LastSign = ((SignBits >> Msb(u32(Newly))) & 1) ? 2 : 1;
     Sig |= Newly;
   }
   if (!Leaves)
@@ -2259,6 +2280,7 @@ DecNodeJ(tree_ctx& C, const sig_model* M, int Depth, int Node, int Ps)
   int Pl[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
   u8 Pb[64]; // (leaves) the leaves with bit B set
   u32 Sig = 0, SignBits = 0;
+  int LastSign = 0;
   const int Low = C.Low;
   for (int B = Ps; B >= Low; --B)
   {
@@ -2281,8 +2303,16 @@ DecNodeJ(tree_ctx& C, const sig_model* M, int Depth, int Node, int Ps)
       if (Newly)
       {
         const int Nn = Popcnt(Newly);
-        SignBits |= Bt.Expand[Newly][u32(Peek(R, Nn))];
-        Consume(R, Nn);
+        if (M && M->AnySign)
+        {
+          SignBits |= Bt.Expand[Newly][ReadMask(M, R, SignCtx(Nn, LastSign), Nn, false)];
+          LastSign = ((SignBits >> Msb(u32(Newly))) & 1) ? 2 : 1;
+        }
+        else
+        {
+          SignBits |= Bt.Expand[Newly][u32(Peek(R, Nn))];
+          Consume(R, Nn);
+        }
       }
       if (Sig)
       {
@@ -2398,11 +2428,14 @@ void
 FinishSigModel(sig_model* Mo)
 {
   Mo->Tab.clear();
-  for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
+  Mo->AnySign = false;
+  for (int Ctx = SigNCtx; Ctx < SigNCtxAll; ++Ctx)
+    Mo->AnySign = Mo->AnySign || Mo->Has[Ctx];
+  for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
     if (!Mo->Has[Ctx])
       continue;
-    const int NSym = (1 << SigCtxCandidates(Ctx));
+    const int NSym = (1 << SigCtxBits(Ctx));
     /* canonical codes: by (length, symbol); the escape symbol comes last */
     std::vector<std::pair<int, int>> Order; // (length, symbol)
     int MaxL = 0;
@@ -2478,11 +2511,14 @@ CostWith(const u8* L, int NSym, int NCand, const f64* Cnt)
 void
 BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo, const sig_model* Prior)
 {
-  for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
+  f64 SignRaw = 0, SignSaved = 0; // (estimates over the sign contexts)
+  const int NT = GetLiftThreads();
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 32) reduction(+ : SignRaw, SignSaved) if (NT > 1)
+  for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
     Mo->Has[Ctx] = false;
     Mo->Choice[Ctx] = 0;
-    const int NCand = SigCtxCandidates(Ctx);
+    const int NCand = SigCtxBits(Ctx);
     if (NCand == 0)
       continue;
     const int NSym = 1 << NCand;
@@ -2529,8 +2565,15 @@ BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo
       Lp[NSym] = Prior->Len[Ctx][SigEsc];
       ByPrior = CostWith(Lp, NSym, NCand, Ct) * Scale + 1;
     }
-    if (Raw <= Stored && Raw <= ByPrior)
+    /* signs: coded only for a real gain (>= 3%): coded signs cost encoding and decoding time (raw signs are written
+    in one go when no sign context has codes) */
+    const f64 RawRef = Ctx >= SigNCtx ? Raw * 0.97 : Raw;
+    if (Ctx >= SigNCtx)
+      SignRaw += Raw;
+    if (RawRef <= Stored && RawRef <= ByPrior)
       continue;
+    if (Ctx >= SigNCtx)
+      SignSaved += Raw - Min(Stored, ByPrior);
     Mo->Has[Ctx] = true;
     if (ByPrior <= Stored)
     {
@@ -2545,6 +2588,14 @@ BuildSigModel(const sig_counts& A, const sig_counts* B, f64 Scale, sig_model* Mo
       Mo->Len[Ctx][S] = L[S];
     Mo->Len[Ctx][SigEsc] = L[NSym];
   }
+  /* sign coding is all or nothing: once a sign context has codes, every sign goes through the model (slower); it
+  must save >= 2% of the sign bits (Miranda: 10-20%; most other data: ~0) */
+  if (SignSaved < 0.02 * SignRaw)
+    for (int Ctx = SigNCtx; Ctx < SigNCtxAll; ++Ctx)
+    {
+      Mo->Has[Ctx] = false;
+      Mo->Choice[Ctx] = 0;
+    }
   FinishSigModel(Mo);
 }
 
@@ -2553,7 +2604,7 @@ bool
 TrainSigPrior(const char* Dir, const char* Out)
 {
   /* every dump counts the same (normalized to its total), then scaled to integers */
-  std::vector<f64> Sum(size_t(SigNCtx) * 257, 0.0);
+  std::vector<f64> Sum(size_t(SigNCtx) * 257, 0.0); // (dumps: the mask contexts only)
   std::vector<u32> N(size_t(SigNCtx) * 257);
   int NFiles = 0;
   std::vector<std::string> Files;

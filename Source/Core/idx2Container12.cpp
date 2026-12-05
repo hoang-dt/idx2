@@ -286,8 +286,8 @@ number of candidates, whether the previous length was 0)
 struct sig_model_coder
 {
   u16 Has[9];
-  u16 Choice[9][4];
-  u16 Tree[9][2][16];
+  u16 Choice[10][4]; // [9]: sign contexts
+  u16 Tree[10][2][16];
   sig_model_coder()
   {
     for (u16& P : Has)
@@ -308,24 +308,29 @@ struct sig_model_coder
 void
 EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 {
-  const u8 Version = PriorHash ? 2 : 1;
+  bool Signs = false;
+  for (int Ctx = SigNCtx; Ctx < SigNCtxAll; ++Ctx)
+    Signs = Signs || M.Has[Ctx];
+  const u8 Version = Signs ? 3 : PriorHash ? 2 : 1;
   Out->assign({ 'I', 'D', 'X', 'M', Version });
-  if (Version == 2)
+  if (Version >= 2)
     for (int B = 0; B < 4; ++B)
       Out->push_back(u8(PriorHash >> (8 * B)));
   rc_encoder E;
   E.Out = Out;
   sig_model_coder Mc;
-  for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
+  const int NCtx = Version == 3 ? SigNCtxAll : SigNCtx;
+  for (int Ctx = 0; Ctx < NCtx; ++Ctx)
   {
-    const int NCand = SigCtxCandidates(Ctx);
+    const int NCand = SigCtxBits(Ctx);
+    const int Mc9 = Ctx < SigNCtx ? NCand : 9; // the model of the choice / lengths
     if (NCand == 0)
       continue;
-    if (Version == 2)
+    if (Version >= 2)
     {
       const int Ch = M.Choice[Ctx];
-      EncodeBit(&E, &Mc.Choice[NCand][1], Ch >> 1);
-      EncodeBit(&E, &Mc.Choice[NCand][2 + (Ch >> 1)], Ch & 1);
+      EncodeBit(&E, &Mc.Choice[Mc9][1], Ch >> 1);
+      EncodeBit(&E, &Mc.Choice[Mc9][2 + (Ch >> 1)], Ch & 1);
       if (Ch != 2)
         continue;
     }
@@ -343,7 +348,7 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
       for (int B = 3; B >= 0; --B)
       {
         int Bit = (L >> B) & 1;
-        EncodeBit(&E, &Mc.Tree[NCand][Prev0][Node], Bit);
+        EncodeBit(&E, &Mc.Tree[Mc9][Prev0][Node], Bit);
         Node = (Node << 1) | Bit;
       }
       Prev0 = L == 0;
@@ -356,33 +361,38 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 bool
 DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, u32 PriorHash)
 {
-  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || (In[4] != 1 && In[4] != 2))
+  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || In[4] < 1 || In[4] > 3)
     return false;
   const int Version = In[4];
   i64 Pos = 5;
-  if (Version == 2)
+  if (Version >= 2)
   {
     if (Bytes < 9)
       return false;
     u32 H = u32(In[5]) | (u32(In[6]) << 8) | (u32(In[7]) << 16) | (u32(In[8]) << 24);
-    if (!Prior || H != PriorHash)
+    if (H && (!Prior || H != PriorHash))
       return false; // written with another default model
     Pos = 9;
   }
   rc_decoder D;
   InitDecoder(&D, In + Pos, In + Bytes);
   sig_model_coder Mc;
-  for (int Ctx = 0; Ctx < SigNCtx; ++Ctx)
+  for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
-    const int NCand = SigCtxCandidates(Ctx);
     M->Has[Ctx] = false;
     M->Choice[Ctx] = 0;
+  }
+  const int NCtx = Version == 3 ? SigNCtxAll : SigNCtx;
+  for (int Ctx = 0; Ctx < NCtx; ++Ctx)
+  {
+    const int NCand = SigCtxBits(Ctx);
+    const int Mc9 = Ctx < SigNCtx ? NCand : 9;
     if (NCand == 0)
       continue;
-    if (Version == 2)
+    if (Version >= 2)
     {
-      const int Hi = DecodeBit(&D, &Mc.Choice[NCand][1]);
-      const int Ch = (Hi << 1) | DecodeBit(&D, &Mc.Choice[NCand][2 + Hi]);
+      const int Hi = DecodeBit(&D, &Mc.Choice[Mc9][1]);
+      const int Ch = (Hi << 1) | DecodeBit(&D, &Mc.Choice[Mc9][2 + Hi]);
       M->Choice[Ctx] = u8(Ch);
       M->Has[Ctx] = Ch != 0;
       if (Ch == 1)
@@ -407,7 +417,7 @@ DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, 
     {
       int Node = 1;
       for (int B = 0; B < 4; ++B)
-        Node = (Node << 1) | DecodeBit(&D, &Mc.Tree[NCand][Prev0][Node]);
+        Node = (Node << 1) | DecodeBit(&D, &Mc.Tree[Mc9][Prev0][Node]);
       const int L = Node - 16;
       M->Len[Ctx][S == (1 << NCand) ? SigEsc : S] = u8(L);
       Prev0 = L == 0;

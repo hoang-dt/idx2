@@ -208,20 +208,41 @@ SigCtxCandidates(int Ctx)
   return (Ctx / 6) % 9;
 }
 
+/* Sign contexts (after the mask contexts): the signs of the leaves of a group that become significant at a plane,
+as one symbol; context: how many (1..8), the sign of the group's last leaf that became significant before (none,
++, -) */
+constexpr int SignNCtx = 8 * 3;
+constexpr int SigNCtxAll = SigNCtx + SignNCtx;
+
+idx2_Inline int
+SignCtx(int NNew, int Prev)
+{
+  return SigNCtx + (NNew - 1) * 3 + Prev;
+}
+
+/* the number of bits of a context's symbols (candidates of a mask, signs) */
+idx2_Inline int
+SigCtxBits(int Ctx)
+{
+  return Ctx < SigNCtx ? SigCtxCandidates(Ctx) : (Ctx - SigNCtx) / 3 + 1;
+}
+
 struct sig_counts
 {
-  u32 N[SigNCtx][257];
+  u32 N[SigNCtxAll][257];
+  u8 Used[SigNCtxAll]; // (encoder) the context was counted (the rows of the others are never touched)
 };
 
 struct sig_model
 {
-  bool Has[SigNCtx] = {};      // the context has codes (else: raw mask bits)
-  u8 Choice[SigNCtx] = {};     // (model file) 0: raw, 1: the default model's codes, 2: stored code lengths
-  u8 Len[SigNCtx][257] = {};   // code lengths (0: the symbol has no code and escapes)
-  u16 Code[SigNCtx][257] = {}; // codes, bit-reversed (the first bit is the LSB)
-  u8 MaxLen[SigNCtx] = {};
-  u32 TabOff[SigNCtx] = {};
-  std::vector<u16> Tab;        // decoding tables: entry = symbol | length << 9
+  bool Has[SigNCtxAll] = {};      // the context has codes (else: raw bits)
+  u8 Choice[SigNCtxAll] = {};     // (model file) 0: raw, 1: the default model's codes, 2: stored code lengths
+  u8 Len[SigNCtxAll][257] = {};   // code lengths (0: the symbol has no code and escapes)
+  u16 Code[SigNCtxAll][257] = {}; // codes, bit-reversed (the first bit is the LSB)
+  u8 MaxLen[SigNCtxAll] = {};
+  u32 TabOff[SigNCtxAll] = {};
+  std::vector<u16> Tab;           // decoding tables: entry = symbol | length << 9
+  bool AnySign = false;           // a sign context has codes (else the signs are raw bits)
 };
 
 struct sig_coder

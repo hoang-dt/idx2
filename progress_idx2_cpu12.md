@@ -64,9 +64,7 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     the position where a brick's stream ended was wrong near the end of an exactly-sized (zstd) chunk;
     (2) pre-existing: Dealloc(file_cache) iterated an uninitialized hash table when only a file's exponents had
     been read -> SIGSEGV in coarse-tolerance decodes (main crashed at tol = range/2).
-- [ ] M2. Entropy study of the significance decisions in plane order (contexts: node height, planes since the
-      parent became significant, sibling state; static per-file model; joint child masks), signs, first refinement.
-- [~] E. Entropy-coded significance (`(sig-coder N)` in the metadata: 0 = v1.1 bit order, 1 = joint masks raw,
+- [x] E. Entropy-coded significance (`(sig-coder N)` in the metadata: 0 = v1.1 bit order, 1 = joint masks raw,
       2 = joint masks with static Huffman codes; v1.2 default 2, brick-local transform 1).
   - [x] E1. joint-mask coding order (idx2BrickCoder.cpp "Joint significance coding"): per significant node all its
         masks (one per plane, candidates = children not significant above the plane), then the children; leaf
@@ -98,7 +96,30 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
         Held-out sizes vs v1.2 with the v1.1 bit order (k = 6 / 12 / 20): Hurricane -7.1/-4.2/-2.3%, Miranda
         -6.9/-4.2/-3.2%, Nyx -10.0/-4.4/-2.1%, SCALE -7.2/-5.7/-3.0%; counting all bricks would add only
         0.1-1.4% at k6 (Hurricane), 0.1-0.3% at k12.
-  - [ ] E4. sign context (Miranda signs 81-89% of raw with the previous sign), first refinement bit.
+  - [x] E4. sign contexts: the signs of the leaves that become significant together at a plane form one symbol,
+        Huffman-coded per (number of new leaves 1..8) x (previous sign: none / + / -) = 24 more contexts (stored
+        codes only: the default model has none; model.bin v3). Signs are all-or-nothing: once any sign context has
+        codes every sign goes through the model (~10% slower coder), so they are coded only if the estimated saving
+        is >= 2% of the sign bits, and a context only if it saves >= 3% of its own bits.
+        Sizes vs E3 (k = 12 / 20): Miranda vx -2.7/-2.7%, density -2.5/-1.1%, pressure -1.7/-1.2%; Hurricane, Nyx,
+        SCALE: signs stay raw (speed unchanged). IDX2_SIG_SIGNS=0 turns it off.
+  - [ ] E5. first refinement bit (90-99% of raw in M2): not tried (small, a context per bit costs decoder speed).
+- [x] S. Speed (offset the +5..8% encode of the significance coder):
+  - [x] S1. decoder: subbands scattered straight into the level window (no copy in / out per brick), bit-identical.
+        Encoder: gathering straight from the level array was slower (rows of a brick far apart in a big level
+        array: TLB / locality), so the per-brick copy stays.
+  - [x] S2. decoder scatter (v1.2): reciprocal weights instead of a division per value (division was most of the
+        scatter time: ~0.17 of 0.24 s on Nyx T k20); last-bit differences, v1.2 only.
+  - [x] S3. 16-thread encode (the model step ran serial: +0.03..0.05 s on 0.2..0.6 s): count tables calloc'ed (only
+        the touched pages cost), sums only over the 2^candidates symbols of each context and in parallel,
+        BuildSigModel parallel over contexts (OpenMP), the sample counted as one batch across levels with dynamic
+        hand-out, and a used flag per context so the totals / sums never read the untouched pages of the 2 x 16
+        tables (that serial read of ~115 MB of zero pages, ~30k page faults, was most of the remaining cost).
+        Per-thread timing showed the remaining first-brick cost (~20 ms at 16 threads) is the one-time per-thread
+        warm-up (workspaces, mmap) that main pays in its coding pass: a second count pass takes 5 ms.
+        v1.2 model step at 16 threads now ~11 ms (count 5, sums 1, model 5).
+  - [-] packed encoder table (code | length in one u32 per symbol, 3.6 MB): slower (cache); out-of-line sign
+        helpers: slower.
 - [x] F. f32 transform reach (v1.2): the data minus a sample mean (f32 value, `(center-bits N)` in the metadata;
       subtracted in the input copy, added in the output copy), f32 working arrays for float32 data down to
       tol = range 2^-16 (was 2^-15) and for float64 data down to range 2^-12 (was never); the encoder's choice is
@@ -111,10 +132,61 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
       A std-relative rule (GPU) does not fit the CPU losses (Miranda needs std 2^-12.6, Hurricane/SCALE 2^-14.5).
       Speed at the new f32 points: k16 float32 fields encode -11..-16%, decode -12..-17%; Miranda (f64) k <= 12
       encode -23%, decode -20%. v1.1 files decode identically (bench/v11compat.sh).
-- [ ] V. Verification: feature_tests.sh (region, downsampled, progressive, parallel, v1.0/v1.1 decodes), RD sweep
-      vs v1.1 (BD-rate), 1-thread speed.
+- [x] V. Verification (build f3p unless noted):
+  - absig.sh (sig-coder 0 vs 2: same decoded data, full / coarse / coarser / parallel / region, 8-thread encode ==
+    1-thread), v11compat.sh (v1.1 files written by main decode identically), feature_tests.sh (region,
+    downsampled, progressive, 2D, v1.0 files): all pass. ab12.sh: v1.1 files of the new binary == main's,
+    8-thread encode == 1-thread; v1.2 vs v1.1 decodes identical with IDX2_CENTER=0 where both use the f32
+    transform (k6 / k12), last-bit differences at f64 points (S2) and with centering (different values).
+  - RD sweep vs v1.1 (results/rd12, 31 fields, build before E4/S3, k sweep, BD-rate on PSNR 40-140 dB):
+    | field | BD | field | BD | field | BD |
+    |---|---|---|---|---|---|
+    | hurricane/CLOUD | -7.3% | miranda/density | -6.6% | nyx/baryon_density | -20.2% |
+    | hurricane/P | -7.2% | miranda/diffusivity | -7.6% | nyx/dark_matter_density | -7.7% |
+    | hurricane/PRECIP | -8.9% | miranda/pressure | -7.2% | nyx/temperature* | -6.5% |
+    | hurricane/QCLOUD | -7.9% | miranda/velocityx* | -6.7% | nyx/velocity_x | -4.2% |
+    | hurricane/QGRAUP | -12.4% | miranda/velocityy | -6.7% | nyx/velocity_y | -4.2% |
+    | hurricane/QICE | -8.5% | miranda/velocityz | -6.8% | nyx/velocity_z | -4.1% |
+    | hurricane/QRAIN | -10.9% | miranda/viscocity | -7.6% | qmcpack/einspline* | -2.6% |
+    | hurricane/QSNOW | -8.7% | scale/PRES | -8.2% | scale/U | -4.9% |
+    | hurricane/QVAPOR | -5.0% | scale/QV | -5.8% | scale/T* | -5.1% |
+    | hurricane/TC* | -4.8% | hurricane/U | -4.2% | hurricane/V / W | -4.2 / -4.6% |
+    Mean -7.0%, every field better. (* not in the default model's training set: -2.6..-6.7%, close to the rest.)
+    Per point: lowest rates -8..-48%, highest -1..-9%; PSNR at equal tolerance within 0.007 dB of v1.1.
+  - 1-thread speed vs main (bench/abtime.sh, best of 3, build f3h = f3p's coder; enc / dec change, k = 8/12/16/20):
+    Miranda vx enc -17/-13/+12/+12%, dec -27/-24/-3/0%; Hurricane TC enc +11/+10/-4/+5%, dec -2/-1/-13/+3%;
+    Nyx T enc +10/+10/-9/+3%, dec -20/-13/-22/-5%; SCALE T enc +8/+8/-10/+4%, dec -6/-4/-17/+2%.
+    The f32 reach makes the k16 (float32) and k <= 12 (float64) points faster; elsewhere the encoder pays the
+    sample count + model (~5-6%) and the Huffman emission.
+  - 16 threads vs main (best of 3, enc / dec seconds, k = 8/14/20): Nyx T enc 0.224/0.250/0.503 vs
+    0.203/0.242/0.481, dec 0.483/0.591/0.850 vs 0.444/0.588/0.913; SCALE T enc 0.258/0.329/0.581 vs
+    0.257/0.351/0.654, dec 0.540/0.630/0.820 vs 0.534/0.663/0.867 (machine shared: +-5%).
 
 ## Log
+- fbc6509, 26fc4f5: v1.2 container (C1-C4) + speed fixes; coarse-decode crash fix.
+- 34cd957: joint Huffman-coded significance masks (E1, E2).
+- 677e0df: default significance model + cross-validated per-context choice (E3).
+- 6fd18dd: centering + f32 transform reach (F); brick sample 1/16.
+- (next commit) decoder direct scatter, reciprocal weights (S1, S2); sign contexts (E4); 16-thread model step (S3);
+  verification (V); skill .claude/skills/idx2-v12.
 
 ## Summary (kept up to date)
-(in progress)
+CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progressive decoding.
+- Container: brick lists implied by the exponents, bit-packed streams, one offset per group of 8 bricks
+  (sequential decoding inside a group, region decodes decode the earlier bricks of the group), range-coded
+  exponents. -2..-7% at the lowest rates, -0.4..-1% at high rates; speed equal to v1.1.
+- Significance: joint child masks per node and plane (the GPU's split masks, in plane order), static Huffman codes
+  per context; built-in default model (trained on 26 SDRBench fields) + per-file stored codes, chosen per context
+  by cross validation on a 1/16 brick sample. Together with the container, vs v1.1 (held-out fields, k = 6/12/20):
+  Hurricane TC -9.1/-4.7/-2.6%, Miranda vx -12.2/-5.8/-4.1%, Nyx T -16.4/-6.1/-2.6%, SCALE T -9.4/-6.3/-3.3%.
+- Signs: Huffman-coded per (new leaves, previous sign) when that saves >= 2% of the sign bits (Miranda: -1..-2.7%
+  of the file; elsewhere raw, no speed cost).
+- Transform: data centered on a sample mean; f32 for float32 data down to range 2^-16 (was 2^-15) and for float64
+  data down to range 2^-12 (was never): -11..-23% time at those points for <= 0.034 dB.
+- Kept: precision-progressive decoding, region / resolution decoding, multi-threaded encode (byte-identical) and
+  decode, v1.0/v1.1 files decode identically (v1.1 output of the new binary is byte-identical to main's).
+- RD sweep, 31 SDRBench fields: BD-rate -7.0% mean vs v1.1 (-2.6% QMCPack .. -20.2% Nyx baryon density, every
+  field better; held-out fields -2.6..-6.7%); lowest rates -8..-48%.
+- Speed vs main, 1 thread: decode -27..+3% (faster at most points), encode -17..+12% (faster where the f32 reach
+  applies, +3..+12% elsewhere: sample count + model + Huffman). 16 threads: within about +-10% both ways.
+- Open: E5 (refinement-bit context), cheaper sample count for big data (cap on the sampled bricks).

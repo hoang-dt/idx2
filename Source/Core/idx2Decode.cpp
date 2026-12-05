@@ -20,6 +20,7 @@
 #include <future>
 #include <vector>
 #include <unordered_map>
+#include <type_traits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -753,36 +754,58 @@ DecodeSubbandV11(const idx2_file& Idx2,
   else
     SubbandAxisWeights(wavelet_kind(Idx2.WaveletKind), Ds.Level, S, Idx2.BrickDims3, Valid3, W3);
   const f64* Vals = Begin(Ws->Vals);
-  f64* Dst = (f64*)BVol->Buffer.Data;
   v3i N3 = Dims(*BVol);
   v3i F3 = From(G) + Origin3, S3 = Strd(G);
   i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
   i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
   bool Full = SbValid3 == D3;
   int PktAxes = PacketAxes(S, D3);
-  if (PktAxes)
-  {
-    Resize(&Ws->Raster, T->NLeaves);
-    f64* R = Begin(Ws->Raster);
-    for (int I = 0; I < T->NLeaves; ++I)
-      R[T->LeafOffset[I]] = Vals[I];
-    PacketTransform(false, wavelet_kind(Idx2.WaveletKind), R, D3, SbValid3, PktAxes);
-    for (int Z = 0; Z < SbValid3.Z; ++Z)
-      for (int Y = 0; Y < SbValid3.Y; ++Y)
-        for (int X = 0; X < SbValid3.X; ++X)
-          Dst[Base + X * Sx + Y * Sy + Z * Sz] =
-            R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
-  }
-  else
-  {
-    for (int I = 0; I < T->NLeaves; ++I)
+  /* BVol: a brick (f64) or, with the global transform, the decoding window of the level (f32 or f64) */
+  auto Scatter = [&](auto* Dst) {
+    using real = std::remove_pointer_t<decltype(Dst)>;
+    if (PktAxes)
     {
-      u32 Pos = T->LeafPos[I];
-      int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
-      if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
-        Dst[Base + X * Sx + Y * Sy + Z * Sz] = Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]);
+      Resize(&Ws->Raster, T->NLeaves);
+      f64* R = Begin(Ws->Raster);
+      for (int I = 0; I < T->NLeaves; ++I)
+        R[T->LeafOffset[I]] = Vals[I];
+      PacketTransform(false, wavelet_kind(Idx2.WaveletKind), R, D3, SbValid3, PktAxes);
+      for (int Z = 0; Z < SbValid3.Z; ++Z)
+        for (int Y = 0; Y < SbValid3.Y; ++Y)
+          for (int X = 0; X < SbValid3.X; ++X)
+            Dst[Base + X * Sx + Y * Sy + Z * Sz] =
+              real(R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] / (W3[0][X] * W3[1][Y] * W3[2][Z]));
     }
-  }
+    else if (IsV12(Idx2))
+    { /* (v1.2) multiplications by the reciprocal weights (a division per value was most of this loop's time;
+      the values differ from v1.1's divisions in the last bit) */
+      f64 Rbuf[3][256];
+      for (int A = 0; A < 3; ++A)
+        for (int I = 0; I < D3[A]; ++I)
+          Rbuf[A][I] = 1.0 / W3[A][I];
+      for (int I = 0; I < T->NLeaves; ++I)
+      {
+        u32 Pos = T->LeafPos[I];
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+          Dst[Base + X * Sx + Y * Sy + Z * Sz] = real(Vals[I] * ((Rbuf[0][X] * Rbuf[1][Y]) * Rbuf[2][Z]));
+      }
+    }
+    else
+    {
+      for (int I = 0; I < T->NLeaves; ++I)
+      {
+        u32 Pos = T->LeafPos[I];
+        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+        if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+          Dst[Base + X * Sx + Y * Sy + Z * Sz] = real(Vals[I] / (W3[0][X] * W3[1][Y] * W3[2][Z]));
+      }
+    }
+  };
+  if (BVol->Type == dtype::float32)
+    Scatter((f32*)BVol->Buffer.Data);
+  else
+    Scatter((f64*)BVol->Buffer.Data);
   ++D->NSignificantBlocks;
   return true;
 }
@@ -1100,63 +1123,17 @@ DecodeV11Global(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     auto DecodeOne = [&](decode_state Ds, bool Par) {
       v3i Origin3 = Ds.Brick3 * BD3;
       v3i Valid3 = Min(BD3, LD[L] - Origin3);
-      /* decode into a local copy of the brick (contiguous), then copy it back to the window */
-      static thread_local brick_volume Local;
-      if (!Local.Vol.Buffer || !(Dims(Local.Vol) == BD3))
-      {
-        if (Local.Vol.Buffer)
-          Dealloc(&Local.Vol);
-        Resize(&Local.Vol, BD3, dtype::float64, &Mallocator());
-      }
-      f64* Lb = (f64*)Local.Vol.Buffer.Data;
-      const i64 WOff = (i64(Origin3.Z - WLo3.Z) * WD3.Y + (Origin3.Y - WLo3.Y)) * WD3.X + (Origin3.X - WLo3.X);
-      if (F32)
-      {
-        const f32* Wb = (const f32*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-          {
-            f64* D = Lb + (i64(Z) * BD3.Y + Y) * BD3.X;
-            const f32* S = Wb + (i64(Z) * WD3.Y + Y) * WD3.X;
-            for (int X = 0; X < Valid3.X; ++X)
-              D[X] = S[X];
-          }
-      }
-      else
-      {
-        const f64* Wb = (const f64*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-            memcpy(Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Valid3.X * sizeof(f64));
-      }
+      /* the subbands are decoded straight into the window (where the low pass positions are already set and the
+      others are zero; the bricks of the window do not overlap) */
       for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
       {
         if (Sb == 0 && !Coarsest)
           continue;
         Ds.Subband = Sb;
-        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Local.Vol, Valid3, Par,
-                                       v3i(0), &LD[L], Origin3);
+        auto Result = DecodeSubbandV11(Idx2, &D, Ds, CutDec, Sbs[Sb], &Cur.Vol, Valid3, Par, Origin3 - WLo3, &LD[L],
+                                       Origin3);
         if (!Result)
           ++Failed;
-      }
-      if (F32)
-      {
-        f32* Wb = (f32*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-          {
-            f32* D = Wb + (i64(Z) * WD3.Y + Y) * WD3.X;
-            const f64* S = Lb + (i64(Z) * BD3.Y + Y) * BD3.X;
-            for (int X = 0; X < Valid3.X; ++X)
-              D[X] = f32(S[X]);
-          }
-      }
-      else
-      {
-        f64* Wb = (f64*)Cur.Vol.Buffer.Data + WOff;
-        for (int Z = 0; Z < Valid3.Z; ++Z)
-          for (int Y = 0; Y < Valid3.Y; ++Y)
-            memcpy(Wb + (i64(Z) * WD3.Y + Y) * WD3.X, Lb + (i64(Z) * BD3.Y + Y) * BD3.X, Valid3.X * sizeof(f64));
       }
     };
     {

@@ -1,3 +1,4 @@
+#include <atomic>
 #include "idx2Encode.h"
 #include "FileSystem.h"
 #include "Function.h"
@@ -483,39 +484,45 @@ EncodeSubbandV11(idx2_file* Idx2, encode_data* E, const subband& S, i8 Sb, const
     prof_scope Ps(&ProfGather_);
     Resize(&Ws->Vals, T->NLeaves);
     f64* Vals = Begin(Ws->Vals);
-    const f64* Src = (const f64*)BVol.Buffer.Data;
     v3i N3 = Dims(BVol);
     v3i F3 = From(G), S3 = Strd(G);
     i64 Sx = S3.X, Sy = i64(S3.Y) * N3.X, Sz = i64(S3.Z) * N3.X * N3.Y;
     i64 Base = F3.X + i64(F3.Y) * N3.X + i64(F3.Z) * N3.X * N3.Y;
     bool Full = SbValid3 == D3;
     int PktAxes = PacketAxes(S, D3);
-    if (PktAxes)
-    {
-      Resize(&Ws->Raster, T->NLeaves);
-      f64* R = Begin(Ws->Raster);
-      memset(R, 0, sizeof(f64) * T->NLeaves);
-      for (int Z = 0; Z < SbValid3.Z; ++Z)
-        for (int Y = 0; Y < SbValid3.Y; ++Y)
-          for (int X = 0; X < SbValid3.X; ++X)
-            R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] =
-              (W3[0][X] * W3[1][Y] * W3[2][Z]) * Src[Base + X * Sx + Y * Sy + Z * Sz];
-      PacketTransform(true, wavelet_kind(Idx2->WaveletKind), R, D3, SbValid3, PktAxes);
-      for (int I = 0; I < T->NLeaves; ++I)
-        Vals[I] = R[T->LeafOffset[I]];
-    }
-    else
-    {
-      for (int I = 0; I < T->NLeaves; ++I)
+    /* BVol: a brick copy (f64) or, with the global transform, the level array itself (f32 or f64) */
+    auto Gather = [&](const auto* Src) {
+      if (PktAxes)
       {
-        u32 Pos = T->LeafPos[I];
-        int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
-        if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
-          Vals[I] = (W3[0][X] * W3[1][Y] * W3[2][Z]) * Src[Base + X * Sx + Y * Sy + Z * Sz];
-        else
-          Vals[I] = 0;
+        Resize(&Ws->Raster, T->NLeaves);
+        f64* R = Begin(Ws->Raster);
+        memset(R, 0, sizeof(f64) * T->NLeaves);
+        for (int Z = 0; Z < SbValid3.Z; ++Z)
+          for (int Y = 0; Y < SbValid3.Y; ++Y)
+            for (int X = 0; X < SbValid3.X; ++X)
+              R[X + i64(Y) * D3.X + i64(Z) * D3.X * D3.Y] =
+                (W3[0][X] * W3[1][Y] * W3[2][Z]) * f64(Src[Base + X * Sx + Y * Sy + Z * Sz]);
+        PacketTransform(true, wavelet_kind(Idx2->WaveletKind), R, D3, SbValid3, PktAxes);
+        for (int I = 0; I < T->NLeaves; ++I)
+          Vals[I] = R[T->LeafOffset[I]];
       }
-    }
+      else
+      {
+        for (int I = 0; I < T->NLeaves; ++I)
+        {
+          u32 Pos = T->LeafPos[I];
+          int X = Pos & 0x3FF, Y = (Pos >> 10) & 0x3FF, Z = (Pos >> 20) & 0x3FF;
+          if (Full || (X < SbValid3.X && Y < SbValid3.Y && Z < SbValid3.Z))
+            Vals[I] = (W3[0][X] * W3[1][Y] * W3[2][Z]) * f64(Src[Base + X * Sx + Y * Sy + Z * Sz]);
+          else
+            Vals[I] = 0;
+        }
+      }
+    };
+    if (BVol.Type == dtype::float32)
+      Gather((const f32*)BVol.Buffer.Data);
+    else
+      Gather((const f64*)BVol.Buffer.Data);
   }
 
   subband_code Code;
@@ -993,7 +1000,8 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     Ed->Brick[L] = GetLinearBrick(*Idx2, L, B3);
     v3i Origin3 = B3 * Idx2->BrickDims3;
     v3i Valid3 = Min(Idx2->BrickDims3, LD3 - Origin3);
-    /* copy the brick out of the level array once (contiguous rows), then gather from the copy */
+    /* copy the brick out of the level array once (contiguous rows), then gather from the copy (gathering straight
+    from the level array was slower: the rows of a brick are far apart in a big level array) */
     static thread_local brick_volume Local;
     if (!Local.Vol.Buffer)
       Resize(&Local.Vol, Idx2->BrickDims3, dtype::float64, &Mallocator());
@@ -1121,9 +1129,14 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     if (cstr Env = getenv("IDX2_SIG_FULL"))
       FullMasks = u64(atoll(Env));
     const int NT = Pool ? P.NThreads : 1;
-    std::vector<std::unique_ptr<sig_counts>> Cnt(2 * NT); // per thread: two halves of the bricks
+    /* per thread: two halves of the bricks; calloc: the pages of contexts never counted are never touched */
+    struct free_deleter
+    {
+      void operator()(sig_counts* P) const { free(P); }
+    };
+    std::vector<std::unique_ptr<sig_counts, free_deleter>> Cnt(2 * NT);
     for (auto& Cp : Cnt)
-      Cp.reset(new sig_counts());
+      Cp.reset((sig_counts*)calloc(1, sizeof(sig_counts)));
     std::vector<std::vector<v3i>> Sample(Lc + 1), Rest(Lc + 1);
     for (i8 L = 0; L <= Lc; ++L)
     {
@@ -1143,39 +1156,53 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
       }
     }
     auto CountBricks = [&](const std::vector<std::vector<v3i>>& Sets) {
+      /* the bricks of all levels in one list, handed out in small batches (one wait instead of one per level:
+      the coarse levels have few bricks; the cost of a brick varies a lot) */
+      std::vector<std::pair<i8, v3i>> All;
       for (i8 L = 0; L <= Lc; ++L)
-      {
-        const std::vector<v3i>& Bricks = Sets[L];
-        const i64 NB = i64(Bricks.size());
-        auto Task = [&](int T) {
-          encode_data Et;
-          Init(&Et, &Mallocator());
-          for (i64 I = NB * T / NT; I < NB * (T + 1) / NT; ++I)
+        for (const v3i& B3 : Sets[L])
+          All.push_back({ L, B3 });
+      const i64 NB = i64(All.size());
+      std::atomic<i64> Next(0);
+      const i64 Batch = 2;
+      auto Task = [&](int T) {
+        encode_data Et;
+        Init(&Et, &Mallocator());
+        for (i64 I0; (I0 = Next.fetch_add(Batch, std::memory_order_relaxed)) < NB;)
+          for (i64 I = I0; I < Min(NB, I0 + Batch); ++I)
           {
-            const u64 Lin = GetLinearBrick(*Idx2, L, Bricks[I]);
+            const i8 L = All[I].first;
+            const u64 Lin = GetLinearBrick(*Idx2, L, All[I].second);
             Et.SigCounts = Cnt[2 * T + int((Lin * 0xD6E8FEB86659FD93ull) >> 63)].get();
-            CodeBrick(&Et, L, Lvs[L].Vol, LDs[L], Bricks[I]);
+            CodeBrick(&Et, L, Lvs[L].Vol, LDs[L], All[I].second);
           }
-          Dealloc(&Et);
-        };
-        if (!Pool)
-          Task(0);
-        else
-        {
-          std::vector<std::future<void>> Futures;
-          for (int T = 0; T < NT; ++T)
-            Futures.push_back(Pool->submit([&, T]() { Task(T); }));
-          for (auto& F : Futures)
-            F.get();
-        }
+        Dealloc(&Et);
+      };
+      if (!Pool)
+        Task(0);
+      else
+      {
+        std::vector<std::future<void>> Futures;
+        for (int T = 0; T < NT; ++T)
+          Futures.push_back(Pool->submit([&, T]() { Task(T); }));
+        for (auto& F : Futures)
+          F.get();
       }
     };
+    timer SigTimer;
+    StartTimer(&SigTimer);
+    f64 SigT[4] = {}; // (IDX2_PROF) count, sums, model, write
     CountBricks(Sample);
-    u64 NMasks = 0;
-    for (int T = 0; T < 2 * NT; ++T)
-      for (int C = 0; C < SigNCtx; ++C)
-        for (int S = 0; S < 257; ++S)
-          NMasks += Cnt[T]->N[C][S];
+    u64 NMasks = 0; // (only the contexts counted: reading the untouched pages of 2 * NT tables is slow)
+    if (FullMasks || getenv("IDX2_SIG_DEBUG"))
+      for (int T = 0; T < 2 * NT; ++T)
+        for (int C = 0; C < SigNCtx; ++C) // (masks only)
+          if (Cnt[T]->Used[C])
+          {
+            const int NS = 1 << SigCtxBits(C);
+            for (int S = 0; S < NS; ++S)
+              NMasks += Cnt[T]->N[C][S];
+          }
     f64 Scale = f64(u64(1) << SampleShift);
     if (SampleShift > 0 && (NMasks << SampleShift) < FullMasks)
     {
@@ -1185,17 +1212,26 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     if (getenv("IDX2_SIG_DEBUG"))
       printf("sigdbg: sample 1/%d counted %llu masks -> %s\n", 1 << SampleShift, (unsigned long long)NMasks,
              Scale == 1 ? "all bricks counted" : "sample only");
-    for (int T = 2; T < 2 * NT; ++T) // halves: Cnt[0] (even), Cnt[1] (odd)
-      for (int C = 0; C < SigNCtx; ++C)
-        for (int S = 0; S < 257; ++S)
-          Cnt[T & 1]->N[C][S] += Cnt[T]->N[C][S];
-    if (Scale == 1) // every brick counted: the counts are the data
-      for (int C = 0; C < SigNCtx; ++C)
-        for (int S = 0; S < 257; ++S)
+    SigT[0] = Seconds(ElapsedTime(&SigTimer));
+    ResetTimer(&SigTimer);
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 64) if (NT > 1)
+    for (int C = 0; C < SigNCtxAll; ++C) // halves: Cnt[0] (even), Cnt[1] (odd)
+    {
+      const int NS = 1 << SigCtxBits(C);
+      for (int T = 2; T < 2 * NT; ++T)
+        if (Cnt[T]->Used[C])
+        {
+          for (int S = 0; S < NS; ++S)
+            Cnt[T & 1]->N[C][S] += Cnt[T]->N[C][S];
+          Cnt[T & 1]->Used[C] = 1;
+        }
+      if (Scale == 1 && Cnt[1]->Used[C]) // every brick counted: the counts are the data
+        for (int S = 0; S < NS; ++S)
         {
           Cnt[0]->N[C][S] += Cnt[1]->N[C][S];
           Cnt[1]->N[C][S] = 0;
         }
+    }
     if (cstr Env = getenv("IDX2_SIG_DUMP"))
     { // (training the default model) the counts: u32 [SigNCtx][257], scaled to the whole data
       if (FILE* Fd = fopen(Env, "wb"))
@@ -1209,23 +1245,32 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
         fclose(Fd);
       }
     }
+    SigT[1] = Seconds(ElapsedTime(&SigTimer));
+    ResetTimer(&SigTimer);
     static std::unique_ptr<sig_model> Model;
     Model.reset(new sig_model());
     BuildSigModel(*Cnt[0], Scale == 1 ? nullptr : Cnt[1].get(), Scale, Model.get(), GetSigPrior());
     Idx2->SigModel = Model.get();
+    SigT[2] = Seconds(ElapsedTime(&SigTimer));
+    ResetTimer(&SigTimer);
     std::vector<u8> Bytes;
     EncodeSigModel12(*Model, &Bytes, GetSigPrior() ? SigPriorHash() : 0);
     if (getenv("IDX2_SIG_DEBUG"))
     {
       int NHas = 0;
-      for (int C = 0; C < SigNCtx; ++C)
+      for (int C = 0; C < SigNCtxAll; ++C)
         NHas += Model->Has[C];
       printf("sigdbg: model %d contexts with codes, %zu bytes\n", NHas, Bytes.size());
     }
     char Path[1024];
     snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2->Dir.Size), Idx2->Dir.ConstPtr, Idx2->Name, Idx2->Field);
-    idx2_OpenMaybeExistingFile(Fp, Path, "wb");
-    fwrite(Bytes.data(), 1, Bytes.size(), Fp);
+    {
+      idx2_OpenMaybeExistingFile(Fp, Path, "wb");
+      fwrite(Bytes.data(), 1, Bytes.size(), Fp);
+    }
+    SigT[3] = Seconds(ElapsedTime(&SigTimer));
+    if (getenv("IDX2_PROF"))
+      printf("sigprof: count %.3f sums %.3f model %.3f write %.3f\n", SigT[0], SigT[1], SigT[2], SigT[3]);
   }
   for (i8 L = 0; L <= Lc; ++L)
   {
