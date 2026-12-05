@@ -49,7 +49,25 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   (the v6 stream); `--decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw` detects v6 by its magic.
   `bench/uni/appspeed.sh <idx2App> [<idx2App for v1.2>]`: progressive on vs off, wall times.
 
+## In-memory benchmark (idx2Bench; the PR figures)
+- `idx2Bench <raw named <name>-<field>-[x-y-z]-Float32.raw> --modes cpu12,cpu6,gpu12,gpu6 --ks 4,6,..,20 --threads 1,16
+  --reps N --tag T` prints `@@ {json}` per (mode, threads, k): bytes, PSNR, best / median ms (warm-up dropped). Input
+  read into memory first; v1.2 files go to an in-memory store (FOpen in Core/InputOutput.h, MemFiles.h: fopencookie);
+  gpu6 = the build's GPU stream (v5 on master). Build: `bench/uni/ugpu_build.sh <tree> idx2Bench` (after adding a
+  target, re-run `cmake -S <tree> -B <tree>/build-gpu`: "No rule to make target").
+- Baseline: branch `bench-base` = master b868a51 + the store + idx2Bench (+ CMake: Cuda before Applications,
+  CUDA::cudart public), tree `srcmb` on marie, bin/idx2Bench-base1. Sweep: `bench/uni/membench.sh <base> <unified>
+  <out.jsonl>` (2 interleaved rounds, 1 thread on core 33, 16 threads on 32-47, ~1 h). Figures: branch
+  `unified-figures` (make_figures.py). Quick checks: mbtest.sh, mbstage.sh (IDX2_PROF stage profiles of two builds).
+
 ## Pitfalls
+- glibc cookie streams (fopencookie, fmemopen) read through `_IO_default_xsgetn`: an unbuffered (_IONBF) stream calls
+  the read hook once per byte (412 chunks: 252 ms instead of 1.5 ms). Give them a stdio buffer (32 KB).
+- The significance study hook (`UniStudyUnit` in EncodeSubbandTree) slowed the v1.2 encoder's subband coding ~40% at
+  low rates (whole encode -4%) even when off: it is compiled only with -DIDX2_UNI_STUDY now. Compare encoder stage
+  profiles (mbstage.sh / IDX2_PROF `prof: ... blocks`) when a code path that should be unchanged gets slower.
+- `pkill -f <pattern>` inside `ssh ... "bash -c '...pattern...'"` matches (and kills) its own shell: put kills in a
+  script file and write the pattern as `[m]embench.sh`.
 - rANS renormalization: the GPU stores `(F << 20) - 1`, which wraps to 0xFFFFFFFF for F = 4096 (never renormalize).
   A CPU `X >= (F << 20)` in 32 bits wraps to 0 (always): compare in 64 bits. Symptom: some warps desync (runs of
   units with wrong planes + wrong bits-back tails of early units).
