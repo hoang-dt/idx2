@@ -44,6 +44,10 @@ struct stream_header
   the frequency tables; symbol region: per segment 32 states then the 16-bit words); the payload holds the tails
   (sign + bits below the MSB of every significant coefficient), unit by unit */
   uint64_t ModelOffset = 0, ModelBytes = 0, SymOffset = 0, SymBytes = 0;
+  /* Version 6 (progressive off, see Source/Core/idx2V6.h): v5's layout with the CPU v1.2 significance symbols.
+  Flags bit 0: joint first refinement symbols */
+  int32_t Flags = 0;
+  int32_t Reserved6[7] = {};
 };
 
 struct codec_impl;

@@ -13,6 +13,8 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 #include <nvcomp/ans.h>
 #endif
 #include "idx2GpuTypes.h"
+#include "../Core/idx2V6.h"
+namespace v6 = idx2v6;
 
 #include <cub/cub.cuh>
 #include <cuda/functional>
@@ -2209,6 +2211,8 @@ struct enc_out
   uint32_t* NFu = nullptr;      // v5: frames (significant internal nodes) per depth of a unit [depth * NFuStride + unit]
   int NFuStride = 0, NFuDepths = 0;
   int Stop = 0; // debug (timing only): KEncode5 returns after phase Stop (1 gather, 2 quantize, 3 tree, 4 planes, 5 counts)
+  int V6 = 0;   // stream v6: v6 symbol counts, joint first refinement flags in the leaf planes, tails without those bits
+  int JR = 1;   // v6: joint first refinement
 };
 
 /* Last existing child of internal group Gi at depth Dp (child index, -1: none) */
@@ -2962,6 +2966,7 @@ struct dec_in
   int Stats, Level; // unused (statistics of the former layout)
   const uint32_t* Payload1 = nullptr; // v5: payload words >= PayWs (the stored part, read in place in the stream)
   uint64_t PayWs = ~uint64_t(0);      // ... words below: Payload (the bytes the rANS states carry)
+  int V6 = 0;                         // v6: leaf planes carry the joint first refinement bits
 };
 
 /* GetRun over a payload split at word Ws: words [0, Ws) in W0, the others at W1 + (w - Ws) */
@@ -4505,6 +4510,7 @@ KRansEncR(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
   uint4 Ea[9];
   RoundTab(RecA, HasA, ETab, Ea);
   uint64_t RA = RecA;
+  unsigned long long NStepW = 0, NRound = 0; // (debug: IDX2GPU_WARPSTAT)
   while (Da >= 0)
   {
     int Dc = Db, Rc = Rb;
@@ -4518,6 +4524,8 @@ KRansEncR(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
       const bool NeedM = HasA && ((RA >> 8) & 1);
       const int NdMax = __reduce_max_sync(0xFFFFFFFFu, unsigned(Nd));
       const unsigned MM = __ballot_sync(0xFFFFFFFFu, NeedM);
+      NStepW += unsigned(NdMax + (MM ? 1 : 0));
+      ++NRound;
 #pragma unroll
       for (int J = 7; J >= 0; --J)
         if (J < NdMax)
@@ -4545,7 +4553,10 @@ KRansEncR(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
     NWords[Wp] = uint32_t((Words + S1) - WP); // the words are at WP ..
     B.NSteps[Wp] = uint32_t(SbT);
     if (B.Dbg)
+    {
+      B.Dbg[int64_t(Wp) * 3] = NStepW | (NRound << 32);
       B.Dbg[int64_t(Wp) * 3 + 1] = (unsigned long long)(clock64() - C0);
+    }
   }
   (void)S0;
 }
@@ -5071,6 +5082,17 @@ Gathered:
   }
   if (Out.Stop == 3)
     return;
+  /* v6: the leaves whose first refinement bit (bit plane - 1) goes into a joint symbol: plane == the parent's plane >= 1 */
+  uint32_t JrM = 0;
+  if (Out.V6 && Out.JR && H > 0)
+  {
+    const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1;
+    const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
+#pragma unroll
+    for (int K = 0; K < LPT; ++K)
+      if (Lv[K] >= 1 && Lv[K] == (H == 1 ? Root : int(Sig[PB + (K >> Lcp)])))
+        JrM |= 1u << K;
+  }
   { // node planes
     const chunk_desc& Cd = Tb.Chunks[G.Chunk];
     int8_t* Vu = VAll + Cd.NodeBase + int64_t(G.Unit - Cd.UnitBase) * V5Stride(T);
@@ -5085,7 +5107,12 @@ Gathered:
       uint32_t W[4] = { 0, 0, 0, 0 };
 #pragma unroll
       for (int K = 0; K < LPT; ++K)
-        W[K >> 2] |= uint32_t(uint8_t(int8_t(Lv[K]))) << (8 * (K & 3));
+      {
+        uint32_t Bv = uint32_t(uint8_t(int8_t(Lv[K])));
+        if ((JrM >> K) & 1u)
+          Bv |= 0x40u | (((M[K] >> (Lv[K] - 1)) & 1u) << 5);
+        W[K >> 2] |= Bv << (8 * (K & 3));
+      }
       *(uint4*)(Vu + V5LeafOff(T) + Tid * LPT) = make_uint4(W[0], W[1], W[2], W[3]);
     }
   }
@@ -5125,6 +5152,24 @@ Gathered:
               Msk |= 1u << C;
           }
         }
+        if (Out.V6)
+        { // v6: one symbol per plane while a candidate is left (the single child's mask at Ps is implied)
+          int MinP = 99;
+          bool Ins = false;
+          for (int C = 0; C < Nc; ++C)
+            if ((Ex >> C) & 1u)
+            {
+              if (Vc[C] >= 0)
+                MinP = min(MinP, Vc[C]);
+              else
+                Ins = true;
+            }
+          const int Last = v6::FrameLastStep(Ep, min(H - Dp - 1, 3), Ex, false, MinP, Ins);
+          Cn += Last < 0 ? 0 : Last + 1 - (__popc(Ex) == 1 ? 1 : 0);
+          ++Fr;
+          Mxd = max(Mxd, Last + 1);
+          continue;
+        }
         const int Nd = Dcount(Ep, Msk, Vc);
         Cn += ((Ex & (Ex - 1)) ? 1 : 0) + Nd;
         ++Fr;
@@ -5157,6 +5202,20 @@ Gathered:
           continue;
         const uint32_t Gm = ((1u << Ncp) - 1u) << (Gi * Ncp);
         const uint32_t Ex = Valid & Gm, Msk = SigM & Gm;
+        if (Out.V6)
+        {
+          int MinP = 99;
+#pragma unroll
+          for (int K = 0; K < LPT; ++K)
+            if ((K >> Lcp) == Gi && ((Msk >> K) & 1u))
+              MinP = min(MinP, Lv[K]);
+          const uint32_t ExG = Ex >> (Gi * Ncp);
+          const int Last = v6::FrameLastStep(Ep, 0, ExG, Out.JR != 0, MinP, (Ex & ~Msk) != 0);
+          Cn += Last < 0 ? 0 : Last + 1 - (__popc(ExG) == 1 ? 1 : 0);
+          ++Fr;
+          Mxd = max(Mxd, Last + 1);
+          continue;
+        }
         Cn += (Ex & (Ex - 1)) ? 1 : 0;
         ++Fr;
         if (Ep > 0 && Msk)
@@ -5174,7 +5233,7 @@ Gathered:
     /* one scan: symbol counts and tail bits (sign + bits below the MSB per significant leaf) */
 #pragma unroll
     for (int K = 0; K < LPT; ++K)
-      Nb += Lv[K] >= 0 ? 1 + Lv[K] : 0;
+      Nb += Lv[K] >= 0 ? 1 + Lv[K] - int((JrM >> K) & 1u) : 0;
     Fr = __reduce_add_sync(0xFFFFFFFFu, unsigned(Fr));
     Mxd = __reduce_max_sync(0xFFFFFFFFu, unsigned(Mxd));
     if ((Tid & 31) == 0)
@@ -5215,8 +5274,8 @@ Gathered:
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
     if (Lv[K] >= 0)
-    {
-      const int E = Lv[K];
+    { // sign, then the bits below the MSB (v6: below the first refinement bit when a joint symbol carries it)
+      const int E = Lv[K] - int((JrM >> K) & 1u);
       const uint32_t Mant = M[K] & ((1u << E) - 1u);
       PutRun(Tw, Pw, ((Neg >> K) & 1u) | (Mant << 1), 1 + E);
       Pw += 1 + E;
@@ -5281,6 +5340,7 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
     if (Tid * LPT + K < NLeaves && (G.Full || LeafValid(G, Pos[K])))
       Valid |= 1u << K;
   int Lv[LPT];
+  uint32_t Jr = 0, JrB = 0; // v6: leaves whose bit plane - 1 came in a joint symbol, and its values
   if (H == 0)
   {
 #pragma unroll
@@ -5305,7 +5365,16 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
     const uint32_t Ws[4] = { W.x, W.y, W.z, W.w };
 #pragma unroll
     for (int K = 0; K < LPT; ++K)
-      Lv[K] = ((Ok >> K) & 1) ? int(int8_t(uint8_t(Ws[K >> 2] >> (8 * (K & 3))))) : -1;
+    {
+      const uint32_t Bv = (Ws[K >> 2] >> (8 * (K & 3))) & 0xFFu;
+      Lv[K] = ((Ok >> K) & 1) ? int(int8_t(uint8_t(Bv))) : -1;
+      if (In.V6 && Lv[K] >= 0)
+      { // v6: bit 6: the first refinement bit came in a joint symbol, its value in bit 5
+        Jr |= ((Bv >> 6) & 1u) << K;
+        JrB |= ((Bv >> 5) & 1u) << K;
+        Lv[K] = int(Bv & 31u);
+      }
+    }
   }
   int Nb = 0;
 #pragma unroll
@@ -5313,7 +5382,7 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
   {
     if (!((Valid >> K) & 1))
       Lv[K] = -1;
-    Nb += Lv[K] >= 0 ? 1 + Lv[K] : 0;
+    Nb += Lv[K] >= 0 ? 1 + Lv[K] - int((Jr >> K) & 1u) : 0;
   }
   int Off, Od, Tot, Td;
   BlockScan2(Nb, 0, Buf, &Off, &Od, &Tot, &Td);
@@ -5322,7 +5391,7 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
   {
-    const int L = Lv[K] >= 0 ? 1 + Lv[K] : 0;
+    const int L = Lv[K] >= 0 ? 1 + Lv[K] - int((Jr >> K) & 1u) : 0;
     Rr[K] = L ? GetRun2(In.Payload, In.Payload1, In.PayWs, Pr, L) : 0u;
     Pr += L;
   }
@@ -5341,7 +5410,9 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
       const int X = Pos[K] & 0x3FF, Y = (Pos[K] >> 10) & 0x3FF, Z = (Pos[K] >> 20) & 0x3FF;
       const int Eb = Lv[K];
       const uint32_t R = Rr[K];
-      const uint32_t Mg = (1u << Eb) | (Eb ? (R >> 1) & ((1u << Eb) - 1u) : 0u);
+      uint32_t Mg = (1u << Eb) | (Eb ? (R >> 1) & ((1u << Eb) - 1u) : 0u);
+      if ((Jr >> K) & 1u) // (Eb >= 1) bit Eb - 1 from the joint symbol, the tail holds the bits below it
+        Mg = (1u << Eb) | (((JrB >> K) & 1u) << (Eb - 1)) | ((R >> 1) & ((1u << (Eb - 1)) - 1u));
       const bool Ng = R & 1u;
       if (FMd)
       { // ((m + bias) scale), weighted at the write-out
@@ -6545,6 +6616,8 @@ BuildZSched(int N, bool Fwd, std::vector<int>* Start, std::vector<int>* Ops)
   Start->push_back(int(Ops->size()));
 }
 
+#include "idx2GpuV6.cuh"
+
 struct codec_impl
 {
   host_plan Plan;
@@ -6612,6 +6685,7 @@ struct codec_impl
   ~codec_impl()
   {
     Free();
+    FreeV6();
     if (HPin)
       cudaFreeHost(HPin);
     if (HPinUp)
@@ -7772,7 +7846,7 @@ struct codec_impl
     const Real* Low = nullptr;
     const int* LL = nullptr;
     static const bool OvlEnv = !(getenv("IDX2GPU_DECOVL") && atoi(getenv("IDX2GPU_DECOVL")) == 0);
-    const bool Ovl = OvlEnv && Hdr.Version == 5 && !ReconSplit && OvlInit();
+    const bool Ovl = OvlEnv && Hdr.Version >= 5 && !ReconSplit && OvlInit();
     if (Ovl)
     { // the per-level reconstructions (coarse to fine) on the second stream, overlapping the lifting
       CK(cudaEventRecord(EvJoin, S));
@@ -8080,7 +8154,7 @@ struct codec_impl
     size_t Smem;
     CoderLaunch(L, &BS, &Smem);
     int NBk = La.NB.x * La.NB.y * La.NB.z;
-    if (Hdr.Version == 5)
+    if (Hdr.Version >= 5)
       return ReconLevel<Real>(L, A, In, S, ReconSplit ? 2 : 0);
     CK(cudaFuncSetAttribute(KDecode<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     KDecode<Real><<<unsigned(NBk * La.NSub), BS + 32, Smem, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In);
@@ -8802,6 +8876,14 @@ struct codec_impl
     GSReady = false;
     if (!RecZeroed)
       CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+    if (V6)
+    {
+      const size_t Sm6 = size_t(V6HistWords) * 4 + V6Pad16(sizeof(v6_bits)) + TS;
+      CK(cudaFuncSetAttribute(KRecordV6, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm6)));
+      KRecordV6<<<unsigned(NSMv), 1024, Sm6, S>>>(BfsArgs(), DHist6, DGS, DRec, DRecCtr, V6JR);
+      CK(cudaGetLastError());
+      return true;
+    }
     const size_t Sm = HistN * 4 + TS;
     CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
     static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
@@ -8853,7 +8935,13 @@ struct codec_impl
       CK(cudaStreamWaitEvent(SEnc, EvTab0, 0));
       ST = SEnc;
     }
-    KTables<<<1, 1024, 0, ST>>>(DCum, DPres, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
+    if (V6)
+    {
+      KTabScan6<<<1, 1024, 0, ST>>>(DLen6, DTabOff6, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
+      KTabWrite6<<<unsigned((v6::NCtx + 7) / 8), 256, 0, ST>>>(DCum6, DPres6, DTabOff6, (uint32_t*)DTabStage, DTabBytes);
+    }
+    else
+      KTables<<<1, 1024, 0, ST>>>(DCum, DPres, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
     CK(cudaGetLastError());
     if (SEnc)
       CK(cudaEventRecord(EvTab, SEnc));
@@ -8861,6 +8949,20 @@ struct codec_impl
   }
   bool RecordPre(cudaStream_t S)
   {
+    if (V6)
+    { // the records, the histogram, the model and its tables, all on the device
+      if (!SetupV6())
+        return false;
+      CK(cudaMemsetAsync(DHist6, 0, size_t(v6::NHKeys) * 4, S));
+      if (!LaunchRecordV(S))
+        return false;
+      KNormFreq6<<<v6::NCtx, 32, 0, S>>>(DHist6, DCum6, DPres6, DETab6, DLen6);
+      DevTab = true;
+      if (!LaunchTables(S))
+        return false;
+      PreRec = true;
+      return true;
+    }
     if (!RecZeroed)
       CK(cudaMemsetAsync(DHist, 0, HistN * 4, S));
     if (!LaunchRecordV(S))
@@ -9031,7 +9133,10 @@ struct codec_impl
       bfs_args Ba = BfsArgs();
       Ba.Carry = Payload;
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
-      if (RansV)
+      if (V6)
+        KRansEncR6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
+                                                          V6JR, DPext64);
+      else if (RansV)
       {
         KRansEncR<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec);
       }
@@ -9300,6 +9405,207 @@ struct codec_impl
     return true;
   }
 
+  /* ---------------- version 6 (see Source/Core/idx2V6.h, idx2GpuV6.cuh) ---------------- */
+  bool V6 = false;
+  int V6JR = 1;
+  unsigned* DHist6 = nullptr;  // encoder: histogram by compact key
+  uint16_t* DCum6 = nullptr;   // encoder: frequencies (256 per context)
+  uint8_t* DPres6 = nullptr;   // encoder: context present
+  uint4* DETab6 = nullptr;     // encoder: KRansEncR6 entries by compact key
+  uint32_t* DLen6 = nullptr;   // encoder: serialized table lengths (bits)
+  uint64_t* DTabOff6 = nullptr; // encoder: their offsets
+  uint32_t* DOff6 = nullptr;   // decoder: per context cumulative | LUT offsets
+  uint16_t* DDCum6 = nullptr;  // decoder: packed cumulative tables
+  uint8_t* DLut6 = nullptr;    // decoder: packed LUTs
+  size_t DCumCap6 = 0, DLutCap6 = 0;
+  v6_dec_tabs DecTabs6 = {};
+  int SmBfs6 = 0;
+  uint8_t* DPext64 = nullptr; // [mask * 256 + value] pext, then pdep (64 KB each)
+  bool SetupV6()
+  {
+    if (DHist6)
+      return true;
+    CK(cudaMalloc(&DPext64, 2 * 65536));
+    KBitTabs64<<<256, 256>>>(DPext64, DPext64 + 65536);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMalloc(&DHist6, size_t(v6::NHKeys) * 4));
+    CK(cudaMalloc(&DCum6, size_t(v6::NCtx) * 256 * 2));
+    CK(cudaMalloc(&DPres6, v6::NCtx));
+    CK(cudaMalloc(&DETab6, size_t(v6::NHKeys) * 16));
+    CK(cudaMalloc(&DLen6, size_t(v6::NCtx) * 4));
+    CK(cudaMalloc(&DTabOff6, size_t(v6::NCtx) * 8));
+    CK(cudaMalloc(&DOff6, size_t(v6::NCtx) * 4));
+    return true;
+  }
+  void FreeV6()
+  {
+    cudaFree(DHist6); cudaFree(DCum6); cudaFree(DPres6); cudaFree(DETab6); cudaFree(DOff6); cudaFree(DDCum6); cudaFree(DLut6);
+    cudaFree(DLen6); cudaFree(DTabOff6); DLen6 = nullptr; DTabOff6 = nullptr;
+    cudaFree(DPext64); DPext64 = nullptr;
+    DHist6 = nullptr; DCum6 = nullptr; DPres6 = nullptr; DETab6 = nullptr; DOff6 = nullptr; DDCum6 = nullptr; DLut6 = nullptr;
+    DCumCap6 = DLutCap6 = 0;
+  }
+  /* decoder: the model region of a v6 stream (v5's warp directory, then per possible context a table) */
+  bool ParseModel6(const std::vector<uint8_t>& M, cudaStream_t S)
+  {
+    size_t Pos = 0;
+    auto GetU32 = [&]() -> uint32_t {
+      uint32_t V = 0;
+      for (int B = 0; B < 4; ++B)
+        V |= uint32_t(Pos < M.size() ? M[Pos++] : 0) << (8 * B);
+      return V;
+    };
+    auto GetVar = [&]() -> uint32_t {
+      uint32_t V = 0;
+      for (int Sh = 0; Sh < 35 && Pos < M.size(); Sh += 7)
+      {
+        const uint8_t B = M[Pos++];
+        V |= uint32_t(B & 127) << Sh;
+        if (!(B & 128))
+          break;
+      }
+      return V;
+    };
+    if (!SetupV6())
+      return false;
+    NChains = int(GetU32());
+    const int NW = NChains;
+    std::vector<int> Cu(NW + 1);
+    Cu[0] = 0;
+    for (int K = 1; K < NW; ++K)
+      Cu[K] = Cu[K - 1] + int(GetVar());
+    Cu[NW] = Plan.Desc.NUnits;
+    std::vector<uint64_t> Off(NW + 1);
+    uint64_t O = 0;
+    for (int K = 0; K < NW; ++K)
+    {
+      const uint32_t Nw = GetVar(), Sw = GetVar();
+      Off[K] = O;
+      O += 16 + uint64_t(Sw) * 4 + uint64_t((Nw + 1) / 2) * 4;
+    }
+    Off[NW] = O;
+    bit_reader Br{ M.data() + Pos, M.size() - Pos, 0 };
+    std::vector<uint32_t> HOff(v6::NCtx, 0);
+    std::vector<uint16_t> Cum;
+    std::vector<uint8_t> Lut;
+    for (int Cx = 0; Cx < v6::NCtx; ++Cx)
+    {
+      if (!V6CtxPossible(Cx))
+        continue;
+      const int N = 1 << v6::CtxBits(Cx);
+      uint16_t F[256];
+      if (!GetTable(Br, F, N, true))
+        continue;
+      int Sum = 0;
+      for (int Sy = 0; Sy < N; ++Sy)
+        Sum += F[Sy];
+      if (Sum != (1 << RansQ))
+      {
+        Err = "v6 model: bad frequency table";
+        return false;
+      }
+      const size_t CO = Cum.size(), LO = Lut.size();
+      if (CO > 65535 || LO > 65535)
+      {
+        Err = "v6 model: tables too large";
+        return false;
+      }
+      HOff[Cx] = uint32_t(CO) | uint32_t(LO << 16);
+      int Acc = 0;
+      for (int Sy = 0; Sy < N; ++Sy)
+      {
+        Cum.push_back(uint16_t(Acc));
+        Acc += F[Sy];
+      }
+      Cum.push_back(uint16_t(1 << RansQ));
+      const int Lb = V6LutBits(Cx);
+      int Sy = 0;
+      for (int B = 0; B < (1 << Lb); ++B)
+      {
+        const uint32_t Slot = uint32_t(B) << (RansQ - Lb);
+        while (Sy < N - 1 && Cum[CO + Sy + 1] <= Slot)
+          ++Sy;
+        Lut.push_back(uint8_t(Sy));
+      }
+    }
+    Cum.resize((Cum.size() + 1) / 2 * 2 + 2, 0);
+    Lut.resize((Lut.size() + 3) / 4 * 4 + 4, 0);
+    if (Cum.size() > DCumCap6)
+    {
+      cudaFree(DDCum6);
+      DCumCap6 = Cum.size() + 4096;
+      CK(cudaMalloc(&DDCum6, DCumCap6 * 2));
+    }
+    if (Lut.size() > DLutCap6)
+    {
+      cudaFree(DLut6);
+      DLutCap6 = Lut.size() + 4096;
+      CK(cudaMalloc(&DLut6, DLutCap6));
+    }
+    if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !FrontAlloc())
+      return false;
+    CK(cudaMemcpyAsync(DOff6, HOff.data(), HOff.size() * 4, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DDCum6, Cum.data(), Cum.size() * 2, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DLut6, Lut.data(), Lut.size(), cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DChainU, Cu.data(), Cu.size() * 4, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DSegOffB, Off.data(), Off.size() * 8, cudaMemcpyHostToDevice, S));
+    DecTabs6.Off = DOff6;
+    DecTabs6.Cum = DDCum6;
+    DecTabs6.Lut = DLut6;
+    DecTabs6.CumN = int(Cum.size());
+    DecTabs6.LutN = int(Lut.size());
+    const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
+    const size_t SmTab = V6Pad16(size_t(v6::NCtx) * 4) + V6Pad16(size_t((DecTabs6.CumN + 1) / 2) * 4) +
+                         V6Pad16(size_t((DecTabs6.LutN + 3) / 4) * 4);
+    const size_t SmBits = V6Pad16(sizeof(v6_bits));
+    static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
+    DecTabs6.InShared = SmBits + SmTab + TS <= size_t(SmMax) ? 1 : 0;
+    SmBfs6 = int(SmBits + (DecTabs6.InShared ? SmTab : 0) + TS);
+    if (getenv("IDX2GPU_V6DBG"))
+      fprintf(stderr, "v6 decoder tables: cum %d lut %d -> %zu bytes, shared %d (%d bytes)\n", DecTabs6.CumN,
+              DecTabs6.LutN, SmTab, DecTabs6.InShared, SmBfs6);
+    CK(cudaStreamSynchronize(S)); // the host vectors are temporaries
+    return true;
+  }
+  /* decoder: all the warps in one kernel (node planes -> DV) */
+  bool DecodeSymbols6(const uint8_t* Region, cudaStream_t S)
+  {
+    if (!NChains)
+      return true;
+    bfs_args Ba = BfsArgs();
+    Ba.Region = Region;
+    Ba.Carry = (uint32_t*)DRaw;
+    CK(cudaFuncSetAttribute(KBfs6, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs6));
+    KClearLP<<<unsigned((int64_t(Plan.Desc.NUnits) * 32 + 255) / 256), 256, 0, S>>>(Ba);
+    static const int WPBEnv = getenv("IDX2GPU_BFS_WPB") ? atoi(getenv("IDX2GPU_BFS_WPB")) : 0;
+    static int NSM = 0;
+    if (!NSM)
+    {
+      int Dev = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
+      NSM = std::max(NSM, 1);
+    }
+    const int WPB = WPBEnv ? WPBEnv : std::min(32, std::max(4, (NChains + NSM - 1) / NSM));
+    KBfs6<<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
+    if (const char* Ws = getenv("IDX2GPU_WARPSTAT"))
+      if (DWarpStat && HWarpStat.size() == size_t(NChains) * 3)
+      {
+        std::vector<unsigned long long> Dw(size_t(NChains) * 3);
+        cudaMemcpy(Dw.data(), DWarpStat, Dw.size() * 8, cudaMemcpyDeviceToHost);
+        if (FILE* F = fopen(Ws, "w"))
+        {
+          fprintf(F, "warp,steps,symbols,units,frames,enc_clk,dec_clk\n");
+          for (int K = 0; K < NChains; ++K)
+            fprintf(F, "%d,%llu,%llu,%llu,%llu,%llu,%llu\n", K, HWarpStat[K * 3], HWarpStat[K * 3 + 1],
+                    HWarpStat[K * 3 + 2], Dw[K * 3], Dw[K * 3 + 1], Dw[K * 3 + 2]);
+          fclose(F);
+        }
+      }
+    CK(cudaGetLastError());
+    return true;
+  }
+
   /* the encoder's state resets (independent of the value range): enqueued by Compress before it waits for KMinMax */
   bool PreSetDone = false;
   bool RecZeroed = false; // this Compress: KReset zeroed DHist and DRecCtr
@@ -9329,6 +9635,14 @@ struct codec_impl
     const plan_desc& D = Plan.Desc;
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     V5 = Fused && !(getenv("IDX2GPU_V4") && atoi(getenv("IDX2GPU_V4")));
+    { /* IDX2GPU_V6=0: stream v5 (default v6); IDX2GPU_V6JR=0: v6 without joint first refinement symbols */
+      static const bool V6E = !(getenv("IDX2GPU_V6") && atoi(getenv("IDX2GPU_V6")) == 0);
+      static const int V6JRE = getenv("IDX2GPU_V6JR") ? atoi(getenv("IDX2GPU_V6JR")) : 1;
+      V6 = V5 && V6E;
+      V6JR = V6JRE ? 1 : 0;
+      EncOut.V6 = V6 ? 1 : 0;
+      EncOut.JR = V6JR;
+    }
     if (Fused)
     {
       if (!PreSetDone)
@@ -9420,8 +9734,9 @@ struct codec_impl
       cudaMemcpyToSymbolAsync(GStats, Zero, sizeof(Zero), 0, cudaMemcpyHostToDevice, S);
     }
     In.RecOffset = Hdr.RecOffset;
+    In.V6 = Hdr.Version == 6;
     const double Rounding = Hdr.Rounding64 / 64.0;
-    if (Hdr.Version == 5)
+    if (Hdr.Version >= 5)
     {
       if (!Fused)
       {
@@ -9452,7 +9767,7 @@ struct codec_impl
       const bool Split2 = InPlaceD && Carried % 4 == 0 && Rb > Carried; // the stored part read in place
       if (Rb > Carried && !Split2)
         CK(cudaMemcpyAsync(DRaw + Carried, DComp + Hdr.PayloadOffset, Rb - Carried, cudaMemcpyDeviceToDevice, S));
-      if (!DecodeSymbols(DComp + Hdr.SymOffset, S))
+      if (!(Hdr.Version == 6 ? DecodeSymbols6(DComp + Hdr.SymOffset, S) : DecodeSymbols(DComp + Hdr.SymOffset, S)))
         return false;
       if (Split)
         CK(cudaStreamWaitEvent(S, Ev1, 0));
@@ -9629,7 +9944,8 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
                              : C.EncodeT<double>(DIn, Tolerance, S);
   if (!Ok)
     return 0;
-  Hd.Version = C.V5 ? 5 : 4;
+  Hd.Version = C.V6 ? 6 : C.V5 ? 5 : 4;
+  Hd.Flags = C.V6 ? (C.V6JR ? 1 : 0) : 0;
   if (HistFile)
   {
     std::vector<unsigned long long> Hh(8 * 64 * 64);
@@ -10026,6 +10342,14 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     if (Hd.ModelBytes && cudaMemcpy(M.data(), DComp + Hd.ModelOffset, Hd.ModelBytes, cudaMemcpyDeviceToHost) != cudaSuccess)
       return false;
     if (!C.ParseModel(M, S))
+      return false;
+  }
+  else if (Hd.Version == 6)
+  {
+    std::vector<uint8_t> M(Hd.ModelBytes);
+    if (Hd.ModelBytes && cudaMemcpy(M.data(), DComp + Hd.ModelOffset, Hd.ModelBytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+      return false;
+    if (!C.ParseModel6(M, S))
       return false;
   }
   else if (Hd.Version != 4)

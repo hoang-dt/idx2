@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <vector>
 #include <tuple>
+#include <array>
+#include <stdio.h>
 #include <map>
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -2770,6 +2772,8 @@ TrainSigPrior(const char* Dir, const char* Out)
 }
 
 
+#include "idx2UniStudy.inc"
+
 subband_code
 EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
                   f64 Rounding, const sig_coder* Sc)
@@ -2828,6 +2832,8 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
     C.Ors[Dp] = Dst;
   }
   idx2_Assert(Msb(C.Ors[0][0]) == P);
+  if (UniStudy_ && !(Sc && Sc->Counts))
+    UniStudyUnit(C, P);
 
   if (Sc && Sc->Counts)
   { /* count the masks only */
