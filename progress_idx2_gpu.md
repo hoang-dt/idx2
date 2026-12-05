@@ -414,6 +414,25 @@ decompress = process; best of 5 after a warm-up.
           file, so KEncode5 blocks cannot co-reside: the kernels only time-share the SMs.
   - Nyx 1e-6 timeline after the transform and KEncode5 (4.6 ms total): KRecordV 433 us, KMoveUnits2 189 (DRAM bound),
     KRansEncR 583 (latency bound), KTables 87 (SEnc), KRansGather 75: the coding stage is 1.36 ms, serial.
+  - [x] G12n. Coding stage and small levels (byte-identical throughout):
+    - [x] Nyx's 256^3 level 1 through KLift3F (z chunks) instead of XY tiles + Z per axis: encoder small-level threshold
+          256 -> 100 tiles (IDX2GPU_SMALL; the decoder keeps 256, IDX2GPU_SMALLD: its KLift3I path lost 2-5%): Nyx
+          encode +2-4%, Miranda (72 tiles) unchanged.
+    - [x] KMoveUnits2 split: the carried words (part 1, read by KRansEncR) on S, the stored words (part 2) on a side
+          stream in a small persistent grid (4 blocks/SM, IDX2GPU_MOVEBLK) beside KChains + KRansEncR (IDX2GPU_MOVEOVL=0:
+          on S). First tries: beside KRecordV (it fills the register file: no co-residence) and a full-size grid (its
+          4096 blocks were dispatched before KRansEncR's). KRansEncR slows 584 -> 680 us while sharing DRAM: +0.5-1%.
+    - [-] More rANS chains (WARPFILL 4544 / 9088): +2% at Nyx 1e-6, -1..-2% elsewhere (+52 KB per 2272 chains).
+    - [x] KEncode5 phase costs (IDX2GPU_E5STOP=k returns after phase k; timing only): Nyx 1e-4 gather 738 us of 1071,
+          quantize +21, tree +13, node planes +163, counts +83, tails +53; Nyx 1e-6 tails +172. SCALE (level-wide,
+          IDX2GPU_BANDENC=0) 1425 us: gather 794, planes +133, counts +264. Partial units (forced full, -1): -8..-10%;
+          the FP64 quantize path (P > 22, forced float -2): no change. SCALE's in-band KEncode5 (2.5 ms) is inflated by
+          sharing the GPU with the band transforms. IDX2GPU_PLANDUMP prints the chunks and trees.
+    - [-] Records staged by KEncode5 (frame records at their unit-local rank from one packed per-depth scan; node
+          planes not written) + KScatterRec (copy to the depth-major lists + histogram) instead of KRecordV: bytes
+          identical, but KScatterRec 161 / 431 us vs KRecordV 204 / 431 (Nyx 1e-4 / 1e-6: KRecordV's time is the per-unit
+          chain of dependent loads, not the frame derivation; the histogram atomics are ~45 us) and KEncode5 +95..+260 us
+          (the extra pass and register pressure). Reverted.
   - Open (G12): KLift3F's XY halos + lifting (~0.38 ms on Nyx over the z-only DRAM floor; segment split and 8-slice
     batches lost; a register Z ring for steady chunks would free 32 KB of shared memory per block), the band kernels
     (KSepAll / KLift2DW reach ~420 GB/s on bands: latency bound), KEncode5 (~190 instructions per leaf, IPC 2.6,

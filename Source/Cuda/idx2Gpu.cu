@@ -2208,6 +2208,7 @@ struct enc_out
   uint32_t* NonEmpty = nullptr; // v5: count of the level's non-empty units (the per-unit maxima heuristic)
   uint32_t* NFu = nullptr;      // v5: frames (significant internal nodes) per depth of a unit [depth * NFuStride + unit]
   int NFuStride = 0, NFuDepths = 0;
+  int Stop = 0; // debug (timing only): KEncode5 returns after phase Stop (1 gather, 2 quantize, 3 tree, 4 planes, 5 counts)
 };
 
 /* Last existing child of internal group Gi at depth Dp (child index, -1: none) */
@@ -4730,6 +4731,8 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   UnitGeo(Tb, La, Bk, Sub, &G);
   const tree_desc& T = *G.T;
   const int NLeaves = T.NLeaves, H = T.Height;
+  if (Out.Stop == -1 && Dense)
+    G.Full = true; // debug (timing only): partial units as full
   if (Dense)
   { // contiguous unit: the same gather with unit-major strides
     A = Dense;
@@ -4857,6 +4860,8 @@ KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding
   }
 Gathered:
   __syncthreads();
+  if (Out.Stop == 1)
+    return;
   float Vf[LPT];
   uint32_t Valid = 0;
   double MaxAbs = 0;
@@ -4986,7 +4991,7 @@ Gathered:
       }
     }
   }
-  else if (FM && P <= 22)
+  else if (FM && (P <= 22 || Out.Stop == -2)) // (-2: debug, timing only)
   {
     const float Sf = float(Scale), Rf = float(Rounding);
 #pragma unroll
@@ -5021,6 +5026,8 @@ Gathered:
       }
     }
   }
+  if (Out.Stop == 2)
+    return;
   int Lv[LPT]; // leaf planes
 #pragma unroll
   for (int K = 0; K < LPT; ++K)
@@ -5062,6 +5069,8 @@ Gathered:
     Empty();
     return;
   }
+  if (Out.Stop == 3)
+    return;
   { // node planes
     const chunk_desc& Cd = Tb.Chunks[G.Chunk];
     int8_t* Vu = VAll + Cd.NodeBase + int64_t(G.Unit - Cd.UnitBase) * V5Stride(T);
@@ -5080,6 +5089,8 @@ Gathered:
       *(uint4*)(Vu + V5LeafOff(T) + Tid * LPT) = make_uint4(W[0], W[1], W[2], W[3]);
     }
   }
+  if (Out.Stop == 4)
+    return;
   int Nb = 0, Off, Tot;
   { /* symbols of the unit (as KBfs codes them): a split mask per significant internal node with > 1 existing
     child, a d per significant child unless implied */
@@ -5181,6 +5192,8 @@ Gathered:
     if (Out.NFu && Tid < Out.NFuDepths)
       Out.NFu[int64_t(Tid) * Out.NFuStride + G.Unit] = uint32_t(SFrD[Tid]);
   }
+  if (Out.Stop == 5)
+    return;
   __shared__ uint64_t SBase;
   const uint64_t Words = (uint64_t(Tot) + 31) / 32;
   if (Tid == 0)
@@ -6361,20 +6374,25 @@ KUnitEnds(const uint32_t* Tot, const uint64_t* UnitOff, uint32_t* W0, uint32_t* 
 }
 
 /* v5 encoder: the units' tail bits from the scratch into the payload, one warp per unit, word by word: words inside
-the unit's bit range are stored, its two end words (shared with the neighbours) ORed */
+the unit's bit range are stored, its two end words (shared with the neighbours) ORed. Part 1: only the words < Ws (the
+carried words, which KRansEncR reads), part 2: only the others, 0: all */
 __global__ void
 KMoveUnits2(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* Tot, const uint64_t* UnitOff,
-            uint32_t* W0, uint32_t* W1, uint64_t Ws, int NU)
+            uint32_t* W0, uint32_t* W1, uint64_t Ws, int NU, int Part = 0)
 {
   const int Lane = threadIdx.x & 31;
-  const int U = int((blockIdx.x * int64_t(blockDim.x) + threadIdx.x) >> 5);
-  if (U >= NU)
-    return;
+  const int NWp = int((gridDim.x * int64_t(blockDim.x)) >> 5); // (part 2: a small grid, warps loop over the units)
+  for (int U = int((blockIdx.x * int64_t(blockDim.x) + threadIdx.x) >> 5); U < NU; U += NWp)
+  {
   const uint32_t N = Tot[U];
   if (!N)
-    return;
+    continue;
   const uint64_t Src = UnitBase[U], D0 = UnitOff[U], D1 = D0 + N;
-  const uint64_t Wa = D0 >> 5, Wb = (D1 + 31) >> 5;
+  uint64_t Wa = D0 >> 5, Wb = (D1 + 31) >> 5;
+  if (Part == 1)
+    Wb = min(Wb, Ws);
+  else if (Part == 2)
+    Wa = max(Wa, Ws);
   for (uint64_t W = Wa + Lane; W < Wb; W += 32)
   {
     const uint64_t B0 = W << 5;
@@ -6386,6 +6404,7 @@ KMoveUnits2(const uint32_t* Scratch, const uint64_t* UnitBase, const uint32_t* T
       const uint64_t Lo = max(B0, D0), Hi = min(B0 + 32, D1);
       atomicOr(Dw, GetRun(Scratch, Src + (Lo - D0), int(Hi - Lo)) << int(Lo - B0));
     }
+  }
   }
 }
 
@@ -6614,6 +6633,10 @@ struct codec_impl
       cudaEventDestroy(EvModel);
     if (EvScal)
       cudaEventDestroy(EvScal);
+    if (EvMove)
+      cudaEventDestroy(EvMove);
+    if (SMove)
+      cudaStreamDestroy(SMove);
     if (EvTab)
     {
       cudaEventDestroy(EvTab);
@@ -6938,6 +6961,27 @@ struct codec_impl
     PlanLevels = NLevels;
     PlanF64 = int(F64);
     HavePlan = true;
+    if (getenv("IDX2GPU_PLANDUMP"))
+    { // debug: the chunks and their trees
+      const plan_desc& D = Plan.Desc;
+      fprintf(stderr, "plan: dims %d %d %d brick %d %d %d levels %d axes %d sep %d units %d\n", D.Dims[0], D.Dims[1],
+              D.Dims[2], D.BrickD[0], D.BrickD[1], D.BrickD[2], D.NLevels, D.Axes, D.SepAxes, D.NUnits);
+      for (int L = 0; L < D.NLevels; ++L)
+        fprintf(stderr, "  level %d: %d %d %d bricks %d %d %d\n", L, D.Levels[L].D[0], D.Levels[L].D[1], D.Levels[L].D[2],
+                D.Levels[L].NB[0], D.Levels[L].NB[1], D.Levels[L].NB[2]);
+      for (int C = 0; C < D.NChunks; ++C)
+      {
+        const chunk_desc& Cd = Plan.Chunks[C];
+        const subband_desc& Sb = Plan.Subbands[Cd.Sub];
+        const tree_desc& T = Plan.Trees[Sb.Tree];
+        fprintf(stderr, "  chunk %d: level %d units %d from %d %d %d strd %d %d %d dims %d %d %d tree %d x %d x %d leaves %d "
+                "height %d children", C, Cd.Level, Cd.NUnits, Sb.From[0], Sb.From[1], Sb.From[2], Sb.Strd[0], Sb.Strd[1],
+                Sb.Strd[2], Sb.Dims[0], Sb.Dims[1], Sb.Dims[2], T.D[0], T.D[1], T.D[2], T.NLeaves, T.Height);
+        for (int Dp = 0; Dp < T.Height; ++Dp)
+          fprintf(stderr, " %d", T.NChildren[Dp]);
+        fprintf(stderr, "\n");
+      }
+    }
     return true;
   }
 
@@ -7557,9 +7601,12 @@ struct codec_impl
 
   /* a 3D-lifted level with too few XY tiles for the streaming kernel (each tile is one block that walks all z):
   the per-axis kernels are faster */
-  bool SmallLevel(int L) const
-  {
-    static const int Thr = getenv("IDX2GPU_SMALL") ? atoi(getenv("IDX2GPU_SMALL")) : 256;
+  bool SmallLevel(int L, bool Enc = false) const
+  { // encoder: KLift3F now runs z chunks, so a 128-tile level (Nyx's 256^3) is faster through it than XY tiles + Z per
+    // axis (encode +2.8-4.5%; Miranda's 72-tile level 1 is not); the decoder keeps 256 (its KLift3I path: -2..-5%)
+    static const int ThrE = getenv("IDX2GPU_SMALL") ? atoi(getenv("IDX2GPU_SMALL")) : 100;
+    static const int ThrD = getenv("IDX2GPU_SMALLD") ? atoi(getenv("IDX2GPU_SMALLD")) : 256;
+    const int Thr = Enc ? ThrE : ThrD;
     const plan_desc& D = Plan.Desc;
     const int* LD = D.Levels[L].D;
     if (L == 0 || !(D.Axes & 4) || LD[2] < 2)
@@ -7603,13 +7650,13 @@ struct codec_impl
       LvUMax[L] = false;
       LvEncDense[L] = false;
       static const bool SmallXY = !(getenv("IDX2GPU_SMALLXY") && atoi(getenv("IDX2GPU_SMALLXY")) == 0);
-      if (SmallXY && L > 0 && L + 1 < D.NLevels && SmallLevel(L) && Lv.Passes == 1)
+      if (SmallXY && L > 0 && L + 1 < D.NLevels && SmallLevel(L, true) && Lv.Passes == 1)
       { // small 3D level: XY tiles over every slice (strided read of the finer level's low pass), then Z per axis
         if (!Lift3F<Real, Real>((const Real*)Src, Isx, Isy, Isz, A, Lv.D, D.Axes & 3, S) ||
             !LiftLevel(A, Lv.D, 1, D.Axes & 4, true, S))
           return false;
       }
-      else if (L + 1 < D.NLevels && !SmallLevel(L))
+      else if (L + 1 < D.NLevels && !SmallLevel(L, true))
       {
         LvUMax[L] = UMaxLevel(L, S);
         LvEncDense[L] = EncDenseLevel<Real>(L);
@@ -7950,6 +7997,8 @@ struct codec_impl
     Eo.NFu = DNFu;
     Eo.NFuStride = Plan.Desc.NUnits;
     Eo.NFuDepths = NFuDepths;
+    static const int E5Stop = getenv("IDX2GPU_E5STOP") ? atoi(getenv("IDX2GPU_E5STOP")) : 0; // debug (timing only)
+    Eo.Stop = E5Stop;
     KEncode5<Real><<<unsigned(NBlk), BS, SmE, SE>>>(
       (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List,
       DBandCnt + Band, (const Real*)DDenseL[L], EncDenseFirst[L]);
@@ -8009,6 +8058,8 @@ struct codec_impl
       Eo.NFu = DNFu;
       Eo.NFuStride = Plan.Desc.NUnits;
       Eo.NFuDepths = NFuDepths;
+      static const int E5Stop = getenv("IDX2GPU_E5STOP") ? atoi(getenv("IDX2GPU_E5STOP")) : 0; // debug (timing only)
+      Eo.Stop = E5Stop;
       KEncode5<Real><<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
         (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt,
         LvEncDense[L] ? (const Real*)DDenseL[L] : nullptr, EncDenseFirst[L]);
@@ -8116,7 +8167,7 @@ struct codec_impl
     static const bool Off = (getenv("IDX2GPU_DENSE") && atoi(getenv("IDX2GPU_DENSE")) == 0) ||
                             (getenv("IDX2GPU_EXACT_INV") && atoi(getenv("IDX2GPU_EXACT_INV")));
     const plan_desc& D = Plan.Desc;
-    if ((Off && !Enc) || L + 1 >= D.NLevels || SmallLevel(L))
+    if ((Off && !Enc) || L + 1 >= D.NLevels || SmallLevel(L, Enc))
       return false;
     const int* BD = D.BrickD;
     *Dd = dense_desc();
@@ -8760,6 +8811,23 @@ struct codec_impl
     return true;
   }
   cudaEvent_t EvScal = nullptr; // Compress: the container scalars are read
+  /* Compress: the stored tails (KMoveUnits2 part 2: DRAM bound, a small grid) on their own stream while KChains and
+  KRansEncR (latency bound) run; the carried words (part 1) stay on S before them; S waits for EvMove at the end */
+  cudaStream_t SMove = nullptr;
+  cudaEvent_t EvMove = nullptr;
+  bool MoveJoin = false; // Compress: S waits for EvMove before the end
+  bool MoveInit()
+  {
+    if (SMove)
+      return true;
+    if (cudaStreamCreateWithFlags(&SMove, cudaStreamNonBlocking) != cudaSuccess)
+    {
+      SMove = nullptr;
+      return false;
+    }
+    cudaEventCreateWithFlags(&EvMove, cudaEventDisableTiming);
+    return true;
+  }
   bool PreRec = false;        // RecordPre ran (EncodeSymbols skips the records, the histogram and the model read)
   uint8_t* PreRecPnC = nullptr; // the model tables (pinned, read by RecordPre)
   bool LaunchTables(cudaStream_t S)
@@ -9712,10 +9780,33 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
       return 0;
     }
     uint32_t* W1 = (uint32_t*)(C.DOut + Hd.PayloadOffset);
+    /* the stored words (all but the carried ones) moved on a side stream while the symbols are coded: KRecordV fills
+    the register file, KRansEncR leaves room (IDX2GPU_MOVEOVL=0: on S) */
+    static const bool MoveE = !(getenv("IDX2GPU_MOVEOVL") && atoi(getenv("IDX2GPU_MOVEOVL")) == 0);
+    const bool MoveOvl = MoveE && C.MoveInit();
     cudaMemsetAsync(C.DRaw, 0, std::min<uint64_t>(C.ScratchBits / 8, CarryB + 64), S);
     KUnitEnds<<<unsigned((NU + 255) / 256), 256, 0, S>>>(C.DTot, C.DUnitOff, (uint32_t*)C.DRaw, W1, Ws, NU);
-    KMoveUnits2<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff,
-                                                                        (uint32_t*)C.DRaw, W1, Ws, NU);
+    const unsigned MvB = unsigned((int64_t(NU) * 32 + 255) / 256);
+    if (MoveOvl)
+    {
+      CK(cudaEventRecord(C.EvMove, S));
+      CK(cudaStreamWaitEvent(C.SMove, C.EvMove, 0));
+      static int NSMm = 0;
+      if (!NSMm)
+      {
+        int Dev = 0;
+        cudaGetDevice(&Dev);
+        cudaDeviceGetAttribute(&NSMm, cudaDevAttrMultiProcessorCount, Dev);
+      }
+      static const int MvPer = getenv("IDX2GPU_MOVEBLK") ? atoi(getenv("IDX2GPU_MOVEBLK")) : 4; // blocks per SM
+      const unsigned MvB2 = std::min(MvB, unsigned(std::max(1, NSMm * MvPer)));
+      KMoveUnits2<<<MvB2, 256, 0, C.SMove>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff, (uint32_t*)C.DRaw, W1, Ws, NU, 2);
+      CK(cudaEventRecord(C.EvMove, C.SMove)); // (S waits before KTailModel)
+      KMoveUnits2<<<MvB, 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff, (uint32_t*)C.DRaw, W1, Ws, NU, 1);
+    }
+    else
+      KMoveUnits2<<<MvB, 256, 0, S>>>(C.DScratch, C.DUnitBase, C.DTot, C.DUnitOff, (uint32_t*)C.DRaw, W1, Ws, NU);
+    C.MoveJoin = MoveOvl;
     static const bool DevT = !(getenv("IDX2GPU_DEVTAIL") && atoi(getenv("IDX2GPU_DEVTAIL")) == 0);
     C.DevTail = DevT && !Hd.Lossless;
     if (!C.EncodeSymbols(S, (uint32_t*)C.DRaw))
@@ -9780,6 +9871,11 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   }
   else
     cudaMemsetAsync(C.DOut + Hd.TableOffset, 0, Hd.TotalBytes - Hd.TableOffset, S);
+  if (C.MoveJoin)
+  {
+    CK(cudaStreamWaitEvent(S, C.EvMove, 0)); // the stored tails (on SMove)
+    C.MoveJoin = false;
+  }
   uint32_t* Tab = (uint32_t*)(C.DOut + Hd.TableOffset);
   KTopTable<<<1, 1024, TopSm, S>>>(C.DSegLen, NSeg, TopTree, Tab, C.DTopBits);
   KSegTablesW<<<(NSeg + 3) / 4, 128, 0, S>>>(C.DExps, C.DTot, NU, NSeg, Tab, C.DTopBits, C.DSegOff, C.DSegLen);
