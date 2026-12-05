@@ -248,7 +248,7 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     absig.sh SIGS="0 2" ALL OK; ab12.sh: v1.1 files == m0's, 8-thread encode == 1-thread, v1.2 par / region /
     region-par == serial everywhere; v1.2 vs v1.1 decodes differ with centering (default), and with
     IDX2_CENTER=0 are identical at every f32 point (float32 k6/k12: full, coarse, coarser), last-bit
-    differences only at f64 points (k20, Miranda). v1.2 vs v1.1 sizes: -9.6..-16.8% at k6, -3.0..-7.4% at k20.
+    differences only at f64 points (k20, Miranda). v1.2 vs v1.1 sizes: -9.8..-16.8% at k6, -3.0..-7.4% at k20.
 
 ## Log
 - fbc6509, 26fc4f5: v1.2 container (C1-C4) + speed fixes; coarse-decode crash fix.
