@@ -17,6 +17,7 @@
 #endif
 
 #include <stdio.h>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -173,7 +174,10 @@ EncodeGpuV12(idx2_file* Idx2, params P)
   cudaStream_t S;
   cudaStreamCreate(&S);
   std::string Err;
+  const auto T0 = std::chrono::steady_clock::now();
   const bool Ok = idx2gpu::EncodeV12(C, DIn, Idx2, P, S, &Err);
+  printf("gpu v1.2 encode: %.3f ms (the input on the device; files written)\n",
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - T0).count());
   cudaFree(DIn);
   if (!Ok)
   {

@@ -33,6 +33,16 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
   }
   const int Dims[3] = { Idx2->Dims3.X, Idx2->Dims3.Y, Idx2->Dims3.Z };
   const bool F64 = Idx2->DType == dtype::float64;
+  static const bool Prof = getenv("IDX2GPU_V12PROF") != nullptr;
+  auto Now = [&]() {
+    if (Prof)
+      cudaStreamSynchronize(S);
+    return std::chrono::steady_clock::now();
+  };
+  auto Ms = [](std::chrono::steady_clock::time_point A, std::chrono::steady_clock::time_point B) {
+    return std::chrono::duration<double, std::milli>(B - A).count();
+  };
+  const auto T0 = Now();
   /* statistics: the exact range and the centre (EncodeV11Global: the mean of every 1021st value, an f32 value) */
   double Lo = 0, Hi = 0, Mean = 0;
   if (!C.V12Stats(DIn, Dims, F64, &Lo, &Hi, &Mean, S))
@@ -56,6 +66,7 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
     *Err = C.Error();
     return false;
   }
+  const auto T1 = Now();
   /* the units: level, subband (the CPU's index), linear brick, sample half, and the encoder's order */
   const host_plan& Pl = C.Plan();
   const int NU = Pl.Desc.NUnits, Lc = Idx2->NLevels - 1;
@@ -107,6 +118,7 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
     *Err = "GPU progressive encoding: the plan's units differ from the file's bricks";
     return false;
   }
+  const auto T2 = Now();
   /* the model from the sample's counts (EncodeV11Global's procedure) */
   const size_t NC = size_t(SigNCtxAll) * 257;
   std::vector<uint32_t> Cnt(2 * NC);
@@ -138,6 +150,7 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
   Idx2->SigModel = Model.get();
   std::vector<u8> ModelBytes;
   EncodeSigModel12(*Model, &ModelBytes, GetSigPrior() ? SigPriorHash() : 0);
+  const auto T3 = Now();
   /* the records */
   std::vector<uint8_t> Has(SigNCtxAll), Len(NC);
   std::vector<uint16_t> Code(NC);
@@ -166,7 +179,14 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
     Records[size_t(L)].assign(Rec.begin() + ptrdiff_t(Off[K0]), Rec.begin() + ptrdiff_t(Off[K1]));
     K0 = K1;
   }
+  const auto T4 = Now();
   auto Res = EncodeV12Records(Idx2, P, Records, ModelBytes);
+  if (Prof)
+  {
+    const auto T5 = Now();
+    fprintf(stderr, "v12enc: transform + units %.3f ms, unit map %.3f, sample counts + model %.3f, records %.3f, files %.3f\n",
+            Ms(T0, T1), Ms(T1, T2), Ms(T2, T3), Ms(T3, T4), Ms(T4, T5));
+  }
   if (ErrorExists(Res))
   {
     *Err = "writing the files failed";

@@ -42,6 +42,9 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   too; GPU vs CPU decode in dB, CPU 16-thread == 1-thread). Timing: IDX2GPU_V12PROF=1 (v12job: host phases; v12dec:
   memset / KDecode12 / inverse) and IDX2GPU_V12REPS=N (repeat with the codec warm; the first decode pays ~75 ms
   of plan setup). Build: `bench/uni/ugpu_build.sh srcuni idx2App` (build-gpu/Source/Applications/idx2App).
+- App cross / speed checks: `bench/uni/appcross.sh <idx2App>` (progressive off: CPU- and GPU-encoded v6 streams decoded
+  on both), `bench/uni/prog12speed.sh <idx2App>` (progressive on: CPU 16 threads vs GPU encode / decode; GPU v1.2
+  encode stages with IDX2GPU_V12PROF=1: "v12enc: ..."; a fresh process pays ~80 ms of plan setup).
 - App: `idx2App --encode <raw> --tolerance <abs> --out_dir D --progressive 0 [--threads N]` writes D/<name>/<field>.idx2
   (the v6 stream); `--decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw` detects v6 by its magic.
   `bench/uni/appspeed.sh <idx2App> [<idx2App for v1.2>]`: progressive on vs off, wall times.
@@ -67,3 +70,9 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   end with 8-aligned zero padding (the bit readers prefetch 32-bit words: "misaligned address" otherwise).
   ParallelReadChunk held its mutex during fopen/fread (reads serialized): it now reads outside the lock (Loading
   flag); a 95 MB k20 file's chunks: 46 -> 8 ms with 16 threads.
+- GPU v6 encoder speed experiments that did not pay (all byte-identical, see progress U3): a warp per rANS warp writing
+  keys in KRansEncK6's order (too few warps), depth-major keys staged by cp.async (per-round setup costs more on short
+  rounds), rank-based flat keys (extra 64-bit shuffles). Kept: KEncode5 leaf-group pass per group size, 8-byte rANS
+  entries. Always A/B end to end (v6master.sh with both binaries): kernel times from etrace6 can improve while the
+  Compress gets slower (extra scans / launches).
+- etrace6.sh / envk6.sh default to srcuni/build-gpu's binary: rebuild after a revert, or pass the binary.

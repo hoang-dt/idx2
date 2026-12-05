@@ -108,9 +108,12 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         and KRecordV6's per-key work is ~4x KRecordV's per symbol (key derivation ~27%, owner search ~15%, frame
         setup ~15%). Rejected: the round layout (a warp per rANS warp writes keys step-major in KRansEncK6's order:
         KRecordV6R 1269 vs 912 us, 3.4 ms on SCALE, too few warps; KRansEncK6R only -9%), per-lane KRecordV6
-        (IDX2GPU_RECFLAT=0: faster only at Nyx k20). Next: keys depth-major across units (a round's keys contiguous:
-        staged in shared memory a round ahead, 1-byte records).
-- [~] U4. GPU encoder + decoder of the v1.2 (progressive) format.
+        (IDX2GPU_RECFLAT=0: faster only at Nyx k20), keys depth-major across units (KEncode5 counts per (depth, unit),
+        GSK scan; a round's keys one segment staged in shared memory 3 rounds ahead by cp.async, 1-byte records:
+        KRecordV6 -3..-6%, KRansEncK6 -8% at Nyx k20 but +20-40% on short rounds (per-round setup); end to end
+        0.97-0.99 of before: reverted), flat keys from per-frame event queues and their prefix ORs (rank of the plane
+        instead of 4 emulated byte compares: +2..5% KRecordV6, the extra 64-bit shuffles cost more: reverted).
+- [x] U4. GPU encoder + decoder of the v1.2 (progressive) format.
   - [x] encoder (Source/Cuda/idx2GpuV12.{cuh,cpp,h}; idx2App --gpu): the v5 unit pipeline with the CPU layout
         (KEncode5 v5: node planes, tails), KCode12 (a block per unit: mode 0 counts the model sample's masks, mode 1
         the bits of every plane stream, mode 2 the records in EncodeSubbandV11's recorder format; plane by plane,
@@ -137,16 +140,36 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         threads, whole process: 270-880 ms. KDecode12 is issue bound (Nyx k20: 875 warp instructions per step, 10.6
         active lanes per instruction); done: 4 KB pdep table in shared memory, one 8-byte descriptor per tree item,
         current brick in registers, ballots without per-lane shifts (-10..-28%).
-- [~] U5. One API / app: idx2App `--progressive 0|1` (CPU; 0 writes the v6 stream as <field>.idx2, --decode sniffs
-      the magic "IDX2" vs v1 metadata text) [done]; GPU library switch; cross-decode tests (CPU <-> GPU, both modes).
-- [ ] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5; figures; PR.
+- [x] U5. One API / app: idx2App `--progressive 0|1` (0 writes the v6 stream as <field>.idx2, --decode sniffs the magic
+      "IDX2" vs v1 metadata text) and `--gpu` (encode / decode on the GPU, either mode). Cross tests through the app:
+      bench/uni/appcross.sh (progressive off: CPU- and GPU-encoded streams each decoded on CPU and GPU, 4 fields x
+      k 6/12/20: same PSNR, decodes agree to 132-292 dB, CPU vs GPU stream sizes within 0.003%), bench/uni/gpu12test.sh
+      + gpu12dec.sh (progressive on: GPU-encoded files on the CPU, CPU- and GPU-encoded files on the GPU, full and 16x
+      coarser precision). Progressive-on speed: bench/uni/prog12speed.sh (results/uni/prog12speed_u11.txt).
+- [~] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5: results/uni/v6master_u8.txt (GPU v6 vs v5),
+      appspeed_u11.txt (CPU progressive on vs off), prog12speed_u11.txt (progressive on, CPU vs GPU). Figures / PR:
+      not started (not requested yet).
+- [ ] U7 (open). GPU v6 encode at k12-20 on Hurricane / Nyx / SCALE (0.87-0.93 of v5): needs a different symbol
+      pipeline (the per-symbol work is ~2x v5's); Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
 
 ## Log
 - 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,
   9884e1f), plan + header to the core (7f1d2b8), CPU v6 codec + cross decoding.
 
 ## Summary (kept up to date)
-(in progress) Diagnosis: v5's RD gap to v1.2 at equal tolerance is 1.2-3.8% (Miranda up to 6.4%), mostly its
-symbols (split mask + d: +1.5-3.4% vs v1.2's per-plane masks), stored models and tables at low rates, and signs
-(Miranda). v1.2's symbols in v5's breadth-first rANS layout also need ~half the GPU decode steps. Plan: v6 = v5's
-layout + v1.2's symbols / contexts / default model.
+One codec, two bitstreams, both on both platforms:
+- `--progressive 1` (default): the CPU format v1.2 (bit-plane chunk files, model.bin). CPU encoder / decoder as
+  before (the parallel decoder's chunk reads no longer hold the file-cache lock). New: GPU encoder (idx2App --gpu:
+  the v5 unit pipeline with the CPU layout + KCode12 plane streams; files written with the CPU code; sizes within
+  -0.5..+0.1% of the CPU encoder's, same PSNR) and GPU decoder (KDecode12: a warp per brick group, a lane per plane
+  stream, decoded as a wavefront; decodes match the CPU's to 128-292 dB, full and coarser precision; warm GPU
+  decode 12-66 ms vs 128-863 ms for the CPU decoder with 16 threads, whole process).
+- `--progressive 0`: stream v6 = v5's GPU layout (units, warps of 32 rANS chains, breadth-first frames, raw tails)
+  with v1.2's significance symbols, contexts and default model. GPU encoder / decoder (v5's pipeline, v6 kernels)
+  and a CPU encoder / decoder (idx2V6Codec, OpenMP); any stream decodes on either platform (cross tests through
+  the app pass). RD: 1.3-3.7% smaller than v5 at the same PSNR; within ~0.7% of v1.2 except Miranda (+2.8%: v1.2
+  codes the signs).
+Speed vs the baselines: GPU v6 decode 0.93-1.07 of v5 (noise +-4%), GPU v6 encode 0.96-0.99 at k6, 0.92-0.99 at k12,
+0.87-0.97 at k16-20 (below 0.95: Hurricane k12-20, Nyx k16-20, SCALE k16-20): the v6 symbols halve the symbol count
+but cost ~2x per symbol to record and rANS-code on the GPU (see U3 for what was tried). CPU v6 vs CPU v1.2: see
+appspeed_u11.txt.
