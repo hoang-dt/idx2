@@ -17,6 +17,13 @@ Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scr
   (reps 0 crashes). Env: IDX2GPU_DUMP=<prefix> (decoded arrays), IDX2GPU_DUMP_STREAM, IDX2GPU_DUMP_SIZES.
 - Sweeps: `gpu_sweep.sh gpu <name>` -> results/<name>.jsonl (cuSZ error bounds on 4 fields);
   `gpu_cputol.sh` (the CPU v1.1 tolerances); `python bench/gpu/bd_gpu.py <gpu jsonl> <cusz jsonl> <rd.csv>`.
+- PR figures: measure the tree the PR produces, idx2 and cuSZ in one session. `marie:src` may hold another session's
+  uncommitted experiments, so never build a PR from it: `git merge-tree --write-tree origin/master <branch>` gives
+  the merge's tree id; `git archive --format=tar <tree or commit> CMakeLists.txt Source bench | gzip | ssh ...
+  "tar xz -C $S/<dir>"` per tree (the branch alone and the merge), cmake as gpu_build.sh into `<dir>/build-gpu`, then
+  `bench/gpu/prsession.sh <dir A> <dir B> <tag>` (stream identity A vs B, idx2 / cuSZ / idx2 sweeps; ~2 min).
+  `bench/gpu/cusz_sweep.sh <name>` re-times cuSZ without rebuilding it. The figure script and data live on an
+  orphan `<branch>-figures` branch (see `pr1-figures`, `gpu-enc3-figures`).
 - Profiling: `gpu_nsys.sh <nyx|hurricane|scale|miranda> <tol>` (kernel table; uses --force-export, a stale .sqlite
   otherwise gives old numbers); `gpu_ncu.sh <kernel regex> <launch-skip>`; `gpu_ncusass.sh` + `ncu_hot.py` for
   per-source-line stall samples.

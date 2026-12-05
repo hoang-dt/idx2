@@ -445,6 +445,17 @@ decompress = process; best of 5 after a warm-up.
     198.2 / 176.4 beat hitp at 1e-2 .. 3e-4 (was 1e-3), 1e-4 157.4 (factor still needed 1.06), 3e-5 150.2 (1.10), 1e-5
     134.7 (1.20), 3e-6 127.6 (1.25), 1e-6 122.3 (1.27); SCALE 172.1 / 156.1 / 147.1 beat 1e-2 .. 1e-3, 3e-4 1.09 ..
     3e-6 1.32, 1e-6 2.50; Hurricane 1.08 (1e-2) .. 1.35, 1e-6 1.97; Miranda 279.4 .. 105.9.
+  - PR sweep (2026-12-05, bench/gpu/prsession.sh; results/gpr/session.log, gpu_idx2_pr3 / gpu_cusz_pr3 /
+    gpu_idx2_pr3b): gpu-enc3 f9a78d9 merged with master 9bfa4bc (CPU v1.2; tree 03a161a, built from git archive in
+    srcgm, gpu-enc3 alone in srcge3): streams byte-identical to gpu-enc3's (streq, 4 fields x 5 tols) and to g12e (36
+    points). idx2 and cuSZ in one session (SM clock 2535 MHz throughout): idx2 sweep 1 vs 2 enc 0.98-1.01, dec
+    0.95-1.05; vs g12e 0.99 geomean; cuSZ vs its Nov 26 sweep 0.99 (hicr / hitp sizes vary <= 0.07% run to run).
+    vs v15: compress x1.275 geomean (x1.06 .. x1.48), decompress x1.02; bytes within +-0.009%, PSNR within 0.08 dB
+    (the 1/64 statistics sample moves the centre: float-transform points at 3e-6). Per idx2 point vs cuSZ (median,
+    points where idx2 is faster): compress hicr 1.98x (23/23), spl 1.17x (19/23), hitp 0.87x (7/23), lrz 0.75x (0/29);
+    decompress hicr 1.54x (23/23), spl 1.11x (15/23), hitp 0.99x (11/23), lrz 0.81x (2/29). Bits cuSZ needs / idx2:
+    hicr 2.42x, hitp 5.30x, spl 6.87x, lrz 12.8x (median). CPU v1.2 (master) needs 4.6-6.3% fewer bits than idx2 GPU
+    (BD; GPU vs CPU v1.1: -0.5..-2.8%). Figures: branch gpu-enc3-figures.
   - Open (G12): KLift3F's XY halos + lifting (~0.38 ms on Nyx over the z-only DRAM floor; segment split and 8-slice
     batches lost; a register Z ring for steady chunks would free 32 KB of shared memory per block), the band kernels
     (KSepAll / KLift2DW reach ~420 GB/s on bands: latency bound), KEncode5 (~190 instructions per leaf, IPC 2.6,
@@ -495,6 +506,9 @@ Miranda 106-279 GB/s): faster than every non-lrz cuSZ pipeline on Nyx at 1e-2 ..
 1.06-1.32x short elsewhere at 1e-4 .. 3e-6, Hurricane 1.08-1.35x, the df64 1e-6 points 2-2.5x. KLift3F is within ~15%
 of its DRAM floor, KEncode5 is DRAM + issue bound, the coding stage (KRecordV, KRansEncR) is near its traffic floor:
 the remaining gaps need less DRAM traffic per value (a fused transform + coder, or a cheaper format at the leaf level).
+PR sweep (gpu-enc3 merged with master, idx2 and cuSZ in one session): compress x1.275 geomean over v15, decompress
+x1.02; per point vs cuSZ, compress faster than hicr at 23/23, spl 19/23, hitp 7/23, lrz 0/29. The CPU v1.2 format on
+master now needs 4.6-6.3% fewer bits than idx2 GPU (its significance coding and container are not on the GPU).
 High-precision transform in
 double-float on GPUs with slow FP64. v4 streams still decode
 (IDX2GPU_V4=1 encodes them). Remaining gaps: Hurricane/SCALE at 3e-6 and 1e-6 (extended-precision transform);
