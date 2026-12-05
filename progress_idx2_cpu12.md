@@ -217,6 +217,38 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
     0.200/0.268/0.498, dec 0.489/0.580/0.843 vs 0.444/0.600/0.912; SCALE T enc 0.255/0.314/0.557 vs
     0.238/0.342/0.569, dec 0.534/0.616/0.852 vs 0.517/0.666/0.902 (machine shared: +-5-10%; Nyx k8 decode
     re-timed with 2 runs each: 0.49-0.51 s both).
+  - Final RD sweep (build 9a717e7 = bin/idx2App-v12h, results/v12h, 31 fields x 10 tolerances, sizes with the
+    .idx2 file and model.bin), BD-rate vs v1.1 on PSNR 40-140 dB:
+    | field | BD | field | BD | field | BD |
+    |---|---|---|---|---|---|
+    | hurricane/CLOUD | -7.6% | miranda/density | -8.6% | nyx/baryon_density | -20.0% |
+    | hurricane/P | -7.5% | miranda/diffusivity | -8.7% | nyx/dark_matter_density | -8.2% |
+    | hurricane/PRECIP | -9.7% | miranda/pressure | -8.8% | nyx/temperature* | -7.2% |
+    | hurricane/QCLOUD | -8.1% | miranda/velocityx* | -9.4% | nyx/velocity_x | -4.9% |
+    | hurricane/QGRAUP | -12.8% | miranda/velocityy | -9.3% | nyx/velocity_y | -4.9% |
+    | hurricane/QICE | -8.9% | miranda/velocityz | -9.4% | nyx/velocity_z | -4.8% |
+    | hurricane/QRAIN | -11.5% | miranda/viscocity | -8.7% | qmcpack/einspline* | -3.0% |
+    | hurricane/QSNOW | -9.1% | scale/PRES | -9.2% | scale/U | -5.6% |
+    | hurricane/QVAPOR | -6.1% | scale/QV | -6.4% | scale/T* | -5.7% |
+    | hurricane/TC* | -5.4% | hurricane/U | -4.8% | hurricane/V / W | -4.8 / -5.2% |
+    Mean -7.9% (median -8.1%), every field better (* held out of the default model: -3.0..-9.4%).
+    Against the other codecs (bits for the same PSNR relative to v1.2, median over fields / fields where v1.2 is
+    smaller): SPERR 1.14x 31/31, tthresh 1.60x 25/31, SZ3 1.69x 26/31, MGARD 2.29x 31/31, idx2 v1.0 2.67x 31/31,
+    SZx 7.13x 29/29 (v1.1: 1.09x 31/31).
+  - Cross-codec timing (bench/run_speed.sh, IT=idx2-v12 X0=bin/idx2App-base, results/speed_v12.jsonl, all codecs
+    in one session on idle cores; 4 fields x 4 tolerances). v1.2 throughput / other codec's at the same PSNR,
+    median (points where v1.2 is faster), encode / decode:
+    1 thread: SZx 1.21x (6/11) / 1.51x (9/11), SZ3 1.82x (11/12) / 1.78x (11/12), SPERR 4.76x / 3.48x,
+    idx2 v1.0 2.96x / 2.86x, MGARD 22.6x / 10.5x, tthresh 64x / 22x (all points);
+    16 threads: SZx 4.65x / 4.00x, SPERR 5.27x / 4.77x, tthresh 99.7x / 20.0x (all points).
+    v1.2 itself: 1 thread 139-1286 MB/s encode, 131-893 MB/s decode; 16 threads 564-2907 / 475-1288 MB/s.
+    Figures and data: branch cpu-v12-figures.
+  - Checks of 9a717e7 (bin/idx2App-v12h; logs results/v12h/checks*.log, ab12c0.log): feature_tests.sh (vs
+    idx2App-base) all pass; v11compat.sh (vs m0) ALL OK (m0's own coarse decodes crash: master's bug);
+    absig.sh SIGS="0 2" ALL OK; ab12.sh: v1.1 files == m0's, 8-thread encode == 1-thread, v1.2 par / region /
+    region-par == serial everywhere; v1.2 vs v1.1 decodes differ with centering (default), and with
+    IDX2_CENTER=0 are identical at every f32 point (float32 k6/k12: full, coarse, coarser), last-bit
+    differences only at f64 points (k20, Miranda). v1.2 vs v1.1 sizes: -9.6..-16.8% at k6, -3.0..-7.4% at k20.
 
 ## Log
 - fbc6509, 26fc4f5: v1.2 container (C1-C4) + speed fixes; coarse-decode crash fix.
@@ -226,8 +258,10 @@ an exponent chunk per (level, subband, 4096 bricks), zstd. Per file: varbyte chu
 - 8c80ff9: decoder direct scatter, reciprocal weights (S1, S2); sign contexts (E4); 16-thread model step (S3);
   verification (V); skill .claude/skills/idx2-v12.
 - 6e62676, 06a9dcc: subband gather / scatter in raster order (S4), bench/ident12.sh + dident12.sh, final timing.
-- (next commit) joint first refinement (E5) + retrained default model, peeled decoder planes, sample cap (S5),
+- 9a717e7: joint first refinement (E5) + retrained default model, peeled decoder planes, sample cap (S5),
   boundary norms in O(N) (S6).
+- (next commit) final RD sweep + cross-codec timing of 9a717e7 (run_speed.sh IT / X0 / B, export_csv.py
+  speed files argument); figures on branch cpu-v12-figures.
 
 ## Summary (kept up to date)
 CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progressive decoding.
@@ -249,11 +283,13 @@ CPU idx2 v1.2 (branch cpu-v12): the GPU codec's ideas that keep bit-plane progre
   data down to range 2^-12 (was never): -11..-23% time at those points for <= 0.034 dB.
 - Kept: precision-progressive decoding, region / resolution decoding, multi-threaded encode (byte-identical) and
   decode, v1.0/v1.1 files decode identically (v1.1 output of the new binary is byte-identical to main's).
-- RD sweep, 31 SDRBench fields: BD-rate -7.0% mean vs v1.1 (-2.6% QMCPack .. -20.2% Nyx baryon density, every
-  field better; held-out fields -2.6..-6.7%); lowest rates -8..-48%.
+- RD sweep, 31 SDRBench fields (9a717e7): BD-rate -7.9% mean vs v1.1 (-3.0% QMCPack .. -20.0% Nyx baryon
+  density, every field better; held-out fields -3.0..-9.4%). Bits for the same PSNR relative to v1.2 (median):
+  SPERR 1.14x, tthresh 1.60x, SZ3 1.69x, MGARD 2.29x, idx2 v1.0 2.67x, SZx 7.13x.
+- Cross-codec speed at the same PSNR (1 thread, median): v1.2 encodes / decodes 1.2x / 1.5x faster than SZx,
+  1.8x than SZ3, 4.8x / 3.5x than SPERR, 3.0x / 2.9x than idx2 v1.0; at 16 threads 4.7x / 4.0x than SZx.
 - Speed vs main, 1 thread (4 fields x k = 8/12/16/20): decode faster everywhere (-2..-27%), encode -29..+3.4%
   (the f32 reach, and subband gather / scatter in raster order, which also speeds up v1.1 coding by the same
   bits). 16 threads: encode -8..+7%, decode -8..+3% (Nyx k8 decode equal when re-timed).
-- The RD sweep (BD-rate -7.0%) predates E5: add ~-0.4..-1%.
 - Open: counting more bricks at low rates (-0.3..-0.7% at k6 for ~+5% encode time there); q >= 1 first
   refinement bits (p(1) ~0.40-0.47: <= ~0.1%).

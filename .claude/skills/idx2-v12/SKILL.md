@@ -31,6 +31,8 @@ to main):
 Timing is meaningless while a sweep runs on the machine (page cache / memory bandwidth): time alone.
 
 ## Checks (run on marie, see bench/*.sh headers)
+Pass binaries as absolute paths (`$S/bin/idx2App-<tag>`): ab12 / absig / v11compat `cd` into a work dir, and a
+relative `bin/...` then fails as "taskset: failed to execute" (looks like DEC FAIL everywhere).
 - `bench/ab12.sh <new> <main>`: v1.1 files of the new binary == main's; v1.2 vs v1.1 decodes (only meaningful
   with IDX2_CENTER=0 or at f64 points), coarse / region / 8-thread decodes, 8-thread encode == 1-thread, sizes.
 - `SIGS="0 2" bench/absig.sh <bin>`: significance coders decode to the same data (all decode modes).
