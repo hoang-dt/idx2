@@ -9,6 +9,25 @@ KNormFreq6 (frequencies, table entries, serialized lengths) -> KTabScan6 + KTabW
 KRansEncR6 (warps backwards). Decoder: ParseModel6 (host, packed tables) -> KBfs6.
 ------------------------------------------------------------------------------------------------ */
 
+/* a rANS encoder step with a v6 table entry (8 bytes: x the reciprocal, y = cumulative | (M - F) << 12 | the
+reciprocal's shifts << 24 / << 25; the renormalization bound (F << 20) - 1 from F) */
+__device__ __forceinline__ void
+RansStepE6(bool Act, const uint2& E, uint32_t& X, uint16_t*& WP, unsigned LtM)
+{
+  const uint32_t MF = (E.y >> 12) & 0xFFFu;
+  const uint32_t Thr = (((1u << RansQ) - MF) << (32 - RansQ)) - 1u; // (F = M: 0xFFFFFFFF, never)
+  const bool Emit = Act && X > Thr;
+  const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+  WP -= __popc(Bm);
+  if (Emit)
+    WP[__popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+  const uint32_t Xs = Emit ? X >> 16 : X;
+  const uint32_t T = __umulhi(E.x, Xs);
+  const uint32_t Q = (T + ((Xs - T) >> ((E.y >> 24) & 1u))) >> (E.y >> 25);
+  const uint32_t Xn = Xs + (E.y & 0xFFFu) + Q * MF;
+  X = Act ? Xn : Xs;
+}
+
 /* the frame of node Node of depth D from the node planes */
 __device__ __forceinline__ v6_frame
 V6FrameOf(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Node)
@@ -256,7 +275,7 @@ default model (Prior, + patches: the symbols it lacks get frequency 1, taken fro
 codes the context's symbols with fewer bits (tables included). Out: the chosen frequencies (Fq, 256 per context), the
 choice (Pres: 0 absent, 1 default, 2 stored), the KRansEncR6 entries by compact key, the serialized bits (Len). */
 __global__ void __launch_bounds__(32)
-KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* Pres, uint4* ETab, uint32_t* Len,
+KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* Pres, uint2* ETab, uint32_t* Len,
            int UsePrior)
 {
   const int Cx = blockIdx.x, Lane = threadIdx.x;
@@ -420,8 +439,8 @@ KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* P
       const uint32_t Fu = uint32_t(Fk);
       const int L = Fu > 1 ? 32 - __clz(Fu - 1) : 0;
       const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fu)) / Fu + 1);
-      ETab[KB + Sy] = make_uint4(Mg, (Fu << (32 - RansQ)) - 1u, uint32_t(Acc + Ex),
-                                 ((1u << RansQ) - Fu) | (uint32_t(min(L, 1)) << 16) | (uint32_t(max(L - 1, 0)) << 24));
+      ETab[KB + Sy] = make_uint2(Mg, uint32_t(Acc + Ex) | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 24) |
+                                       (uint32_t(max(L - 1, 0)) << 25));
     }
     Acc += Tk;
   }
@@ -559,7 +578,7 @@ backwards; within a round the steps from the last, every lane coding its frame's
 plane B = Ps - S rises: Cand(B) = Cand(B - 1) | New(B), the children's masks popped from a queue in plane order. The
 records are loaded two rounds ahead, the table entries two steps ahead. */
 __global__ void __launch_bounds__(128)
-KRansEncR6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
+KRansEncR6(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
            int NDepth, const uint64_t* Rec, int JR)
 {
   __shared__ v6_bits Tb;
@@ -646,9 +665,9 @@ KRansEncR6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uin
         Cand = Ex & ~(A & 0xFFu);
       }
       int Key = V6KeyS(Tb, MaxL, Last, JRf, Cand, New, Ex, Ref, KB0, KB1, KBJ);
-      uint4 E = __ldg(&ETab[max(Key, 0)]);
+      uint2 E = __ldg(&ETab[max(Key, 0)]);
       int Key1 = -1;
-      uint4 E1 = make_uint4(0, 0, 0, 0);
+      uint2 E1 = make_uint2(0, 0);
       if (MaxL >= 1)
       {
         ++Bp;
@@ -663,8 +682,8 @@ KRansEncR6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uin
         New = (Bp >= 0 && ((Pl >> Bp) & 1u)) ? V6Pop(QLo, QHi) : 0u;
         Cand |= New;
         const int Key2 = V6KeyS(Tb, S - 2, Last, JRf, Cand, New, Ex, Ref, KB0, KB1, KBJ);
-        const uint4 E2 = __ldg(&ETab[max(Key2, 0)]);
-        RansStepE(Key >= 0, E, X, WP, LtM);
+        const uint2 E2 = __ldg(&ETab[max(Key2, 0)]);
+        RansStepE6(Key >= 0, E, X, WP, LtM);
         Key = Key1;
         E = E1;
         Key1 = Key2;
@@ -672,11 +691,11 @@ KRansEncR6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uin
       }
       if (MaxL >= 1)
       {
-        RansStepE(Key >= 0, E, X, WP, LtM); // step 1
-        RansStepE(Key1 >= 0, E1, X, WP, LtM); // step 0
+        RansStepE6(Key >= 0, E, X, WP, LtM); // step 1
+        RansStepE6(Key1 >= 0, E1, X, WP, LtM); // step 0
       }
       else
-        RansStepE(Key >= 0, E, X, WP, LtM);
+        RansStepE6(Key >= 0, E, X, WP, LtM);
     }
     Pa = Pb;
     HasA = HasB;
@@ -711,7 +730,7 @@ V6KeyAt(const uint16_t* Keys, uint32_t KO, int S0, int Last, int S)
 loads are pipelined across rounds: the records two rounds ahead, the next round's first keys during this round, the
 table entries of a round's first steps at its start and the later steps' keys / entries a few steps ahead */
 __global__ void __launch_bounds__(128)
-KRansEncK6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
+KRansEncK6(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
            int NDepth, const uint64_t* Rec, const uint16_t* Keys)
 {
   constexpr int KD = 8, ED = 4;
@@ -752,7 +771,7 @@ KRansEncK6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uin
   int MLa = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(La + 1))) - 1;
   int MLb = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Lb + 1))) - 1;
   int Ka[KD], Kb[KD];
-  uint4 Ea[ED];
+  uint2 Ea[ED];
 #pragma unroll
   for (int J = 0; J < KD; ++J)
     Ka[J] = V6KeyAt(Keys, KOa, S0a, La, MLa - J);
@@ -779,9 +798,9 @@ KRansEncK6(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uin
     ++NRound;
     for (int S = MLa; S >= 0; --S)
     {
-      const uint4 En = __ldg(&ETab[max(Ka[ED], 0)]);
+      const uint2 En = __ldg(&ETab[max(Ka[ED], 0)]);
       const int Kn = V6KeyAt(Keys, KOa, S0a, La, S - KD);
-      RansStepE(Ka[0] >= 0, Ea[0], X, WP, LtM);
+      RansStepE6(Ka[0] >= 0, Ea[0], X, WP, LtM);
 #pragma unroll
       for (int J = 0; J + 1 < KD; ++J)
         Ka[J] = Ka[J + 1];

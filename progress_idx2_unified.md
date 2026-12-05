@@ -97,6 +97,19 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         instructions per key: frame setup ~77, steps + histogram ~100) is the irreducible part with this design;
         moving it into KEncode5 saves little. Rejected: interleaved (stride-32) key layout (KRecordV6 1146 us).
         OPEN: GPU v6 encode at k16-20 is 5-16% behind v5 (1.5-2.3% smaller output).
+        2026-12-05 (after the compaction): KEncode5 leaf groups in one compile-time pass per group size (the group's
+        max / min plane packed in bytes: no shared-memory reloads for the JR mask / MinP; KEncode5 L0 Nyx k20 1445 ->
+        1292 us), rANS table entries 16 -> 8 bytes (RansStepE6: the bound from F; KRansEncK6 -3..-6%). Streams
+        byte-identical (gpuident). vs m868 (results/uni/v6master_u8.txt): encode h 0.96/0.92/0.89/0.90, m 0.98/0.97/
+        0.96/0.97, n 0.99/0.96/0.91/0.87, s 0.98/0.99/0.92/0.93 (k6/12/16/20); decode 0.93-1.07 (noise +-4%).
+        Analysis (Nyx k20): v6 codes 77.6M symbols vs v5's 157M, with fewer warp-steps (1678 vs 2253 per warp), but
+        each costs 2x the cycles: KRansEncK6 is latency bound on its key loads (155 MB of keys come back from DRAM,
+        long-scoreboard 2.9 per issue vs 0.8 for KRansEncR, which derives its symbols; 16 warps per SM: one wave),
+        and KRecordV6's per-key work is ~4x KRecordV's per symbol (key derivation ~27%, owner search ~15%, frame
+        setup ~15%). Rejected: the round layout (a warp per rANS warp writes keys step-major in KRansEncK6's order:
+        KRecordV6R 1269 vs 912 us, 3.4 ms on SCALE, too few warps; KRansEncK6R only -9%), per-lane KRecordV6
+        (IDX2GPU_RECFLAT=0: faster only at Nyx k20). Next: keys depth-major across units (a round's keys contiguous:
+        staged in shared memory a round ahead, 1-byte records).
 - [~] U4. GPU encoder + decoder of the v1.2 (progressive) format.
   - [x] encoder (Source/Cuda/idx2GpuV12.{cuh,cpp,h}; idx2App --gpu): the v5 unit pipeline with the CPU layout
         (KEncode5 v5: node planes, tails), KCode12 (a block per unit: mode 0 counts the model sample's masks, mode 1

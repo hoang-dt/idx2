@@ -4712,6 +4712,66 @@ KRansGather(bfs_args B, const uint16_t* Words, const uint32_t* NWords, const uin
 /* Encoder v5: quantize a unit, its node planes to VAll, the tails to the scratch (Sizes[unit * MaxNP] = tail bits).
 V6: stream v6 (counts of the v6 symbols, joint refinement flags, tails without those bits); a template parameter so
 that the v5 instance is master's code (no v6 branches, registers or stack) */
+/* the leaf groups of a thread (2^LC leaves each, LPT >> LC groups): per group the largest plane of its leaves (-1:
+none) and the smallest plane of its significant leaves (99: none), one byte per group */
+template <int LC> __device__ __forceinline__ void
+LeafGroupPlanesT(const int (&Lv)[LPT], uint64_t& MaxP, uint64_t& MinP)
+{
+  MaxP = 0;
+  MinP = 0;
+#pragma unroll
+  for (int G = 0; G < (LPT >> LC); ++G)
+  {
+    int Mx = -1, Mn = 99;
+#pragma unroll
+    for (int C = 0; C < (1 << LC); ++C)
+    {
+      const int V = Lv[(G << LC) + C];
+      Mx = max(Mx, V);
+      Mn = V >= 0 ? min(Mn, V) : Mn;
+    }
+    MaxP |= uint64_t(uint8_t(int8_t(Mx))) << (8 * G);
+    MinP |= uint64_t(uint8_t(Mn)) << (8 * G);
+  }
+}
+
+__device__ __forceinline__ void
+LeafGroupPlanes(const int (&Lv)[LPT], int Lcp, uint64_t& MaxP, uint64_t& MinP)
+{
+  switch (Lcp)
+  {
+    case 0: LeafGroupPlanesT<0>(Lv, MaxP, MinP); break;
+    case 1: LeafGroupPlanesT<1>(Lv, MaxP, MinP); break;
+    case 2: LeafGroupPlanesT<2>(Lv, MaxP, MinP); break;
+    case 3: LeafGroupPlanesT<3>(Lv, MaxP, MinP); break;
+    default: LeafGroupPlanesT<4>(Lv, MaxP, MinP); break;
+  }
+}
+
+/* v6: the leaves whose plane is >= 1 and their group's plane (ParP: per group, a byte) */
+template <int LC> __device__ __forceinline__ uint32_t
+LeafEqMaskT(const int (&Lv)[LPT], uint64_t ParP)
+{
+  uint32_t M = 0;
+#pragma unroll
+  for (int K = 0; K < LPT; ++K)
+    if (Lv[K] >= 1 && Lv[K] == int(int8_t(uint8_t(ParP >> (8 * (K >> LC))))))
+      M |= 1u << K;
+  return M;
+}
+
+__device__ __forceinline__ uint32_t
+LeafEqMask(const int (&Lv)[LPT], int Lcp, uint64_t ParP)
+{
+  switch (Lcp)
+  {
+    case 0: return LeafEqMaskT<0>(Lv, ParP);
+    case 1: return LeafEqMaskT<1>(Lv, ParP);
+    case 2: return LeafEqMaskT<2>(Lv, ParP);
+    case 3: return LeafEqMaskT<3>(Lv, ParP);
+    default: return LeafEqMaskT<4>(Lv, ParP);
+  }
+}
 template <typename Real, bool V6 = false> __global__ void __launch_bounds__(256, 4)
 KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
          uint32_t* Cnt, uint32_t* CntW, int SigBytes, const int* List, const int* ListCnt, const Real* Dense, int DenseFirst)
@@ -5054,20 +5114,15 @@ Gathered:
   for (int K = 0; K < LPT; ++K)
     Lv[K] = ((Valid >> K) & 1) && M[K] ? 31 - __clz(M[K]) : -1;
   /* internal planes: leaf parents (groups of Ncp leaves of this thread), then the max of the children */
+  uint64_t GMax = ~uint64_t(0), GMin = 0; // per leaf group: the largest plane, the smallest significant plane
   if (H > 0)
   {
     const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1; // a power of two
     const int NL = max(0, min(LPT, NLeaves - Tid * LPT)), NG = (NL + Ncp - 1) >> Lcp;
     const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
+    LeafGroupPlanes(Lv, Lcp, GMax, GMin);
     for (int Gi = 0; Gi < NG; ++Gi)
-    {
-      int S = -1;
-#pragma unroll
-      for (int K = 0; K < LPT; ++K)
-        if ((K >> Lcp) == Gi)
-          S = max(S, Lv[K]);
-      Sig[PB + Gi] = int8_t(S);
-    }
+      Sig[PB + Gi] = int8_t(uint8_t(GMax >> (8 * Gi)));
   }
   __syncthreads();
   for (int Dp = H - 2; Dp >= 0; --Dp)
@@ -5094,15 +5149,8 @@ Gathered:
     return;
   /* v6: the leaves whose first refinement bit (bit plane - 1) goes into a joint symbol: plane == the parent's plane >= 1 */
   uint32_t JrM = 0;
-  if (V6 && Out.JR && H > 0)
-  {
-    const int Ncp = T.NChildren[H - 1], Lcp = __ffs(Ncp) - 1;
-    const int PB = T.NodeBase[H - 1] + ((Tid * LPT) >> Lcp);
-#pragma unroll
-    for (int K = 0; K < LPT; ++K)
-      if (Lv[K] >= 1 && Lv[K] == (H == 1 ? Root : int(Sig[PB + (K >> Lcp)])))
-        JrM |= 1u << K;
-  }
+  if (V6 && Out.JR && H > 0) // (the group's plane: GMax; H == 1: the root's, the same)
+    JrM = LeafEqMask(Lv, __ffs(T.NChildren[H - 1]) - 1, GMax);
   { // node planes
     const chunk_desc& Cd = Tb.Chunks[G.Chunk];
     int8_t* Vu = VAll + Cd.NodeBase + int64_t(G.Unit - Cd.UnitBase) * V5Stride(T);
@@ -5221,11 +5269,7 @@ Gathered:
         const uint32_t Ex = Valid & Gm, Msk = SigM & Gm;
         if constexpr (V6)
         {
-          int MinP = 99;
-#pragma unroll
-          for (int K = 0; K < LPT; ++K)
-            if ((K >> Lcp) == Gi && ((Msk >> K) & 1u))
-              MinP = min(MinP, Lv[K]);
+          const int MinP = int(uint8_t(GMin >> (8 * Gi))); // (the significant leaves of the group: Msk)
           const uint32_t ExG = Ex >> (Gi * Ncp);
           const int Last = v6::FrameLastStep(Ep, 0, ExG, Out.JR != 0, MinP, (Ex & ~Msk) != 0);
           Cn += Last < 0 ? 0 : Last + 1 - (__popc(ExG) == 1 ? 1 : 0);
@@ -8971,10 +9015,28 @@ struct codec_impl
       cudaGetDevice(&Dev);
       cudaDeviceGetAttribute(&NSMv, cudaDevAttrMultiProcessorCount, Dev);
     }
-    if (!EnsureRec())
+    if (!EnsureRec() || !ScanGS(S))
       return false;
+    if (!RecZeroed)
+      CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
+    static const bool V6NoHist = getenv("IDX2GPU_V6NOHIST") != nullptr; // (debug: KRecordV6 timing without the histogram)
+    if (V6)
+      return LaunchRecordV6(S, V6NoHist ? nullptr : DHist6, NeedKeys);
+    const size_t Sm = HistN * 4 + TS;
+    CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
+    static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
+    const int Batch = 1; // (32 units per grab: one warp got 32 dense coarse units, 0.6 ms at 1e-2)
+    KRecordV<<<unsigned(NSMv), 1024, Sm, S>>>(BfsArgs(), DHist, DGS, DRec, DRecCtr, Batch, NoHist);
+    CK(cudaGetLastError());
+    return true;
+  }
+  /* every unit's first record of each depth (unless the fused tail computed them): GS[0] = 0, GS[i + 1] = the
+  inclusive sum of NFu (depth-major) */
+  bool ScanGS(cudaStream_t S)
+  {
+    const int NU = Plan.Desc.NUnits;
     if (!GSReady)
-    { // every unit's first record of each depth: GS[0] = 0, GS[i + 1] = the inclusive sum of NFu (depth-major)
+    {
       const int Nn = NU * NFuDepths;
       size_t Need = 0;
       cub::DeviceScan::InclusiveSum(nullptr, Need, DNFu, DGS + 1, Nn);
@@ -8989,17 +9051,6 @@ struct codec_impl
       cub::DeviceScan::InclusiveSum(DCubTmp, Tb, DNFu, DGS + 1, Nn, S);
     }
     GSReady = false;
-    if (!RecZeroed)
-      CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
-    static const bool V6NoHist = getenv("IDX2GPU_V6NOHIST") != nullptr; // (debug: KRecordV6 timing without the histogram)
-    if (V6)
-      return LaunchRecordV6(S, V6NoHist ? nullptr : DHist6, NeedKeys);
-    const size_t Sm = HistN * 4 + TS;
-    CK(cudaFuncSetAttribute(KRecordV, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Sm)));
-    static const int NoHist = getenv("IDX2GPU_NOHIST") ? atoi(getenv("IDX2GPU_NOHIST")) : 0; // debug: timing only
-    const int Batch = 1; // (32 units per grab: one warp got 32 dense coarse units, 0.6 ms at 1e-2)
-    KRecordV<<<unsigned(NSMv), 1024, Sm, S>>>(BfsArgs(), DHist, DGS, DRec, DRecCtr, Batch, NoHist);
-    CK(cudaGetLastError());
     return true;
   }
   cudaEvent_t EvScal = nullptr; // Compress: the container scalars are read
@@ -9527,7 +9578,7 @@ struct codec_impl
   unsigned* DHist6 = nullptr;  // encoder: histogram by compact key
   uint16_t* DCum6 = nullptr;   // encoder: frequencies (256 per context)
   uint8_t* DPres6 = nullptr;   // encoder: context present
-  uint4* DETab6 = nullptr;     // encoder: KRansEncR6 entries by compact key
+  uint2* DETab6 = nullptr;     // encoder: KRansEncR6 / K6 entries by compact key (RansStepE6)
   uint32_t* DLen6 = nullptr;   // encoder: serialized table lengths (bits)
   uint64_t* DTabOff6 = nullptr; // encoder: their offsets
   uint32_t* DOff6 = nullptr;   // decoder: per context cumulative | LUT offsets
@@ -9547,7 +9598,7 @@ struct codec_impl
     CK(cudaMalloc(&DHist6, size_t(v6::NHKeys) * 4));
     CK(cudaMalloc(&DCum6, size_t(v6::NCtx) * 256 * 2));
     CK(cudaMalloc(&DPres6, v6::NCtx));
-    CK(cudaMalloc(&DETab6, size_t(v6::NHKeys) * 16));
+    CK(cudaMalloc(&DETab6, size_t(v6::NHKeys) * 8));
     CK(cudaMalloc(&DLen6, size_t(v6::NCtx) * 4));
     CK(cudaMalloc(&DTabOff6, size_t(v6::NCtx) * 8));
     CK(cudaMalloc(&DOff6, size_t(v6::NCtx) * 4));
