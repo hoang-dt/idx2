@@ -10170,7 +10170,8 @@ struct codec_impl
       /* extra LUT bits per kind of context, most generous first: leaf d contexts (most of the steps), M and leaf S,
       the others (internal nodes); 8 bits at most */
       static const int Ext[][3] = { { 3, 2, 1 }, { 2, 2, 1 }, { 2, 1, 1 }, { 2, 1, 0 }, { 2, 0, 0 }, { 1, 1, 0 }, { 1, 0, 0 },
-                                    { 0, 0, 0 } };
+                                    { 1, 0, -1 }, { 0, 0, -1 }, { 0, -1, -2 }, { -1, -1, -2 }, { -2, -2, -3 } };
+      constexpr int NExt = int(sizeof(Ext) / sizeof(Ext[0]));
       auto Kind = [](int Cx) -> int {
         if (Cx < dset::NM)
           return 1;
@@ -10186,14 +10187,14 @@ struct codec_impl
           ++B;
         return std::max(1, std::min(B + Ext[K][Kind(Cx)], 8));
       };
-      int Choice = 7;
-      for (int K = 0; K < 8; ++K)
+      int Choice = NExt - 1;
+      for (int K = 0; K < NExt; ++K)
       {
         long Tot = 0;
         for (int Cx = 0; Cx < NC; ++Cx)
           if (DCumN[Cx] > 0)
             Tot += std::max(8L, 1L << LbOf(Cx, K));
-        if (Tot <= Budget || K == 7)
+        if (Tot <= Budget || K == NExt - 1)
         {
           Choice = K;
           break;
@@ -10269,8 +10270,19 @@ struct codec_impl
     }
     const int WPB = WPBEnv ? WPBEnv : std::min(32, std::max(4, (NChains + NSM - 1) / NSM));
     if (DSet)
+    {
+#if defined(IDX2GPU_VDSTAT)
+      unsigned long long Z4[4] = {};
+      cudaMemcpyToSymbol(GVDStat, Z4, sizeof(Z4));
+#endif
       (DecTabs6.InShared ? KBfsD<true> : KBfsD<false>)<<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(
         Ba, DecTabs6);
+#if defined(IDX2GPU_VDSTAT)
+      cudaMemcpyFromSymbol(Z4, GVDStat, sizeof(Z4));
+      fprintf(stderr, "KBfsD: decodes %llu, search iterations %.4f per decode\n", Z4[0],
+              double(Z4[1]) / double(std::max(1ull, Z4[0])));
+#endif
+    }
     else if (DecTabs6.InShared)
       KBfs6<true><<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
     else

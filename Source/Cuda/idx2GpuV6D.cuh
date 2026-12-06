@@ -10,6 +10,9 @@ ahead). Decoder: ParseModel6 (set D: tables end at their last symbol with a freq
 ------------------------------------------------------------------------------------------------ */
 
 constexpr int VDHistWords = (dset::NKeys + 1) / 2;
+#if defined(IDX2GPU_VDSTAT)
+__device__ unsigned long long GVDStat[4]; // (debug: KBfsD decodes, CDF search iterations)
+#endif
 
 /* one count of key K: 16-bit counters, two per word in shared memory; a carry out of a counter goes to Hist */
 __device__ __forceinline__ void
@@ -427,14 +430,33 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
       const uint32_t Slot = X & ((1u << RansQ) - 1u);
       const uint16_t* Cc = Cm + (O & 0xFFFFu);
       S = Lut[((O >> 13) & 0xFFF8u) + (Slot >> (RansQ - 1 - int(O >> 29)))];
-      uint32_t Ca = Cc[S], Cb = Cc[S + 1];
-      while (Cb <= Slot)
+      /* the guess and the next 3 boundaries at once: no load chain unless the slot is more than 3 symbols past the
+      guess. A boundary counts only after the ones before it (Cum[N] = 2^RansQ > the slot: the loads past a table's end
+      never count) */
+      const uint32_t C0 = Cc[S], C1 = Cc[S + 1], C2 = Cc[S + 2], C3 = Cc[S + 3];
+#if defined(IDX2GPU_VDSTAT)
+      const uint32_t S0 = S;
+#endif
+      const bool G1 = C1 <= Slot, G2 = G1 && C2 <= Slot, G3 = G2 && C3 <= Slot;
+      const uint32_t N = uint32_t(G1) + uint32_t(G2) + uint32_t(G3);
+      S += N;
+      uint32_t Ca = N == 0 ? C0 : N == 1 ? C1 : N == 2 ? C2 : C3;
+      uint32_t Cb = N == 0 ? C1 : N == 1 ? C2 : C3;
+      if (N == 3)
       {
-        ++S;
-        Ca = Cb;
         Cb = Cc[S + 1];
+        while (Cb <= Slot)
+        {
+          ++S;
+          Ca = Cb;
+          Cb = Cc[S + 1];
+        }
       }
       X = (Cb - Ca) * (X >> RansQ) + Slot - Ca;
+#if defined(IDX2GPU_VDSTAT)
+      atomicAdd(&GVDStat[0], 1ull);
+      atomicAdd(&GVDStat[1], (unsigned long long)(S - S0));
+#endif
     }
     return S;
   };
