@@ -284,16 +284,33 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
   }
 }
 
+/* the key base (-1: never occurs) and the symbol bits of context Cx of the per-plane masks or of set D */
+__host__ __device__ __forceinline__ int
+V6SetBase(int DSet, int Cx, int* Bits)
+{
+  if (DSet)
+    return dset::KeyBase(Cx, Bits);
+  *Bits = v6::CtxBits(Cx);
+  return v6::HKeyBase(Cx);
+}
+
+__host__ __device__ __forceinline__ int
+V6SetNCtx(int DSet)
+{
+  return DSet ? dset::NCtx : v6::NCtx;
+}
+
 /* encoder model, one warp per context: the stored table (normalized 12-bit frequencies, KNormFreq's rule) or the
 default model (Prior, + patches: the symbols it lacks get frequency 1, taken from its most frequent symbol), whichever
 codes the context's symbols with fewer bits (tables included). Out: the chosen frequencies (Fq, 256 per context), the
 choice (Pres: 0 absent, 1 default, 2 stored), the KRansEncR6 entries by compact key, the serialized bits (Len). */
 __global__ void __launch_bounds__(32)
 KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* Pres, uint2* ETab, uint32_t* Len,
-           int UsePrior)
+           int UsePrior, int DSet = 0)
 {
   const int Cx = blockIdx.x, Lane = threadIdx.x;
-  const int KB = v6::HKeyBase(Cx);
+  int CBits;
+  const int KB = V6SetBase(DSet, Cx, &CBits);
   uint16_t* Fo = Fq + size_t(Cx) * 256;
   if (KB < 0)
   { // never occurs: not serialized
@@ -304,7 +321,7 @@ KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* P
     }
     return;
   }
-  const int N = 1 << v6::CtxBits(Cx);
+  const int N = 1 << CBits;
   unsigned C[8];
   int F[8], Fd[8];
   uint64_t Tot = 0;
@@ -463,18 +480,39 @@ KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* P
 /* the tables' offsets (exclusive scan of the lengths), the zeroed output words, the size in bytes (-1: overflow).
 One block. */
 __global__ void __launch_bounds__(1024)
-KTabScan6(const uint32_t* Len, uint64_t* Off, uint32_t* Out, int TabCapWords, int* Bytes)
-{
+KTabScan6(const uint32_t* Len, uint64_t* Off, uint32_t* Out, int TabCapWords, int* Bytes, int DSet = 0,
+          const uint8_t* Pres = nullptr)
+{ // set D: Bytes[1] = MaxPs (the largest smallest-Ps of the contexts present); the region starts with gamma(MaxPs + 1)
+  // and holds only the contexts whose smallest Ps is <= MaxPs
   __shared__ uint64_t Sm64[32];
   __shared__ uint64_t STot;
+  __shared__ int SMax;
+  const int NC = V6SetNCtx(DSet);
   uint64_t Carry = 0;
-  for (int I0 = 0; I0 < v6::NCtx; I0 += blockDim.x)
+  int MaxPs = 99;
+  if (DSet)
+  {
+    if (threadIdx.x == 0)
+      SMax = 0;
+    __syncthreads();
+    int M = 0;
+    for (int I = threadIdx.x; I < NC; I += blockDim.x)
+      if (Pres[I])
+        M = max(M, dset::CtxMinPs(I));
+    atomicMax(&SMax, M);
+    __syncthreads();
+    MaxPs = SMax;
+    Carry = uint64_t(GammaLen(uint32_t(MaxPs + 1)));
+    if (threadIdx.x == 0)
+      Bytes[1] = MaxPs;
+  }
+  for (int I0 = 0; I0 < NC; I0 += blockDim.x)
   {
     const int I = I0 + threadIdx.x;
-    const uint64_t V = I < v6::NCtx ? uint64_t(Len[I]) : 0;
+    const uint64_t V = (I < NC && (!DSet || dset::CtxMinPs(I) <= MaxPs)) ? uint64_t(Len[I]) : 0;
     uint64_t Tt;
     const uint64_t E = BlockExcl64(V, &Tt, Sm64);
-    if (I < v6::NCtx)
+    if (I < NC)
       Off[I] = Carry + E;
     Carry += Tt;
   }
@@ -494,18 +532,22 @@ KTabScan6(const uint32_t* Len, uint64_t* Off, uint32_t* Out, int TabCapWords, in
 table) */
 __global__ void __launch_bounds__(256)
 KTabWrite6(const uint16_t* Fq, const uint8_t* Pres, const uint64_t* Off, uint32_t* Out, const int* Bytes,
-           const uint16_t* Prior)
+           const uint16_t* Prior, int DSet = 0)
 {
   const int Cx = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), Lane = threadIdx.x & 31;
-  const int KB = Cx < v6::NCtx ? v6::HKeyBase(Cx) : -1;
-  if (Cx >= v6::NCtx || *Bytes < 0 || KB < 0 || !Pres[Cx])
+  const int NC = V6SetNCtx(DSet);
+  if (DSet && Cx == 0 && Lane == 0 && Bytes[0] >= 0)
+    OrBits(Out, 0, GammaCode(uint32_t(Bytes[1] + 1)), GammaLen(uint32_t(Bytes[1] + 1))); // (MaxPs)
+  int CBits = 0;
+  const int KB = Cx < NC ? V6SetBase(DSet, Cx, &CBits) : -1;
+  if (Cx >= NC || *Bytes < 0 || KB < 0 || !Pres[Cx] || (DSet && dset::CtxMinPs(Cx) > Bytes[1]))
     return;
   const uint64_t P0 = Off[Cx];
   const bool Def = Pres[Cx] == 1;
   if (Lane == 0)
     OrBits(Out, P0, Def ? 1u : 3u, 2); // present, then stored (1) / default (0)
   const uint16_t* Fo = Fq + size_t(Cx) * 256;
-  const int N = 1 << v6::CtxBits(Cx);
+  const int N = 1 << CBits;
   uint32_t M[8];
   int Nz = 0;
 #pragma unroll
@@ -1028,6 +1070,8 @@ struct v6_dec_tabs
   const uint8_t* Lut;   // packed
   int CumN, LutN;       // entries
   int InShared;         // copied to shared memory by KBfs6
+  int NCtx;             // contexts (v6::NCtx, dset::NCtx)
+  const uint8_t* LB;    // set D: the LUT bits per context (the tables end at their last symbol with a frequency)
 };
 
 /* decoder: KBfs<true> with v6 frames (one step per plane; see idx2V6.h). Sh: the tables are copied to shared

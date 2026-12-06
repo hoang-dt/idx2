@@ -195,6 +195,49 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
   - [ ] Encode stays 0.88-0.99 of v5 at 2^-12 .. 2^-20 (KRecordV6: ~2x v5's instructions per frame, integer-ALU bound,
         IPC 2.8): closing it needs a cheaper symbol derivation (a format change) or a different symbol pipeline.
   - [ ] Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
+- [~] U8. Close the GPU encode gap with a format change (user, 2026-12-05: "close the encoder gap without making the
+      file size larger more than 2%"). Target: GPU progressive-off encode >= 0.95x of master v5 at all 36 points, size
+      <= +2% vs the current v6 (same PSNR), decode still >= 0.95x of v5; CPU and GPU both encode / decode the stream.
+      Kernel gap (nsys, v6 7efef35 - m868 v5, us): Hurricane 2^-16 +152 (KRecordV6 +91, rANS +27, KEncode5 +20),
+      2^-20 +231 (+126, +48), Nyx 2^-20 +572 (+419, +67, KEncode5 +89), SCALE 2^-18 +748 (+368, +196, +195).
+      The v6 per-plane masks need a per-step key derivation (~4x v5's per-symbol work in KRecordV6, keys read back
+      from DRAM by the rANS kernel); v5's per-child d symbols are derived once per frame into a 64-bit record.
+  - [~] Study (Source/Core/idx2V6Study.inc, -DIDX2V6_STUDY, bench/uni/study6.sh; static per-file models on the CPU
+        v6 units, + stored-table bits): symbol schemes vs A = v6. Nyx 2^-12: B0 (v5 symbols) +1.06% of the stream;
+        B3 (v5 + d context (Z: a d = 0 earlier, the previous d) + every leaf's first refinement bit joint with its d,
+        alphabet 64) +0.05% (symbols only +0.37%); H1r (joint mask of the children at Ps, split mask of the rest, d,
+        refinement mask) -0.07%.
+        Full sweep (results/uni/study6c.txt, symbols only, % of the v6 stream; max over 36 points): B0 6.5 (SCALE
+        2^-4), B4 4.6, B7 (+ split mask context by existing children) 1.9, B9 (+ the number of significant children)
+        1.7 (Miranda 2^-12..2^-20: 1.1-1.7, others <= 0.6), B10 (B9 + leaf signs joint with d, previous sign context)
+        0.6, H1r 1.35 (Nyx 2^-4; Miranda <= 0.74). Compact contexts (study6d: GPU budget ~30K histogram keys, 64-bit
+        records): Ps classes (exact to 15, then 4 wide) cost nothing (C4 = C2), Ps buckets +0.4..0.5 (C5); six
+        Z / previous-d combinations instead of ten +0.1; a partial-node flag instead of the existing-children count
+        +0.1. C6 (compact) max 1.93 (Miranda), C7 (C6 + signs) max 1.13 (Nyx 2^-4), Miranda <= 0.78.
+  - [x] Scheme: H1 family (study6e/6f): H1d (+ |M0| in the d context) max 1.19 (Nyx 2^-4); joint S|F for leaves (one
+        8-bit symbol: the significant others and the refinement bits of M0) is smaller still: H1j max 0.64 (it captures
+        their correlation); H1l (H1j, |M0| in 2 buckets) max 0.67 fits the GPU histogram (43152 keys). Without the
+        previous d for internal nodes (H1k) +0.1..0.3: kept.
+  - [x] Symbol set D (idx2V6.h dset, header Flags bit 1; IDX2V6_DSET=1 CPU, IDX2GPU_V6D=1 GPU, defaults off for now):
+        per frame M (children at Ps, over Ex), S (the significant others over R; leaves | refinement bits of M0 <<
+        |R|), d (Ps >= 2, per significant other: Ps - 1 - Pc, leaves 2 d + r) at fixed steps of the round (M 0, S 1,
+        d 2 + j). Default model: bench/uni/v6trainD.sh (CPU encoder, IDX2V6_HIST dumps, 26 training fields x k 6..24
+        step 3) + bench/uni/v6priord.py -> Source/Core/idx2V6PriorD.cpp. Model region: gamma(MaxPs + 1), only contexts
+        with smallest Ps <= MaxPs. CPU: EncodeUnit / decoder lanes / model over a symbol-set descriptor (symset).
+        GPU: KEncode5<2>, KRecordD (9-byte records: Hc, Ps, NEx, M, S, 6 d + a byte), KRansEncD (keys from the record,
+        entries one round ahead), KNormFreq6 / KTabScan6 / KTabWrite6 over the set (MaxPs header), ParseModel6 (set D:
+        tables truncated after the last symbol with a frequency, LUT bits per context), KBfsD.
+        Checks: bench/uni/dtest.sh (CPU, both sets: identical decodes, sizes), xtest.sh with IDX2GPU_V6D=1
+        IDX2V6_DSET=1 (CPU <-> GPU: 132-292 dB).
+        Sizes vs v6 (CPU streams, 36 points): -0.0..+1.03% (Miranda 2^-14 the largest).
+        Steps on the way: first version (contiguous per-lane sequence, 16-byte records, F apart): GPU 2x v5 per kernel
+        (KRansEncD 714M instructions vs 275M; decoder tables not in shared memory); fixed steps (static entry slots):
+        KRansEncD 1292 -> 748 us, KBfsD 2219 -> 1471 (Nyx 2^-20); joint S|F + 9-byte records: KRecordD 671 -> 500,
+        KBfsD -> 1374. Rejected: KBfsD with the 5 previous-d tables loaded per frame (select chains: slower).
+        GPU vs m868 (v6master.sh, 20 points): encode 0.939 (Nyx 2^-20) .. 1.004, decode 0.906 (SCALE 2^-16) .. 1.153;
+        sizes vs v5 -1.27..-8.89%.
+  - [ ] Nyx 2^-20 encode (KEncode5 +130 us, KRansEncD +70, KRecordD +66, KRansGather +37 vs v5) and the decoder
+        (KBfsD 1374 vs KBfs 1057 at Nyx 2^-20); CPU set-D speed; make set D the default, PR figures.
 
 ## Log
 - 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,

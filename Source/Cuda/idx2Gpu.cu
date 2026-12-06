@@ -15,6 +15,7 @@ Compressed buffer: [header][exponent per unit (u8)][size width per (chunk, plane
 #include "../Core/idx2Plan.h"
 #include "../Core/idx2V6.h"
 namespace v6 = idx2v6;
+namespace dset = idx2v6::dset;
 
 #include <cub/cub.cuh>
 #include <cuda/functional>
@@ -4772,10 +4773,11 @@ LeafEqMask(const int (&Lv)[LPT], int Lcp, uint64_t ParP)
     default: return LeafEqMaskT<4>(Lv, ParP);
   }
 }
-template <typename Real, bool V6 = false> __global__ void __launch_bounds__(256, 4)
+template <typename Real, int VM = 0> __global__ void __launch_bounds__(256, 4)
 KEncode5(const Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, enc_out Out, int8_t* VAll,
          uint32_t* Cnt, uint32_t* CntW, int SigBytes, const int* List, const int* ListCnt, const Real* Dense, int DenseFirst)
-{ // Dense: the level's detail coefficients unit-major (raster over the subband grid), unit u at (u - DenseFirst) * leaves // List: the blocks (Bk * NSub + Sub) to code (the others are empty, written by KListEnc); block i codes List[i] // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
+{ // VM: 0 stream v5, 1 v6 (per-plane masks), 2 v6 with symbol set D (idx2V6.h dset)
+  constexpr bool V6 = VM >= 1, VD = VM == 2; // Dense: the level's detail coefficients unit-major (raster over the subband grid), unit u at (u - DenseFirst) * leaves // List: the blocks (Bk * NSub + Sub) to code (the others are empty, written by KListEnc); block i codes List[i] // dynamic shared memory: [Sig: SigBytes][the weighted coefficients by leaf index (padded)]
   extern __shared__ unsigned char SmemRaw[];
   int8_t* Sig = (int8_t*)SmemRaw;
   Real* Vs = (Real*)(SmemRaw + SigBytes);
@@ -5148,8 +5150,8 @@ Gathered:
   if (Out.Stop == 3)
     return;
   /* v6: the leaves whose first refinement bit (bit plane - 1) goes into a joint symbol: plane == the parent's plane >= 1 */
-  uint32_t JrM = 0;
-  if (V6 && Out.JR && H > 0) // (the group's plane: GMax; H == 1: the root's, the same)
+  uint32_t JrM = 0; // (set D: every leaf with plane >= 1 when H > 0, tested on the planes)
+  if (!VD && V6 && Out.JR && H > 0) // (the group's plane: GMax; H == 1: the root's, the same)
     JrM = LeafEqMask(Lv, __ffs(T.NChildren[H - 1]) - 1, GMax);
   { // node planes
     const chunk_desc& Cd = Tb.Chunks[G.Chunk];
@@ -5167,7 +5169,7 @@ Gathered:
       for (int K = 0; K < LPT; ++K)
       {
         uint32_t Bv = uint32_t(uint8_t(int8_t(Lv[K])));
-        if ((JrM >> K) & 1u)
+        if (VD ? Lv[K] >= 1 : ((JrM >> K) & 1u) != 0)
           Bv |= 0x40u | (((M[K] >> (Lv[K] - 1)) & 1u) << 5);
         W[K >> 2] |= Bv << (8 * (K & 3));
       }
@@ -5210,7 +5212,22 @@ Gathered:
               Msk |= 1u << C;
           }
         }
-        if constexpr (V6)
+        if constexpr (VD)
+        { // set D: M0 (> 1 existing child), the significant others (Ep >= 1), their d (Ep >= 2)
+          uint32_t M0 = 0;
+          for (int C = 0; C < Nc; ++C)
+            M0 |= uint32_t(((Ex >> C) & 1u) && Vc[C] == Ep) << C;
+          const uint32_t R = Ex & ~M0;
+          const int HM = __popc(Ex) >= 2 ? 1 : 0, HS = (R && Ep >= 1) ? 1 : 0, Nd = Ep >= 2 ? __popc(Msk & R) : 0;
+          const int Ns = HM + HS + Nd, Sp = Nd ? 2 + Nd : HS ? 2 : HM; // (symbols, steps)
+          Cn += Ns;
+          ++Fr;
+          Mxd = max(Mxd, Sp);
+          MxD = max(MxD, Sp);
+          St += Sp;
+          continue;
+        }
+        else if constexpr (V6)
         { // v6: one symbol per plane while a candidate is left (the single child's mask at Ps is implied)
           int MinP = 99;
           bool Ins = false;
@@ -5267,7 +5284,21 @@ Gathered:
           continue;
         const uint32_t Gm = ((1u << Ncp) - 1u) << (Gi * Ncp);
         const uint32_t Ex = Valid & Gm, Msk = SigM & Gm;
-        if constexpr (V6)
+        if constexpr (VD)
+        { // set D: M0, the significant others, their d (Ep >= 2), the refinement bits of M0 (Ep >= 1)
+          const uint32_t ExG = Ex >> (Gi * Ncp), M0 = (EqM & Ex) >> (Gi * Ncp), R = ExG & ~M0;
+          const uint32_t SR = (Msk >> (Gi * Ncp)) & R;
+          const int HM = __popc(ExG) >= 2 ? 1 : 0, HS = Ep >= 1 ? 1 : 0; // (S with the refinement bits of M0)
+          const int Nd = Ep >= 2 ? __popc(SR) : 0;
+          const int Ns = HM + HS + Nd, Sp = Nd ? 2 + Nd : HS ? 2 : HM; // (symbols, steps)
+          Cn += Ns;
+          ++Fr;
+          Mxd = max(Mxd, Sp);
+          MxD = max(MxD, Sp);
+          St += Sp;
+          continue;
+        }
+        else if constexpr (V6)
         {
           const int MinP = int(uint8_t(GMin >> (8 * Gi))); // (the significant leaves of the group: Msk)
           const uint32_t ExG = Ex >> (Gi * Ncp);
@@ -5300,7 +5331,7 @@ Gathered:
     /* one scan: symbol counts and tail bits (sign + bits below the MSB per significant leaf) */
 #pragma unroll
     for (int K = 0; K < LPT; ++K)
-      Nb += Lv[K] >= 0 ? 1 + Lv[K] - int((JrM >> K) & 1u) : 0;
+      Nb += VD ? (H > 0 ? Lv[K] + (Lv[K] < 1 ? 1 : 0) : 1 + Lv[K]) : Lv[K] >= 0 ? 1 + Lv[K] - int((JrM >> K) & 1u) : 0;
     Fr = __reduce_add_sync(0xFFFFFFFFu, unsigned(Fr));
     Mxd = __reduce_max_sync(0xFFFFFFFFu, unsigned(Mxd));
     St = __reduce_add_sync(0xFFFFFFFFu, unsigned(St));
@@ -5348,7 +5379,7 @@ Gathered:
   for (int K = 0; K < LPT; ++K)
     if (Lv[K] >= 0)
     { // sign, then the bits below the MSB (v6: below the first refinement bit when a joint symbol carries it)
-      const int E = Lv[K] - int((JrM >> K) & 1u);
+      const int E = VD ? Lv[K] - (H > 0 && Lv[K] >= 1 ? 1 : 0) : Lv[K] - int((JrM >> K) & 1u);
       const uint32_t Mant = M[K] & ((1u << E) - 1u);
       PutRun(Tw, Pw, ((Neg >> K) & 1u) | (Mant << 1), 1 + E);
       Pw += 1 + E;
@@ -6690,6 +6721,7 @@ BuildZSched(int N, bool Fwd, std::vector<int>* Start, std::vector<int>* Ops)
 }
 
 #include "idx2GpuV6.cuh"
+#include "idx2GpuV6D.cuh"
 #include "idx2GpuV12.cuh"
 
 /* (v1.2) exact range and the sum of every 1021st value (the CPU encoder's centre sample): per block partials
@@ -8160,8 +8192,9 @@ struct codec_impl
     const double Thr = 0.999 * (1.0 - Rd) * std::ldexp(1.0, Hdr.Cut);
     if (Band == 0)
     {
-      CK(cudaFuncSetAttribute(KEncode5<Real, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
-      CK(cudaFuncSetAttribute(KEncode5<Real, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
       if (!DList)
       {
         CK(cudaMalloc(&DList, size_t(std::max(1, Plan.Desc.NUnits)) * 4));
@@ -8194,7 +8227,7 @@ struct codec_impl
     Eo.NFuDepths = NFuDepths;
     static const int E5Stop = getenv("IDX2GPU_E5STOP") ? atoi(getenv("IDX2GPU_E5STOP")) : 0; // debug (timing only)
     Eo.Stop = E5Stop;
-    (Eo.V6 ? KEncode5<Real, true> : KEncode5<Real, false>)<<<unsigned(NBlk), BS, SmE, SE>>>(
+    (Eo.V6 == 2 ? KEncode5<Real, 2> : Eo.V6 ? KEncode5<Real, 1> : KEncode5<Real, 0>)<<<unsigned(NBlk), BS, SmE, SE>>>(
       (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List,
       DBandCnt + Band, (const Real*)DDenseL[L], EncDenseFirst[L]);
     CK(cudaGetLastError());
@@ -8220,8 +8253,9 @@ struct codec_impl
       if (std::is_same<Real, df64>::value && Hdr.Cut > -120 && Hdr.Cut < 120) // KEncode5's QG layout
         SmE = size_t(SigBytes) + 4 * (size_t(Plan.Desc.MaxLeaves) + Plan.Desc.MaxLeaves / 32 + 32) +
               4 * (size_t(Plan.Desc.MaxLeaves) / 32 + 1);
-      CK(cudaFuncSetAttribute(KEncode5<Real, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
-      CK(cudaFuncSetAttribute(KEncode5<Real, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
+      CK(cudaFuncSetAttribute(KEncode5<Real, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmE)));
       const int* List = nullptr;
       const int* ListCnt = nullptr;
       const double Rd = Plan.Desc.Rounding64 / 64.0;
@@ -8256,7 +8290,7 @@ struct codec_impl
       Eo.NFuDepths = NFuDepths;
       static const int E5Stop = getenv("IDX2GPU_E5STOP") ? atoi(getenv("IDX2GPU_E5STOP")) : 0; // debug (timing only)
       Eo.Stop = E5Stop;
-      (Eo.V6 ? KEncode5<Real, true> : KEncode5<Real, false>)<<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
+      (Eo.V6 == 2 ? KEncode5<Real, 2> : Eo.V6 ? KEncode5<Real, 1> : KEncode5<Real, 0>)<<<unsigned(NBk * La.NSub), BS, SmE, S>>>(
         (const Real*)Levels[L], Tables(), La, Hdr.Cut, Rd, Eo, DV, DCnt, DCnt + Plan.Desc.NUnits, SigBytes, List, ListCnt,
         LvEncDense[L] ? (const Real*)DDenseL[L] : nullptr, EncDenseFirst[L]);
       CK(cudaGetLastError());
@@ -9088,6 +9122,21 @@ struct codec_impl
     if (!RecZeroed)
       CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
     static const bool V6NoHist = getenv("IDX2GPU_V6NOHIST") != nullptr; // (debug: KRecordV6 timing without the histogram)
+    if (V6D)
+    { // set D: the 16-byte records and the histogram (no keys)
+      if (RecDCap < RecCap)
+      {
+        cudaFree(DRecD);
+        RecDCap = RecCap;
+        CK(cudaMalloc(&DRecD, RecDCap * 9 + 64)); // (8-byte records, then a byte per record)
+      }
+      const size_t SmD = V6Pad16(size_t(VDHistWords) * 4) + V6Pad16(sizeof(v6_bits)) + TS;
+      CK(cudaFuncSetAttribute(KRecordD, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmD)));
+      KRecordD<<<unsigned(NSMv), 1024, SmD, S>>>(BfsArgs(), V6NoHist ? nullptr : DHist6, DGS, DRecD,
+                                                  (uint8_t*)(DRecD + RecDCap), DRecCtr);
+      CK(cudaGetLastError());
+      return true;
+    }
     if (V6)
       return LaunchRecordV6(S, V6NoHist ? nullptr : DHist6, NeedKeys);
     const size_t Sm = HistN * 4 + TS;
@@ -9151,7 +9200,7 @@ struct codec_impl
       CK(cudaMalloc(&DTabStage, TabStageCap));
     }
     if (!DTabBytes)
-      CK(cudaMalloc(&DTabBytes, 4));
+      CK(cudaMalloc(&DTabBytes, 8)); // (bytes, set D: MaxPs)
     cudaStream_t ST = S;
     if (SEnc)
     { // one block: on the coder stream, off the critical path (joined by Compress before KTailModel)
@@ -9166,9 +9215,10 @@ struct codec_impl
     }
     if (V6)
     {
-      KTabScan6<<<1, 1024, 0, ST>>>(DLen6, DTabOff6, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
-      KTabWrite6<<<unsigned((v6::NCtx + 7) / 8), 256, 0, ST>>>(DCum6, DPres6, DTabOff6, (uint32_t*)DTabStage, DTabBytes,
-                                                                DPrior6);
+      KTabScan6<<<1, 1024, 0, ST>>>(DLen6, DTabOff6, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes, V6D ? 1 : 0,
+                                    DPres6);
+      KTabWrite6<<<unsigned((V6SetNCtx(V6D) + 7) / 8), 256, 0, ST>>>(DCum6, DPres6, DTabOff6, (uint32_t*)DTabStage,
+                                                                      DTabBytes, V6D ? DPriorD : DPrior6, V6D ? 1 : 0);
     }
     else
       KTables<<<1, 1024, 0, ST>>>(DCum, DPres, (uint32_t*)DTabStage, int(TabStageCap / 4), DTabBytes);
@@ -9183,10 +9233,11 @@ struct codec_impl
     { // the records, the histogram, the model and its tables, all on the device
       if (!SetupV6())
         return false;
-      CK(cudaMemsetAsync(DHist6, 0, size_t(v6::NHKeys) * 4, S));
+      CK(cudaMemsetAsync(DHist6, 0, size_t(V6D ? dset::NKeys : v6::NHKeys) * 4, S));
       if (!LaunchRecordV(S))
         return false;
-      KNormFreq6<<<v6::NCtx, 32, 0, S>>>(DHist6, DPrior6, DCum6, DPres6, DETab6, DLen6, V6Prior);
+      KNormFreq6<<<V6SetNCtx(V6D), 32, 0, S>>>(DHist6, V6D ? DPriorD : DPrior6, DCum6, DPres6, DETab6, DLen6, V6Prior,
+                                                V6D ? 1 : 0);
       DevTab = true;
       if (!LaunchTables(S))
         return false;
@@ -9268,7 +9319,7 @@ struct codec_impl
       { // the frames from the node planes: lists per (warp, depth), records, histogram (no recorded symbols)
         if (!PreRec && !LaunchRecordV(S, Tot))
           return false;
-        if (PreRec && V6 && V6Keys && Tot > KeyCap6 && !LaunchRecordV6(S, nullptr, Tot))
+        if (PreRec && V6 && !V6D && V6Keys && Tot > KeyCap6 && !LaunchRecordV6(S, nullptr, Tot))
           return false; // (the keys did not fit: records and keys again)
       }
       else if (OldRec)
@@ -9365,7 +9416,10 @@ struct codec_impl
       bfs_args Ba = BfsArgs();
       Ba.Carry = Payload;
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
-      if (V6 && V6Keys)
+      if (V6D)
+        KRansEncD<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRecD,
+                                                          (const uint8_t*)(DRecD + RecDCap));
+      else if (V6 && V6Keys)
       { // IDX2GPU_K6DEEP=0: KRansEncK6 (rounds pipelined one deep)
         static const bool Deep = !(getenv("IDX2GPU_K6DEEP") && atoi(getenv("IDX2GPU_K6DEEP")) == 0);
         if (Deep)
@@ -9649,7 +9703,14 @@ struct codec_impl
 
   /* ---------------- version 6 (see Source/Core/idx2V6.h, idx2GpuV6.cuh) ---------------- */
   bool V6 = false;
+  bool V6D = false; // v6 with symbol set D (Flags bit 1; IDX2GPU_V6D=1)
   int V6JR = 1;
+  static constexpr int NKeysMax6 = v6::NHKeys > dset::NKeys ? v6::NHKeys : dset::NKeys;
+  static constexpr int NCtxMax6 = v6::NCtx > dset::NCtx ? v6::NCtx : dset::NCtx;
+  uint16_t* DPriorD = nullptr; // set D: the default model's frequencies by compact key
+  uint64_t* DRecD = nullptr;   // set D: the 16-byte frame records (KRecordD -> KRansEncD)
+  size_t RecDCap = 0;
+  uint8_t* DLB6 = nullptr;     // (unused)
   unsigned* DHist6 = nullptr;  // encoder: histogram by compact key
   uint16_t* DCum6 = nullptr;   // encoder: frequencies (256 per context)
   uint8_t* DPres6 = nullptr;   // encoder: context present
@@ -9670,13 +9731,15 @@ struct codec_impl
       return true;
     CK(cudaMalloc(&DPrior6, size_t(v6::NHKeys) * 2));
     CK(cudaMemcpy(DPrior6, v6::PriorFreq, size_t(v6::NHKeys) * 2, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&DHist6, size_t(v6::NHKeys) * 4));
-    CK(cudaMalloc(&DCum6, size_t(v6::NCtx) * 256 * 2));
-    CK(cudaMalloc(&DPres6, v6::NCtx));
-    CK(cudaMalloc(&DETab6, size_t(v6::NHKeys) * 8));
-    CK(cudaMalloc(&DLen6, size_t(v6::NCtx) * 4));
-    CK(cudaMalloc(&DTabOff6, size_t(v6::NCtx) * 8));
-    CK(cudaMalloc(&DOff6, size_t(v6::NCtx) * 4));
+    CK(cudaMalloc(&DPriorD, size_t(dset::NKeys) * 2));
+    CK(cudaMemcpy(DPriorD, dset::PriorFreq, size_t(dset::NKeys) * 2, cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&DHist6, size_t(NKeysMax6) * 4));
+    CK(cudaMalloc(&DCum6, size_t(NCtxMax6) * 256 * 2));
+    CK(cudaMalloc(&DPres6, NCtxMax6));
+    CK(cudaMalloc(&DETab6, size_t(NKeysMax6) * 8));
+    CK(cudaMalloc(&DLen6, size_t(NCtxMax6) * 4));
+    CK(cudaMalloc(&DTabOff6, size_t(NCtxMax6) * 8));
+    CK(cudaMalloc(&DOff6, size_t(NCtxMax6) * 4));
     return true;
   }
   void FreeV6()
@@ -9684,6 +9747,8 @@ struct codec_impl
     cudaFree(DHist6); cudaFree(DCum6); cudaFree(DPres6); cudaFree(DETab6); cudaFree(DOff6); cudaFree(DDCum6); cudaFree(DLut6);
     cudaFree(DLen6); cudaFree(DTabOff6); DLen6 = nullptr; DTabOff6 = nullptr;
     cudaFree(DPrior6); DPrior6 = nullptr;
+    cudaFree(DPriorD); DPriorD = nullptr;
+    cudaFree(DRecD); DRecD = nullptr; RecDCap = 0;
     cudaFree(DTabs6); DTabs6 = nullptr; DTabs6Cap = 0;
     if (HPin6)
       cudaFreeHost(HPin6);
@@ -9696,18 +9761,30 @@ struct codec_impl
     DCumCap6 = DLutCap6 = 0;
   }
   /* decoder: the default model's tables per context (cumulative N + 1 entries, LUT 2^LB entries), built once */
-  std::vector<uint16_t> DefCum6;
-  std::vector<uint8_t> DefLut6;
-  std::vector<int> DefCumOff6, DefLutOff6; // per context (-1: the default model has no table)
+  std::vector<uint16_t> DefCum6S[2];
+  std::vector<uint8_t> DefLut6S[2];
+  std::vector<int> DefCumOff6S[2], DefLutOff6S[2]; // per set, per context (-1: the default model has no table)
+  std::vector<int> DefNS[2], DefLbS[2];           // per set, per context: the table's symbols and LUT bits
   /* decoder: one pinned staging area for the tables and the warp directory (uploaded in one copy, no host wait) */
   uint8_t* HPin6 = nullptr;
   size_t HPin6Cap = 0;
   uint8_t* DTabs6 = nullptr;
   size_t DTabs6Cap = 0;
   cudaEvent_t EvPin6 = nullptr; // the last upload from HPin6
-  static void CumLut6(int Cx, const uint16_t* F, uint16_t* Cum, uint8_t* Lut)
+  /* set D: a table's symbols up to the last one with a frequency, LUT bits from that count */
+  static void V6DTrunc(const uint16_t* F, int* N, int* Lb)
   {
-    const int N = 1 << v6::CtxBits(Cx);
+    int Nt = *N;
+    while (Nt > 1 && !F[Nt - 1])
+      --Nt;
+    int B = 0;
+    while ((1 << B) < Nt)
+      ++B;
+    *N = Nt;
+    *Lb = std::min(B + 1, 7);
+  }
+  static void CumLut6(int N, int Lb, const uint16_t* F, uint16_t* Cum, uint8_t* Lut)
+  {
     int Acc = 0;
     for (int Sy = 0; Sy < N; ++Sy)
     {
@@ -9715,7 +9792,6 @@ struct codec_impl
       Acc += F[Sy];
     }
     Cum[N] = uint16_t(1 << RansQ);
-    const int Lb = V6LutBits(Cx);
     int Sy = 0;
     for (int B = 0; B < (1 << Lb); ++B)
     {
@@ -9725,28 +9801,41 @@ struct codec_impl
       Lut[B] = uint8_t(Sy);
     }
   }
-  void BuildDefTabs6()
+  void BuildDefTabs6(int DSet)
   {
-    DefCumOff6.assign(v6::NCtx, -1);
-    DefLutOff6.assign(v6::NCtx, -1);
+    std::vector<uint16_t>& DefCum6 = DefCum6S[DSet];
+    std::vector<uint8_t>& DefLut6 = DefLut6S[DSet];
+    std::vector<int>& DefCumOff6 = DefCumOff6S[DSet];
+    std::vector<int>& DefLutOff6 = DefLutOff6S[DSet];
+    const int NC = V6SetNCtx(DSet);
+    const uint16_t* Prior = DSet ? dset::PriorFreq : v6::PriorFreq;
+    DefCumOff6.assign(NC, -1);
+    DefLutOff6.assign(NC, -1);
+    DefNS[DSet].assign(NC, 0);
+    DefLbS[DSet].assign(NC, 0);
     DefCum6.clear();
     DefLut6.clear();
-    for (int Cx = 0; Cx < v6::NCtx; ++Cx)
+    for (int Cx = 0; Cx < NC; ++Cx)
     {
-      const int KB = v6::HKeyBase(Cx);
+      int Bits;
+      const int KB = V6SetBase(DSet, Cx, &Bits);
       if (KB < 0)
         continue;
-      const int N = 1 << v6::CtxBits(Cx);
+      int N = 1 << Bits, Lb = std::min(Bits + 1, 7);
       int Sum = 0;
       for (int Sy = 0; Sy < N; ++Sy)
-        Sum += v6::PriorFreq[KB + Sy];
+        Sum += Prior[KB + Sy];
       if (Sum != (1 << RansQ))
         continue;
+      if (DSet)
+        V6DTrunc(&Prior[KB], &N, &Lb);
+      DefNS[DSet][Cx] = N;
+      DefLbS[DSet][Cx] = Lb;
       DefCumOff6[Cx] = int(DefCum6.size());
       DefLutOff6[Cx] = int(DefLut6.size());
       DefCum6.resize(DefCum6.size() + N + 1);
-      DefLut6.resize(DefLut6.size() + (size_t(1) << V6LutBits(Cx)));
-      CumLut6(Cx, &v6::PriorFreq[KB], &DefCum6[DefCumOff6[Cx]], &DefLut6[DefLutOff6[Cx]]);
+      DefLut6.resize(DefLut6.size() + (size_t(1) << Lb));
+      CumLut6(N, Lb, &Prior[KB], &DefCum6[DefCumOff6[Cx]], &DefLut6[DefLutOff6[Cx]]);
     }
   }
   /* decoder: the model region of a v6 stream (v5's warp directory, then per possible context a table: idx2V6.h) */
@@ -9812,13 +9901,21 @@ struct codec_impl
     };
     if (!SetupV6())
       return false;
-    if (DefCumOff6.empty())
-      BuildDefTabs6();
+    const int DSet = (Hdr.Flags & 2) ? 1 : 0, NC = V6SetNCtx(DSet);
+    const uint16_t* PriorF = DSet ? dset::PriorFreq : v6::PriorFreq;
+    if (DefCumOff6S[DSet].empty())
+      BuildDefTabs6(DSet);
+    const std::vector<uint16_t>& DefCum6 = DefCum6S[DSet];
+    const std::vector<uint8_t>& DefLut6 = DefLut6S[DSet];
+    const std::vector<int>& DefCumOff6 = DefCumOff6S[DSet];
+    const std::vector<int>& DefLutOff6 = DefLutOff6S[DSet];
     NChains = int(GetU32());
     const int NW = NChains;
-    /* staging layout: [Off: NCtx u32][Cum: u16][Lut: u8][Cu: (NW + 1) int][SegOff: (NW + 1) u64], each 16-aligned */
-    const size_t CumMax = size_t(v6::NHKeys + v6::NCtx) + 8, LutMax = size_t(v6::NCtx) * 128 + 16;
-    const size_t OOff = 0, OCum = V6Pad16(size_t(v6::NCtx) * 4), OLut = OCum + V6Pad16(CumMax * 2);
+    /* staging layout: [Off: NCtx u32][LB: NCtx u8][Cum: u16][Lut: u8][Cu: (NW + 1) int][SegOff: (NW + 1) u64], each
+    16-aligned */
+    const size_t CumMax = size_t(NKeysMax6 + NCtxMax6) + 8, LutMax = size_t(NCtxMax6) * 128 + 16;
+    const size_t OOff = 0, OLB = V6Pad16(size_t(NCtxMax6) * 4), OCum = OLB + V6Pad16(size_t(NCtxMax6));
+    const size_t OLut = OCum + V6Pad16(CumMax * 2);
     const size_t OCu = OLut + V6Pad16(LutMax), OSeg = OCu + V6Pad16(size_t(NW + 1) * 4);
     const size_t Need = OSeg + size_t(NW + 1) * 8 + 16;
     if (EvPin6)
@@ -9843,6 +9940,7 @@ struct codec_impl
       CK(cudaMalloc(&DTabs6, DTabs6Cap));
     }
     uint32_t* HOff = (uint32_t*)(HPin6 + OOff);
+    uint8_t* HLB = HPin6 + OLB;
     uint16_t* Cum = (uint16_t*)(HPin6 + OCum);
     uint8_t* Lut = HPin6 + OLut;
     int* Cu = (int*)(HPin6 + OCu);
@@ -9860,21 +9958,35 @@ struct codec_impl
     }
     Off[NW] = O;
     fast_bit_reader Br(M.data() + Pos, M.size() - Pos);
-    memset(HOff, 0, size_t(v6::NCtx) * 4);
+    memset(HOff, 0, size_t(NC) * 4);
+    memset(HLB, 0, size_t(NC));
     size_t NCumE = 0, NLutE = 0;
-    static const std::vector<uint8_t> Possible = [] {
+    static const std::vector<uint8_t> PossibleS[2] = { [] {
       std::vector<uint8_t> P(size_t(v6::NCtx));
       for (int Cx = 0; Cx < v6::NCtx; ++Cx)
         P[size_t(Cx)] = V6CtxPossible(Cx) ? 1 : 0;
       return P;
-    }();
-    for (int Cx = 0; Cx < v6::NCtx; ++Cx)
+    }(), [] {
+      std::vector<uint8_t> P(size_t(dset::NCtx));
+      for (int Cx = 0; Cx < dset::NCtx; ++Cx)
+      {
+        int Bits;
+        P[size_t(Cx)] = dset::KeyBase(Cx, &Bits) >= 0 ? 1 : 0;
+      }
+      return P;
+    }() };
+    const std::vector<uint8_t>& Possible = PossibleS[DSet];
+    const int MaxPs = DSet ? int(Br.Gamma()) - 1 : 99;
+    for (int Cx = 0; Cx < NC; ++Cx)
     {
-      if (!Possible[size_t(Cx)])
+      if (!Possible[size_t(Cx)] || (DSet && dset::CtxMinPs(Cx) > MaxPs))
         continue;
       if (!Br.Get1())
         continue; // absent
-      const int N = 1 << v6::CtxBits(Cx), KB = v6::HKeyBase(Cx), Lb = V6LutBits(Cx);
+      int CBits;
+      const int KB = V6SetBase(DSet, Cx, &CBits);
+      const int N = 1 << CBits;
+      int Lb = std::min(CBits + 1, 7);
       if (NCumE > 65535 || NLutE > 65535)
       {
         Err = "v6 model: tables too large";
@@ -9889,7 +10001,7 @@ struct codec_impl
         counted by the first bucket of each s, then summed */
         uint16_t* Cc = Cum + NCumE;
         uint8_t* Lt = Lut + NLutE;
-        const int Nz = int(Br.Gamma()), NB = 1 << Lb, Sh = RansQ - Lb;
+        const int Nz = int(Br.Gamma());
         memset(F, 0, size_t(N) * 2);
         int Prev = -1;
         uint32_t Acc = 0;
@@ -9907,17 +10019,29 @@ struct codec_impl
           Err = "v6 model: bad frequency table";
           return false;
         }
+        int Nt = N; // (set D: up to the last symbol with a frequency)
+        if (DSet)
+        {
+          Nt = std::max(Prev + 1, 1);
+          int B = 0;
+          while ((1 << B) < Nt)
+            ++B;
+          Lb = std::min(B + 1, 7);
+        }
+        HLB[Cx] = uint8_t(Lb);
+        HOff[Cx] = uint32_t(NCumE) | uint32_t(NLutE << 16);
+        const int NB = 1 << Lb, Sh = RansQ - Lb;
         uint32_t C = 0;
-        for (int Sy = 0; Sy < N; ++Sy)
+        for (int Sy = 0; Sy < Nt; ++Sy)
         {
           Cc[Sy] = uint16_t(C);
           C += F[Sy];
         }
-        Cc[N] = uint16_t(C);
+        Cc[Nt] = uint16_t(C);
         uint8_t Cnt[129];
         memset(Cnt, 0, size_t(NB) + 1);
         const uint32_t Rd = (1u << Sh) - 1u;
-        for (int Sy = 1; Sy < N; ++Sy)
+        for (int Sy = 1; Sy < Nt; ++Sy)
           ++Cnt[std::min<uint32_t>((uint32_t(Cc[Sy]) + Rd) >> Sh, uint32_t(NB))];
         uint32_t Run = 0;
         for (int Bk = 0; Bk < NB; ++Bk)
@@ -9925,7 +10049,7 @@ struct codec_impl
           Run += Cnt[Bk];
           Lt[Bk] = uint8_t(Run);
         }
-        NCumE += size_t(N + 1);
+        NCumE += size_t(Nt + 1);
         NLutE += size_t(NB);
         continue;
       }
@@ -9934,16 +10058,18 @@ struct codec_impl
         const int Np = int(Br.Gamma()) - 1;
         if (Np == 0 && DefCumOff6[Cx] >= 0)
         { // as built: copied
-          memcpy(Cum + NCumE, &DefCum6[DefCumOff6[Cx]], size_t(N + 1) * 2);
-          memcpy(Lut + NLutE, &DefLut6[DefLutOff6[Cx]], size_t(1) << Lb);
-          NCumE += size_t(N + 1);
-          NLutE += size_t(1) << Lb;
+          const int Nd = DefNS[DSet][Cx], Ld = DefLbS[DSet][Cx];
+          HLB[Cx] = uint8_t(Ld);
+          memcpy(Cum + NCumE, &DefCum6[DefCumOff6[Cx]], size_t(Nd + 1) * 2);
+          memcpy(Lut + NLutE, &DefLut6[DefLutOff6[Cx]], size_t(1) << Ld);
+          NCumE += size_t(Nd + 1);
+          NLutE += size_t(1) << Ld;
           continue;
         }
         int Big = 0;
         for (int Sy = 0; Sy < N; ++Sy)
         {
-          F[Sy] = v6::PriorFreq[KB + Sy];
+          F[Sy] = PriorF[KB + Sy];
           if (F[Sy] > F[Big])
             Big = Sy;
         }
@@ -9964,8 +10090,12 @@ struct codec_impl
         Err = "v6 model: bad frequency table";
         return false;
       }
-      CumLut6(Cx, F, Cum + NCumE, Lut + NLutE);
-      NCumE += size_t(N + 1);
+      int Nt = N;
+      if (DSet)
+        V6DTrunc(F, &Nt, &Lb);
+      HLB[Cx] = uint8_t(Lb);
+      CumLut6(Nt, Lb, F, Cum + NCumE, Lut + NLutE);
+      NCumE += size_t(Nt + 1);
       NLutE += size_t(1) << Lb;
     }
     if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !FrontAlloc())
@@ -9977,12 +10107,15 @@ struct codec_impl
       CK(cudaEventCreateWithFlags(&EvPin6, cudaEventDisableTiming));
     CK(cudaEventRecord(EvPin6, S));
     DecTabs6.Off = (const uint32_t*)(DTabs6 + OOff);
+    DecTabs6.LB = DTabs6 + OLB;
     DecTabs6.Cum = (const uint16_t*)(DTabs6 + OCum);
     DecTabs6.Lut = DTabs6 + OLut;
     DecTabs6.CumN = int((NCumE + 1) / 2 * 2);
     DecTabs6.LutN = int((NLutE + 3) / 4 * 4);
+    DecTabs6.NCtx = NC;
     const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
-    const size_t SmTab = V6Pad16(size_t(v6::NCtx) * 4) + V6Pad16(size_t((DecTabs6.CumN + 1) / 2) * 4) +
+    const size_t SmTab = V6Pad16(size_t(NC) * 4) + (DSet ? V6Pad16(size_t((NC + 3) / 4) * 4) : 0) +
+                         V6Pad16(size_t((DecTabs6.CumN + 1) / 2) * 4) +
                          V6Pad16(size_t((DecTabs6.LutN + 3) / 4) * 4);
     const size_t SmBits = V6Pad16(sizeof(v6_bits));
     static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
@@ -10003,7 +10136,11 @@ struct codec_impl
     bfs_args Ba = BfsArgs();
     Ba.Region = Region;
     Ba.Carry = (uint32_t*)DRaw;
-    if (DecTabs6.InShared)
+    const bool DSet = (Hdr.Flags & 2) != 0;
+    if (DSet)
+      CK(cudaFuncSetAttribute(DecTabs6.InShared ? KBfsD<true> : KBfsD<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              SmBfs6));
+    else if (DecTabs6.InShared)
       CK(cudaFuncSetAttribute(KBfs6<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs6));
     else
       CK(cudaFuncSetAttribute(KBfs6<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs6));
@@ -10018,7 +10155,10 @@ struct codec_impl
       NSM = std::max(NSM, 1);
     }
     const int WPB = WPBEnv ? WPBEnv : std::min(32, std::max(4, (NChains + NSM - 1) / NSM));
-    if (DecTabs6.InShared)
+    if (DSet)
+      (DecTabs6.InShared ? KBfsD<true> : KBfsD<false>)<<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(
+        Ba, DecTabs6);
+    else if (DecTabs6.InShared)
       KBfs6<true><<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
     else
       KBfs6<false><<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
@@ -10611,11 +10751,13 @@ struct codec_impl
     { /* IDX2GPU_V6=0: stream v5 (default v6); IDX2GPU_V6JR=0: v6 without joint first refinement symbols */
       static const bool V6E = !(getenv("IDX2GPU_V6") && atoi(getenv("IDX2GPU_V6")) == 0);
       static const int V6JRE = getenv("IDX2GPU_V6JR") ? atoi(getenv("IDX2GPU_V6JR")) : 1;
+      static const bool V6DE = getenv("IDX2GPU_V6D") && atoi(getenv("IDX2GPU_V6D")) == 1;
       V6 = V5 && V6E && !ForceV5;
+      V6D = V6 && V6DE;
       V6JR = V6JRE ? 1 : 0;
       static const bool V6PriorE = !(getenv("IDX2GPU_V6PRIOR") && atoi(getenv("IDX2GPU_V6PRIOR")) == 0);
       V6Prior = V6PriorE ? 1 : 0;
-      EncOut.V6 = V6 ? 1 : 0;
+      EncOut.V6 = V6D ? 2 : V6 ? 1 : 0;
       EncOut.JR = V6JR;
     }
     if (Fused)
@@ -10942,8 +11084,8 @@ codec::Compress(const void* DIn, double Tolerance, cudaStream_t S, const uint8_t
   if (!Ok)
     return 0;
   Hd.Version = C.V6 ? 6 : C.V5 ? 5 : 4;
-  Hd.Flags = C.V6 ? (C.V6JR ? 1 : 0) : 0;
-  Hd.Reserved6[0] = C.V6 ? int32_t(v6::PriorHash) : 0; // the default model (stream v6)
+  Hd.Flags = C.V6 ? (C.V6JR ? 1 : 0) | (C.V6D ? 2 : 0) : 0;
+  Hd.Reserved6[0] = C.V6 ? int32_t(C.V6D ? dset::PriorHash : v6::PriorHash) : 0; // the default model (stream v6)
   Hd.Reserved6[1] = C.V6 ? C.PlanSepBrick : 0;              // the brick size along separable axes
   if (HistFile)
   {
@@ -11345,7 +11487,7 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
   }
   else if (Hd.Version == 6)
   { /* the model bytes to the host now, parsed below while the unit tables decode */
-    if (uint32_t(Hd.Reserved6[0]) != v6::PriorHash)
+    if (uint32_t(Hd.Reserved6[0]) != ((Hd.Flags & 2) ? dset::PriorHash : v6::PriorHash))
     {
       C.Err = "v6 stream coded with another default model";
       return false;
