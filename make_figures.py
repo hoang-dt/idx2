@@ -3,10 +3,10 @@ the GPU, against master (CPU v1.2, GPU v5).
 Usage: python -I make_figures.py <dir>   (reads <dir>/data/membench_*.jsonl, writes <dir>/fig/<name>-{light,dark}.png
 and <dir>/fig/summary.json)
 
-Data: membench_sweep.jsonl (both builds, 1 and 16 threads, GPU: 2 rounds), membench_extra.jsonl (16 threads and GPU: 3
-more rounds), membench_scalegpu.jsonl (SCALE, GPU progressive on: 2 rounds). The sweep's unified build failed the GPU
-progressive-on encodes of SCALE (a second GPU codec in the process: fixed in c583ffd); its SCALE rows of that mode are
-replaced by membench_scalegpu.jsonl."""
+Data: CPU modes (cpu12, cpu6) from membench_sweep.jsonl (both builds, 1 and 16 threads: 2 rounds) and
+membench_extra.jsonl (16 threads: 3 more rounds); GPU modes (gpu6, gpu12) from membench_gpu3.jsonl (both builds, 5
+rounds, measured at 7efef35, after the GPU v6 speed round of the PR). The earlier files' GPU rows (and
+membench_scalegpu.jsonl) are kept for reference, not drawn."""
 import json, math, os, sys, collections, statistics as st
 import matplotlib
 matplotlib.use("Agg")
@@ -68,15 +68,13 @@ runs = collections.defaultdict(lambda: dict(enc=[], dec=[], bytes=set(), psnr=se
 
 
 def rows():
-  for fn in ("membench_sweep.jsonl", "membench_extra.jsonl", "membench_scalegpu.jsonl"):
+  for fn in ("membench_sweep.jsonl", "membench_extra.jsonl", "membench_gpu3.jsonl"):
     for l in open(os.path.join(D, fn)):
       if not l.startswith("{"):
         continue
       r = json.loads(l)
-      if fn == "membench_sweep.jsonl" and (r["tag"], r["mode"], r["field"]) == ("unified", "gpu12", "scale-T"):
-        continue  # (replaced by membench_scalegpu.jsonl)
-      if fn == "membench_scalegpu.jsonl" and r["mode"] != "gpu12":
-        continue
+      if (r["mode"] in ("gpu6", "gpu12")) != (fn == "membench_gpu3.jsonl"):
+        continue  # (GPU rows from membench_gpu3.jsonl only, CPU rows from the others)
       yield r
 
 

@@ -19,12 +19,19 @@ one field at one tolerance (2⁻⁴ … 2⁻²⁰ of the value range); both side
 One line per (build, mode, field, threads, tolerance, round), from `idx2Bench` (`Source/Applications/idx2Bench.cpp`
 on `unified`) run by `bench/uni/membench.sh` on marie:
 
-- `data/membench_sweep.jsonl`: both builds, 1 thread, 16 threads and GPU, 2 rounds.
-- `data/membench_extra.jsonl`: 3 more rounds of the 16-thread and GPU runs (`T1=0 ROUNDS=3`), because one
-  16-thread configuration's runs spread over ±15% on this shared machine.
-- `data/membench_scalegpu.jsonl`: SCALE, GPU progressive on, 2 rounds. In the sweep, the `unified` binary failed
-  these encodes: a second GPU codec in one process did not create its own band stream (fixed in the PR, c583ffd; the
-  bug is also on master). The script replaces the sweep's rows of that mode and field with these.
+Drawn:
+
+- CPU modes: `data/membench_sweep.jsonl` (both builds, 1 and 16 threads, 2 rounds) and `data/membench_extra.jsonl`
+  (3 more rounds of the 16-thread runs, `T1=0 ROUNDS=3`: one 16-thread configuration's runs spread over ±15% on this
+  shared machine). The CPU code did not change after these runs.
+- GPU modes: `data/membench_gpu3.jsonl` (`bench/uni/gpubench.sh`: master's GPU stream v5 vs this branch's v6 and v1.2
+  on the GPU, 5 interleaved rounds), measured at 7efef35, after the PR's GPU v6 speed round (decoder tables in shared
+  memory, faster host model parse, deeper rANS encoder pipeline, cheaper histogram).
+
+Kept for reference, not drawn: the GPU rows of the first two files and `data/membench_scalegpu.jsonl` / `data/membench_gpu2.jsonl`
+(earlier GPU measurements: before the speed round, and before its last step). In the first sweep the `unified` binary
+failed the GPU progressive-on encodes of SCALE: a second GPU codec in one process did not create its own band stream
+(fixed in the PR, c583ffd; the bug is also on master).
 
 Setup:
 
