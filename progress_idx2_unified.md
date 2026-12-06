@@ -165,8 +165,31 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         0.77-1.19 (median 0.92), decode 0.92-1.51; 16 threads encode 0.90-1.80, decode 0.66 (SCALE k4) - 1.78; GPU off
         4.4-38x faster to encode, 4.9-18x to decode. GPU vs 16 threads: off 23-61x encode, 21-73x decode; on
         1.9-13x encode, 2.4-10x decode (the host writes / gathers the v1.2 chunks).
-- [ ] U7 (open). GPU v6 encode at k12-20 on Hurricane / Nyx / SCALE (0.87-0.93 of v5): needs a different symbol
-      pipeline (the per-symbol work is ~2x v5's); Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
+- [~] U7. GPU v6 vs v5 at high rates (user: "fix these": encode up to 13% slower, decode up to 8-10% slower). Profiles
+      (bench/uni/prof6.sh: etrace6 + dtrace2, master v5 vs v6): encoder +159 us of +193 (Hurricane 2^-18) and +583 of
+      +632 (Nyx 2^-20) in KRecordV6 + KRansEncK6; decoder: KBfs6 +88..+210 us, the host model parse (~180 us) only
+      partly overlapped.
+  - [x] Decoder (78b8b4c, streams / decodes byte-identical): KBfs6<Sh> (the table pointer could point to global or
+        shared memory: every table load was generic, long scoreboard; -5..-7%), Cc[S] / Cc[S + 1] carried through the
+        CDF search (-1..-3%), NCand from popc(symbol) (neutral); ParseModel6 180 -> 105-120 us (fast_bit_reader: a
+        64-bit buffer refilled below 25 bits; stored tables with fixed-length loops: cumulative pass + LUT by bucket
+        counts and prefix sum (the data-dependent short loops cost a branch miss per symbol); possible contexts
+        cached). Not it: pinned-memory writes, cold model bytes (a parse twice in a row costs the same).
+        Decode vs m868 (v6master.sh, best of 10): 0.93-1.10, below 0.95 only SCALE 2^-18 (0.934), Nyx 2^-20 (0.947).
+  - [x] Encoder: KRansEncK6D (records 5, keys 2, first entries 1 round ahead; rounds average ~4 steps): -3..-6% of the
+        rANS kernel (same words). Under ncu's base clocks KRansEncK6D ~= KRansEncR (625 vs 617 us at Nyx): the gap at
+        boost clocks is DRAM (310 vs 154 MB read: the keys).
+  - [x] Rejected (all byte-identical): per-lane incremental keys in KRecordV6 (RECFLAT=2: same instructions, lower
+        thread efficiency: same time); KRecordV6 of the level-0 units early on a low-priority stream (IDX2GPU_RECEARLY
+        experiment, identical streams: 142 blocks 0.96-0.99, 80: 1.0, 24-48: up to 0.68; the GPU is not idle enough
+        during the coarse levels; upper bound with level 0 skipped: Nyx 4.3 ms vs v5 4.55); 2x rANS warps
+        (WARPFILL 4544: decode +2..6%, size +0.05..+0.36%); 256-bucket decoder LUTs for 8-bit contexts (the packed
+        offsets have 16 bits for the LUT and the tables would leave shared memory). Stats (CPU, IDX2V6_STATS hook, not
+        kept): ~4 symbols per frame (Hurricane 4.3, Nyx 4.05), only 2-3% of symbols repeat the previous key of their
+        frame (no run-length gain); the SIMD video intrinsics are only ~4-5 SASS instructions.
+  - [ ] Encode stays 0.88-0.99 of v5 at 2^-14 .. 2^-20 (KRecordV6: ~2x v5's instructions per frame, integer-ALU bound,
+        IPC 2.8): closing it needs a cheaper symbol derivation (a format change) or a different symbol pipeline.
+  - [ ] Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
 
 ## Log
 - 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,

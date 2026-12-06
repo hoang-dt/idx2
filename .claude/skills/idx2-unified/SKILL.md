@@ -60,7 +60,23 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   <out.jsonl>` (2 interleaved rounds, 1 thread on core 33, 16 threads on 32-47, ~1 h). Figures: branch
   `unified-figures` (make_figures.py). Quick checks: mbtest.sh, mbstage.sh (IDX2_PROF stage profiles of two builds).
 
+## GPU v6 vs v5 tools (U7)
+- `bench/uni/prof6.sh <v6 bin> [cases] [enc|dec|both]`: encoder (etrace6) and decoder (dtrace2) kernel times, master
+  v5 vs v6. `bench/uni/dab.sh <binA> <binB> <cases> [rounds]`: decoder kernels, interleaved, medians.
+  `bench/uni/decident.sh <binA> <binB>`: streams + GPU decodes byte-identical (4 fields x 4 tols).
+  `bench/uni/envident.sh <bin> VAR=a VAR=b` / `envab.sh <bin> VAR=a VAR=b [fields] [KS]`: same for env settings.
+  `bench/uni/gpubench.sh`: the GPU modes of the in-memory benchmark (master vs unified, interleaved).
+- Host model parse: IDX2GPU_HOSTT=1 prints "v6 model parse (host)". Decoder timeline: bench/gpu/gpu_dtrace.sh with
+  B=<bin> (the gap before KBfs6 is the parse not hidden by the table decode).
+- Knobs: IDX2GPU_K6DEEP=0 (KRansEncK6 instead of KRansEncK6D), IDX2GPU_RECFLAT (1 flat keys, 0 per-lane runs).
+
 ## Pitfalls
+- A kernel table pointer that may point to global or shared memory (chosen at run time) makes every load a generic
+  load (L1TEX path, long scoreboard): make the shared case a template parameter (KBfs6<Sh>).
+- Host loops of data-dependent short lengths (0-3 iterations) cost a branch miss each (~15-20 cycles on Zen 2):
+  ParseModel6's tables are built with fixed-length passes. Measure host parse steps with rdtsc splits before guessing
+  (cold memory and pinned writes were not the cause).
+- `env VAR= cmd` still sets VAR (getenv returns ""): use VAR=0 or omit it when A/B-ing an "is set" switch.
 - glibc cookie streams (fopencookie, fmemopen) read through `_IO_default_xsgetn`: an unbuffered (_IONBF) stream calls
   the read hook once per byte (412 chunks: 252 ms instead of 1.5 ms). Give them a stdio buffer (32 KB).
 - The significance study hook (`UniStudyUnit` in EncodeSubbandTree) slowed the v1.2 encoder's subband coding ~40% at
