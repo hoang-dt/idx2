@@ -9703,7 +9703,7 @@ struct codec_impl
 
   /* ---------------- version 6 (see Source/Core/idx2V6.h, idx2GpuV6.cuh) ---------------- */
   bool V6 = false;
-  bool V6D = false; // v6 with symbol set D (Flags bit 1; IDX2GPU_V6D=1)
+  bool V6D = false; // v6 with symbol set D (Flags bit 1; default, IDX2GPU_V6D=0: the per-plane masks)
   int V6JR = 1;
   static constexpr int NKeysMax6 = v6::NHKeys > dset::NKeys ? v6::NHKeys : dset::NKeys;
   static constexpr int NCtxMax6 = v6::NCtx > dset::NCtx ? v6::NCtx : dset::NCtx;
@@ -9711,7 +9711,6 @@ struct codec_impl
   uint64_t* DRecD = nullptr;   // set D: the 9-byte frame records (KRecordD -> KRansEncD)
   uint4* DETabD = nullptr;     // set D: KRansEncD's entries by compact key (KRansEncR's 16-byte format)
   size_t RecDCap = 0;
-  uint8_t* DLB6 = nullptr;     // (unused)
   unsigned* DHist6 = nullptr;  // encoder: histogram by compact key
   uint16_t* DCum6 = nullptr;   // encoder: frequencies (256 per context)
   uint8_t* DPres6 = nullptr;   // encoder: context present
@@ -10876,7 +10875,7 @@ struct codec_impl
     { /* IDX2GPU_V6=0: stream v5 (default v6); IDX2GPU_V6JR=0: v6 without joint first refinement symbols */
       static const bool V6E = !(getenv("IDX2GPU_V6") && atoi(getenv("IDX2GPU_V6")) == 0);
       static const int V6JRE = getenv("IDX2GPU_V6JR") ? atoi(getenv("IDX2GPU_V6JR")) : 1;
-      static const bool V6DE = getenv("IDX2GPU_V6D") && atoi(getenv("IDX2GPU_V6D")) == 1;
+      static const bool V6DE = !(getenv("IDX2GPU_V6D") && atoi(getenv("IDX2GPU_V6D")) == 0); // (set D unless 0)
       V6 = V5 && V6E && !ForceV5;
       V6D = V6 && V6DE;
       V6JR = V6JRE ? 1 : 0;

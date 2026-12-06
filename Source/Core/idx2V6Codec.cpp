@@ -2271,7 +2271,7 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
          std::vector<uint8_t>* Out, std::string* Err)
 {
   cpu_options O = Oi;
-  if (const char* E = getenv("IDX2V6_DSET")) // (the symbol set: 0 masks, 1 set D)
+  if (const char* E = getenv("IDX2V6_DSET")) // (the symbol set: 1 set D (default), 0 the per-plane masks)
     O.SymSet = atoi(E);
   layout Ly;
   const int SepBrick = O.SepBrick > 0 ? O.SepBrick : DefaultSepBrick();

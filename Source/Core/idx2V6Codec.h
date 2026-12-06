@@ -19,7 +19,7 @@ struct cpu_options
   int SepBrick = 0;   // bricks along separable axes (0: the default, 16)
   int JR = 1;         // joint first refinement symbols
   int UsePrior = 1;   // the default model may be chosen per context
-  int SymSet = 0;     // 0: the per-plane masks, 1: symbol set D (idx2V6.h; header Flags bit 1)
+  int SymSet = 1;     // 1: symbol set D (idx2V6.h; header Flags bit 1), 0: the per-plane masks
   double WarpFill = 0; // rANS warps wanted (0: the GPU's default)
 };
 

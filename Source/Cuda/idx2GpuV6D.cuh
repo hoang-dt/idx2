@@ -228,21 +228,35 @@ struct vd_tab
   int Has; // bit 0 M, 1 S
 };
 
+/* the key bases of a frame by (children height, Ps): M (KeyM - 2^NEx - symbol), S (leaves: KeySF - 256 |R| - symbol;
+internal nodes: KeyS - 2^|R| - symbol), d (no previous d) for |M0| = 1 and >= 2 */
 __device__ __forceinline__ void
-VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint4* ETab, vd_tab& T)
+VDKeyBasesInit(int4* KB)
+{
+  for (int I = threadIdx.x; I < 4 * 32; I += blockDim.x)
+  {
+    const int Hc = I >> 5, Ps = I & 31, Psb = v6::PlaneBucket(Ps), Psc = dset::PsClass(max(Ps, 2));
+    KB[I] = make_int4(dset::KeyM(Hc, Psb, 0, 0) - 1, Hc == 0 ? dset::KeySF(Psb, 0, 0) : dset::KeyS(max(Hc, 1), Psb, 0, 0) - 1,
+                      dset::KeyD(Hc, Psc, 0, 0, 0), dset::KeyD(Hc, Psc, 0, 1, 0));
+  }
+}
+
+__device__ __forceinline__ void
+VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint4* ETab, const int4* KBs, vd_tab& T)
 {
   const uint4 Z = make_uint4(0, 0, 0, 0);
   const int Hc = int(W & 3), Ps = int((W >> 2) & 31), NEx = int((W >> 7) & 7) + 1;
   const uint32_t SM = uint32_t(W >> 10) & 0xFFu, SS = uint32_t(W >> 18) & 0xFFu;
   const bool Leaf = Hc == 0;
-  const int N0 = NEx >= 2 ? __popc(SM) : 1, NR = NEx - N0, Psb = v6::PlaneBucket(Ps);
+  const int N0 = NEx >= 2 ? __popc(SM) : 1, NR = NEx - N0;
   const bool HM = Has && NEx >= 2, HS = Has && Ps >= 1 && (Leaf || NR > 0);
   const int ND = (HS && Ps >= 2) ? __popc(SS & ((1u << NR) - 1u)) : 0;
+  const int4 Kb = KBs[(Hc << 5) | Ps];
   T.ND = ND;
   T.Has = int(HM) | (int(HS) << 1);
-  T.E[0] = HM ? __ldg(&ETab[dset::KeyM(Hc, Psb, NEx, SM)]) : Z;
-  T.E[1] = HS ? __ldg(&ETab[Leaf ? dset::KeySF(Psb, NR, SS) : dset::KeyS(Hc, Psb, NR, SS)]) : Z;
-  const int DB = dset::KeyD(Hc, dset::PsClass(max(Ps, 2)), 0, dset::N0B(N0), 0), Sd = dset::DStride(Leaf);
+  T.E[0] = HM ? __ldg(&ETab[Kb.x + (1 << NEx) + int(SM)]) : Z;
+  T.E[1] = HS ? __ldg(&ETab[Kb.y + (Leaf ? NR << 8 : 1 << NR) + int(SS)]) : Z;
+  const int DB = N0 >= 2 ? Kb.w : Kb.z, Sd = dset::DStride(Leaf);
   int Pd = -1;
 #pragma unroll
   for (int J = 0; J < 7; ++J)
@@ -259,6 +273,9 @@ __global__ void __launch_bounds__(128)
 KRansEncD(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
           int NDepth, const uint64_t* Rec, const uint8_t* Rec7)
 {
+  __shared__ int4 KBs[4 * 32];
+  VDKeyBasesInit(KBs);
+  __syncthreads();
   const int Lane = threadIdx.x & 31;
   const unsigned LtM = (1u << Lane) - 1u;
   const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -310,7 +327,7 @@ KRansEncD(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
   const uint64_t RecA = Load(Da, Ra, HasA, D7a);
   uint64_t RecB = Load(Db, Rb, HasB, D7b);
   vd_tab Ta;
-  VDRoundTab(RecA, D7a, HasA, ETab, Ta);
+  VDRoundTab(RecA, D7a, HasA, ETab, KBs, Ta);
   unsigned long long NStepW = 0, NRound = 0;
   while (Da >= 0)
   {
@@ -320,7 +337,7 @@ KRansEncD(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
     uint32_t D7c;
     const uint64_t RecC = Load(Dc, Rc, HasC, D7c); // two rounds ahead
     vd_tab Tn;
-    VDRoundTab(RecB, D7b, HasB, ETab, Tn); // one round ahead
+    VDRoundTab(RecB, D7b, HasB, ETab, KBs, Tn); // one round ahead
     {
       const int NdMax = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Ta.ND)));
       const unsigned HasW = __reduce_or_sync(0xFFFFFFFFu, unsigned(Ta.Has));

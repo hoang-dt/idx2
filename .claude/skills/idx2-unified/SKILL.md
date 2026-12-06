@@ -49,6 +49,31 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   (the v6 stream); `--decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw` detects v6 by its magic.
   `bench/uni/appspeed.sh <idx2App> [<idx2App for v1.2>]`: progressive on vs off, wall times.
 
+## Symbol set D (the default v6 symbols since U8; header Flags bit 1)
+- Format: Source/Core/idx2V6.h `dset` (per frame M = children at Ps, S = significant others (leaves: | refinement bits
+  of M0 << |R|), d per other, at fixed steps M 0, S 1, d 2 + j; compact keys KeyM/KeyS/KeySF/KeyD; model region starts
+  with gamma(MaxPs + 1)). Default model Source/Core/idx2V6PriorD.cpp. Env: IDX2V6_DSET=0 (CPU) / IDX2GPU_V6D=0 (GPU)
+  select the per-plane masks (both decoders read either; Flags bit 1 says which).
+- CPU: idx2V6Codec.cpp `symset` descriptor (model build / parse), EncodeUnit `DS` branch (Fr byte: bit 0 M, bit 1 S,
+  bits 2..4 d count), decoder lanes `DS` loop. GPU: idx2GpuV6D.cuh (KRecordD: 9-byte records; KRansEncD: 16-byte
+  entries DETabD; KBfsD), KEncode5<..., 2>, KNormFreq6 / KTabScan6 / KTabWrite6 with DSet, ParseModel6 (set D tables).
+- Checks: `bench/uni/dtest.sh <idx2V6Tool> [ks] [fields] [threads]` (CPU: masks vs D, identical decodes, sizes);
+  xtest.sh (CPU <-> GPU); `bench/uni/gpubenchd.sh <idx2Bench master> <idx2Bench> <out.jsonl>` (gpu6 only, ENVU env for
+  the branch run) + `python3 bench/uni/gpusum.py <jsonl>` (ratios vs master, the reference speed numbers).
+- Changing contexts / keys: update idx2V6.h dset, bench/uni/v6priord.py (same layout), retrain: `bench/uni/v6trainD.sh
+  <idx2V6Tool> <out dir> [cores]` (26 training fields x k 6..24 step 3, IDX2V6_HIST dumps, ~10 min on 16 cores) then
+  `python3 -I bench/uni/v6priord.py <dir> <.cpp>` -> Source/Core/idx2V6PriorD.cpp (put a zero placeholder first: the
+  old model has the wrong layout). Symbol-scheme study before any of that: Source/Core/idx2V6Study.inc
+  (-DIDX2V6_STUDY build: `bench/uni/study6.sh <out> [ks] [fields]`, static entropies of schemes vs the current v6).
+- GPU pitfalls: KBfsD's tables must stay in shared memory (99 KB; ~1000 contexts present at fine tolerances): the
+  parse truncates each table after its last symbol with a frequency and picks LUT bits per context kind from tiers
+  (leaf d contexts first) to fit; the offset word packs cum | LUT/8 << 16 | (LUT bits - 1) << 29. IDX2GPU_V6DBG=1
+  prints table bytes and shared 0/1 (0 = global fallback: ~10% slower). The CDF search reads 3 boundaries at once,
+  prefix-counted (no sentinels: they pushed SCALE 2^-20 out of shared memory). -DIDX2GPU_VDSTAT build: average
+  search iterations (0.2-0.35). KRansEncD needs KRansEncR's 16-byte entries (8-byte v6 entries: +20% per step).
+  Per-step cost, not step count, was the gap (warp steps equal v5's: IDX2GPU_WARPSTAT csv `frames` column = steps |
+  rounds << 32 for the encoders). More rANS warps (IDX2GPU_RANS_WARPFILL 4544) help decode but cost encode and size.
+
 ## In-memory benchmark (idx2Bench; the PR figures)
 - `idx2Bench <raw named <name>-<field>-[x-y-z]-Float32.raw> --modes cpu12,cpu6,gpu12,gpu6 --ks 4,6,..,20 --threads 1,16
   --reps N --tag T` prints `@@ {json}` per (mode, threads, k): bytes, PSNR, best / median ms (warm-up dropped). Input
