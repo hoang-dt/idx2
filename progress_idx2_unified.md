@@ -296,7 +296,7 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
       - [x] A5 LUT bits 9 for the 7- and 8-bit alphabets (M, S): symbols -5% (IDX2V6_DLUT, default 9).
     - [x] E. Clean-up: the DPROF / EPROF timers and the variant switches removed; the decoder's arena is a uint16_t
           vector (the LUT bytes read through uint8_t pointers: no aliasing of uint8_t storage as uint16_t).
-    - Result, 1 thread (bench/uni/cpudab2.sh via tmpc sweep, masks = c0 with IDX2V6_DSET=0 vs set D, best of 6
+    - Result, 1 thread (bench/uni/cpusweep.sh <c0> <new> 1 2: cpudab2.sh, masks = c0 with IDX2V6_DSET=0 vs set D, best of 6
       interleaved runs of the whole in-memory encode / decode, 36 points; results/uni/u9_sweep_c8_t1.txt, summary by
       bench/uni/dabsum.py): set D / masks encode 0.854-0.990 (median 0.918), decode 0.829-1.010 (median 0.918; the
       1.010: Nyx 2^-4, symbols a few ms of 450). Before U9: encode up to 1.17, decode up to 1.19 at 2^-20. All set-D
