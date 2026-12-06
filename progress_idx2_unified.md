@@ -255,6 +255,11 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         Hurricane 2^-18, at 0.958 / 0.948), decode 0.944-1.116 / 0.963-1.113; sizes vs v5 -1.27..-8.89%.
         CPU (cpudab.sh, set D vs masks, same tool): 1 thread equal at 2^-6, +0..7% at 2^-12, encode +8..17% and decode
         +10..19% at 2^-20 (1.75x the symbols: rANS 818 -> 1215 ms at Nyx 2^-20); 16 threads +7..11% at 2^-20.
+        PR sweep (membenchd.sh, 034d0c5, results/uni/membench_d.jsonl; figures unified-figures 4e1a576): GPU off vs v5
+        encode 0.949-0.998, decode 0.958-1.100, sizes -1.27..-8.89%. Then (2a97b5b, byte-identical): KRecordD key
+        bases from the shared table (-2..-4%).
+  - [ ] Possible next: KEncode5's set-D leaf flags (+5..8% of KEncode5 vs its v5 instance), KRecordD's 16-bit
+        histogram carries; CPU set D (rANS / histogram per symbol); sign symbols (Miranda).
 
 ## Log
 - 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,
@@ -269,17 +274,18 @@ One codec, two bitstreams, both on both platforms:
   stream, decoded as a wavefront; decodes match the CPU's to 128-292 dB, full and coarser precision; warm GPU
   decode 12-66 ms vs 128-863 ms for the CPU decoder with 16 threads, whole process).
 - `--progressive 0`: stream v6 = v5's GPU layout (units, warps of 32 rANS chains, breadth-first frames, raw tails)
-  with v1.2's significance symbols, contexts and default model. GPU encoder / decoder (v5's pipeline, v6 kernels)
-  and a CPU encoder / decoder (idx2V6Codec, OpenMP); any stream decodes on either platform (cross tests through
-  the app pass). RD: 1.3-3.7% smaller than v5 at the same PSNR; within ~0.7% of v1.2 except Miranda (+2.8%: v1.2
-  codes the signs).
-Speed vs the baselines: GPU v6 decode 0.93-1.07 of v5 (noise +-4%), GPU v6 encode 0.96-0.99 at k6, 0.92-0.99 at k12,
-0.87-0.97 at k16-20 (below 0.95: Hurricane k12-20, Nyx k16-20, SCALE k16-20): the v6 symbols halve the symbol count
-but cost ~2x per symbol to record and rANS-code on the GPU (see U3 for what was tried). CPU, progressive off (v6) vs
-on (v1.2), same binary, whole process (results/uni/appspeed_u11.txt): 1 thread encode 0.84-1.04, decode 0.94-1.17;
-16 threads encode 0.93-1.40, decode 0.89-1.22 (slowest: Nyx k12 1-thread encode 0.84, SCALE k20 16-thread decode
-0.89). v1.2 itself is unchanged (identical files).
-In-memory sweep (U6, figures on branch unified-figures): CPU progressive on = master's v1.2 (identical bytes, speed
-within +-3% at 1 thread after the study hook was compiled out); GPU v6 vs v5 1.3-9.1% smaller, encode 0.87-1.00,
-decode 0.90-1.08 (the 5% target is missed at k14-20 on Hurricane / Nyx / SCALE: open item U7). Absolute: GPU off
-44-282 GB/s encode, 43-236 decode; GPU on 2-54 / 4-39; CPU 16 threads ~1-8.5 GB/s either mode.
+  with symbol set D (U8, the default): per significant node the mask of the children at its plane, the significant
+  others (leaves: with the first refinement bits of the first mask's leaves), the plane offset of each other
+  significant child (leaves: with its first refinement bit), at fixed steps of the rANS round; its own trained default
+  model. (The per-plane masks of v1.2, the earlier v6 symbols, are still encoded with IDX2V6_DSET=0 / IDX2GPU_V6D=0;
+  every decoder reads both.) GPU encoder / decoder (v5's pipeline: KEncode5, KRecordD, KRansEncD, KBfsD) and a CPU
+  encoder / decoder (idx2V6Codec, OpenMP); any stream decodes on either platform (cross tests through the app pass).
+  RD: 1.3-8.9% smaller than v5 at the same PSNR; at most +1.03% vs the per-plane masks (CPU streams, 36 points).
+Speed vs the baselines (in-memory benchmark, results/uni/membench_d.jsonl and gpud1 / gpud2): GPU progressive off vs
+master v5 encode 0.949-0.998 (median 0.976; the worst point moves between runs: 0.948-0.954 in three runs), decode
+0.958-1.100 (median 1.001). Before U8 (per-plane masks): encode 0.875-0.995 (12 of 36 points < 0.95). CPU progressive
+off is slower with set D at fine tolerances (1.75x the symbols): 1 thread encode +8..17%, decode +10..19% at 2^-20 vs
+the masks; off vs on (v1.2) 1 thread encode 0.66-1.07 (median 0.84), decode 0.79-1.36; 16 threads encode 0.86-1.79,
+decode 0.67-1.83. v1.2 itself is unchanged (identical files).
+Figures: branch unified-figures (4e1a576). Absolute: GPU off 47-284 GB/s encode, 44-234 decode; GPU on 2-53 / 4-40;
+CPU 16 threads ~1-8.5 GB/s either mode.
