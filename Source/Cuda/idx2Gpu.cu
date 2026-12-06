@@ -7539,7 +7539,8 @@ struct codec_impl
     }
     CK(cudaFuncSetAttribute(KSepAll<Ti, Real, Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(MaxSmem)));
     static const bool Persist = !(getenv("IDX2GPU_BANDL2") && atoi(getenv("IDX2GPU_BANDL2")) == 0);
-    static const bool Two = !(getenv("IDX2GPU_BAND2") && atoi(getenv("IDX2GPU_BAND2")) == 0) && BandInit();
+    static const bool TwoEnv = !(getenv("IDX2GPU_BAND2") && atoi(getenv("IDX2GPU_BAND2")) == 0);
+    const bool Two = TwoEnv && BandInit(); // (per codec: a second codec's band stream and events are its own)
     const size_t BufE = size_t(BufRows) * Nx * Nz; // elements of one band buffer
     const size_t Bb = (Two ? 2 : 1) * BufE * sizeof(Real);
     if (Persist)
