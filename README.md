@@ -21,17 +21,18 @@ on `unified`) run by `bench/uni/membench.sh` on marie:
 
 Drawn:
 
-- CPU modes: `data/membench_sweep.jsonl` (both builds, 1 and 16 threads, 2 rounds) and `data/membench_extra.jsonl`
-  (3 more rounds of the 16-thread runs, `T1=0 ROUNDS=3`: one 16-thread configuration's runs spread over ±15% on this
-  shared machine). The CPU code did not change after these runs.
-- GPU modes: `data/membench_gpu3.jsonl` (`bench/uni/gpubench.sh`: master's GPU stream v5 vs this branch's v6 and v1.2
-  on the GPU, 5 interleaved rounds), measured at 7efef35, after the PR's GPU v6 speed round (decoder tables in shared
-  memory, faster host model parse, deeper rANS encoder pipeline, cheaper histogram).
+- `fig/cpu_on_vs_master-*`: `data/membench_sweep.jsonl` (both builds, 1 and 16 threads, 2 rounds) and
+  `data/membench_extra.jsonl` (3 more rounds of the 16-thread runs, `T1=0 ROUNDS=3`), progressive on (`cpu12`) only.
+  The v1.2 code did not change after these runs.
+- every other figure: `data/membench_d.jsonl` (`bench/uni/membenchd.sh`, measured at 034d0c5, after the progressive-off
+  stream moved to symbol set D): per field 5 interleaved rounds of master's `gpu6` and this branch's `cpu12` + `cpu6` at
+  16 threads, `gpu12` and `gpu6`; the first 2 rounds also `cpu12` + `cpu6` at 1 thread. Later commits of the PR change
+  the GPU encoder's speed only (byte-identical streams, under 0.3% of the encode time).
 
-Kept for reference, not drawn: the GPU rows of the first two files and `data/membench_scalegpu.jsonl` / `data/membench_gpu2.jsonl`
-(earlier GPU measurements: before the speed round, and before its last step). In the first sweep the `unified` binary
-failed the GPU progressive-on encodes of SCALE: a second GPU codec in one process did not create its own band stream
-(fixed in the PR, c583ffd; the bug is also on master).
+Kept for reference, not drawn: the other rows of the first two files, `data/membench_gpu3.jsonl` (GPU modes at 7efef35,
+stream v6 with the per-plane masks), `data/membench_gpu2.jsonl` and `data/membench_scalegpu.jsonl` (earlier GPU
+measurements). In the first sweep the `unified` binary failed the GPU progressive-on encodes of SCALE: a second GPU codec
+in one process did not create its own band stream (fixed in the PR, c583ffd; the bug is also on master).
 
 Setup:
 

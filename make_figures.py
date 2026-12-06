@@ -3,10 +3,11 @@ the GPU, against master (CPU v1.2, GPU v5).
 Usage: python -I make_figures.py <dir>   (reads <dir>/data/membench_*.jsonl, writes <dir>/fig/<name>-{light,dark}.png
 and <dir>/fig/summary.json)
 
-Data: CPU modes (cpu12, cpu6) from membench_sweep.jsonl (both builds, 1 and 16 threads: 2 rounds) and
-membench_extra.jsonl (16 threads: 3 more rounds); GPU modes (gpu6, gpu12) from membench_gpu3.jsonl (both builds, 5
-rounds, measured at 7efef35, after the GPU v6 speed round of the PR). The earlier files' GPU rows (and
-membench_scalegpu.jsonl) are kept for reference, not drawn."""
+Data: progressive on on the CPU against master (cpu12, both builds) from membench_sweep.jsonl (1 and 16 threads: 2
+rounds) and membench_extra.jsonl (16 threads: 3 more rounds); everything else from membench_d.jsonl (measured after the
+progressive-off stream moved to symbol set D: master gpu6, this branch's cpu12 + cpu6 at 1 thread (2 rounds) and 16
+threads, gpu12, gpu6 (5 rounds)). The earlier files' other rows (membench_gpu3.jsonl and older) are kept for reference,
+not drawn."""
 import json, math, os, sys, collections, statistics as st
 import matplotlib
 matplotlib.use("Agg")
@@ -68,13 +69,15 @@ runs = collections.defaultdict(lambda: dict(enc=[], dec=[], bytes=set(), psnr=se
 
 
 def rows():
-  for fn in ("membench_sweep.jsonl", "membench_extra.jsonl", "membench_gpu3.jsonl"):
+  for fn in ("membench_sweep.jsonl", "membench_extra.jsonl", "membench_d.jsonl"):
     for l in open(os.path.join(D, fn)):
       if not l.startswith("{"):
         continue
       r = json.loads(l)
-      if (r["mode"] in ("gpu6", "gpu12")) != (fn == "membench_gpu3.jsonl"):
-        continue  # (GPU rows from membench_gpu3.jsonl only, CPU rows from the others)
+      if fn != "membench_d.jsonl":
+        if r["mode"] != "cpu12":
+          continue  # (the earlier files: only progressive on on the CPU, for the comparison with master)
+        r["tag"] += "0"
       yield r
 
 
@@ -101,7 +104,8 @@ KS = sorted({k[4] for k in P})
 
 # the configurations: (tag, mode, threads)
 C = {
-  "master v1.2 CPU 1t": ("master", "cpu12", 1), "master v1.2 CPU 16t": ("master", "cpu12", 16),
+  "master v1.2 CPU 1t": ("master0", "cpu12", 1), "master v1.2 CPU 16t": ("master0", "cpu12", 16),
+  "on CPU 1t vs master": ("unified0", "cpu12", 1), "on CPU 16t vs master": ("unified0", "cpu12", 16),
   "on CPU 1t": ("unified", "cpu12", 1), "on CPU 16t": ("unified", "cpu12", 16),
   "off CPU 1t": ("unified", "cpu6", 1), "off CPU 16t": ("unified", "cpu6", 16),
   "master v5 GPU": ("master", "gpu6", 0), "off GPU": ("unified", "gpu6", 0), "on GPU": ("unified", "gpu12", 0),
@@ -228,7 +232,7 @@ def fig_cpu_on(mode):
   fig, axs = plt.subplots(2, 3, figsize=(13, 7.6))
   fig.subplots_adjust(left=0.065, right=0.99, top=0.80, bottom=0.08, hspace=0.45, wspace=0.26)
   for i, th in enumerate((1, 16)):
-    a, b = f"on CPU {th}t", f"master v1.2 CPU {th}t"
+    a, b = f"on CPU {th}t vs master", f"master v1.2 CPU {th}t"
     ratio_panel(axs[i][0], T, a, b, "bytes", "bytes ÷ master's", band=(0.95, 1.05), name=f"cpu_on_vs_master {th}t bytes")
     ratio_panel(axs[i][1], T, a, b, "enc", "encode speed ÷ master's", band=(0.95, 1.05),
                 name=f"cpu_on_vs_master {th}t enc")
@@ -236,8 +240,8 @@ def fig_cpu_on(mode):
                 name=f"cpu_on_vs_master {th}t dec")
     for j, w in enumerate(("Size", "Encode speed", "Decode speed")):
       axs[i][j].set_title(f"{w}, {th} thread{'s' if th > 1 else ''}", pad=6)
-  same = all(ratio("on CPU 1t", "master v1.2 CPU 1t", f, k, "bytes") == 1 for f in FIELDS for k in KS) and \
-         all(ratio("on CPU 16t", "master v1.2 CPU 16t", f, k, "bytes") == 1 for f in FIELDS for k in KS)
+  same = all(ratio("on CPU 1t vs master", "master v1.2 CPU 1t", f, k, "bytes") == 1 for f in FIELDS for k in KS) and \
+         all(ratio("on CPU 16t vs master", "master v1.2 CPU 16t", f, k, "bytes") == 1 for f in FIELDS for k in KS)
   e = [summary[f"cpu_on_vs_master {t}t {w}"] for t in (1, 16) for w in ("enc", "dec")]
   lo, hi = min(x["min"] for x in e), max(x["max"] for x in e)
   field_legend(fig, T, 0.895, [band_handle(T)])
