@@ -8899,7 +8899,9 @@ struct codec_impl
   uint32_t* DKeyCtr6 = nullptr;
   bool V6Keys = !(getenv("IDX2GPU_V6KEYS") && atoi(getenv("IDX2GPU_V6KEYS")) == 0);
   int RecAhead = getenv("IDX2GPU_RECAHEAD") ? atoi(getenv("IDX2GPU_RECAHEAD")) : 0; // KRecordV6: grab units one ahead
-  int RecFlat = getenv("IDX2GPU_RECFLAT") ? atoi(getenv("IDX2GPU_RECFLAT")) : 1; // KRecordV6: a lane per (frame, step)
+  // KRecordV6: 1 = a lane per (frame, step), runs of equal keys counted once; 3 = the same, a count per key (-6..-8%:
+  // runs are 2-3% of the keys); 0 = a lane per frame
+  int RecFlat = getenv("IDX2GPU_RECFLAT") ? atoi(getenv("IDX2GPU_RECFLAT")) : 3;
   int* DRecCtr = nullptr;      // KRecordV's unit counter
   uint32_t* DNFu = nullptr;    // frames per depth of each unit, depth-major (KEncode5)
   int NFuDepths = 0;           // the trees' largest height (depths with internal nodes)

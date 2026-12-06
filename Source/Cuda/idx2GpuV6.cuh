@@ -188,7 +188,21 @@ KRecordV6(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, int* Ct
             const int Key = Act ? V6StepKey(*Tb, Lo, Hi, Ex, Rf, PsHc & 0xFF, (PsHc >> 8) & 0xFF, S, JR != 0) : -1;
             if (Act && WB)
               Keys[KB + uint64_t(I)] = uint16_t(Key);
-            if (Hist)
+            if (Hist && (Flat & 2))
+            { // (Flat 3: a count per key; runs of equal keys are rare: 2-3%)
+              if (Act)
+              {
+                const uint32_t Sh = 16u * uint32_t(Key & 1);
+                const uint32_t Old = atomicAdd(&Hw[Key >> 1], 1u << Sh);
+                if (((Old >> Sh) & 0xFFFFu) == 0xFFFFu)
+                {
+                  if (!Sh)
+                    atomicSub(&Hw[Key >> 1], 1u << 16);
+                  atomicAdd(&Hist[Key], 65536u);
+                }
+              }
+            }
+            else if (Hist)
             {
               const int Kp = __shfl_up_sync(0xFFFFFFFFu, Key, 1);
               const bool Head = Act && (Lane == 0 || Key != Kp);
