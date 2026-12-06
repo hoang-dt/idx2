@@ -6,8 +6,9 @@ project(idx2Gpu CXX CUDA)
 # quantization are bit-identical to the CPU code (used to verify that both code the same bits).
 option(IDX2_GPU_NOFMAD "Compile the GPU kernels without FMA contraction" OFF)
 
-add_library(idx2Gpu idx2Gpu.cu idx2GpuPlan.cpp)
-target_link_libraries(idx2Gpu PUBLIC idx2Core)
+find_package(CUDAToolkit REQUIRED)
+add_library(idx2Gpu idx2Gpu.cu idx2GpuV12.cpp)
+target_link_libraries(idx2Gpu PUBLIC idx2Core CUDA::cudart)
 target_compile_features(idx2Gpu PUBLIC cxx_std_17)
 set_target_properties(idx2Gpu PROPERTIES CUDA_SEPARABLE_COMPILATION OFF POSITION_INDEPENDENT_CODE ON)
 target_compile_options(idx2Gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo --expt-relaxed-constexpr>)

@@ -11,42 +11,57 @@ Decompress the reverse. */
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #include <cuda_runtime.h>
+#include "../Core/idx2Stream.h"
+#include "../Core/idx2Plan.h"
 
 namespace idx2gpu
 {
 
-struct stream_header
-{
-  uint32_t Magic = 0x32584449; // "IDX2"
-  uint32_t Version = 4;
-  int32_t Dims[3] = { 0, 0, 0 };
-  int32_t F64Input = 0;
-  int32_t F32Transform = 1;
-  int32_t SepAxes = 0;     // as chosen at encoding (mask)
-  int32_t NLevels = 0;     // as chosen at encoding (0 = automatic)
-  int32_t Cut = 0;         // lowest coded bit plane (absolute)
-  int32_t Rounding64 = 21;
-  int32_t NUnits = 0, NChunks = 0;
-  double RecOffset = 0.5;
-  double Tolerance = 0;
-  double Min = 0, Max = 0;
-  uint64_t TableOffset = 0, PayloadOffset = 0; // bytes; tables: BIC-coded exponents and bits per unit
-  uint64_t TableBits = 0, PayloadBits = 0, TotalBytes = 0;
-  /* lossless stage: the payload bytes coded with nvCOMP ANS (byte symbols) in chunks of AnsChunkBytes; the
-  payload region then holds uint32 compressed sizes[AnsChunks], padded to 16 bytes, then the chunks (each at
-  a 16-byte aligned offset) */
-  int32_t Lossless = 0;
-  uint32_t AnsChunkBytes = 0;
-  uint64_t AnsChunks = 0;
-  double Center = 0; // subtracted before the transform (the mean), added back after the inverse
-  /* Version 5 (exponent-first): the node planes are coded as rANS symbols (model region: pass/segment table and
-  the frequency tables; symbol region: per segment 32 states then the 16-bit words); the payload holds the tails
-  (sign + bits below the MSB of every significant coefficient), unit by unit */
-  uint64_t ModelOffset = 0, ModelBytes = 0, SymOffset = 0, SymBytes = 0;
-};
+
 
 struct codec_impl;
+
+/* progressive (v1.2) decoding (DecodeV12 in idx2GpuV12.h builds it from the files): the layout, the
+dequantization, the significance model and the work (v12_decode_job of idx2Decode.h: tasks = brick groups whose
+bricks continue each other's plane streams) */
+struct v12_dec_desc
+{
+  int Dims[3] = { 0, 0, 0 };
+  bool F64 = false;      // float64 samples
+  bool F32 = true;       // the encoder's transform precision (F32Transform)
+  int SepAxes = 0, SepPasses = 0, NLevels = 0, SepBrick = 0;
+  int BrickDims[3] = { 0, 0, 0 };
+  double Center = 0, RecOffset = 0;
+  int Rounding64 = 0, MinBitPlane = 0, CutDec = 0;
+  /* the model: per context (SigNCtxAll) codes or raw, the longest code, the decoding table's offset; the tables */
+  const uint8_t* Has = nullptr;
+  const uint8_t* MaxLen = nullptr;
+  const uint32_t* TabOff = nullptr;
+  const uint16_t* Tab = nullptr;
+  size_t NTab = 0;
+  int AnySign = 0, JointRef = 0;
+  /* the chunks (8-aligned, 16 zero bytes at the end) */
+  const uint8_t* Bytes = nullptr;
+  size_t NBytes = 0;
+  /* the units (bricks of a level's subband) in task order: level, subband (the CPU's index), brick, exponent */
+  int NUnits = 0;
+  const int8_t* ULevel = nullptr;
+  const int8_t* USb = nullptr;
+  const int* UBrick3 = nullptr; // x, y, z per unit
+  const uint16_t* UV = nullptr;
+  /* tasks: first unit (NTasks + 1), plane keys KeyHi .. KeyLo, first key entry (NTasks + 1); per key entry the
+  chunk's offset in Bytes and the group's first bit (-1: none) */
+  int NTasks = 0;
+  const int* TaskUnit0 = nullptr;
+  const int16_t* TaskKeyHi = nullptr;
+  const int16_t* TaskKeyLo = nullptr;
+  const int* TaskKey0 = nullptr;
+  const uint64_t* KeyOff = nullptr;
+  const int64_t* KeyBit = nullptr;
+  int NKeys = 0;
+};
 
 class codec
 {
@@ -64,6 +79,23 @@ public:
   const stream_header& Header() const;
   std::string Stats() const;
   std::string Error() const;
+
+  /* progressive (v1.2) encoding, low level (EncodeV12 in idx2GpuV12.h drives it): the value range and the CPU's
+  centre sample; the units of the CPU layout on the device (v5 pipeline); the masks of the model's sample (Cnt:
+  host [2][contexts][257]); the units' records (EncodeSubbandV11's recorder format) in the given order (Off: per order
+  position, the record offsets) */
+  bool V12Stats(const void* DIn, const int Dims[3], bool F64, double* Lo, double* Hi, double* Mean, cudaStream_t S);
+  bool V12Units(const void* DIn, const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick, double Tolerance,
+                int Cut, double Center, double Lo, double Hi, bool F32, cudaStream_t S);
+  const host_plan& Plan() const;
+  bool V12Count(const uint8_t* SampleH, int JR, int Signs, uint32_t* Cnt, cudaStream_t S);
+  bool V12Code(const uint8_t* Has, const uint8_t* Len, const uint16_t* Code, int AnySign, int JointRef,
+               const uint8_t* ULevel, const uint8_t* USb, const uint64_t* UBrick, const int* Order,
+               std::vector<uint8_t>* Rec, std::vector<uint64_t>* Off, cudaStream_t S);
+  /* progressive (v1.2) decoding into DOut (device, float or double samples); V12HostBuffer: a pinned buffer of at
+  least N bytes for the chunks (owned by the codec, reused) */
+  bool V12Decode(const v12_dec_desc& J, void* DOut, cudaStream_t S);
+  uint8_t* V12HostBuffer(size_t N);
 
 private:
   codec_impl* I;

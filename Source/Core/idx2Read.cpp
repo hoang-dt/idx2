@@ -100,7 +100,7 @@ ReadFile(const idx2_file& Idx2,
   if (*FileCacheIt && FileCacheIt->Val->DataCached)
     return idx2_Error(idx2_err_code::NoError);
 
-  idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+  idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
   idx2_ReturnErrorIf(!Fp, idx2::idx2_err_code::FileNotFound, "File: %s", FileId.Name.ConstPtr);
   idx2_FSeek(Fp, 0, SEEK_END);
   i64 FileSize = idx2_FTell(Fp);
@@ -228,7 +228,7 @@ ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband
     }
     timer IOTimer;
     StartTimer(&IOTimer);
-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+    idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
     if (!Fp)
       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
     i32 ChunkPos = ChunkCache->ChunkPos;
@@ -295,7 +295,7 @@ ReadFileExponents(const idx2_file& Idx2,
   if (*FileCacheIt && FileCacheIt->Val->ExpCached)
     return idx2_Error(idx2_err_code::NoError);
 
-  idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+  idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
   idx2_ReturnErrorIf(!Fp, idx2::idx2_err_code::FileNotFound, "File: %s", FileId.Name.ConstPtr);
   idx2_FSeek(Fp, 0, SEEK_END);
   i64 FileSize = idx2_FTell(Fp);
@@ -421,7 +421,7 @@ ReadChunkExponents(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i
   {
     timer IOTimer;
     StartTimer(&IOTimer);
-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+    idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
     if (!Fp)
       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
     i32 ChunkPos = ChunkExpCache->ChunkPos;

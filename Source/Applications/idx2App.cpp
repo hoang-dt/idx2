@@ -9,8 +9,365 @@
 #endif
 
 #include "../idx2.h"
+#include "../Core/idx2V6Codec.h"
+#if IDX2_HAVE_GPU
+#include "../Cuda/idx2Gpu.h"
+#include "../Cuda/idx2GpuV12.h"
+#include <cuda_runtime.h>
+#endif
+
+#include <stdio.h>
+#include <chrono>
+#include <string>
+#include <vector>
 
 using namespace idx2;
+
+
+/* ---------------- progressive off: stream v6 (Source/Core/idx2V6Codec.h) ---------------- */
+
+/* the whole stream in <out_dir>/<name>/<field>.idx2 */
+static int
+EncodeV6(const params& P)
+{
+  mmap_volume Vol;
+  if (ErrorExists(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, &Vol, map_mode::Read)))
+  {
+    fprintf(stderr, "cannot map %s\n", P.InputFile);
+    return 1;
+  }
+  idx2v6::cpu_options O;
+  O.NThreads = P.NThreads > 1 ? P.NThreads : 1;
+  O.SepAxes = P.SeparableAxes;
+  O.NLevels = P.NLevels;
+  const int Dims[3] = { P.Meta.Dims3.X, P.Meta.Dims3.Y, P.Meta.Dims3.Z };
+  std::vector<uint8_t> S;
+  std::string Err;
+  const bool Ok = idx2v6::Compress(Vol.Vol.Buffer.Data, Dims, P.Meta.DType == dtype::float64, P.Tolerance, O, &S, &Err);
+  Unmap(&Vol);
+  if (!Ok)
+  {
+    fprintf(stderr, "compress: %s\n", Err.c_str());
+    return 1;
+  }
+  CreateFullDir(idx2_PrintScratch("%s/%s", P.OutDir, P.Meta.Name));
+  cstr Fn = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
+  FILE* F = fopen(Fn, "wb");
+  const bool Wr = F && fwrite(S.data(), 1, S.size(), F) == S.size();
+  if (F)
+    fclose(F);
+  if (!Wr)
+  {
+    fprintf(stderr, "cannot write %s\n", Fn);
+    return 1;
+  }
+  printf("progressive off (stream v6): %zu bytes -> %s\n", S.size(), Fn);
+  return 0;
+}
+
+#if IDX2_HAVE_GPU
+/* --gpu: the input to the device */
+static void*
+GpuInput(const params& P, mmap_volume* Vol)
+{
+  if (ErrorExists(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, Vol, map_mode::Read)))
+    return nullptr;
+  const size_t Bytes = size_t(Prod<i64>(P.Meta.Dims3)) * size_t(SizeOf(P.Meta.DType));
+  void* D = nullptr;
+  if (cudaMalloc(&D, Bytes) != cudaSuccess || cudaMemcpy(D, Vol->Vol.Buffer.Data, Bytes, cudaMemcpyHostToDevice) != cudaSuccess)
+  {
+    cudaFree(D);
+    return nullptr;
+  }
+  return D;
+}
+
+/* --gpu, progressive off: the GPU codec's stream (v6) in <out_dir>/<name>/<field>.idx2 */
+static int
+EncodeGpuV6(const params& P)
+{
+  mmap_volume Vol;
+  void* DIn = GpuInput(P, &Vol);
+  Unmap(&Vol);
+  if (!DIn)
+  {
+    fprintf(stderr, "cannot read %s to the GPU\n", P.InputFile);
+    return 1;
+  }
+  idx2gpu::codec C;
+  const int Dims[3] = { P.Meta.Dims3.X, P.Meta.Dims3.Y, P.Meta.Dims3.Z };
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  const uint8_t* DOut = nullptr;
+  size_t Bytes = 0;
+  if (C.Init(Dims, P.Meta.DType == dtype::float64, P.SeparableAxes, P.NLevels))
+    Bytes = C.Compress(DIn, P.Tolerance, S, &DOut);
+  cudaStreamSynchronize(S);
+  cudaFree(DIn);
+  if (!Bytes)
+  {
+    fprintf(stderr, "GPU compress: %s\n", C.Error().c_str());
+    return 1;
+  }
+  std::vector<uint8_t> H(Bytes);
+  cudaMemcpy(H.data(), DOut, Bytes, cudaMemcpyDeviceToHost);
+  CreateFullDir(idx2_PrintScratch("%s/%s", P.OutDir, P.Meta.Name));
+  cstr Fn = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
+  FILE* F = fopen(Fn, "wb");
+  const bool Wr = F && fwrite(H.data(), 1, H.size(), F) == H.size();
+  if (F)
+    fclose(F);
+  if (!Wr)
+    return 1;
+  printf("progressive off (stream v6, GPU): %zu bytes -> %s\n", Bytes, Fn);
+  return 0;
+}
+
+static error<idx2_err_code> SetParams(idx2_file* Idx2, params* P);
+
+/* --gpu, progressive on: v1.2 files coded on the GPU (the bricks along separable axes: 16 samples, the units of
+the GPU coder are <= 16^3; the metadata records the brick size) */
+static int
+EncodeGpuV12(idx2_file* Idx2, params P)
+{
+  mmap_volume Vol;
+  void* DIn = GpuInput(P, &Vol);
+  if (!DIn)
+  {
+    Unmap(&Vol);
+    fprintf(stderr, "cannot read %s to the GPU\n", P.InputFile);
+    return 1;
+  }
+  { // the separable axes: the CPU encoder's trial on the input
+    brick_copier Copier(&Vol.Vol);
+    SetLiftThreads(P.NThreads);
+    if (ErrorExists(ChooseSeparableAxesV11(Idx2, P, Copier)))
+    {
+      Unmap(&Vol);
+      cudaFree(DIn);
+      return 1;
+    }
+  }
+  Unmap(&Vol);
+  if (Idx2->SeparableAxes)
+  {
+    bool Change = false;
+    for (int A = 0; A < 3; ++A)
+      if ((Idx2->SeparableAxes & (1 << A)) && Idx2->BrickDims3[A] > 16)
+      {
+        P.BrickDims3[A] = 16;
+        Change = true;
+      }
+    if (Change)
+    {
+      P.SeparableAxes = Idx2->SeparableAxes;
+      Dealloc(Idx2);
+      *Idx2 = idx2_file();
+      if (ErrorExists(SetParams(Idx2, &P)))
+      {
+        cudaFree(DIn);
+        return 1;
+      }
+    }
+  }
+  idx2gpu::codec C;
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  std::string Err;
+  const auto T0 = std::chrono::steady_clock::now();
+  const bool Ok = idx2gpu::EncodeV12(C, DIn, Idx2, P, S, &Err);
+  printf("gpu v1.2 encode: %.3f ms (the input on the device; files written)\n",
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - T0).count());
+  cudaFree(DIn);
+  if (!Ok)
+  {
+    fprintf(stderr, "GPU progressive encode: %s\n", Err.c_str());
+    return 1;
+  }
+  return 0;
+}
+#endif
+
+#if IDX2_HAVE_GPU
+/* --gpu --decode: device output -> the file of the CPU decoder (OutFile) */
+static int
+WriteGpuOutput(const void* DOut, const v3i& Dims3, dtype DType, cstr OutFile)
+{
+  mmap_volume OutVol;
+  if (ErrorExists(MapVolume(OutFile, Dims3, DType, &OutVol, map_mode::Write)))
+  {
+    fprintf(stderr, "cannot map %s\n", OutFile);
+    return 1;
+  }
+  printf("writing output volume to %s\n", OutFile);
+  const size_t Bytes = size_t(Prod<i64>(Dims3)) * size_t(SizeOf(DType));
+  const bool Ok = cudaMemcpy(OutVol.Vol.Buffer.Data, DOut, Bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+  Unmap(&OutVol);
+  return Ok ? 0 : 1;
+}
+
+/* --gpu --decode, progressive on: v1.2 files decoded on the GPU (whole volume) */
+static int
+DecodeGpuV12(const idx2_file& Idx2, const params& P)
+{
+  if (P.OutMode != params::out_mode::RegularGridFile)
+  {
+    fprintf(stderr, "--gpu decoding writes a raw file only\n");
+    return 1;
+  }
+  const v3i D3 = Idx2.Dims3;
+  if (P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
+    fprintf(stderr, "--gpu: --downsampling is ignored (full resolution)\n");
+  const size_t Bytes = size_t(Prod<i64>(D3)) * size_t(SizeOf(Idx2.DType));
+  void* DOut = nullptr;
+  if (cudaMalloc(&DOut, Bytes) != cudaSuccess)
+  {
+    fprintf(stderr, "cudaMalloc failed\n");
+    return 1;
+  }
+  idx2gpu::codec C;
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  std::string Err;
+  double HostMs = 0, GpuMs = 0;
+  const bool Ok = idx2gpu::DecodeV12(C, Idx2, P, DOut, S, &Err, &HostMs, &GpuMs);
+  if (!Ok)
+  {
+    cudaFree(DOut);
+    fprintf(stderr, "GPU progressive decode: %s\n", Err.c_str());
+    return 1;
+  }
+  if (getenv("IDX2GPU_V12REPS"))
+  { // timing: decode again (the plan and the files are cached)
+    const int Reps = atoi(getenv("IDX2GPU_V12REPS"));
+    for (int R = 0; R < Reps; ++R)
+    {
+      double H = 0, G = 0;
+      idx2gpu::DecodeV12(C, Idx2, P, DOut, S, &Err, &H, &G);
+      HostMs = std::min(HostMs, H);
+      GpuMs = std::min(GpuMs, G);
+    }
+  }
+  printf("gpu v1.2 decode: host (chunks) %.3f ms, gpu %.3f ms\n", HostMs, GpuMs);
+  metadata Met;
+  memcpy(Met.Name, Idx2.Name, sizeof(Met.Name));
+  memcpy(Met.Field, Idx2.Field, sizeof(Met.Field));
+  Met.Dims3 = D3;
+  Met.DType = Idx2.DType;
+  cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                           : idx2_PrintScratch("%s/%s-tolerance-%f.raw", P.OutDir, ToRawFileName(Met), P.DecodeTolerance);
+  const int Rc = WriteGpuOutput(DOut, D3, Idx2.DType, OutFile);
+  cudaFree(DOut);
+  return Rc;
+}
+
+/* --gpu --decode, progressive off: the stream v6 decoded on the GPU */
+static int
+DecodeGpuV6(const params& P, const std::vector<uint8_t>& Sb)
+{
+  int Dims[3];
+  bool F64;
+  idx2v6::Peek(Sb.data(), Sb.size(), Dims, &F64);
+  const dtype DType = F64 ? dtype::float64 : dtype::float32;
+  const size_t Bytes = size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4);
+  uint8_t* DComp = nullptr;
+  void* DOut = nullptr;
+  if (cudaMalloc(&DComp, Sb.size()) != cudaSuccess || cudaMalloc(&DOut, Bytes) != cudaSuccess ||
+      cudaMemcpy(DComp, Sb.data(), Sb.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+  {
+    fprintf(stderr, "cannot copy the stream to the GPU\n");
+    return 1;
+  }
+  idx2gpu::codec C;
+  cudaStream_t S;
+  cudaStreamCreate(&S);
+  const bool Ok = C.Decompress(DComp, Sb.size(), DOut, S);
+  cudaStreamSynchronize(S);
+  cudaFree(DComp);
+  if (!Ok)
+  {
+    cudaFree(DOut);
+    fprintf(stderr, "GPU decompress: %s\n", C.Error().c_str());
+    return 1;
+  }
+  std::string Stem = P.InputFile;
+  const size_t Sl = Stem.find_last_of("/\\"), Dt = Stem.rfind('.');
+  Stem = Stem.substr(Sl == std::string::npos ? 0 : Sl + 1, Dt == std::string::npos || (Sl != std::string::npos && Dt < Sl) ? std::string::npos : Dt - (Sl == std::string::npos ? 0 : Sl + 1));
+  cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                           : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), Dims[0], Dims[1], Dims[2],
+                                               F64 ? "Float64" : "Float32");
+  const int Rc = WriteGpuOutput(DOut, v3i(Dims[0], Dims[1], Dims[2]), DType, OutFile);
+  cudaFree(DOut);
+  return Rc;
+}
+#endif
+
+/* whether a file is a stream v6 (its header) rather than v1 metadata (text) */
+static bool
+IsV6Stream(cstr File, std::vector<uint8_t>* Bytes)
+{
+  FILE* F = fopen(File, "rb");
+  if (!F)
+    return false;
+  uint8_t M[4] = {};
+  const bool Magic = fread(M, 1, 4, F) == 4 && M[0] == 'I' && M[1] == 'D' && M[2] == 'X' && M[3] == '2';
+  if (Magic)
+  {
+    fseek(F, 0, SEEK_END);
+    const long N = ftell(F);
+    fseek(F, 0, SEEK_SET);
+    Bytes->resize(size_t(N));
+    if (fread(Bytes->data(), 1, Bytes->size(), F) != Bytes->size())
+      Bytes->clear();
+  }
+  fclose(F);
+  int Dims[3];
+  bool F64;
+  return Magic && idx2v6::Peek(Bytes->data(), Bytes->size(), Dims, &F64);
+}
+
+static int
+DecodeV6(const params& P, const std::vector<uint8_t>& S)
+{
+  int Dims[3];
+  bool F64;
+  idx2v6::Peek(S.data(), S.size(), Dims, &F64);
+  if (P.DecodeTolerance > 0 || P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
+    fprintf(stderr, "progressive off (stream v6): --tolerance / --first / --last / --downsampling are ignored\n");
+  const dtype DType = F64 ? dtype::float64 : dtype::float32;
+  std::string Err;
+  if (P.OutMode == params::out_mode::RegularGridFile)
+  {
+    std::string Stem = P.InputFile;
+    const size_t Sl = Stem.find_last_of("/\\"), Dt = Stem.rfind('.');
+    Stem = Stem.substr(Sl == std::string::npos ? 0 : Sl + 1, Dt == std::string::npos || (Sl != std::string::npos && Dt < Sl) ? std::string::npos : Dt - (Sl == std::string::npos ? 0 : Sl + 1));
+    cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
+                             : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), Dims[0], Dims[1], Dims[2],
+                                                 F64 ? "Float64" : "Float32");
+    mmap_volume OutVol;
+    if (ErrorExists(MapVolume(OutFile, v3i(Dims[0], Dims[1], Dims[2]), DType, &OutVol, map_mode::Write)))
+    {
+      fprintf(stderr, "cannot map %s\n", OutFile);
+      return 1;
+    }
+    printf("writing output volume to %s\n", OutFile);
+    const bool Ok = idx2v6::Decompress(S.data(), S.size(), OutVol.Vol.Buffer.Data, P.NThreads > 1 ? P.NThreads : 1, &Err);
+    Unmap(&OutVol);
+    if (!Ok)
+    {
+      fprintf(stderr, "decompress: %s\n", Err.c_str());
+      return 1;
+    }
+    return 0;
+  }
+  std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
+  if (!idx2v6::Decompress(S.data(), S.size(), Out.data(), P.NThreads > 1 ? P.NThreads : 1, &Err))
+  {
+    fprintf(stderr, "decompress: %s\n", Err.c_str());
+    return 1;
+  }
+  return 0;
+}
 
 /* Parse the decode options */
 static void
@@ -54,6 +411,7 @@ ParseDecodeOptions(int Argc, cstr* Argv, params* P)
   }
 
   P->ParallelDecode = OptExists(Argc, Argv, "--parallel");
+  P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
   OptVal(Argc, Argv, "--threads", &P->NThreads);
   if (P->NThreads > 1)
     P->ParallelDecode = true;
@@ -165,6 +523,11 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
 
   // Parse the optional version (--version)
   OptVal(Argc, Argv, "--version", &P->Version);
+
+  // Bit-plane progressive files (1, default: v1.2) or one stream file (0: stream v6, the GPU codec's format)
+  OptVal(Argc, Argv, "--progressive", &P->Progressive);
+  // --gpu: encode on the GPU (builds with the GPU codec)
+  P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
   // Parse the wavelet (--wavelet cdf53|cdf97), only used by format version 1.1
   char Wavelet[16] = {};
   if (OptVal(Argc, Argv, "--wavelet", Wavelet))
@@ -288,7 +651,17 @@ Idx2App(int Argc, const char* Argv[])
   if (P.Action == action::Encode)
   {
     RemoveDir(idx2_PrintScratch("%s/%s/%s", P.OutDir, P.Meta.Name, P.Meta.Field));
+#if IDX2_HAVE_GPU
+    if (P.Gpu && P.Progressive == 0)
+      return EncodeGpuV6(P);
+#endif
+    if (P.Progressive == 0)
+      return EncodeV6(P);
     idx2_ExitIfError(SetParams(&Idx2, &P));
+#if IDX2_HAVE_GPU
+    if (P.Gpu)
+      return EncodeGpuV12(&Idx2, P);
+#endif
 
 #if VISUS_IDX2
     //make sure these instances are alive for encoding/decoding operations
@@ -339,7 +712,20 @@ Idx2App(int Argc, const char* Argv[])
   }
   else if (P.Action == action::Decode)
   {
+    std::vector<uint8_t> V6Bytes;
+    if (IsV6Stream(P.InputFile, &V6Bytes))
+    {
+#if IDX2_HAVE_GPU
+      if (P.Gpu)
+        return DecodeGpuV6(P, V6Bytes);
+#endif
+      return DecodeV6(P, V6Bytes);
+    }
     idx2_ExitIfError(Init(&Idx2, P));
+#if IDX2_HAVE_GPU
+    if (P.Gpu)
+      return DecodeGpuV12(Idx2, P);
+#endif
 
 #if VISUS_IDX2
     // make sure these instances are alive for encoding/decoding operations

@@ -718,10 +718,9 @@ EncodeBrickV11(idx2_file* Idx2, const params& P, encode_data* E, bool IncrementL
 
 /* Replay the recorded brick subbands of one subtree (in the order they were encoded) */
 static void
-ReplayV11(idx2_file* Idx2, encode_data* E, const array<u8>& R)
+ReplayV11(idx2_file* Idx2, encode_data* E, const u8* B, i64 N)
 {
-  i64 Pos = 0, N = Size(R);
-  const u8* B = Begin(R);
+  i64 Pos = 0;
   while (Pos < N)
   {
     u8 Lv = B[Pos], Sb = B[Pos + 1];
@@ -846,7 +845,7 @@ EncodeV11Parallel(idx2_file* Idx2, const params& P, brick_copier& Copier, encode
   for (i64 T = 0; T < NTasks; ++T)
   {
     Futures[T].get();
-    ReplayV11(Idx2, E, Records[T]);
+    ReplayV11(Idx2, E, Begin(Records[T]), Size(Records[T]));
     Dealloc(&Records[T]);
     Idx2->ValueRange.Min = Min(Idx2->ValueRange.Min, Ranges[T].Min);
     Idx2->ValueRange.Max = Max(Idx2->ValueRange.Max, Ranges[T].Max);
@@ -1088,7 +1087,7 @@ EncodeV11Global(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_d
     for (i64 G = 0; G < NG; ++G)
     {
       Futures[G].get();
-      ReplayV11(Idx2, E, Records[G]);
+      ReplayV11(Idx2, E, Begin(Records[G]), Size(Records[G]));
       Dealloc(&Records[G]);
     }
   };
@@ -1429,7 +1428,7 @@ ProxyCostV11(const idx2_file& T, const volume& Crop)
 /* (v1.1, automatic mode) Decide whether to use the separable axes proposed by Finalize: both
 layouts are tried on a central crop of the data (whole extent along the candidate axes) and the one
 with the smaller estimated cost is kept. Idx2 is finalized again if the layout changes. */
-static error<idx2_err_code>
+error<idx2_err_code>
 ChooseSeparableAxesV11(idx2_file* Idx2, const params& P, brick_copier& Copier)
 {
   const int Cand = Idx2->SeparableAxes;
@@ -1625,6 +1624,94 @@ Encode(idx2_file* Idx2, const params& P, brick_copier& Copier)
   PrintStats(MetaFileName);
   printf("total time              = %f seconds\n", TotalTime_);
   //  _ASSERTE( _CrtCheckMemory( ) );
+  return idx2_Error(idx2_err_code::NoError);
+}
+
+
+std::vector<v3i>
+V12LevelBricks(const idx2_file& Idx2, i8 L)
+{
+  std::vector<v3i> Bricks;
+  v3i NB3 = Idx2.NBricks3[L];
+  idx2_BrickTraverse(
+    Bricks.push_back(Top.BrickFrom3);
+    ,
+    128,
+    Idx2.BricksOrder[L],
+    v3i(0),
+    NB3,
+    extent(NB3),
+    extent(NB3));
+  return Bricks;
+}
+
+
+void
+V12Sample(const idx2_file& Idx2, std::vector<std::vector<u8>>* Flags, int* Shift)
+{ /* EncodeV11Global's rule: 1 / 16 of the bricks of each level (IDX2_SIG_SAMPLE), at most SampleCap sampled bricks
+  (IDX2_SIG_SAMPLE_CAP), a tiny level at least one brick; the halves by another hash of the linear index */
+  const i8 Lc = Idx2.NLevels - 1;
+  int SampleShift = 4;
+  if (cstr Env = getenv("IDX2_SIG_SAMPLE"))
+    SampleShift = Max(0, atoi(Env));
+  i64 SampleCap = 4096;
+  if (cstr Env = getenv("IDX2_SIG_SAMPLE_CAP"))
+    SampleCap = atoll(Env);
+  std::vector<std::vector<v3i>> Lists(Lc + 1);
+  i64 NBricksAll = 0;
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    Lists[L] = V12LevelBricks(Idx2, L);
+    NBricksAll += i64(Lists[L].size());
+  }
+  if (SampleShift > 0 && SampleCap > 0)
+    while (SampleShift < 40 && (NBricksAll >> SampleShift) > SampleCap)
+      ++SampleShift;
+  Flags->assign(size_t(Lc + 1), std::vector<u8>());
+  for (i8 L = 0; L <= Lc; ++L)
+  {
+    std::vector<u8>& F = (*Flags)[L];
+    F.assign(Lists[L].size(), 0);
+    bool Any = false;
+    for (size_t I = 0; I < Lists[L].size(); ++I)
+    {
+      const u64 Lin = GetLinearBrick(Idx2, L, Lists[L][I]);
+      if (SampleShift == 0 || ((Lin * 0x9E3779B97F4A7C15ull) >> (64 - SampleShift)) == 0)
+      {
+        F[I] = u8(1 + int((Lin * 0xD6E8FEB86659FD93ull) >> 63));
+        Any = true;
+      }
+    }
+    if (!Any && !F.empty())
+    { // a tiny level: the middle one of the rest (EncodeV11Global: Rest[Rest.size() / 2])
+      const size_t M = F.size() / 2;
+      const u64 Lin = GetLinearBrick(Idx2, L, Lists[L][M]);
+      F[M] = u8(1 + int((Lin * 0xD6E8FEB86659FD93ull) >> 63));
+    }
+  }
+  *Shift = SampleShift;
+}
+
+
+error<idx2_err_code>
+EncodeV12Records(idx2_file* Idx2, const params& P, const std::vector<std::vector<u8>>& Records,
+                 const std::vector<u8>& ModelBytes)
+{
+  const int BrickBytes = Prod(Idx2->BrickDimsExt3) * sizeof(f64);
+  BrickAlloc_ = free_list_allocator(BrickBytes);
+  idx2_RAII(encode_data, E, Init(&E));
+  {
+    char Path[1024];
+    snprintf(Path, sizeof(Path), "%.*s/%s/%s/model.bin", int(Idx2->Dir.Size), Idx2->Dir.ConstPtr, Idx2->Name, Idx2->Field);
+    idx2_OpenMaybeExistingFile(Fp, Path, "wb");
+    fwrite(ModelBytes.data(), 1, ModelBytes.size(), Fp);
+  }
+  for (const std::vector<u8>& R : Records)
+    ReplayV11(Idx2, &E, R.data(), i64(R.size()));
+  idx2_PropagateIfError(FlushChunks(*Idx2, &E));
+  idx2_PropagateIfError(FlushChunkExponents(*Idx2, &E));
+  cstr MetaFileName = idx2_PrintScratch("%s/%s/%s.idx2", P.OutDir, P.Meta.Name, P.Meta.Field);
+  WriteMetaFile(*Idx2, P, MetaFileName);
   return idx2_Error(idx2_err_code::NoError);
 }
 

@@ -150,7 +150,7 @@ SetDownsamplingFactor(idx2_file* Idx2, const v3i& DownsamplingFactor3)
 void
 WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
 {
-  FILE* Fp = fopen(FileName, "w");
+  FILE* Fp = FOpen(FileName, "w");
   fprintf(Fp, "(\n"); // begin (
   fprintf(Fp, "  (common\n");
   fprintf(Fp, "    (type \"Simulation\")\n"); // TODO: add this config to Idx2

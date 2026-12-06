@@ -546,7 +546,7 @@ FlushChunks(const idx2_file& Idx2, encode_data* E)
 void
 PrintStats(cstr MetaFileName)
 {
-  FILE* Fp = fopen(MetaFileName, "a");
+  FILE* Fp = FOpen(MetaFileName, "a");
   fprintf(Fp, "\n\n---------------- Statistics ----------------\n\n");
   fprintf(Fp, "num chunks = %" PRIi64 " (bit plane) and %" PRIi64 " (exponent) \n", BitPlaneChunksStat.Count(), CompressedExpChunksStat.Count());
   fprintf(Fp, "bit plane chunk: total = %d avg = %d stddev = %d bytes\n",

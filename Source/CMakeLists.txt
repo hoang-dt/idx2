@@ -17,12 +17,12 @@ set_target_properties(idx2 PROPERTIES
 
 target_link_libraries(idx2 PUBLIC idx2Core)
 
-add_subdirectory(Applications)
-
 if(IDX2_CUDA)
   enable_language(CUDA)
   add_subdirectory(Cuda)
 endif()
+
+add_subdirectory(Applications)
 
 if(BUILD_IDX2PY)
   add_subdirectory(Python)

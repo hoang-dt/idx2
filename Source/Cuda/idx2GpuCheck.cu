@@ -2,7 +2,7 @@
 // (idx2 core: SeparableLift, ForwardBrickLift, low-pass extraction), for the same plan.
 // Usage: idx2GpuCheck <file> nx ny nz f32|f64 <rel tol>
 #include "idx2Gpu.h"
-#include "idx2GpuTypes.h"
+#include "../Core/idx2Plan.h"
 #include "../Core/idx2BrickCoder.h"
 #include "../Core/Volume.h"
 #include <cmath>
