@@ -220,15 +220,15 @@ KRecordD(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, uint8_t*
 /* a lane's round for KRansEncD: the table entries of its frame's symbols at the steps M 0, S 1, d 2 + j */
 struct vd_tab
 {
-  uint2 E[9];
+  uint4 E[9];
   int ND;  // d count
   int Has; // bit 0 M, 1 S
 };
 
 __device__ __forceinline__ void
-VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint2* ETab, vd_tab& T)
+VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint4* ETab, vd_tab& T)
 {
-  const uint2 Z = make_uint2(0, 0);
+  const uint4 Z = make_uint4(0, 0, 0, 0);
   const int Hc = int(W & 3), Ps = int((W >> 2) & 31), NEx = int((W >> 7) & 7) + 1;
   const uint32_t SM = uint32_t(W >> 10) & 0xFFu, SS = uint32_t(W >> 18) & 0xFFu;
   const bool Leaf = Hc == 0;
@@ -253,7 +253,7 @@ VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint2* ETab, vd_tab& T)
 /* rANS encoder over the 9-byte records (KRansEncR's order: a warp's rounds from the deepest depth and the last round
 backwards; a frame's symbols at the fixed steps M 0, S 1, d 2 + j, coded backwards); entries one round ahead */
 __global__ void __launch_bounds__(128)
-KRansEncD(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
+KRansEncD(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
           int NDepth, const uint64_t* Rec, const uint8_t* Rec7)
 {
   const int Lane = threadIdx.x & 31;
@@ -326,11 +326,11 @@ KRansEncD(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uint
 #pragma unroll
       for (int J = 6; J >= 0; --J)
         if (J < NdMax)
-          RansStepE6(J < Ta.ND, Ta.E[2 + J], X, WP, LtM);
+          RansStepE(J < Ta.ND, Ta.E[2 + J], X, WP, LtM);
 #pragma unroll
       for (int J = 1; J >= 0; --J)
         if ((HasW >> J) & 1u)
-          RansStepE6((Ta.Has >> J) & 1, Ta.E[J], X, WP, LtM);
+          RansStepE((Ta.Has >> J) & 1, Ta.E[J], X, WP, LtM);
     }
     Da = Db;
     Ra = Rb;
@@ -357,7 +357,8 @@ KRansEncD(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uint
   }
 }
 
-/* decoder: v5's breadth-first frames with set D's fixed steps (M 0, S 1, d 2 + j; a step no lane uses is skipped). Tables as KBfs6 (packed, Tb.NCtx contexts) plus the LUT bits per context (Tb.LB); Sh: in shared memory */
+/* decoder: v5's breadth-first frames with set D's fixed steps (M 0, S 1, d 2 + j; a step no lane uses is skipped).
+Tables as KBfs6 (packed, Tb.NCtx contexts; the LUT bits in the offset word); Sh: in shared memory */
 template <bool Sh> __global__ void __launch_bounds__(1024)
 KBfsD(bfs_args B, v6_dec_tabs Tb)
 {
@@ -365,7 +366,6 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
   const uint32_t* Off = Tb.Off;
   const uint16_t* Cm = Tb.Cum;
   const uint8_t* Lut = Tb.Lut;
-  const uint8_t* LBs = Tb.LB;
   uint8_t* Sp = (uint8_t*)SmWD;
   v6_bits* Bt = (v6_bits*)Sp;
   V6BitsInit(Bt);
@@ -377,11 +377,6 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
       O[I] = Tb.Off[I];
     Off = O;
     Sp += V6Pad16(size_t(Tb.NCtx) * 4);
-    uint8_t* Lb8 = Sp;
-    for (int I = threadIdx.x; I < (Tb.NCtx + 3) / 4; I += blockDim.x)
-      ((uint32_t*)Lb8)[I] = ((const uint32_t*)Tb.LB)[I];
-    LBs = Lb8;
-    Sp += V6Pad16(size_t((Tb.NCtx + 3) / 4) * 4);
     uint16_t* C = (uint16_t*)Sp;
     for (int I = threadIdx.x; I < (Tb.CumN + 1) / 2; I += blockDim.x)
       ((uint32_t*)C)[I] = ((const uint32_t*)Tb.Cum)[I];
@@ -423,14 +418,15 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
     W1 = 32 + Lane < NWd ? Wd16[32 + Lane] : 0u;
     W2 = 64 + Lane < NWd ? Wd16[64 + Lane] : 0u;
   }
-  /* one warp step: the active lanes decode a symbol of the table at O (cumulative | LUT << 16), LUT bits Lb */
-  auto Step = [&](bool Act, uint32_t O, int Lb) -> uint32_t {
+  /* one warp step in two parts: the active lanes decode a symbol of the table O (cumulative | LUT / 8 << 16 | (LUT
+  bits - 1) << 29), then the state is renormalized (the next step's table can be loaded in between) */
+  auto Dec = [&](bool Act, uint32_t O) -> uint32_t {
     uint32_t S = 0;
     if (Act)
     {
       const uint32_t Slot = X & ((1u << RansQ) - 1u);
       const uint16_t* Cc = Cm + (O & 0xFFFFu);
-      S = Lut[(O >> 16) + (Slot >> (RansQ - Lb))];
+      S = Lut[((O >> 13) & 0xFFF8u) + (Slot >> (RansQ - 1 - int(O >> 29)))];
       uint32_t Ca = Cc[S], Cb = Cc[S + 1];
       while (Cb <= Slot)
       {
@@ -440,6 +436,9 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
       }
       X = (Cb - Ca) * (X >> RansQ) + Slot - Ca;
     }
+    return S;
+  };
+  auto Ren = [&](bool Act) {
     const bool Need = Act && X < uint32_t(RansL);
     const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Need);
     const int Idx = Ptr - WB + __popc(Bm & LtM);
@@ -454,7 +453,6 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
       W2 = WB + 96 + Lane < NWd ? Wd16[WB + 96 + Lane] : 0u;
       WB += 32;
     }
-    return S;
   };
   int NF = 0;
   for (int R = U0; R < U1; R += 32)
@@ -531,9 +529,10 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
         if (__any_sync(0xFFFFFFFFu, Act))
         {
           const int Cx = Act ? dset::CtxM(Hc, Psb, NEx) : 0;
-          const uint32_t Sy = Step(Act, Off[Cx], LBs[Cx]);
+          const uint32_t Sy = Dec(Act, Off[Cx]);
           if (Act)
             M0 = (Ex & (Ex + 1u)) ? V6Pdep8(Tbits, Ex, Sy) : Sy; // (the children 0 .. NEx - 1: as is)
+          Ren(Act);
         }
       }
       const int N0 = __popc(M0);
@@ -549,7 +548,8 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
         {
           const int NR = __popc(Rm);
           const int Cx = Act ? (Leafy ? dset::CtxSF(Psb, NR) : dset::CtxS(Hc, Psb, NR)) : 0;
-          const uint32_t Sy = Step(Act, Off[Cx], LBs[Cx]);
+          const uint32_t Sy = Dec(Act, Off[Cx]);
+          Ren(Act);
           if (Act)
           {
             const uint32_t SR = V6Pdep8(Tbits, Rm, Sy & ((1u << NR) - 1u));
@@ -570,21 +570,27 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
       /* steps 2 + j: d of the significant others */
       {
         const int CxD0 = (Has && Ep >= 2) ? dset::CtxD(Hc, dset::PsClass(Ep), 0, dset::N0B(N0)) : 0;
-        int Pd = -1;
+        uint32_t Od = Off[CxD0]; // (no previous d)
         while (__any_sync(0xFFFFFFFFu, Rem != 0))
         {
           const bool Act = Rem != 0;
-          const int Cx = CxD0 + dset::PrevB(Pd) * dset::NN0;
-          const uint32_t Sy = Step(Act, Off[Cx], LBs[Cx]);
+          const uint32_t Sy = Dec(Act, Od);
+          const int Dv = Leafy ? int(Sy >> 1) : int(Sy);
+          if (Act)
+            Od = Off[CxD0 + dset::PrevB(Dv) * dset::NN0]; // (the next d's table, during the renormalization)
+          Ren(Act);
           if (Act)
           {
             const int C = __ffs(Rem) - 1;
-            const int Dv = Leafy ? int(Sy >> 1) : int(Sy), Pc = Ep - 1 - Dv;
+            const int Pc = Ep - 1 - Dv;
             uint32_t Bv = uint32_t(Pc);
             if (Leafy && Pc >= 1)
               Bv |= 0x40u | ((Sy & 1u) << 5);
-            SetB(1u << C, Bv);
-            Pd = Dv;
+            const uint32_t Sh = 8u * uint32_t(C & 3), Mb = ~(0xFFu << Sh), Vb = Bv << Sh;
+            if (C < 4)
+              KLo = (KLo & Mb) | Vb;
+            else
+              KHi = (KHi & Mb) | Vb;
             Rem &= Rem - 1;
           }
         }

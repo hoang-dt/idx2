@@ -306,8 +306,8 @@ codes the context's symbols with fewer bits (tables included). Out: the chosen f
 choice (Pres: 0 absent, 1 default, 2 stored), the KRansEncR6 entries by compact key, the serialized bits (Len). */
 __global__ void __launch_bounds__(32)
 KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* Pres, uint2* ETab, uint32_t* Len,
-           int UsePrior, int DSet = 0)
-{
+           int UsePrior, int DSet = 0, uint4* ETab4 = nullptr)
+{ // ETab4: the entries in KRansEncR's 16-byte format instead (magic, emit threshold, cumulative, M - F | shifts)
   const int Cx = blockIdx.x, Lane = threadIdx.x;
   int CBits;
   const int KB = V6SetBase(DSet, Cx, &CBits);
@@ -470,8 +470,12 @@ KNormFreq6(const unsigned* Hist, const uint16_t* Prior, uint16_t* Fq, uint8_t* P
       const uint32_t Fu = uint32_t(Fk);
       const int L = Fu > 1 ? 32 - __clz(Fu - 1) : 0;
       const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fu)) / Fu + 1);
-      ETab[KB + Sy] = make_uint2(Mg, uint32_t(Acc + Ex) | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 24) |
-                                       (uint32_t(max(L - 1, 0)) << 25));
+      if (ETab4)
+        ETab4[KB + Sy] = make_uint4(Mg, (Fu << (32 - RansQ)) - 1u, uint32_t(Acc + Ex),
+                                    ((1u << RansQ) - Fu) | (uint32_t(min(L, 1)) << 16) | (uint32_t(max(L - 1, 0)) << 24));
+      else
+        ETab[KB + Sy] = make_uint2(Mg, uint32_t(Acc + Ex) | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 24) |
+                                         (uint32_t(max(L - 1, 0)) << 25));
     }
     Acc += Tk;
   }

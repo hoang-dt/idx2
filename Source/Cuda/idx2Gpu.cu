@@ -9237,7 +9237,7 @@ struct codec_impl
       if (!LaunchRecordV(S))
         return false;
       KNormFreq6<<<V6SetNCtx(V6D), 32, 0, S>>>(DHist6, V6D ? DPriorD : DPrior6, DCum6, DPres6, DETab6, DLen6, V6Prior,
-                                                V6D ? 1 : 0);
+                                                V6D ? 1 : 0, V6D ? DETabD : nullptr);
       DevTab = true;
       if (!LaunchTables(S))
         return false;
@@ -9417,7 +9417,7 @@ struct codec_impl
       Ba.Carry = Payload;
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
       if (V6D)
-        KRansEncD<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRecD,
+        KRansEncD<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETabD, DWordsB, DNWords, DStates, DGS, NFuDepths, DRecD,
                                                           (const uint8_t*)(DRecD + RecDCap));
       else if (V6 && V6Keys)
       { // IDX2GPU_K6DEEP=0: KRansEncK6 (rounds pipelined one deep)
@@ -9708,7 +9708,8 @@ struct codec_impl
   static constexpr int NKeysMax6 = v6::NHKeys > dset::NKeys ? v6::NHKeys : dset::NKeys;
   static constexpr int NCtxMax6 = v6::NCtx > dset::NCtx ? v6::NCtx : dset::NCtx;
   uint16_t* DPriorD = nullptr; // set D: the default model's frequencies by compact key
-  uint64_t* DRecD = nullptr;   // set D: the 16-byte frame records (KRecordD -> KRansEncD)
+  uint64_t* DRecD = nullptr;   // set D: the 9-byte frame records (KRecordD -> KRansEncD)
+  uint4* DETabD = nullptr;     // set D: KRansEncD's entries by compact key (KRansEncR's 16-byte format)
   size_t RecDCap = 0;
   uint8_t* DLB6 = nullptr;     // (unused)
   unsigned* DHist6 = nullptr;  // encoder: histogram by compact key
@@ -9732,6 +9733,7 @@ struct codec_impl
     CK(cudaMalloc(&DPrior6, size_t(v6::NHKeys) * 2));
     CK(cudaMemcpy(DPrior6, v6::PriorFreq, size_t(v6::NHKeys) * 2, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&DPriorD, size_t(dset::NKeys) * 2));
+    CK(cudaMalloc(&DETabD, size_t(dset::NKeys) * 16));
     CK(cudaMemcpy(DPriorD, dset::PriorFreq, size_t(dset::NKeys) * 2, cudaMemcpyHostToDevice));
     CK(cudaMalloc(&DHist6, size_t(NKeysMax6) * 4));
     CK(cudaMalloc(&DCum6, size_t(NCtxMax6) * 256 * 2));
@@ -9748,6 +9750,7 @@ struct codec_impl
     cudaFree(DLen6); cudaFree(DTabOff6); DLen6 = nullptr; DTabOff6 = nullptr;
     cudaFree(DPrior6); DPrior6 = nullptr;
     cudaFree(DPriorD); DPriorD = nullptr;
+    cudaFree(DETabD); DETabD = nullptr;
     cudaFree(DRecD); DRecD = nullptr; RecDCap = 0;
     cudaFree(DTabs6); DTabs6 = nullptr; DTabs6Cap = 0;
     if (HPin6)
@@ -9765,6 +9768,24 @@ struct codec_impl
   std::vector<uint8_t> DefLut6S[2];
   std::vector<int> DefCumOff6S[2], DefLutOff6S[2]; // per set, per context (-1: the default model has no table)
   std::vector<int> DefNS[2], DefLbS[2];           // per set, per context: the table's symbols and LUT bits
+  std::vector<int> DCumOff, DCumN;                // set D parse: per context its cumulative table's offset, symbols
+  /* set D: the LUT of a cumulative table (bucket b: the first symbol whose range reaches b << (RansQ - Lb)), by counts
+  of the symbols' first buckets and a prefix sum */
+  static void LutFromCum(const uint16_t* Cc, int N, int Lb, uint8_t* Lt)
+  {
+    const int NB = 1 << Lb, Sh = RansQ - Lb;
+    uint16_t Cnt[257];
+    memset(Cnt, 0, size_t(NB + 1) * 2);
+    const uint32_t Rd = (1u << Sh) - 1u;
+    for (int Sy = 1; Sy < N; ++Sy)
+      ++Cnt[std::min<uint32_t>((uint32_t(Cc[Sy]) + Rd) >> Sh, uint32_t(NB))];
+    uint32_t Run = 0;
+    for (int Bk = 0; Bk < NB; ++Bk)
+    {
+      Run += Cnt[Bk];
+      Lt[Bk] = uint8_t(Run);
+    }
+  }
   /* decoder: one pinned staging area for the tables and the warp directory (uploaded in one copy, no host wait) */
   uint8_t* HPin6 = nullptr;
   size_t HPin6Cap = 0;
@@ -9976,6 +9997,11 @@ struct codec_impl
       return P;
     }() };
     const std::vector<uint8_t>& Possible = PossibleS[DSet];
+    if (DSet)
+    {
+      DCumOff.assign(size_t(NC), 0);
+      DCumN.assign(size_t(NC), 0);
+    }
     const int MaxPs = DSet ? int(Br.Gamma()) - 1 : 99;
     for (int Cx = 0; Cx < NC; ++Cx)
     {
@@ -10021,12 +10047,19 @@ struct codec_impl
         }
         int Nt = N; // (set D: up to the last symbol with a frequency)
         if (DSet)
-        {
+        { // (the cumulative table only: the LUTs after the parse)
           Nt = std::max(Prev + 1, 1);
-          int B = 0;
-          while ((1 << B) < Nt)
-            ++B;
-          Lb = std::min(B + 1, 7);
+          uint32_t C = 0;
+          for (int Sy = 0; Sy < Nt; ++Sy)
+          {
+            Cc[Sy] = uint16_t(C);
+            C += F[Sy];
+          }
+          Cc[Nt] = uint16_t(C);
+          DCumOff[Cx] = int(NCumE);
+          DCumN[Cx] = Nt;
+          NCumE += size_t(Nt + 1);
+          continue;
         }
         HLB[Cx] = uint8_t(Lb);
         HOff[Cx] = uint32_t(NCumE) | uint32_t(NLutE << 16);
@@ -10056,6 +10089,15 @@ struct codec_impl
       else
       { // the default model, patched
         const int Np = int(Br.Gamma()) - 1;
+        if (Np == 0 && DefCumOff6[Cx] >= 0 && DSet)
+        { // as built: copied (the cumulative table)
+          const int Nd = DefNS[DSet][Cx];
+          memcpy(Cum + NCumE, &DefCum6[DefCumOff6[Cx]], size_t(Nd + 1) * 2);
+          DCumOff[Cx] = int(NCumE);
+          DCumN[Cx] = Nd;
+          NCumE += size_t(Nd + 1);
+          continue;
+        }
         if (Np == 0 && DefCumOff6[Cx] >= 0)
         { // as built: copied
           const int Nd = DefNS[DSet][Cx], Ld = DefLbS[DSet][Cx];
@@ -10092,11 +10134,86 @@ struct codec_impl
       }
       int Nt = N;
       if (DSet)
+      {
         V6DTrunc(F, &Nt, &Lb);
+        uint16_t* Cc = Cum + NCumE;
+        uint32_t C = 0;
+        for (int Sy = 0; Sy < Nt; ++Sy)
+        {
+          Cc[Sy] = uint16_t(C);
+          C += F[Sy];
+        }
+        Cc[Nt] = uint16_t(C);
+        DCumOff[Cx] = int(NCumE);
+        DCumN[Cx] = Nt;
+        NCumE += size_t(Nt + 1);
+        continue;
+      }
       HLB[Cx] = uint8_t(Lb);
       CumLut6(Nt, Lb, F, Cum + NCumE, Lut + NLutE);
       NCumE += size_t(Nt + 1);
       NLutE += size_t(1) << Lb;
+    }
+    const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
+    const size_t SmBits = V6Pad16(sizeof(v6_bits));
+    static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
+    if (DSet)
+    { /* the LUTs: up to 4x the symbols' buckets (8 bits at most) while the tables fit the shared-memory budget;
+      Off = cumulative offset | LUT offset / 8 << 16 | (LUT bits - 1) << 29 */
+      if (NCumE > 65535)
+      {
+        Err = "v6 model: tables too large";
+        return false;
+      }
+      const long Fixed = long(SmBits + TS + V6Pad16(size_t(NC) * 4) + V6Pad16((NCumE + 1) / 2 * 4)) + 64;
+      const long Budget = std::min(long(SmMax) - Fixed, 65535L);
+      /* extra LUT bits per kind of context, most generous first: leaf d contexts (most of the steps), M and leaf S,
+      the others (internal nodes); 8 bits at most */
+      static const int Ext[][3] = { { 3, 2, 1 }, { 2, 2, 1 }, { 2, 1, 1 }, { 2, 1, 0 }, { 2, 0, 0 }, { 1, 1, 0 }, { 1, 0, 0 },
+                                    { 0, 0, 0 } };
+      auto Kind = [](int Cx) -> int {
+        if (Cx < dset::NM)
+          return 1;
+        if (Cx < dset::NM + dset::NS)
+          return 2;
+        if (Cx < dset::NM + dset::NS + dset::NSF)
+          return 1;
+        return (Cx - dset::NM - dset::NS - dset::NSF) < dset::NPsc * dset::NPrev * dset::NN0 ? 0 : 2; // (Hc 0 first)
+      };
+      auto LbOf = [&](int Cx, int K) {
+        int B = 0;
+        while ((1 << B) < DCumN[Cx])
+          ++B;
+        return std::max(1, std::min(B + Ext[K][Kind(Cx)], 8));
+      };
+      int Choice = 7;
+      for (int K = 0; K < 8; ++K)
+      {
+        long Tot = 0;
+        for (int Cx = 0; Cx < NC; ++Cx)
+          if (DCumN[Cx] > 0)
+            Tot += std::max(8L, 1L << LbOf(Cx, K));
+        if (Tot <= Budget || K == 7)
+        {
+          Choice = K;
+          break;
+        }
+      }
+      NLutE = 0;
+      for (int Cx = 0; Cx < NC; ++Cx)
+        if (DCumN[Cx] > 0)
+        {
+          const int Lb2 = LbOf(Cx, Choice);
+          if (NLutE / 8 > 8191)
+          {
+            Err = "v6 model: tables too large";
+            return false;
+          }
+          LutFromCum(Cum + DCumOff[Cx], DCumN[Cx], Lb2, Lut + NLutE);
+          HOff[Cx] = uint32_t(DCumOff[Cx]) | uint32_t((NLutE / 8) << 16) | (uint32_t(Lb2 - 1) << 29);
+          NLutE += size_t(std::max(8, 1 << Lb2));
+          DCumN[Cx] = 0;
+        }
     }
     if (!ChainAlloc(size_t(std::max(NW, 1)) * 32) || !FrontAlloc())
       return false;
@@ -10113,12 +10230,8 @@ struct codec_impl
     DecTabs6.CumN = int((NCumE + 1) / 2 * 2);
     DecTabs6.LutN = int((NLutE + 3) / 4 * 4);
     DecTabs6.NCtx = NC;
-    const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
-    const size_t SmTab = V6Pad16(size_t(NC) * 4) + (DSet ? V6Pad16(size_t((NC + 3) / 4) * 4) : 0) +
-                         V6Pad16(size_t((DecTabs6.CumN + 1) / 2) * 4) +
+    const size_t SmTab = V6Pad16(size_t(NC) * 4) + V6Pad16(size_t((DecTabs6.CumN + 1) / 2) * 4) +
                          V6Pad16(size_t((DecTabs6.LutN + 3) / 4) * 4);
-    const size_t SmBits = V6Pad16(sizeof(v6_bits));
-    static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
     DecTabs6.InShared = SmBits + SmTab + TS <= size_t(SmMax) ? 1 : 0;
     SmBfs6 = int(SmBits + (DecTabs6.InShared ? SmTab : 0) + TS);
     if (getenv("IDX2GPU_V6DBG"))
