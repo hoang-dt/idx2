@@ -5379,7 +5379,8 @@ Gathered:
   for (int K = 0; K < LPT; ++K)
     if (Lv[K] >= 0)
     { // sign, then the bits below the MSB (v6: below the first refinement bit when a joint symbol carries it)
-      const int E = VD ? Lv[K] - (H > 0 && Lv[K] >= 1 ? 1 : 0) : Lv[K] - int((JrM >> K) & 1u);
+      // (set D, H > 0: 1 + E = max(plane, 1): the sign and the bits below the first refinement bit)
+      const int E = VD ? (H > 0 ? max(Lv[K], 1) - 1 : Lv[K]) : Lv[K] - int((JrM >> K) & 1u);
       const uint32_t Mant = M[K] & ((1u << E) - 1u);
       PutRun(Tw, Pw, ((Neg >> K) & 1u) | (Mant << 1), 1 + E);
       Pw += 1 + E;

@@ -39,22 +39,38 @@ VDRecPut(uint64_t* Rec, uint8_t* Rec7, uint64_t I, uint64_t W, uint32_t D7)
   Rec7[I] = uint8_t(D7);
 }
 
+/* the key bases of a frame by (children height, Ps): M (KeyM - 2^NEx - symbol), S (leaves: KeySF - 256 |R| - symbol;
+internal nodes: KeyS - 2^|R| - symbol), d (no previous d) for |M0| = 1 and >= 2 */
+__device__ __forceinline__ void
+VDKeyBasesInit(int4* KB)
+{
+  for (int I = threadIdx.x; I < 4 * 32; I += blockDim.x)
+  {
+    const int Hc = I >> 5, Ps = I & 31, Psb = v6::PlaneBucket(Ps), Psc = dset::PsClass(max(Ps, 2));
+    KB[I] = make_int4(dset::KeyM(Hc, Psb, 0, 0) - 1, Hc == 0 ? dset::KeySF(Psb, 0, 0) : dset::KeyS(max(Hc, 1), Psb, 0, 0) - 1,
+                      dset::KeyD(Hc, Psc, 0, 0, 0), dset::KeyD(Hc, Psc, 0, 1, 0));
+  }
+}
+
 /* a frame of set D from its children's bytes (Kd: plane | 0x40 flag | 0x20 refinement bit, 0xFF: not significant),
-its existing children Ex, plane Ps and children height Hc: the record (W, the 7th d) and the histogram (Add(key)) */
+its existing children Ex, plane Ps and children height Hc: the record (W, the 7th d) and the histogram (Add(key));
+KBs: the key bases (VDKeyBasesInit) */
 template <typename AddF> __device__ __forceinline__ void
-VDFrame(const v6_bits& Tb, uint64_t Kd, uint32_t Ex, int Ps, int Hc, const AddF& Add, uint64_t* RW, uint32_t* RD7)
+VDFrame(const v6_bits& Tb, const int4* KBs, uint64_t Kd, uint32_t Ex, int Ps, int Hc, const AddF& Add, uint64_t* RW,
+        uint32_t* RD7)
 {
   const uint32_t W0 = uint32_t(Kd), W1 = uint32_t(Kd >> 32);
   const uint32_t Sig = ~(V6Bits4(__vcmpeq4(W0, 0xFFFFFFFFu)) | (V6Bits4(__vcmpeq4(W1, 0xFFFFFFFFu)) << 4)) & Ex;
   const uint32_t T = uint32_t(Ps) * 0x01010101u;
   const uint32_t M0 = (V6Bits4(__vcmpeq4(W0 & 0x1F1F1F1Fu, T)) | (V6Bits4(__vcmpeq4(W1 & 0x1F1F1F1Fu, T)) << 4)) & Sig;
-  const int Psb = v6::PlaneBucket(Ps), NEx = __popc(Ex), N0 = __popc(M0);
+  const int NEx = __popc(Ex), N0 = __popc(M0);
   const bool Leaf = Hc == 0;
+  const int4 Kb = KBs[(Hc << 5) | Ps];
   uint32_t SM = 0, SS = 0;
   if (NEx >= 2)
   {
     SM = V6Pext8(Tb, Ex, M0);
-    Add(dset::KeyM(Hc, Psb, NEx, SM));
+    Add(Kb.x + (1 << NEx) + int(SM));
   }
   const uint32_t R = Ex & ~M0, NR = uint32_t(NEx - N0);
   const uint32_t SR = Ps >= 1 ? Sig & R : 0u;
@@ -65,16 +81,16 @@ VDFrame(const v6_bits& Tb, uint64_t Kd, uint32_t Ex, int Ps, int Hc, const AddF&
     {
       const uint32_t Ref = (V6Bits4(W0 << 2) | (V6Bits4(W1 << 2) << 4)) & M0; // (bit 5 of each byte)
       SS |= V6Pext8(Tb, M0, Ref) << NR;
-      Add(dset::KeySF(Psb, int(NR), SS));
+      Add(Kb.y + int(NR << 8) + int(SS));
     }
     else
-      Add(dset::KeyS(Hc, Psb, int(NR), SS));
+      Add(Kb.y + (1 << NR) + int(SS));
   }
   uint64_t W = uint64_t(Hc) | (uint64_t(Ps) << 2) | (uint64_t(NEx - 1) << 7) | (uint64_t(SM) << 10) | (uint64_t(SS) << 18);
   uint32_t D7 = 0;
   if (Ps >= 2 && SR)
   {
-    const int Db = dset::KeyD(Hc, dset::PsClass(Ps), 0, dset::N0B(N0), 0), Sd = dset::DStride(Leaf);
+    const int Db = N0 >= 2 ? Kb.w : Kb.z, Sd = dset::DStride(Leaf);
     int Pd = -1, J = 0;
     for (uint32_t Rr = SR; Rr; Rr &= Rr - 1, ++J)
     {
@@ -122,6 +138,7 @@ __global__ void __launch_bounds__(1024)
 KRecordD(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, uint8_t* Rec7, int* Ctr)
 {
   __shared__ int WQ[32][64];
+  __shared__ int4 KBs[4 * 32];
   extern __shared__ unsigned SmD[];
   uint32_t* Hw = (uint32_t*)SmD;
   v6_bits* Tb = (v6_bits*)((uint8_t*)SmD + V6Pad16(size_t(VDHistWords) * 4));
@@ -130,6 +147,7 @@ KRecordD(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, uint8_t*
     for (int I = threadIdx.x; I < VDHistWords; I += blockDim.x)
       Hw[I] = 0;
   V6BitsInit(Tb);
+  VDKeyBasesInit(KBs);
   for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
     ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
   __syncthreads();
@@ -177,7 +195,7 @@ KRecordD(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, uint8_t*
           const uint64_t Kd = VDKids(B, T, Ui, D, Pk >> 8, &Ex);
           uint64_t RW;
           uint32_t D7;
-          VDFrame(*Tb, Kd, Ex, Pk & 0xFF, Hc, Add, &RW, &D7);
+          VDFrame(*Tb, KBs, Kd, Ex, Pk & 0xFF, Hc, Add, &RW, &D7);
           VDRecPut(Rec, Rec7, Base + Run + Lane, RW, D7);
         }
         Run += Cnt;
@@ -227,19 +245,6 @@ struct vd_tab
   int ND;  // d count
   int Has; // bit 0 M, 1 S
 };
-
-/* the key bases of a frame by (children height, Ps): M (KeyM - 2^NEx - symbol), S (leaves: KeySF - 256 |R| - symbol;
-internal nodes: KeyS - 2^|R| - symbol), d (no previous d) for |M0| = 1 and >= 2 */
-__device__ __forceinline__ void
-VDKeyBasesInit(int4* KB)
-{
-  for (int I = threadIdx.x; I < 4 * 32; I += blockDim.x)
-  {
-    const int Hc = I >> 5, Ps = I & 31, Psb = v6::PlaneBucket(Ps), Psc = dset::PsClass(max(Ps, 2));
-    KB[I] = make_int4(dset::KeyM(Hc, Psb, 0, 0) - 1, Hc == 0 ? dset::KeySF(Psb, 0, 0) : dset::KeyS(max(Hc, 1), Psb, 0, 0) - 1,
-                      dset::KeyD(Hc, Psc, 0, 0, 0), dset::KeyD(Hc, Psc, 0, 1, 0));
-  }
-}
 
 __device__ __forceinline__ void
 VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint4* ETab, const int4* KBs, vd_tab& T)

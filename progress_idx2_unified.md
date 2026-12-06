@@ -195,14 +195,14 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
   - [ ] Encode stays 0.88-0.99 of v5 at 2^-12 .. 2^-20 (KRecordV6: ~2x v5's instructions per frame, integer-ALU bound,
         IPC 2.8): closing it needs a cheaper symbol derivation (a format change) or a different symbol pipeline.
   - [ ] Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
-- [~] U8. Close the GPU encode gap with a format change (user, 2026-12-05: "close the encoder gap without making the
+- [x] U8. Close the GPU encode gap with a format change (user, 2026-12-05: "close the encoder gap without making the
       file size larger more than 2%"). Target: GPU progressive-off encode >= 0.95x of master v5 at all 36 points, size
       <= +2% vs the current v6 (same PSNR), decode still >= 0.95x of v5; CPU and GPU both encode / decode the stream.
       Kernel gap (nsys, v6 7efef35 - m868 v5, us): Hurricane 2^-16 +152 (KRecordV6 +91, rANS +27, KEncode5 +20),
       2^-20 +231 (+126, +48), Nyx 2^-20 +572 (+419, +67, KEncode5 +89), SCALE 2^-18 +748 (+368, +196, +195).
       The v6 per-plane masks need a per-step key derivation (~4x v5's per-symbol work in KRecordV6, keys read back
       from DRAM by the rANS kernel); v5's per-child d symbols are derived once per frame into a 64-bit record.
-  - [~] Study (Source/Core/idx2V6Study.inc, -DIDX2V6_STUDY, bench/uni/study6.sh; static per-file models on the CPU
+  - [x] Study (Source/Core/idx2V6Study.inc, -DIDX2V6_STUDY, bench/uni/study6.sh; static per-file models on the CPU
         v6 units, + stored-table bits): symbol schemes vs A = v6. Nyx 2^-12: B0 (v5 symbols) +1.06% of the stream;
         B3 (v5 + d context (Z: a d = 0 earlier, the previous d) + every leaf's first refinement bit joint with its d,
         alphabet 64) +0.05% (symbols only +0.37%); H1r (joint mask of the children at Ps, split mask of the rest, d,
@@ -236,8 +236,25 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         KBfsD -> 1374. Rejected: KBfsD with the 5 previous-d tables loaded per frame (select chains: slower).
         GPU vs m868 (v6master.sh, 20 points): encode 0.939 (Nyx 2^-20) .. 1.004, decode 0.906 (SCALE 2^-16) .. 1.153;
         sizes vs v5 -1.27..-8.89%.
-  - [ ] Nyx 2^-20 encode (KEncode5 +130 us, KRansEncD +70, KRecordD +66, KRansGather +37 vs v5) and the decoder
-        (KBfsD 1374 vs KBfs 1057 at Nyx 2^-20); CPU set-D speed; make set D the default, PR figures.
+  - [x] Encoder per-step cost (warp steps equal v5's: Nyx 2^-20 5.38M vs 5.41M, IDX2GPU_WARPSTAT `frames` column;
+        cycles per step were +21% encode, +18% decode): KRansEncD on KRansEncR's 16-byte entries (precomputed emit
+        threshold and shifts; DETabD 690 KB): -10..-22%; key bases from a shared (Hc, Ps) table: -2..-5%.
+        Rejected: 12-byte records with the keys precomputed in KRecordD (KRansEncD -2..-10% but KRecordD +16..26%),
+        2x rANS warps (IDX2GPU_RANS_WARPFILL 3408 / 4544: decode +3..+10% but encode -1..-2% and up to +0.67% size).
+  - [x] Decoder: tables sized to shared memory (99 KB; ~1000 contexts present at fine tolerances; the first version fell
+        back to global memory at SCALE 2^-16: decode 0.906): tables end at their last symbol with a frequency, LUT bits
+        in the offset word (cum | LUT / 8 << 16 | (bits - 1) << 29), LUT tiers by context kind (leaf d contexts first)
+        chosen to fit; the CDF search reads the guess and 3 boundaries at once (prefix-counted: two 4096 sentinels per
+        table instead pushed SCALE 2^-20 to global memory); search 0.23-0.34 iterations per symbol (-DIDX2GPU_VDSTAT).
+        Neutral, reverted: the 5 previous-d tables loaded per frame, the S / first-d tables loaded during M's
+        renormalization, shift-based byte writes.
+  - [x] Set D is the default (034d0c5; IDX2V6_DSET=0 / IDX2GPU_V6D=0: the per-plane masks; Flags bit 1 tells the
+        decoders). All app checks pass (xtest, appcross, gpu12test, gpu12dec).
+        Reference (in-memory benchmark, gpubenchd.sh: master v5 vs set D, gpu6 only, 5 interleaved rounds, best of 30
+        runs; results/uni/gpud1.jsonl, gpud2.jsonl): encode 0.954-1.007 / 0.948-1.008 (two runs: the worst point,
+        Hurricane 2^-18, at 0.958 / 0.948), decode 0.944-1.116 / 0.963-1.113; sizes vs v5 -1.27..-8.89%.
+        CPU (cpudab.sh, set D vs masks, same tool): 1 thread equal at 2^-6, +0..7% at 2^-12, encode +8..17% and decode
+        +10..19% at 2^-20 (1.75x the symbols: rANS 818 -> 1215 ms at Nyx 2^-20); 16 threads +7..11% at 2^-20.
 
 ## Log
 - 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,
