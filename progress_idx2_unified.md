@@ -187,7 +187,12 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         offsets have 16 bits for the LUT and the tables would leave shared memory). Stats (CPU, IDX2V6_STATS hook, not
         kept): ~4 symbols per frame (Hurricane 4.3, Nyx 4.05), only 2-3% of symbols repeat the previous key of their
         frame (no run-length gain); the SIMD video intrinsics are only ~4-5 SASS instructions.
-  - [ ] Encode stays 0.88-0.99 of v5 at 2^-14 .. 2^-20 (KRecordV6: ~2x v5's instructions per frame, integer-ALU bound,
+  - [x] KRecordV6 flat mode with a histogram count per key (RECFLAT=3, default, 7efef35): -6..-8% (the run detection
+        cost more than the 2-3% extra atomics).
+  - Final (in-memory benchmark, results/uni/membench_gpu3.jsonl, 5 rounds, PR figures on unified-figures ce003ed): GPU
+        v6 vs v5 decode 0.943-1.123 (median 1.03; < 0.95 only SCALE 2^-16), encode 0.875-0.995 (12 / 36 < 0.95:
+        Hurricane 2^-12 .. 2^-20, Nyx and SCALE 2^-14 / 2^-16 .. 2^-20).
+  - [ ] Encode stays 0.88-0.99 of v5 at 2^-12 .. 2^-20 (KRecordV6: ~2x v5's instructions per frame, integer-ALU bound,
         IPC 2.8): closing it needs a cheaper symbol derivation (a format change) or a different symbol pipeline.
   - [ ] Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
 
