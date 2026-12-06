@@ -260,6 +260,56 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
         bases from the shared table (-2..-4%).
   - [ ] Possible next: KEncode5's set-D leaf flags (+5..8% of KEncode5 vs its v5 instance), KRecordD's 16-bit
         histogram carries; CPU set D (rANS / histogram per symbol); sign symbols (Miranda).
+- [x] U9. CPU set D speed (user, 2026-12-06: "fix ... The CPU side got slower ... 1.75x as many symbols"). Target: the
+      CPU set-D encode and decode no slower than the CPU masks (bin/idx2V6Tool-c0 = e569909 with IDX2V6_DSET=0) at every
+      point, 1 and 16 threads; no format change (the GPU numbers stay valid), streams byte-identical to c0's set D.
+      Baseline profile (Nyx 2^-20, 1 thread, IDX2V6_PROF=1; masks -> D): encode units 1632 -> 1837 ms (unit Mcycles:
+      frames 1968 -> 3075, tails 2245 -> 1824), rans 808 -> 1243 ms; decode symbols 1755 -> 2516 ms (135M symbols:
+      ~65 cycles per symbol; the masks ~78).
+  - Idea tree:
+    - [x] A. Decoder set-D rounds (largest gap). Section timers (-DIDX2V6_DPROF, rdtsc per round part; Nyx 2^-20:
+          19.2M frames, 97.3M d symbols): the d steps cost ~43 TSC cycles per symbol, M ~57, S ~63, i.e. ~100
+          instructions per d symbol: instruction-bound, not latency-bound.
+      - [x] A1 d steps from per-step lane masks (the d counts are known after S), no per-symbol phase branches, CDF
+            search counting 3 boundaries at once (2 padding entries per table): symbols 2345 -> 1887 ms (masks 1746).
+      - [x] Rejected: batched lookups (all lanes' LUT loads of a step first, then the searches): neutral (not latency).
+      - [x] A2 lean d step: one 32-bit entry per context (cum offset in one arena << 5 | dummy flag | LUT shift; the
+            LUT stored reversed before the cum table), a (leaf, plane, symbol) table giving the child's byte, the
+            bad-d flag and the next previous-d offset, bytes stored straight to the node planes (no 8-byte word),
+            one clamp on the word read: d 43 -> 29 cycles, symbols 1887 -> 1587 ms.
+      - [x] A3 LUT bits (IDX2V6_DLUT): 9 bits -10% on M, S unchanged (kept 7 for now; re-check after A4).
+      - [x] A4 branch-free state update (the select of the renormalized state compiled to a mispredicting branch):
+            symbols 1553 -> 1367 ms (masks 1760).
+    - [x] B. Encoder rANS (-DIDX2V6_EPROF timers: list building, schedule, coding, copy).
+      - [x] B1 per-round lane masks (AVX2 compares of the frame bytes), per-lane d key pointers, a (lane, key)
+            schedule filled from each step's end with lanes in increasing order: the old lane loop's bit-scan-reverse
+            chain (Am ^= 1 << (31 - clz(Am)): ~6 cycles per symbol, serial) made the schedule 17 cycles / symbol;
+            now 5. rans 1209 -> ~960 ms.
+      - [x] Rejected: a lambda per step (not inlined: 1596 ms); key prefetch one round ahead (-5% of the schedule:
+            not misses; kept, harmless); one 64-bit entry per key with a per-frequency shift (no dependent Rcp
+            load: slower, variable shrd); words at fixed slots + a compaction pass (slower than the inline store).
+      - [x] B2 branch-free renormalization (Xs >>= 16 Rn; the select compiled to a branch): rans 877 -> 740 ms
+            (masks 809).
+    - [x] C. Encoder frames: AVX2 path for full leaf groups (M0 / significant leaves by byte compares, the
+          refinement bits of M0 by a uniform shift of the 8 magnitudes, the d symbols' bits by a per-lane variable
+          shift (vpsrlvd)): units 2053 -> ~1740 ms (masks 1880).
+      - [x] A5 LUT bits 9 for the 7- and 8-bit alphabets (M, S): symbols -5% (IDX2V6_DLUT, default 9).
+    - [x] E. Clean-up: the DPROF / EPROF timers and the variant switches removed; the decoder's arena is a uint16_t
+          vector (the LUT bytes read through uint8_t pointers: no aliasing of uint8_t storage as uint16_t).
+    - Result, 1 thread (bench/uni/cpudab2.sh via tmpc sweep, masks = c0 with IDX2V6_DSET=0 vs set D, best of 6
+      interleaved runs of the whole in-memory encode / decode, 36 points; results/uni/u9_sweep_c8_t1.txt, summary by
+      bench/uni/dabsum.py): set D / masks encode 0.854-0.990 (median 0.918), decode 0.829-1.010 (median 0.918; the
+      1.010: Nyx 2^-4, symbols a few ms of 450). Before U9: encode up to 1.17, decode up to 1.19 at 2^-20. All set-D
+      streams byte-identical to c0's, decodes identical (c0 vs new decoder on the same stream).
+    - [x] D. 16 threads, unpinned (results/uni/u9_sweep_c9_t16np.txt): set D / masks encode 0.921-1.043 (median
+          0.974), decode 0.903-1.026 (median 0.985); 2^-16..2^-20 0.90-0.98; the points > 1 are Nyx 2^-4..2^-10, a
+          re-run with 8 rounds gives 0.96-1.03 there (noise: symbol work ~1% of those runs). Pitfall found on the way:
+          pinning 16 threads to a list of idle cores (pick_cores.sh) made whole processes slower by a constant (Hurricane
+          2^-4 encode 0.024 -> 0.156 s, every rep) whenever another user's process landed on one of them (OpenMP
+          barriers wait for the descheduled thread); two pinned sweeps gave ratios 0.15-5.1. The PR figures' 16-thread
+          CPU runs were pinned to 32-47 (may carry this noise).
+    - Checks: set-D streams byte-identical to e569909's (36 points), decodes identical; masks path (IDX2V6_DSET=0)
+      streams + decodes identical; xtest.sh (GPU u23 <-> new CPU tool: 132-292 dB) and appcross.sh pass.
 
 ## Log
 - 2026-12-05: branch `unified` off master b868a51; study hook + scripts (bench/uni). GPU v6 (430e835, 97fcd40,
@@ -284,8 +334,10 @@ One codec, two bitstreams, both on both platforms:
 Speed vs the baselines (in-memory benchmark, results/uni/membench_d.jsonl and gpud1 / gpud2): GPU progressive off vs
 master v5 encode 0.949-0.998 (median 0.976; the worst point moves between runs: 0.948-0.954 in three runs), decode
 0.958-1.100 (median 1.001). Before U8 (per-plane masks): encode 0.875-0.995 (12 of 36 points < 0.95). CPU progressive
-off is slower with set D at fine tolerances (1.75x the symbols): 1 thread encode +8..17%, decode +10..19% at 2^-20 vs
-the masks; off vs on (v1.2) 1 thread encode 0.66-1.07 (median 0.84), decode 0.79-1.36; 16 threads encode 0.86-1.79,
-decode 0.67-1.83. v1.2 itself is unchanged (identical files).
+off with set D (U9: leaner set-D decoder rounds and rANS rounds, branch-free state updates, AVX2 leaf groups; same
+streams) vs the per-plane masks: 1 thread encode 0.854-0.990 (median 0.918), decode 0.829-1.010 (median 0.918); 16
+threads encode 0.921-1.043, decode 0.903-1.026 (> 1 only at coarse Nyx points, within noise). (U8 alone had made it
++8..17% / +10..19% slower at 2^-20.) Off vs on (v1.2), measured before U9: 1 thread encode 0.66-1.07 (median 0.84),
+decode 0.79-1.36; 16 threads encode 0.86-1.79, decode 0.67-1.83. v1.2 itself is unchanged (identical files).
 Figures: branch unified-figures (4e1a576). Absolute: GPU off 47-284 GB/s encode, 44-234 decode; GPU on 2-53 / 4-40;
 CPU 16 threads ~1-8.5 GB/s either mode.

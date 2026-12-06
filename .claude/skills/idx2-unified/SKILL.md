@@ -65,6 +65,24 @@ idx2GpuV6Frame.cuh (IDX2GPU_V6=0 encodes v5).
   `python3 -I bench/uni/v6priord.py <dir> <.cpp>` -> Source/Core/idx2V6PriorD.cpp (put a zero placeholder first: the
   old model has the wrong layout). Symbol-scheme study before any of that: Source/Core/idx2V6Study.inc
   (-DIDX2V6_STUDY build: `bench/uni/study6.sh <out> [ks] [fields]`, static entropies of schemes vs the current v6).
+- CPU set D speed (U9): decoder rounds in DecompressT `if (DS)` (steps M / S per lane, then the d steps from per-step
+  lane masks; DecTablesD: one 32-bit entry per context into one arena, LUT reversed before the cum table, 2 padding
+  entries; DByte: (leaf, plane, symbol) -> child byte | bad-d flag | next previous-d offset; IDX2V6_DLUT = LUT bits,
+  default 9); encoder rANS rounds `if (DS)` (AVX2 lane masks from the frame bytes, a (lane, key) schedule, one tight
+  branch-free loop); EncodeUnit AVX2 path for full leaf groups. A/B: `bench/uni/cpudab2.sh <toolA> <toolB> [ks] [fields]
+  [threads] [rounds] [core]` (identical streams + decodes, best-of interleaved enc / dec; ENVA=IDX2V6_DSET=0 for the
+  masks; CPUS=<list>), `bench/uni/cpustage.sh "tag:tool[:ENV=v]" ...` (best-of IDX2V6_PROF stage totals; KS, FIELDS, N,
+  TH, CORE env). Whole-run times on marie swing +-20% (other users): judge by stage profiles or best-of-N.
+  Multi-thread timings: do NOT pin to a list of "idle" cores (taskset -c <16 cores>): when another user's process
+  lands on one of them, every OpenMP barrier waits for the descheduled thread and a whole process is slower by a
+  constant (~0.13 s at Hurricane 2^-4, 0.024 -> 0.156 s, all reps), so even best-of-12 flips per point. Run 16-thread
+  A/Bs unpinned (sweep NOPIN=1 / CPUS=0-63); 1-thread runs pinned to the idlest core are fine.
+- CPU hot-loop lessons (Zen 2): check the disassembly of a hot loop (objdump, find a distinctive instruction like
+  `shrd $0x2d`): GCC compiled `X = Rn ? X >> 16 : X` to a mispredicting branch (fix: `X >>= 16 * Rn`); iterating set
+  bits from the top (`Ln = 31 - clz(Am); Am ^= 1 << Ln`) is a ~6-cycle serial bsr chain per element (iterate with
+  ctz / `Am &= Am - 1` and fill the output from the end); a lambda called from 3 sites was not inlined (one loop over a
+  schedule instead); batching independent loads did not help an instruction-bound loop. Time loop sections with
+  rdtsc accumulators under a temporary -D macro (build dir per variant: cmake -B build-<tag> "-DCMAKE_CXX_FLAGS=-D...").
 - GPU pitfalls: KBfsD's tables must stay in shared memory (99 KB; ~1000 contexts present at fine tolerances): the
   parse truncates each table after its last symbol with a frequency and picks LUT bits per context kind from tiers
   (leaf d contexts first) to fit; the offset word packs cum | LUT/8 << 16 | (LUT bits - 1) << 29. IDX2GPU_V6DBG=1
