@@ -146,9 +146,25 @@ Work tree on marie: `/home/scratch.duongh_ent/idx2bench/srcuni` (never `src`: an
       k 6/12/20: same PSNR, decodes agree to 132-292 dB, CPU vs GPU stream sizes within 0.003%), bench/uni/gpu12test.sh
       + gpu12dec.sh (progressive on: GPU-encoded files on the CPU, CPU- and GPU-encoded files on the GPU, full and 16x
       coarser precision). Progressive-on speed: bench/uni/prog12speed.sh (results/uni/prog12speed_u11.txt).
-- [~] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5: results/uni/v6master_u8.txt (GPU v6 vs v5),
-      appspeed_u11.txt (CPU progressive on vs off), prog12speed_u11.txt (progressive on, CPU vs GPU). Figures / PR:
-      not started (not requested yet).
+- [x] U6. RD + speed sweeps (CPU 1 / 16 threads, GPU) vs v1.2 and v5: results/uni/v6master_u8.txt (GPU v6 vs v5),
+      appspeed_u11.txt (CPU progressive on vs off), prog12speed_u11.txt (progressive on, CPU vs GPU).
+  - [x] In-memory timing (user: no file reads / writes in the times): `FOpen` (Core/InputOutput.h) routes the v1.2
+        files to an in-memory store (MemFiles.h, fopencookie, 32 KB stdio buffer: unbuffered cookie streams read a
+        byte per callback, 252 ms instead of 1.5 ms for 412 chunks); `idx2Bench` (cpu12 / cpu6 / gpu12 / gpu6);
+        baseline = master b868a51 + the store + idx2Bench (branch bench-base, tree srcmb, bin/idx2Bench-base1).
+  - [x] Found by the sweep: the study hook in EncodeSubbandTree made the v1.2 encoder 4% slower than master (subband
+        coding +40% at low rates; worst -6.6%): now only with -DIDX2_UNI_STUDY (bd9fdbd). A second GPU codec in a
+        process failed on banded fields (SCALE): the band stream / events were created once per process (also on
+        master; c583ffd).
+  - [x] Sweep (results/uni/membench_m2.jsonl + membench_m3.jsonl (3 more 16-thread / GPU rounds) +
+        membench_m2_scalegpu.jsonl), figures on branch unified-figures (make_figures.py):
+        CPU progressive on vs master v1.2: identical bytes, 1 thread 0.97-1.03 (enc and dec), 16 threads 0.94-1.10
+        (runs of one config spread +-15% on the shared machine). GPU v6 vs v5: 1.3-9.1% smaller, encode 0.865-0.999
+        (15 / 36 points below 0.95: k14-20 Hurricane / Nyx / SCALE, Hurricane k4-12), decode 0.895-1.078 (4 below
+        0.95, k16-20). Progressive off vs on: sizes -10.7% (Nyx k4) .. +3.4% (Miranda, signs), CPU 1 thread encode
+        0.77-1.19 (median 0.92), decode 0.92-1.51; 16 threads encode 0.90-1.80, decode 0.66 (SCALE k4) - 1.78; GPU off
+        4.4-38x faster to encode, 4.9-18x to decode. GPU vs 16 threads: off 23-61x encode, 21-73x decode; on
+        1.9-13x encode, 2.4-10x decode (the host writes / gathers the v1.2 chunks).
 - [ ] U7 (open). GPU v6 encode at k12-20 on Hurricane / Nyx / SCALE (0.87-0.93 of v5): needs a different symbol
       pipeline (the per-symbol work is ~2x v5's); Miranda sign symbols (v6 +2.8% vs v1.2 there; would add GPU work).
 
@@ -175,3 +191,7 @@ but cost ~2x per symbol to record and rANS-code on the GPU (see U3 for what was 
 on (v1.2), same binary, whole process (results/uni/appspeed_u11.txt): 1 thread encode 0.84-1.04, decode 0.94-1.17;
 16 threads encode 0.93-1.40, decode 0.89-1.22 (slowest: Nyx k12 1-thread encode 0.84, SCALE k20 16-thread decode
 0.89). v1.2 itself is unchanged (identical files).
+In-memory sweep (U6, figures on branch unified-figures): CPU progressive on = master's v1.2 (identical bytes, speed
+within +-3% at 1 thread after the study hook was compiled out); GPU v6 vs v5 1.3-9.1% smaller, encode 0.87-1.00,
+decode 0.90-1.08 (the 5% target is missed at k14-20 on Hurricane / Nyx / SCALE: open item U7). Absolute: GPU off
+44-282 GB/s encode, 43-236 decode; GPU on 2-54 / 4-39; CPU 16 threads ~1-8.5 GB/s either mode.
