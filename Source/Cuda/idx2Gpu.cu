@@ -8748,10 +8748,75 @@ struct codec_impl
     }
     uint32_t Gamma()
     {
-      const uint64_t P = Peek64();
+      const uint64_t P = Peek64(); // (at least 57 valid bits)
       const int N = P ? std::min(32, __builtin_ctzll(P)) : 32;
+      if (N <= 28)
+      {
+        Pos += uint64_t(2 * N + 1);
+        return (1u << N) | (uint32_t(P >> (N + 1)) & ((1u << N) - 1u));
+      }
       Pos += uint64_t(N + 1);
       return (1u << N) | Get(N);
+    }
+  };
+
+  /* bit_reader's bits (LSB first) through a 64-bit buffer: a gamma code costs a count and two shifts, one refill per
+  ~56 bits (ParseModel6's tables: the gamma codes are a serial dependency chain) */
+  struct fast_bit_reader
+  {
+    const uint8_t* B;
+    size_t Size, Byte = 0;
+    uint64_t Buf = 0; // the next Avail bits; above them, the next bytes' bits or zeros
+    int Avail = 0;
+    fast_bit_reader(const uint8_t* D, size_t N) : B(D), Size(N) { Refill(); }
+    void Refill()
+    {
+      if (Byte + 8 <= Size)
+      {
+        uint64_t V;
+        memcpy(&V, B + Byte, 8);
+        Buf |= V << Avail;
+        const int Take = (63 - Avail) >> 3;
+        Byte += size_t(Take);
+        Avail += 8 * Take;
+      }
+      else
+        while (Avail <= 56)
+        {
+          Buf |= uint64_t(Byte < Size ? B[Byte] : 0) << Avail; // (zeros past the end, as bit_reader)
+          ++Byte;
+          Avail += 8;
+        }
+    }
+    uint32_t Get1()
+    {
+      if (Avail < 1)
+        Refill();
+      const uint32_t V = uint32_t(Buf & 1u);
+      Buf >>= 1;
+      --Avail;
+      return V;
+    }
+    uint32_t Gamma()
+    { // codes of up to 25 bits (values < 2^13: the model's frequencies, gaps, counts) from the buffer, refilled below
+      // 25 bits (every few codes); longer codes bit by bit
+      if (Avail < 25)
+        Refill();
+      const int N = Buf ? __builtin_ctzll(Buf) : 64;
+      if (N <= 12)
+      { // (2 N + 1 <= 25 <= Avail)
+        const uint64_t T = Buf >> (N + 1);
+        Buf = T >> N;
+        Avail -= 2 * N + 1;
+        return (1u << N) | (uint32_t(T) & ((1u << N) - 1u));
+      }
+      int Z = 0; // long codes (not in valid models): bit by bit, as bit_reader
+      while (Z < 32 && !Get1())
+        ++Z;
+      uint32_t V = 0;
+      for (int K = 0; K < Z; ++K)
+        V |= Get1() << K;
+      return Z < 32 ? (1u << Z) | V : V;
     }
   };
 
@@ -9299,8 +9364,15 @@ struct codec_impl
       Ba.Carry = Payload;
       static const int RCs = getenv("IDX2GPU_RANSCS") ? atoi(getenv("IDX2GPU_RANSCS")) : 116; // 116: KRansEncP<16> (pipelined loads)
       if (V6 && V6Keys)
-        KRansEncK6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
-                                                          DKeys6);
+      { // IDX2GPU_K6DEEP=0: KRansEncK6 (rounds pipelined one deep)
+        static const bool Deep = !(getenv("IDX2GPU_K6DEEP") && atoi(getenv("IDX2GPU_K6DEEP")) == 0);
+        if (Deep)
+          KRansEncK6D<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
+                                                             DKeys6);
+        else
+          KRansEncK6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
+                                                            DKeys6);
+      }
       else if (V6)
         KRansEncR6<<<unsigned((NW + 3) / 4), 128, 0, S>>>(Ba, DETab6, DWordsB, DNWords, DStates, DGS, NFuDepths, DRec,
                                                           V6JR);
@@ -9785,14 +9857,20 @@ struct codec_impl
       O += 16 + uint64_t(Sw) * 4 + uint64_t((Nw + 1) / 2) * 4;
     }
     Off[NW] = O;
-    bit_reader Br{ M.data() + Pos, M.size() - Pos, 0 };
+    fast_bit_reader Br(M.data() + Pos, M.size() - Pos);
     memset(HOff, 0, size_t(v6::NCtx) * 4);
     size_t NCumE = 0, NLutE = 0;
+    static const std::vector<uint8_t> Possible = [] {
+      std::vector<uint8_t> P(size_t(v6::NCtx));
+      for (int Cx = 0; Cx < v6::NCtx; ++Cx)
+        P[size_t(Cx)] = V6CtxPossible(Cx) ? 1 : 0;
+      return P;
+    }();
     for (int Cx = 0; Cx < v6::NCtx; ++Cx)
     {
-      if (!V6CtxPossible(Cx))
+      if (!Possible[size_t(Cx)])
         continue;
-      if (!Br.Get(1))
+      if (!Br.Get1())
         continue; // absent
       const int N = 1 << v6::CtxBits(Cx), KB = v6::HKeyBase(Cx), Lb = V6LutBits(Cx);
       if (NCumE > 65535 || NLutE > 65535)
@@ -9802,18 +9880,52 @@ struct codec_impl
       }
       HOff[Cx] = uint32_t(NCumE) | uint32_t(NLutE << 16);
       uint16_t F[256];
-      if (Br.Get(1))
-      { // stored: gamma(nonzero), (gamma(gap), gamma(f)) per nonzero symbol
-        memset(F, 0, sizeof(F));
-        const int Nz = int(Br.Gamma());
+      if (Br.Get1())
+      { /* stored: gamma(nonzero), (gamma(gap), gamma(f)) per nonzero symbol. The tables with fixed-length loops only
+        (loops of data-dependent short lengths cost a branch miss each, ~30 cycles a symbol): the cumulative table in
+        one pass; LUT bucket b = CumLut6's symbol = the number of symbols s in 1 .. N - 1 with Cum[s] <= b << (RansQ - Lb),
+        counted by the first bucket of each s, then summed */
+        uint16_t* Cc = Cum + NCumE;
+        uint8_t* Lt = Lut + NLutE;
+        const int Nz = int(Br.Gamma()), NB = 1 << Lb, Sh = RansQ - Lb;
+        memset(F, 0, size_t(N) * 2);
         int Prev = -1;
+        uint32_t Acc = 0;
+        bool Bad = false;
         for (int I = 0; I < Nz; ++I)
         {
           Prev += int(Br.Gamma());
           const uint32_t V = Br.Gamma();
-          if (Prev >= 0 && Prev < N)
-            F[Prev] = uint16_t(V);
+          Bad = Bad || Prev >= N || V > (1u << RansQ);
+          F[Prev & 255] = uint16_t(V);
+          Acc += V;
         }
+        if (Bad || Acc != (1u << RansQ))
+        {
+          Err = "v6 model: bad frequency table";
+          return false;
+        }
+        uint32_t C = 0;
+        for (int Sy = 0; Sy < N; ++Sy)
+        {
+          Cc[Sy] = uint16_t(C);
+          C += F[Sy];
+        }
+        Cc[N] = uint16_t(C);
+        uint8_t Cnt[129];
+        memset(Cnt, 0, size_t(NB) + 1);
+        const uint32_t Rd = (1u << Sh) - 1u;
+        for (int Sy = 1; Sy < N; ++Sy)
+          ++Cnt[std::min<uint32_t>((uint32_t(Cc[Sy]) + Rd) >> Sh, uint32_t(NB))];
+        uint32_t Run = 0;
+        for (int Bk = 0; Bk < NB; ++Bk)
+        {
+          Run += Cnt[Bk];
+          Lt[Bk] = uint8_t(Run);
+        }
+        NCumE += size_t(N + 1);
+        NLutE += size_t(NB);
+        continue;
       }
       else
       { // the default model, patched
@@ -9889,7 +10001,10 @@ struct codec_impl
     bfs_args Ba = BfsArgs();
     Ba.Region = Region;
     Ba.Carry = (uint32_t*)DRaw;
-    CK(cudaFuncSetAttribute(KBfs6, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs6));
+    if (DecTabs6.InShared)
+      CK(cudaFuncSetAttribute(KBfs6<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs6));
+    else
+      CK(cudaFuncSetAttribute(KBfs6<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs6));
     KClearLP<<<unsigned((int64_t(Plan.Desc.NUnits) * 32 + 255) / 256), 256, 0, S>>>(Ba);
     static const int WPBEnv = getenv("IDX2GPU_BFS_WPB") ? atoi(getenv("IDX2GPU_BFS_WPB")) : 0;
     static int NSM = 0;
@@ -9901,7 +10016,10 @@ struct codec_impl
       NSM = std::max(NSM, 1);
     }
     const int WPB = WPBEnv ? WPBEnv : std::min(32, std::max(4, (NChains + NSM - 1) / NSM));
-    KBfs6<<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
+    if (DecTabs6.InShared)
+      KBfs6<true><<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
+    else
+      KBfs6<false><<<unsigned((NChains + WPB - 1) / WPB), 32 * WPB, SmBfs6, S>>>(Ba, DecTabs6, (Hdr.Flags & 1) ? 1 : 0);
     if (const char* Ws = getenv("IDX2GPU_WARPSTAT"))
       if (DWarpStat && HWarpStat.size() == size_t(NChains) * 3)
       {

@@ -846,6 +846,158 @@ KRansEncK6(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uin
   }
 }
 
+/* KRansEncK6 with a deeper pipeline across rounds. Rounds are short (~4 steps): KRansEncK6 issued a round's first
+table entries at its start and its keys one round before, so every round began with a wait for L2 / DRAM. Here the
+records are loaded 5 rounds ahead, a round's keys 2 rounds ahead (from its record, loaded 3 rounds before) and its
+first table entries 1 round ahead; within a round as KRansEncK6. Same words. */
+struct v6_rnd
+{
+  uint32_t KO; // the first key of the lane's frame
+  int L, S0;   // its last step (-1: no frame), first step
+  int ML;      // the round's last step (-1: none)
+};
+
+__device__ __forceinline__ uint64_t
+V6LoadRec(const uint64_t* Rec, int2 P, int NfL, uint32_t BaseL, int Lane, bool* Has)
+{
+  if (P.x < 0)
+  {
+    *Has = false;
+    return 0;
+  }
+  const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, P.x);
+  const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, BaseL, P.x);
+  *Has = 32 * P.y + Lane < Nf;
+  return *Has ? __ldg(&Rec[uint64_t(Bs) + 32 * P.y + Lane]) : 0;
+}
+
+__device__ __forceinline__ v6_rnd
+V6Round(uint64_t R, bool Has)
+{
+  v6_rnd X;
+  X.KO = uint32_t(R);
+  X.L = Has ? int((R >> 32) & 63u) - 1 : -1;
+  X.S0 = int((R >> 39) & 1u);
+  X.ML = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(X.L + 1))) - 1;
+  return X;
+}
+
+__device__ __forceinline__ int2
+V6PrevRoundOr(int2 P, int NfL)
+{
+  return P.x >= 0 ? V6PrevRound(P, NfL) : make_int2(-1, 0);
+}
+
+__global__ void __launch_bounds__(128)
+KRansEncK6D(bfs_args B, const uint2* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
+            int NDepth, const uint64_t* Rec, const uint16_t* Keys)
+{
+  constexpr int KD = 8, ED = 4;
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= B.NW)
+    return;
+  const long long C0 = clock64();
+  const int U0 = B.WarpU[Wp], U1 = B.WarpU[Wp + 1];
+  const uint64_t S1 = ChainSym(B.Base, B.Tot, B.NU, U1);
+  uint16_t* WP = Words + S1;
+  uint32_t X = 0x80000000u | GetRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
+  const uint32_t BaseL = Lane < NDepth ? GS[int64_t(Lane) * B.NU + U0] : 0;
+  const int NfL = Lane < NDepth ? int(GS[int64_t(Lane) * B.NU + U1] - BaseL) : 0;
+  /* rounds A (coded), B (keys + first entries in flight), C (keys in flight), D, E (records in flight) */
+  int2 Pa = V6PrevRound(make_int2(NDepth, 0), NfL);
+  int2 Pb = V6PrevRoundOr(Pa, NfL), Pc = V6PrevRoundOr(Pb, NfL), Pd = V6PrevRoundOr(Pc, NfL), Pe = V6PrevRoundOr(Pd, NfL);
+  bool Ha, Hb, Hc, Hd, He;
+  const uint64_t RA = V6LoadRec(Rec, Pa, NfL, BaseL, Lane, &Ha);
+  const uint64_t RB = V6LoadRec(Rec, Pb, NfL, BaseL, Lane, &Hb);
+  const uint64_t RC = V6LoadRec(Rec, Pc, NfL, BaseL, Lane, &Hc);
+  uint64_t RD = V6LoadRec(Rec, Pd, NfL, BaseL, Lane, &Hd);
+  uint64_t RE = V6LoadRec(Rec, Pe, NfL, BaseL, Lane, &He);
+  v6_rnd Qa = V6Round(RA, Ha), Qb = V6Round(RB, Hb), Qc = V6Round(RC, Hc);
+  int Ka[KD], Kb[KD], Kc[KD];
+#pragma unroll
+  for (int J = 0; J < KD; ++J)
+  {
+    Ka[J] = V6KeyAt(Keys, Qa.KO, Qa.S0, Qa.L, Qa.ML - J);
+    Kb[J] = V6KeyAt(Keys, Qb.KO, Qb.S0, Qb.L, Qb.ML - J);
+    Kc[J] = V6KeyAt(Keys, Qc.KO, Qc.S0, Qc.L, Qc.ML - J);
+  }
+  uint2 Ea[ED], Eb[ED];
+#pragma unroll
+  for (int J = 0; J < ED; ++J)
+  {
+    Ea[J] = __ldg(&ETab[max(Ka[J], 0)]);
+    Eb[J] = __ldg(&ETab[max(Kb[J], 0)]);
+  }
+  unsigned long long NStepW = 0, NRound = 0; // (debug: IDX2GPU_WARPSTAT)
+  while (Pa.x >= 0)
+  {
+    /* the record of round F (5 ahead) */
+    const int2 Pf = V6PrevRoundOr(Pe, NfL);
+    bool Hf;
+    const uint64_t RF = V6LoadRec(Rec, Pf, NfL, BaseL, Lane, &Hf);
+    NStepW += unsigned(Qa.ML + 1);
+    ++NRound;
+    for (int S = Qa.ML; S >= 0; --S)
+    {
+      const uint2 En = __ldg(&ETab[max(Ka[ED], 0)]);
+      const int Kn = V6KeyAt(Keys, Qa.KO, Qa.S0, Qa.L, S - KD);
+      RansStepE6(Ka[0] >= 0, Ea[0], X, WP, LtM);
+#pragma unroll
+      for (int J = 0; J + 1 < KD; ++J)
+        Ka[J] = Ka[J + 1];
+      Ka[KD - 1] = Kn;
+#pragma unroll
+      for (int J = 0; J + 1 < ED; ++J)
+        Ea[J] = Ea[J + 1];
+      Ea[ED - 1] = En;
+    }
+    /* B becomes the coded round (keys and first entries ready), C the next (its first entries issued now), D gives
+    the round after (its keys issued now) */
+    Qa = Qb;
+#pragma unroll
+    for (int J = 0; J < KD; ++J)
+      Ka[J] = Kb[J];
+#pragma unroll
+    for (int J = 0; J < ED; ++J)
+      Ea[J] = Eb[J];
+    Qb = Qc;
+#pragma unroll
+    for (int J = 0; J < KD; ++J)
+      Kb[J] = Kc[J];
+#pragma unroll
+    for (int J = 0; J < ED; ++J)
+      Eb[J] = __ldg(&ETab[max(Kb[J], 0)]);
+    Qc = V6Round(RD, Hd);
+#pragma unroll
+    for (int J = 0; J < KD; ++J)
+      Kc[J] = V6KeyAt(Keys, Qc.KO, Qc.S0, Qc.L, Qc.ML - J);
+    RD = RE;
+    Hd = He;
+    RE = RF;
+    He = Hf;
+    Pa = Pb;
+    Pb = Pc;
+    Pc = Pd;
+    Pd = Pe;
+    Pe = Pf;
+  }
+  States[int64_t(Wp) * 32 + Lane] = X;
+  int SbT;
+  WarpExcl(31 - __clz(X), &SbT);
+  if (Lane == 0)
+  {
+    NWords[Wp] = uint32_t((Words + S1) - WP);
+    B.NSteps[Wp] = uint32_t(SbT);
+    if (B.Dbg)
+    {
+      B.Dbg[int64_t(Wp) * 3 + 1] = (unsigned long long)(clock64() - C0);
+      B.Dbg[int64_t(Wp) * 3] = NStepW | (NRound << 32);
+    }
+  }
+}
+
 /* decoder tables (packed: the contexts present in the stream): per context Off = cumulative offset (16 bits) | LUT
 offset << 16; LUT: 2^LB buckets per context (LB = min(bits + 1, 7)): the first symbol whose range reaches the bucket */
 __host__ __device__ __forceinline__ int
@@ -864,8 +1016,10 @@ struct v6_dec_tabs
   int InShared;         // copied to shared memory by KBfs6
 };
 
-/* decoder: KBfs<true> with v6 frames (one step per plane; see idx2V6.h) */
-__global__ void __launch_bounds__(1024)
+/* decoder: KBfs<true> with v6 frames (one step per plane; see idx2V6.h). Sh: the tables are copied to shared
+memory (Tb.InShared): the table pointers are then shared-memory pointers for the compiler (shared loads; a pointer that
+may point to either space makes every table load a generic load, ~1.3x slower steps) */
+template <bool Sh> __global__ void __launch_bounds__(1024)
 KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
 {
   extern __shared__ uint32_t SmemW6[];
@@ -876,7 +1030,7 @@ KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
   v6_bits* Bt = (v6_bits*)Sp;
   V6BitsInit(Bt);
   Sp += V6Pad16(sizeof(v6_bits));
-  if (Tb.InShared)
+  if (Sh)
   {
     uint32_t* O = (uint32_t*)Sp;
     for (int I = threadIdx.x; I < v6::NCtx; I += blockDim.x)
@@ -933,9 +1087,15 @@ KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
       const uint32_t O = Off[Cx];
       const uint16_t* Cc = Cm + (O & 0xFFFFu);
       S = Lut[(O >> 16) + (Slot >> (RansQ - Lb))];
-      while (Cc[S + 1] <= Slot)
+      /* both bounds of the guessed symbol at once (the loop carries them: no reload after it) */
+      uint32_t C0 = Cc[S], C1 = Cc[S + 1];
+      while (C1 <= Slot)
+      {
         ++S;
-      X = (uint32_t(Cc[S + 1]) - Cc[S]) * (X >> RansQ) + Slot - Cc[S];
+        C0 = C1;
+        C1 = Cc[S + 1];
+      }
+      X = (C1 - C0) * (X >> RansQ) + Slot - C0;
     }
     const bool Need = Act && X < uint32_t(RansL);
     const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Need);
@@ -1017,16 +1177,18 @@ KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
       const int CxB = Hc * (v6::NS * v6::NCandV * v6::NPsb) + Psb; // MaskCtx(Hc, S, NCand, Psb) = CxB + (S' * 9 + NCand) * 6
       uint32_t KLo = 0xFFFFFFFFu, KHi = 0xFFFFFFFFu; // the children's bytes
       uint32_t Sig = 0, Cand = Ex;
+      /* the number of candidates, kept apart from Cand: the next step's context and the loop's end need only the
+      count, popc(the symbol's mask bits), not Cand (= Cand & ~pdep(Cand, symbol), a chain of table loads) */
+      int NCand = __popc(Ex);
       bool Done = !Has;
       for (int S = 0;; ++S)
       {
         const int Bp = Ep - S;
         const bool Joint = JRf && S == 1;
-        if (!Done && (Bp < 0 || (!Cand && !Joint)))
+        if (!Done && (Bp < 0 || (!NCand && !Joint)))
           Done = true;
         if (!__any_sync(0xFFFFFFFFu, !Done))
           break;
-        const int NCand = __popc(Cand);
         const bool Impl = !Done && S == 0 && NCand == 1;
         const bool Act = !Done && !Impl;
         const int Cx = Joint ? v6::JointCtx(NCand, Psb) : CxB + min(S, 3) * (v6::NCandV * v6::NPsb) + NCand * v6::NPsb;
@@ -1046,6 +1208,7 @@ KBfs6(bfs_args B, v6_dec_tabs Tb, int JR)
           KHi = (KHi & ~MHi) | (Bb & MHi);
           Sig |= Newly;
           Cand &= ~Newly;
+          NCand -= Impl ? 1 : __popc(Sy & ((1u << NCand) - 1u)); // (= popc(Newly))
         }
       }
       if (Has)
