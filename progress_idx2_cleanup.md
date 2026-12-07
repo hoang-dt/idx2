@@ -68,7 +68,9 @@ master 27e766e built on marie as bin/*-m27 (tree srcm27, build-gpu: idx2App, idx
   host-threaded phases on a shared machine; the warm stage profile of the worst point, hurricane k12, is equal: best
   31.1-31.3 ms vs 31.1-32.1 ms), decode 0.951-1.043 (median 0.989). C3's own A/B (CPU-only builds): cpu12 1 thread
   encode 0.957-1.006 (median 0.982), decode 0.954-1.012 (median 0.976); 16 threads medians 0.97 / 0.98-1.0; cpu6
-  medians 0.973 / 1.003.
+  medians 0.973 / 1.003. Merged build cl4, 1 thread pinned (tmpcl/mbcpu.sh, 4 fields x k 6/12/20): cpu12 encode
+  0.949-1.006 (median 0.982), decode 0.953-1.000 (median 0.979); cpu6 encode 0.954-1.025 (median 0.990), decode
+  0.972-1.019 (median 0.991).
 - Open: Source/idx2.hpp (the quom single-header amalgamation, advertised in the README) is a stale snapshot of the
   v1.0 library (Core/Core.cpp's include list has none of the v1.2 / v6 sources): regenerate (needs quom) or remove.
 
