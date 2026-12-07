@@ -84,7 +84,6 @@ set(IDX2_CORE_SOURCE_FILES
   idx2V6Codec.cpp
   idx2Common.cpp
   idx2Decode.cpp
-  idx2ParallelDecode.cpp
   idx2Encode.cpp
   idx2Lookup.cpp
   idx2Read.cpp

@@ -141,7 +141,7 @@ EncodeGpuV12(idx2_file* Idx2, params P)
   { // the separable axes: the CPU encoder's trial on the input
     brick_copier Copier(&Vol.Vol);
     SetLiftThreads(P.NThreads);
-    if (ErrorExists(ChooseSeparableAxesV11(Idx2, P, Copier)))
+    if (ErrorExists(ChooseSeparableAxes(Idx2, P, Copier)))
     {
       Unmap(&Vol);
       cudaFree(DIn);
@@ -405,16 +405,8 @@ ParseDecodeOptions(int Argc, cstr* Argv, params* P)
       P->InDir = "./";
   }
 
-  if (OptExists(Argc, Argv, "--brick_map"))
-  {
-    P->OutMode = params::out_mode::HashMap;
-  }
-
-  P->ParallelDecode = OptExists(Argc, Argv, "--parallel");
   P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
   OptVal(Argc, Argv, "--threads", &P->NThreads);
-  if (P->NThreads > 1)
-    P->ParallelDecode = true;
 }
 
 
@@ -521,33 +513,14 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
   OptVal(Argc, Argv, "--chunks_per_file", &P->ChunksPerFile);
   OptVal(Argc, Argv, "--files_per_dir", &P->FilesPerDir);
 
-  // Parse the optional version (--version)
-  OptVal(Argc, Argv, "--version", &P->Version);
-
-  // Bit-plane progressive files (1, default: v1.2) or one stream file (0: stream v6, the GPU codec's format)
+  // Bit-plane progressive files (1, default: format 1.2) or one stream file (0: stream v6, the GPU codec's format)
   OptVal(Argc, Argv, "--progressive", &P->Progressive);
   // --gpu: encode on the GPU (builds with the GPU codec)
   P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
-  // Parse the wavelet (--wavelet cdf53|cdf97), only used by format version 1.1
-  char Wavelet[16] = {};
-  if (OptVal(Argc, Argv, "--wavelet", Wavelet))
-  {
-    if (strcmp(Wavelet, "cdf97") == 0 || strcmp(Wavelet, "97") == 0)
-      P->WaveletKind = 1;
-    else if (strcmp(Wavelet, "cdf53") == 0 || strcmp(Wavelet, "53") == 0)
-      P->WaveletKind = 0;
-    else
-      idx2_ExitIf(true, "Unsupported wavelet (use cdf53 or cdf97)\n");
-  }
   // Parse the optional output directory (--out_dir)
   OptVal(Argc, Argv, "--out_dir", &P->OutDir);
 
-  // Parse the transform domain (--transform global|brick), v1.1 only
-  char Domain[16] = {};
-  if (OptVal(Argc, Argv, "--transform", Domain))
-    P->GlobalTransform = strcmp(Domain, "brick") == 0 ? 0 : 1;
-
-  // Parse the separable axes (--separable none|auto|x|y|z|xy|...), v1.1 global transform only
+  // Parse the separable axes (--separable none|auto|x|y|z|xy|...)
   char Sep[16] = {};
   if (OptVal(Argc, Argv, "--separable", Sep))
   {
@@ -562,7 +535,7 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
     }
   }
 
-  // Parse the number of threads (--threads), v1.1 only
+  // Parse the number of threads (--threads)
   OptVal(Argc, Argv, "--threads", &P->NThreads);
 }
 
@@ -617,9 +590,6 @@ SetParams(idx2_file* Idx2, params* P)
 {
   SetName(Idx2, P->Meta.Name);
   SetField(Idx2, P->Meta.Field);
-  SetVersion(Idx2, P->Version);
-  Idx2->WaveletKind = i8(P->WaveletKind);
-  Idx2->GlobalTransform = i8(P->GlobalTransform);
   SetDimensions(Idx2, P->Meta.Dims3);
   SetDataType(Idx2, P->Meta.DType);
   SetBrickSize(Idx2, P->BrickDims3);
@@ -700,14 +670,7 @@ Idx2App(int Argc, const char* Argv[])
       //      error Result = ReadVolume(P.Meta.File, P.Meta.Dims3, P.Meta.DType, &Vol.Vol);
       idx2_ExitIfError(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, &Vol, map_mode::Read));
       brick_copier Copier(&Vol.Vol);
-      if (P.Version[0] == 1)
-      {
-        idx2_ExitIfError(Encode(&Idx2, P, Copier));
-      }
-      //else if (P.Version == v2i(2, 0))
-      //{
-      //  idx2_ExitIfError(Encode_v2(&Idx2, P, Copier));
-      //}
+      idx2_ExitIfError(Encode(&Idx2, P, Copier));
     }
   }
   else if (P.Action == action::Decode)
@@ -740,14 +703,7 @@ Idx2App(int Argc, const char* Argv[])
     }
 #endif
 
-    if (P.ParallelDecode)
-    {
-      idx2_ExitIfError(ParallelDecode(Idx2, P));
-    }
-    else
-    {
-      idx2_ExitIfError(Decode(Idx2, P));
-    }
+    idx2_ExitIfError(Decode(Idx2, P));
   }
 
   if (P.Pause)

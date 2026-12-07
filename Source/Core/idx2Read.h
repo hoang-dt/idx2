@@ -13,12 +13,10 @@ namespace idx2
 struct chunk_cache
 {
   i32 ChunkPos; // chunk position in the offset array (also chunk order in the file)
-  array<u64> Bricks;
-  array<i32> BrickOffsets;
   bitstream ChunkStream;
   bool Ready = false;
   bool Loading = false; // (parallel decode) a thread is decompressing this chunk
-  array<i64> GroupBits; // (v1.2) bit offset in ChunkStream of each brick group's streams (-1: none)
+  array<i64> GroupBits; // bit offset in ChunkStream of each brick group's streams (-1: none)
 };
 
 void
@@ -30,7 +28,7 @@ struct chunk_exp_cache
   i32 ChunkPos; // chunk position in the offset array
   bitstream ChunkExpStream;
   bool Ready = false;
-  i32 NExps = 0; // (v1.2) number of exponents (bricks) in the chunk
+  i32 NExps = 0; // number of exponents (bricks) in the chunk
 };
 
 void
@@ -70,9 +68,7 @@ DeallocFileCacheTable(file_cache_table* FileCacheTable);
 idx2_Inline i64
 Size(const chunk_cache& C)
 {
-  return Size(C.Bricks) * sizeof(C.Bricks[0]) + Size(C.BrickOffsets) * sizeof(C.BrickOffsets[0]) +
-         sizeof(C.ChunkPos) +
-         Size(C.ChunkStream.Stream);
+  return Size(C.GroupBits) * sizeof(i64) + sizeof(C.ChunkPos) + Size(C.ChunkStream.Stream);
 }
 
 

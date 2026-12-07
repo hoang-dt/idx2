@@ -1,7 +1,8 @@
 #pragma once
 
 /*
-Format v1.2 container (same files, chunks and plane groups as v1.1; see idx2BrickCoder.h for the coder):
+Format 1.2 container (files of chunks, one chunk per level, subband, plane group and BricksPerChunk bricks;
+see idx2BrickCoder.h for the coder):
 - Exponent chunk (level, subband, BricksPerChunk bricks): varint N, then the N exponents (one per brick, in
   brick order) coded with an adaptive binary range coder.
 - Bit plane chunk (level, subband, plane key, BricksPerChunk bricks): a marker byte (1; a zstd-compressed chunk
@@ -57,7 +58,7 @@ HasPlaneStream12(int V, int MinBitPlane, int Bpc, int Key)
 void
 EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash);
 
-/* (v2 files whose contexts use the default model: Prior must be the default model with hash PriorHash) */
+/* (models whose contexts use the default model: Prior must be the default model with hash PriorHash) */
 bool
 DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior = nullptr, u32 PriorHash = 0);
 

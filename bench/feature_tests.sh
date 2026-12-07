@@ -1,7 +1,8 @@
 #!/bin/bash
-# Feature tests for idx2 v1.1 (run on the bench host). Usage: feature_tests.sh <idx2App> [<idx2App-master>]
+# Feature tests of the progressive format 1.2 (run on the bench host). Usage: feature_tests.sh <idx2App> [<old idx2App>]
+# (the old binary, e.g. master 27e766e, writes files of the removed variants: the new one must refuse them)
 X=${1:-/home/scratch.duongh_ent/idx2bench/src/build-marie/Source/Applications/idx2App}
-XB=${2:-/home/scratch.duongh_ent/idx2bench/bin/idx2App-base}
+XB=${2:-}
 T=/tmp/idx2bench/ftest; rm -rf $T; mkdir -p $T
 F="/tmp/idx2bench/data/miranda-velocityx-[384-384-256]-Float64.raw"
 H="/tmp/idx2bench/data/hurricane-TC-[500-500-100]-Float32.raw"
@@ -15,7 +16,7 @@ d=a-b; r=a.max()-a.min(); m=np.sqrt(np.mean(d*d))
 print('psnr %.2f maxerr %.3g' % (20*np.log10(r/m) if m>0 else float('inf'), np.abs(d).max()))"
 }
 set -e
-echo "== 1. full encode/decode (v1.1, f64)"
+echo "== 1. full encode/decode (f64)"
 taskset -c 26-31 $X --encode "$F" --tolerance 1e-4 --out_dir $T/a > /dev/null
 taskset -c 26-31 $X --decode $T/a/miranda/velocityx.idx2 --in_dir $T/a --out_dir $T --out_file full.raw > /dev/null
 cmpf "$F" $T/full.raw float64
@@ -50,12 +51,10 @@ echo "== 5. parallel decode with region + coarser tolerance"
 taskset -c 26-31 $X --decode $T/a/miranda/velocityx.idx2 --in_dir $T/a --out_dir $T --out_file roi_p.raw --first 50 100 30 --last 149 179 99 --threads 6 > /dev/null
 cmp $T/roi.raw $T/roi_p.raw && echo "parallel roi == serial roi"
 
-echo "== 6. f32 partial bricks (Hurricane 500x500x100), 5/3 and 9/7"
-for w in cdf53 cdf97; do
-taskset -c 26-31 $X --encode "$H" --tolerance 0.01 --wavelet $w --out_dir $T/h$w > /dev/null
-taskset -c 26-31 $X --decode $T/h$w/hurricane/TC.idx2 --in_dir $T/h$w --out_dir $T --out_file h.raw > /dev/null
-echo -n "  $w: "; cmpf "$H" $T/h.raw float32
-done
+echo "== 6. f32 partial bricks (Hurricane 500x500x100)"
+taskset -c 26-31 $X --encode "$H" --tolerance 0.01 --out_dir $T/h > /dev/null
+taskset -c 26-31 $X --decode $T/h/hurricane/TC.idx2 --in_dir $T/h --out_dir $T --out_file h.raw > /dev/null
+echo -n "  "; cmpf "$H" $T/h.raw float32
 
 echo "== 7. 2D data (slice 384x384x1, brick 32x32x1)"
 $PY -c "
@@ -67,14 +66,13 @@ taskset -c 26-31 $X --decode $T/d2/m2d/s.idx2 --in_dir $T/d2 --out_dir $T --out_
 cmpf "$T/m2d-s-[384-384-1]-Float64.raw" $T/d2.raw float64
 du -sb $T/d2/m2d | awk '{print "  bytes", $1}'
 
-echo "== 8. backward compatibility: v1.0 file written by master, decoded by the new binary"
-if [ -x "$XB" ]; then
-taskset -c 26-31 $XB --encode "$F" --tolerance 1e-4 --out_dir $T/old > /dev/null
-taskset -c 26-31 $XB --decode $T/old/miranda/velocityx.idx2 --in_dir $T/old --out_dir $T --out_file old_master.raw > /dev/null
-taskset -c 26-31 $X --decode $T/old/miranda/velocityx.idx2 --in_dir $T/old --out_dir $T --out_file old_new.raw > /dev/null
-cmp $T/old_master.raw $T/old_new.raw && echo "v1.0 decode identical between master and new binary"
-taskset -c 26-31 $X --encode "$F" --tolerance 1e-4 --version 1 0 --out_dir $T/old2 > /dev/null
-taskset -c 26-31 $XB --decode $T/old2/miranda/velocityx.idx2 --in_dir $T/old2 --out_dir $T --out_file old2.raw > /dev/null
-echo -n "  new binary --version 1 0, decoded by master: "; cmpf "$F" $T/old2.raw float64
+echo "== 8. files of the removed variants (written by the old binary) are refused"
+if [ -n "$XB" ] && [ -x "$XB" ]; then
+set +e
+for V in "--version 1 0" "--version 1 1" "--wavelet cdf53" "--transform brick"; do
+  rm -rf $T/old; taskset -c 26-31 $XB --encode "$F" --tolerance 1e-4 --out_dir $T/old $V > /dev/null 2>&1
+  taskset -c 26-31 $X --decode $T/old/miranda/velocityx.idx2 --in_dir $T/old --out_dir $T --out_file old.raw > /dev/null 2>&1     && echo "  $V: DECODED (should be refused)" || echo "  $V: refused"
+done
+set -e
 fi
 echo "ALL_FEATURE_TESTS_DONE"
