@@ -186,7 +186,9 @@ for m in MODES:
 
 # ---------------------------------------------------------------- GPU data
 # bench/gpu/session.sh times every point in several rounds ("round"): a point keeps its best compression and its
-# best decompression over the rounds (each round: a warm-up then the best of 5); the stream must not change
+# best decompression over the rounds (each round: a warm-up then the best of 5). The decoded data must not change
+# (same PSNR), nor idx2's streams; cuSZ's hicr and hitp streams vary by a few bytes from run to run (< 0.1%; the
+# decoded data is the same): their points take the median size of the rounds
 rounds = collections.defaultdict(list)  # (field, codec, setting) -> [point of one round]
 for l in open(os.path.join(D, "gpu_idx2.jsonl")):
   if not l.startswith("{"):
@@ -211,14 +213,19 @@ for l in open(os.path.join(D, "gpu_cusz.jsonl")):
       dict(psnr_db=r["psnr"], bits_per_value=r["bpv"], bytes=r["bytes"], enc=r["enc_gbs"], dec=r["dec_gbs"],
            eb=r["rel_eb"]))
 gpu = collections.defaultdict(list)
-gpu_spread = collections.defaultdict(list)  # codec -> slowest round / best round, per point and direction
+gpu_spread = collections.defaultdict(lambda: collections.defaultdict(list))  # codec -> statistic -> per point
 for (f, c, _), vs in sorted(rounds.items(), key=lambda kv: str(kv[0])):
-  if len({v["bytes"] for v in vs}) > 1:
-    sys.exit(f"GPU stream size changed between rounds: {f} {c} {[v['bytes'] for v in vs]}")
-  best = dict(vs[0], enc=max(v["enc"] for v in vs), dec=max(v["dec"] for v in vs), rounds=len(vs))
+  nb = sorted(v["bytes"] for v in vs)
+  if len({v["psnr_db"] for v in vs}) > 1 or (nb[0] != nb[-1] and (c in (GON, GOFF) or nb[-1] > 1.001 * nb[0])):
+    sys.exit(f"GPU stream changed between rounds: {f} {c} {[(v['bytes'], v['psnr_db']) for v in vs]}")
+  mid = sorted(vs, key=lambda v: v["bytes"])[len(vs) // 2]
+  best = dict(mid, enc=max(v["enc"] for v in vs), dec=max(v["dec"] for v in vs), rounds=len(vs))
   gpu[(f, c)].append(best)
   if len(vs) > 1:
-    gpu_spread[c] += [best["enc"] / min(v["enc"] for v in vs), best["dec"] / min(v["dec"] for v in vs)]
+    t = [sorted((v[k] for v in vs), reverse=True) for k in ("enc", "dec")]  # GB/s, best first
+    gpu_spread[c]["second"].append(max(x[0] / x[1] for x in t))
+    gpu_spread[c]["slowest"].append(max(x[0] / x[-1] for x in t))
+    gpu_spread[c]["bytes"].append(nb[-1] / nb[0] - 1)
 
 
 def same_tol(f, gm):
@@ -271,8 +278,10 @@ summary["gpu_points"] = {f"{m} {k} vs {c}": dict(n=len(v), won=sum(x > 1 for x i
 offon = {f: bd(curve(cs[OFF]), curve(cs[ON])) for f, cs in rd_by.items() if ON in cs and OFF in cs}
 summary["cpu_off_vs_on_bd"] = dict(median=med([v for v in offon.values() if v is not None]),
                                    per_field=offon)
-summary["gpu_rounds"] = {c: dict(rounds=max(r["rounds"] for f in FIELDS for r in gpu[(f, c)]),
-                                median_slowest_over_best=med(v), max_slowest_over_best=max(v))
+summary["gpu_rounds"] = {c: dict(rounds=max(r["rounds"] for f in FIELDS for r in gpu.get((f, c), [])),
+                                median_second_over_best=med(v["second"]), max_second_over_best=max(v["second"]),
+                                median_slowest_over_best=med(v["slowest"]), max_slowest_over_best=max(v["slowest"]),
+                                max_bytes_spread=max(v["bytes"]))
                          for c, v in sorted(gpu_spread.items())}
 json.dump(summary, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 
@@ -461,7 +470,7 @@ def fig_gpu_summary(mode):
   mode_legend(fig, T, [GON, GOFF], 0.885)
   head(fig, TITLE_GSUM,
        "cuSZ 0.19 pipelines lrz (default), spl, hicr, hitp; RTX 6000 Ada, input and output on the device, all timed in one "
-       "session.\nMiranda (f64) has lrz only: the other pipelines do not accept f64 input.", T)
+       "session, best of 3 rounds.\nMiranda (f64) has lrz only: the other pipelines do not accept f64 input.", T)
   save(fig, "gpu_summary", mode)
 
 
@@ -487,7 +496,7 @@ def fig_gpu_rd(mode):
           ser.append((c, pts, color(T, c), GPU_MARK[c], 1.3, "-", 3))
     rd_panel(ax, ser, T)
     if f == "miranda/velocityx":
-      ax.text(0.98, 0.04, "cuSZ spl / hicr / hitp do not accept f64", transform=ax.transAxes, ha="right", fontsize=8.5,
+      ax.text(0.02, 0.04, "cuSZ spl / hicr / hitp do not accept f64", transform=ax.transAxes, ha="left", fontsize=8.5,
               color=T["ink2"])
     ax.set_title(FNAME[f], pad=6)
   fig.legend(handles=gpu_handles(T, True), loc="upper left", bbox_to_anchor=(0.012, 0.905), ncol=4, fontsize=9.5,
@@ -526,7 +535,7 @@ def fig_gpu_speed(mode):
   fig.legend(handles=gpu_handles(T), loc="upper left", bbox_to_anchor=(0.008, 0.885), ncol=6, fontsize=9.5,
              handlelength=2.2, columnspacing=1.4)
   head(fig, TITLE_GSPEED, "Input and output on the device, no host transfers, best of 5 after a warm-up; RTX 6000 Ada; "
-       "idx2 and cuSZ timed in one session.\nidx2 progressive on writes its files from the host (16 threads): that work "
+       "idx2 and cuSZ timed in one session, best of 3 rounds.\nidx2 progressive on writes its files from the host (16 threads): that work "
        "is included.", T, y=0.985)
   save(fig, "gpu_speed", mode)
 
