@@ -17,9 +17,6 @@ struct cpu_options
   int SepAxes = -1;   // separable axes (-1: the plan's automatic choice)
   int NLevels = 0;    // levels (0: automatic)
   int SepBrick = 0;   // bricks along separable axes (0: the default, 16)
-  int JR = 1;         // joint first refinement symbols
-  int UsePrior = 1;   // the default model may be chosen per context
-  int SymSet = 1;     // 1: symbol set D (idx2V6.h; header Flags bit 1), 0: the per-plane masks
   double WarpFill = 0; // rANS warps wanted (0: the GPU's default)
 };
 

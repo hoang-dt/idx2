@@ -30,10 +30,6 @@ plane; per step every active lane codes one symbol, the words are read / written
 #include <cstring>
 #include <memory>
 #include <string>
-#if defined(IDX2V6_STUDY)
-#include <mutex>
-#include <unordered_map>
-#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -405,10 +401,8 @@ struct sym_tabs
   uint8_t Cmp[65536]; // [Cand << 8 | V]: Compress8(Cand, V)
   uint8_t Exp[65536]; // [Cand << 8 | X]: Expand8(Cand, X)
   uint8_t Pop[256];
-  uint64_t BM[256];       // byte I = 0xFF where bit I is set
-  int32_t MKey[NMaskCtx];  // HKeyBase of each mask context (-1: never occurs)
-  int32_t JKey[NJointCtx]; // HKeyBase of each joint context
-  int32_t DKey[dset::NCtx]; // symbol set D: the key bases (-1: never occurs)
+  uint64_t BM[256];         // byte I = 0xFF where bit I is set
+  int32_t DKey[dset::NCtx]; // the key bases of the contexts (-1: never occurs)
   uint8_t DBit[dset::NCtx]; // and the bits of the symbols
 };
 
@@ -430,10 +424,6 @@ SymTabs()
         P->Exp[C << 8 | V] = uint8_t(Expand8(C, V));
       }
     }
-    for (int K = 0; K < NMaskCtx; ++K)
-      P->MKey[K] = HKeyBase(K);
-    for (int K = 0; K < NJointCtx; ++K)
-      P->JKey[K] = HKeyBase(NMaskCtx + K);
     for (int K = 0; K < dset::NCtx; ++K)
     {
       int Bits = 0;
@@ -447,44 +437,10 @@ SymTabs()
 
 /* ---------------- the model ---------------- */
 
-/* a symbol set: the per-plane masks (idx2V6.h) or set D (Flags bit 1) */
-struct symset
-{
-  bool D = false;
-  int NCtx = idx2v6::NCtx, NKeys = NHKeys;
-  const uint16_t* Prior = PriorFreq;
-  uint32_t Hash = PriorHash;
-  int Base(int Cx, int* Bits) const
-  {
-    if (D)
-    {
-      *Bits = SymTabs().DBit[Cx];
-      return SymTabs().DKey[Cx];
-    }
-    *Bits = CtxBits(Cx);
-    return HKeyBase(Cx);
-  }
-};
-
-symset
-SymSet(bool D)
-{
-  symset S;
-  if (D)
-  {
-    S.D = true;
-    S.NCtx = dset::NCtx;
-    S.NKeys = dset::NKeys;
-    S.Prior = dset::PriorFreq;
-    S.Hash = dset::PriorHash;
-  }
-  return S;
-}
-
 struct model_c
 {
-  std::vector<uint16_t> F;   // [NHKeys] frequencies of the coded tables (0: absent)
-  std::vector<uint16_t> Cum; // [NHKeys] cumulative
+  std::vector<uint16_t> F;   // [dset::NKeys] frequencies of the coded tables (0: absent)
+  std::vector<uint16_t> Cum; // [dset::NKeys] cumulative
   std::vector<uint8_t> Choice; // per context: 0 absent, 1 default, 2 stored
 };
 
@@ -531,35 +487,31 @@ GammaLenC(uint32_t V)
 /* the model from the histogram: per context the stored table or the patched default, whichever is cheaper
 (KNormFreq6), and its serialization (KTabWrite6) */
 void
-BuildModelC(const std::vector<uint32_t>& Hist, bool UsePrior, const symset& Ss, model_c* M, bit_out* Tab)
+BuildModelC(const std::vector<uint32_t>& Hist, model_c* M, bit_out* Tab)
 {
-  M->F.assign(size_t(Ss.NKeys), 0);
-  M->Cum.assign(size_t(Ss.NKeys), 0);
-  M->Choice.assign(size_t(Ss.NCtx), 0);
-  const uint16_t* PriorFreq = Ss.Prior;
-  int MaxPs = 99;
-  if (Ss.D)
-  { // set D: only the contexts whose smallest Ps is <= the largest one with symbols
-    MaxPs = 0;
-    for (int Cx = 0; Cx < Ss.NCtx; ++Cx)
-    {
-      int Bits;
-      const int KB = Ss.Base(Cx, &Bits);
-      if (KB < 0)
-        continue;
-      bool Any = false;
-      for (int S = 0; S < (1 << Bits) && !Any; ++S)
-        Any = Hist[size_t(KB + S)] != 0;
-      if (Any)
-        MaxPs = std::max(MaxPs, dset::CtxMinPs(Cx));
-    }
-    Tab->Gamma(uint32_t(MaxPs + 1));
-  }
-  for (int Cx = 0; Cx < Ss.NCtx; ++Cx)
+  const sym_tabs& St = SymTabs();
+  const uint16_t* PriorFreq = dset::PriorFreq;
+  M->F.assign(size_t(dset::NKeys), 0);
+  M->Cum.assign(size_t(dset::NKeys), 0);
+  M->Choice.assign(size_t(dset::NCtx), 0);
+  /* only the contexts whose smallest Ps is <= the largest one with symbols */
+  int MaxPs = 0;
+  for (int Cx = 0; Cx < dset::NCtx; ++Cx)
   {
-    int Bits;
-    const int KB = Ss.Base(Cx, &Bits);
-    if (KB < 0 || (Ss.D && dset::CtxMinPs(Cx) > MaxPs))
+    const int KB = St.DKey[Cx], Bits = St.DBit[Cx];
+    if (KB < 0)
+      continue;
+    bool Any = false;
+    for (int S = 0; S < (1 << Bits) && !Any; ++S)
+      Any = Hist[size_t(KB + S)] != 0;
+    if (Any)
+      MaxPs = std::max(MaxPs, dset::CtxMinPs(Cx));
+  }
+  Tab->Gamma(uint32_t(MaxPs + 1));
+  for (int Cx = 0; Cx < dset::NCtx; ++Cx)
+  {
+    const int KB = St.DKey[Cx], Bits = St.DBit[Cx];
+    if (KB < 0 || dset::CtxMinPs(Cx) > MaxPs)
       continue;
     const int N = 1 << Bits;
     const uint32_t* C = &Hist[size_t(KB)];
@@ -577,7 +529,7 @@ BuildModelC(const std::vector<uint32_t>& Hist, bool UsePrior, const symset& Ss, 
     int NPatch = 0, DBs = 0, DBf = 0;
     for (int S = 0; S < N; ++S)
     {
-      const int Fd = UsePrior ? PriorFreq[KB + S] : 0;
+      const int Fd = PriorFreq[KB + S];
       NPatch += (C[S] && !Fd) ? 1 : 0;
       if (Fd > DBf)
       {
@@ -585,13 +537,13 @@ BuildModelC(const std::vector<uint32_t>& Hist, bool UsePrior, const symset& Ss, 
         DBs = S;
       }
     }
-    const bool DefOk = UsePrior && DBf > NPatch;
+    const bool DefOk = DBf > NPatch;
     uint16_t Fd[256];
     double BitsS = 0, BitsD = 0;
     int LenS = 2, LenD = 2, Nz = 0, Prev = -1, PrevP = -1;
     for (int S = 0; S < N; ++S)
     {
-      int D = UsePrior ? PriorFreq[KB + S] : 0;
+      int D = PriorFreq[KB + S];
       const bool Pt = C[S] && !D;
       if (Pt)
         D = 1;
@@ -634,7 +586,7 @@ BuildModelC(const std::vector<uint32_t>& Hist, bool UsePrior, const symset& Ss, 
       Tab->Gamma(uint32_t(NPatch + 1));
       int Pv = -1;
       for (int S = 0; S < N; ++S)
-        if (C[S] && !(UsePrior ? PriorFreq[KB + S] : 0))
+        if (C[S] && !PriorFreq[KB + S])
         {
           Tab->Gamma(uint32_t(S - Pv));
           Pv = S;
@@ -655,17 +607,11 @@ BuildModelC(const std::vector<uint32_t>& Hist, bool UsePrior, const symset& Ss, 
   }
 }
 
-/* decoder tables of a context: cumulative (N + 1), LUT (2^LB first symbols per bucket) */
-struct dec_ctx
-{
-  int Off = -1, Lut = -1, LB = 0;
-};
-
+/* the parsed model: per context the offset of its cumulative table (N + 1 entries; -1: no table) */
 struct dec_model
 {
   std::vector<uint16_t> Cum;
-  std::vector<uint8_t> Lut;
-  std::vector<dec_ctx> C;
+  std::vector<int> Off;
 };
 
 /* the set-D decoder's tables: per context one 32-bit entry, the byte offset of its cumulative table in one arena << 5
@@ -681,7 +627,7 @@ struct dec_tabs_d
 void
 DecTablesD(const dec_model& M, int LutBits, dec_tabs_d* T)
 {
-  T->E.assign(M.C.size(), 0);
+  T->E.assign(M.Off.size(), 0);
   T->Arena.clear();
   auto Add = [&](const uint16_t* Cum, int N, int LB) -> uint32_t { // (Cum: N + 1 entries); the byte offset
     const int Nb = 1 << LB;
@@ -704,36 +650,32 @@ DecTablesD(const dec_model& M, int LutBits, dec_tabs_d* T)
   };
   const uint16_t Dummy[2] = { 0, uint16_t(1u << RansQ) };
   const uint32_t DOff = Add(Dummy, 1, 0);
-  for (size_t Cx = 0; Cx < M.C.size(); ++Cx)
+  for (size_t Cx = 0; Cx < M.Off.size(); ++Cx)
   {
-    const dec_ctx& C = M.C[Cx];
-    if (C.Off < 0)
+    if (M.Off[Cx] < 0)
     {
       T->E[Cx] = DOff << 5 | 16u | uint32_t(RansQ);
       continue;
     }
-    int Bits = 0; // (the alphabet: 2^Bits)
-    if (Cx < dset::NCtx)
-      dset::KeyBase(int(Cx), &Bits);
+    const int Bits = SymTabs().DBit[Cx]; // (the alphabet: 2^Bits)
     const int LB = std::min(Bits + 1, LutBits);
-    T->E[Cx] = Add(&M.Cum[size_t(C.Off)], 1 << Bits, LB) << 5 | uint32_t(RansQ - LB);
+    T->E[Cx] = Add(&M.Cum[size_t(M.Off[Cx])], 1 << Bits, LB) << 5 | uint32_t(RansQ - LB);
   }
   T->Arena.resize(T->Arena.size() + 4, 0);
 }
 
 bool
-ParseModelC(bit_in& Br, const symset& Ss, dec_model* M, std::string* Err)
+ParseModelC(bit_in& Br, dec_model* M, std::string* Err)
 {
+  const sym_tabs& St = SymTabs();
+  const uint16_t* PriorFreq = dset::PriorFreq;
   M->Cum.clear();
-  M->Lut.clear();
-  M->C.assign(size_t(Ss.NCtx), dec_ctx());
-  const uint16_t* PriorFreq = Ss.Prior;
-  const int MaxPs = Ss.D ? int(Br.Gamma()) - 1 : 99;
-  for (int Cx = 0; Cx < Ss.NCtx; ++Cx)
+  M->Off.assign(size_t(dset::NCtx), -1);
+  const int MaxPs = int(Br.Gamma()) - 1;
+  for (int Cx = 0; Cx < dset::NCtx; ++Cx)
   {
-    int Bits;
-    const int KB = Ss.Base(Cx, &Bits);
-    if (KB < 0 || (Ss.D && dset::CtxMinPs(Cx) > MaxPs) || !Br.Get(1))
+    const int KB = St.DKey[Cx], Bits = St.DBit[Cx];
+    if (KB < 0 || dset::CtxMinPs(Cx) > MaxPs || !Br.Get(1))
       continue;
     const int N = 1 << Bits;
     uint16_t F[256] = {};
@@ -776,10 +718,7 @@ ParseModelC(bit_in& Br, const symset& Ss, dec_model* M, std::string* Err)
       *Err = "v6 model: bad frequency table";
       return false;
     }
-    dec_ctx& D = M->C[size_t(Cx)];
-    D.Off = int(M->Cum.size());
-    D.Lut = int(M->Lut.size());
-    D.LB = std::min(Bits + 1, 7);
+    M->Off[size_t(Cx)] = int(M->Cum.size());
     int Acc = 0;
     for (int S = 0; S < N; ++S)
     {
@@ -787,16 +726,6 @@ ParseModelC(bit_in& Br, const symset& Ss, dec_model* M, std::string* Err)
       Acc += F[S];
     }
     M->Cum.push_back(uint16_t(1 << RansQ));
-    M->Cum.push_back(0xFFFFu); // (padding: the set-D search reads up to 2 entries past the end)
-    M->Cum.push_back(0xFFFFu);
-    int S = 0;
-    for (int B = 0; B < (1 << D.LB); ++B)
-    {
-      const uint32_t Slot = uint32_t(B) << (RansQ - D.LB);
-      while (S < N - 1 && M->Cum[size_t(D.Off + S + 1)] <= Slot)
-        ++S;
-      M->Lut.push_back(uint8_t(S));
-    }
   }
   return true;
 }
@@ -814,10 +743,6 @@ ChainCountC(uint64_t Tot, int NU, double WarpFill)
   return NU ? int(std::min<double>(std::max(1.0, std::floor(Nw0 + 0.5)), double(NU))) : 0;
 }
 
-#if defined(IDX2V6_STUDY)
-#include "idx2V6Study.inc"
-#endif
-
 /* ---------------- per-unit work of the encoder ---------------- */
 
 constexpr int MaxDepthC = 16;
@@ -830,7 +755,7 @@ struct unit_out
   uint32_t Syms = 0, Cost = 0;
   bool Err = false;
   std::vector<uint16_t> Keys; // the symbols (compact keys), frame by frame (depth by depth, nodes in order)
-  std::vector<uint8_t> Fr;    // per frame: its last step + 1 (bits 0..5), the first step implied (bit 7)
+  std::vector<uint8_t> Fr;    // per frame: bit 0 M, bit 1 S, bits 2..4 the d count (the steps of its symbols)
   uint16_t NFr[MaxDepthC] = {}; // frames per depth
 };
 
@@ -845,7 +770,7 @@ struct unit_ws
   std::vector<uint8_t> Fr;    // the frames
 };
 
-/* set D: the steps of a frame (its byte: bit 0 M, bit 1 S, bits 2..4 the d count; steps M 0, S 1, d 2 + j) */
+/* the steps of a frame (its byte: bit 0 M, bit 1 S, bits 2..4 the d count; steps M 0, S 1, d 2 + j) */
 inline int
 DStepsC(uint32_t Fl)
 {
@@ -853,11 +778,10 @@ DStepsC(uint32_t Fl)
 }
 
 /* One unit: gather (raster order, weighted) to leaf order, quantize, node planes, the symbols of its frames (compact
-keys + per frame (first step implied, last step)), the histogram, the tails. The symbols of a frame are coded at the
-steps S0..Last (S0 = 1 when the first mask is implied: a single existing child), every step of that range codes one. */
+keys + per frame its byte: the steps of its symbols), the histogram, the tails. */
 template <typename Real> void
-EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, double Rounding, bool JR, bool DS,
-           int8_t* VOut, unit_out* Out, uint32_t* Hist, unit_ws& Ws)
+EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, double Rounding, int8_t* VOut,
+           unit_out* Out, uint32_t* Hist, unit_ws& Ws)
 {
   const sym_tabs& St = SymTabs();
   const unit_geo& G = Ly.U[size_t(U)];
@@ -995,16 +919,15 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, dou
   /* the frames: symbols, histogram, the warp-partition cost (per depth frames x (2 + the longest frame)) */
   size_t MaxK = 0;
   for (int D = 0; D < H; ++D)
-    MaxK += size_t(T.NodeBase[D + 1] - T.NodeBase[D]) * size_t(DS ? 10 : Root + 2); // (set D: <= 10 per frame)
+    MaxK += size_t(T.NodeBase[D + 1] - T.NodeBase[D]) * 10; // (<= 10 symbols per frame)
   if (Ws.Keys.size() < MaxK)
     Ws.Keys.resize(MaxK);
   if (Ws.Fr.size() < size_t(T.NNodes))
     Ws.Fr.resize(size_t(T.NNodes));
   uint16_t* Kp = Ws.Keys.data();
   uint8_t* Fp = Ws.Fr.data();
-  uint8_t Nam1[34] = {}; // per plane + 1: the children whose plane it is ([0]: the insignificant children)
   uint32_t Cost = 0;
-  for (int D = 0; D < H && DS; ++D)
+  for (int D = 0; D < H; ++D)
   { /* symbol set D (idx2V6.h): M0, the significant others, their d, the refinement bits of M0 */
     const int Nd = T.NodeBase[D + 1] - T.NodeBase[D], Nc = T.NChildren[D];
     const int Hc = std::min(H - D - 1, 3);
@@ -1138,163 +1061,15 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, dou
     Out->NFr[D] = uint16_t(NF);
     Cost += uint32_t(NF) * uint32_t(2 + MaxSt);
   }
-  for (int D = 0; D < H && !DS; ++D)
-  {
-    const int Nd = T.NodeBase[D + 1] - T.NodeBase[D], Nc = T.NChildren[D];
-    const int Hc = std::min(H - D - 1, 3);
-    const bool Leafy = D + 1 == H;
-    const uint32_t ExFull = (1u << Nc) - 1u;
-    const uint8_t* Fp0 = Fp;
-    int MaxSt = 0;
-    for (int J = 0; J < Nd; ++J)
-    {
-      const int Ps = D == 0 ? Root : int(Vu[T.NodeBase[D] + J]);
-      if (Ps < 0)
-        continue;
-      const int8_t* Pk = Vu + T.NodeBase[D + 1] + J * Nc;
-#if defined(IDX2V6_SSE2)
-      if (Leafy && Nc == 8 && G.Full)
-      { /* a leaf group of 8 existing leaves: new at plane B = the leaves whose plane is B */
-        const __m128i P8 = _mm_loadl_epi64((const __m128i*)Pk);
-        const __m128i Pu = _mm_add_epi8(P8, _mm_set1_epi8(1)); // 0: not significant
-        const __m128i Z0 = _mm_cmpeq_epi8(Pu, _mm_setzero_si128());
-        const bool Ins = (_mm_movemask_epi8(Z0) & 0xFF) != 0;
-        __m128i Pm = _mm_or_si128(Pu, Z0);
-        Pm = _mm_min_epu8(Pm, _mm_srli_epi64(Pm, 32));
-        Pm = _mm_min_epu8(Pm, _mm_srli_epi64(Pm, 16));
-        Pm = _mm_min_epu8(Pm, _mm_srli_epi64(Pm, 8));
-        const int MinP = (_mm_cvtsi128_si32(Pm) & 0xFF) - 1;
-        const int Last = FrameLastStep(Ps, 0, 0xFFu, JR, MinP, Ins);
-        *Fp++ = uint8_t(Last + 1);
-        MaxSt = std::max(MaxSt, Last + 1);
-        const int Psb = PlaneBucket(Ps);
-        const int32_t* MK = St.MKey + Psb;
-        const __m128i One = _mm_set1_epi8(1);
-        __m128i Bv = _mm_set1_epi8(char(Ps));
-        uint32_t New = uint32_t(_mm_movemask_epi8(_mm_cmpeq_epi8(P8, Bv))) & 0xFFu;
-        {
-          const uint32_t Ky = uint32_t(MK[8 * NPsb]) + St.Cmp[0xFF00u | New];
-          *Kp++ = uint16_t(Ky);
-          ++Hist[Ky];
-        }
-        uint32_t SigA = New;
-        int Sx = 1;
-        if (JR && Ps >= 1)
-        { /* the joint step (Last >= 1) */
-          Bv = _mm_sub_epi8(Bv, One);
-          New = uint32_t(_mm_movemask_epi8(_mm_cmpeq_epi8(P8, Bv))) & 0xFFu;
-          uint32_t Ref = 0;
-          for (uint32_t Mm = SigA; Mm; Mm &= Mm - 1)
-          {
-            const int C = Ctz32(Mm);
-            Ref |= ((Mg[J * 8 + C] >> (Ps - 1)) & 1u) << C;
-          }
-          const uint32_t Cand = 0xFFu & ~SigA;
-          const int NC = St.Pop[Cand];
-          const uint32_t Vs = St.Cmp[Cand << 8 | New] | (uint32_t(St.Cmp[SigA << 8 | Ref]) << NC);
-          const uint32_t Ky = uint32_t(St.JKey[NC * NPsb + Psb]) + Vs;
-          *Kp++ = uint16_t(Ky);
-          ++Hist[Ky];
-          SigA |= New;
-          Sx = 2;
-        }
-        for (; Sx <= Last; ++Sx)
-        {
-          Bv = _mm_sub_epi8(Bv, One);
-          New = uint32_t(_mm_movemask_epi8(_mm_cmpeq_epi8(P8, Bv))) & 0xFFu;
-          const uint32_t Cand = 0xFFu & ~SigA;
-          const uint32_t Ky = uint32_t(MK[((Sx < 3 ? Sx : 3) * NCandV + St.Pop[Cand]) * NPsb]) + St.Cmp[Cand << 8 | New];
-          *Kp++ = uint16_t(Ky);
-          ++Hist[Ky];
-          SigA |= New;
-        }
-        continue;
-      }
-#endif
-      uint32_t Ex = ExFull;
-      if (!G.Full)
-      {
-        Ex = 0;
-        for (int C = 0; C < Nc; ++C)
-          if (ChildExists(Ly, G, T, D, J, C))
-            Ex |= 1u << C;
-      }
-      int MinP = 99;
-      for (int C = 0; C < Nc; ++C)
-      {
-        const int P = Pk[C];
-        const uint32_t Bit = ((Ex >> C) & 1u) << C;
-        Nam1[P + 1] = uint8_t(Nam1[P + 1] | Bit);
-        MinP = (Bit && P >= 0 && P < MinP) ? P : MinP;
-      }
-      const bool Ins = Nam1[0] != 0;
-      const int Last = FrameLastStep(Ps, Hc, Ex, JR, MinP, Ins);
-      const int S0 = St.Pop[Ex] == 1 ? 1 : 0;
-      *Fp++ = uint8_t((Last + 1) | (S0 << 7));
-      MaxSt = std::max(MaxSt, Last + 1);
-      const int Psb = PlaneBucket(Ps);
-      const int32_t* MK = St.MKey + Hc * NS * NCandV * NPsb + Psb;
-      uint32_t SigA = 0;
-      int Sx = 0;
-      if (S0)
-      {
-        SigA = Nam1[Ps + 1];
-        Sx = 1;
-      }
-      if (JR && Leafy && Ps >= 1 && Last >= 1)
-      {
-        if (Sx == 0)
-        {
-          const uint32_t Cand = Ex;
-          const uint32_t Ky = uint32_t(MK[St.Pop[Cand] * NPsb]) + St.Cmp[Cand << 8 | Nam1[Ps + 1]];
-          *Kp++ = uint16_t(Ky);
-          ++Hist[Ky];
-          SigA = Nam1[Ps + 1];
-        }
-        /* the joint step: the candidates' mask at Ps - 1 and bit Ps - 1 of the leaves significant at Ps */
-        uint32_t Ref = 0;
-        for (uint32_t Mm = SigA; Mm; Mm &= Mm - 1)
-        {
-          const int C = Ctz32(Mm);
-          Ref |= ((Mg[J * Nc + C] >> (Ps - 1)) & 1u) << C;
-        }
-        const uint32_t Cand = Ex & ~SigA;
-        const int NC = St.Pop[Cand];
-        const uint32_t Vs = St.Cmp[Cand << 8 | Nam1[Ps]] | (uint32_t(St.Cmp[SigA << 8 | Ref]) << NC);
-        const uint32_t Ky = uint32_t(St.JKey[NC * NPsb + Psb]) + Vs;
-        *Kp++ = uint16_t(Ky);
-        ++Hist[Ky];
-        SigA |= Nam1[Ps];
-        Sx = 2;
-      }
-      for (; Sx <= Last; ++Sx)
-      {
-        const uint32_t Cand = Ex & ~SigA;
-        const uint32_t New = Nam1[Ps - Sx + 1];
-        const uint32_t Ky = uint32_t(MK[((Sx < 3 ? Sx : 3) * NCandV + St.Pop[Cand]) * NPsb]) + St.Cmp[Cand << 8 | New];
-        *Kp++ = uint16_t(Ky);
-        ++Hist[Ky];
-        SigA |= New;
-      }
-      for (int C = 0; C < Nc; ++C)
-        Nam1[Pk[C] + 1] = 0;
-    }
-    const int NF = int(Fp - Fp0);
-    Out->NFr[D] = uint16_t(NF);
-    Cost += uint32_t(NF) * uint32_t(2 + MaxSt);
-  }
   Out->Keys.assign(Ws.Keys.data(), Kp);
   Out->Fr.assign(Ws.Fr.data(), Fp);
-#if defined(IDX2V6_STUDY)
-  v6study::Unit(Ly, G, T, Vu, Mg, Neg, Root, JR);
-#endif
   {
     const uint64_t C1 = CyNow();
     Ws.Cy[2] += C1 - C0;
     C0 = C1;
   }
-  /* joint first refinement flags in the leaf planes; the tails (the sign, then the bits below the MSB except the
-  first refinement bit of a joint symbol) */
+  /* the first refinement flags in the leaf planes; the tails (the sign, then the bits below the MSB except the first
+  refinement bit, coded in a symbol) */
   const size_t NTw = (size_t(NL) * 33 + 63) / 64 + 2;
   if (Ws.TW.size() < NTw)
     Ws.TW.resize(NTw);
@@ -1326,14 +1101,13 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, dou
       const int Pp = Par[J];
       if (Pp < 0)
         continue; // (no significant leaf in the group)
-      const int Jb = (JR && Pp >= 1) ? Pp : 99; // (leaves at the parent's plane >= 1: joint refinement)
       for (int I = J * NcL, E1 = I + NcL; I < E1; ++I)
       {
         const int L = Lp[I];
         if (L < 0)
           continue;
         const uint32_t M = Mg[I];
-        const bool Jf = DS ? L >= 1 : L == Jb; // (set D: every first refinement bit is in a symbol)
+        const bool Jf = L >= 1; // (every first refinement bit is in a symbol)
         const int Ec = L - int(Jf); // (raw bits below the MSB)
         Put(uint64_t(Neg[I]) | (uint64_t(M & ((1u << Ec) - 1u)) << 1), 1 + Ec);
         if (Jf)
@@ -1354,31 +1128,15 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, dou
   Ws.Cy[3] += CyNow() - C0;
 }
 
-/* the units of a level, brick by brick (the subbands of a brick share its region of the level array) */
+/* the units of a level, chunk by chunk (subband by subband) */
 std::vector<int>
 LevelUnits(const layout& Ly, int L)
 {
-  std::vector<const chunk_desc*> Cs;
-  int NB = 0;
+  std::vector<int> Us;
   for (const chunk_desc& Cd : Ly.Plan.Chunks)
     if (Cd.Level == L)
-    {
-      Cs.push_back(&Cd);
-      NB = std::max(NB, Cd.NUnits);
-    }
-  std::vector<int> Us;
-  static const int Order = getenv("IDX2V6_ORDER") ? atoi(getenv("IDX2V6_ORDER")) : 0;
-  if (Order == 0)
-  {
-    for (const chunk_desc* Cd : Cs)
-      for (int Bk = 0; Bk < Cd->NUnits; ++Bk)
-        Us.push_back(Cd->UnitBase + Bk);
-    return Us;
-  }
-  for (int Bk = 0; Bk < NB; ++Bk)
-    for (const chunk_desc* Cd : Cs)
-      if (Bk < Cd->NUnits)
-        Us.push_back(Cd->UnitBase + Bk);
+      for (int Bk = 0; Bk < Cd.NUnits; ++Bk)
+        Us.push_back(Cd.UnitBase + Bk);
   return Us;
 }
 
@@ -1460,8 +1218,6 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
   const plan_desc& D = Ly.Plan.Desc;
   const int NT = std::max(1, O.NThreads);
   const int64_t NV = int64_t(Dims[0]) * Dims[1] * Dims[2];
-  const bool JR = O.JR != 0, DS = O.SymSet == 1;
-  const symset Ss = SymSet(DS);
   idx2::SetLiftThreads(NT);
   prof Pf;
   /* the working array: the data minus the center */
@@ -1487,7 +1243,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
   if (DumpU)
     V.assign(size_t(Ly.TotNodes) + 16, int8_t(-1));
   std::vector<unit_out> Uo(static_cast<size_t>(NU));
-  std::vector<std::vector<uint32_t>> HistT(size_t(NT), std::vector<uint32_t>(size_t(Ss.NKeys), 0));
+  std::vector<std::vector<uint32_t>> HistT(size_t(NT), std::vector<uint32_t>(size_t(dset::NKeys), 0));
   std::atomic<int> Bad(0);
   uint64_t CyTot[4] = {};
   idx2::volume Cur = A0;
@@ -1513,7 +1269,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
       for (int64_t I = 0; I < int64_t(Us.size()); ++I)
       {
         const int U = Us[size_t(I)];
-        EncodeUnit<Real>(Ly, U, Ar, Lv.D, Cut, Rounding, JR, DS, DumpU ? &V[size_t(Ly.NodeOff[size_t(U)])] : nullptr,
+        EncodeUnit<Real>(Ly, U, Ar, Lv.D, Cut, Rounding, DumpU ? &V[size_t(Ly.NodeOff[size_t(U)])] : nullptr,
                          &Uo[size_t(U)], HistT[size_t(Tid)].data(), Ws);
         if (Uo[size_t(U)].Err)
           ++Bad;
@@ -1543,9 +1299,9 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
     return false;
   }
   /* the histogram, the model */
-  std::vector<uint32_t> Hist(size_t(Ss.NKeys), 0);
+  std::vector<uint32_t> Hist(size_t(dset::NKeys), 0);
   for (int T = 0; T < NT; ++T)
-    for (int K = 0; K < Ss.NKeys; ++K)
+    for (int K = 0; K < dset::NKeys; ++K)
       Hist[size_t(K)] += HistT[size_t(T)][size_t(K)];
   HistT.clear();
   if (const char* Tf = getenv("IDX2V6_HIST"))
@@ -1558,15 +1314,15 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
   }
   model_c Mo;
   bit_out TabBits;
-  BuildModelC(Hist, O.UsePrior != 0, Ss, &Mo, &TabBits);
+  BuildModelC(Hist, &Mo, &TabBits);
   /* per key: the frequency, the cumulative frequency, ceil(2^45 / frequency) (exact X / F = X * R >> 45 for 32-bit
   X and F <= 2^12: the error X * (R F - 2^45) < 2^44) */
   struct ekey
   {
     uint16_t F, Cm;
   };
-  std::vector<ekey> EK(static_cast<size_t>(Ss.NKeys));
-  for (int K = 0; K < Ss.NKeys; ++K)
+  std::vector<ekey> EK(static_cast<size_t>(dset::NKeys));
+  for (int K = 0; K < dset::NKeys; ++K)
     EK[size_t(K)] = { Mo.F[size_t(K)], Mo.Cum[size_t(K)] };
   std::vector<uint64_t> Rcp((size_t(1) << RansQ) + 1, 0);
   for (uint64_t F = 1; F <= (uint64_t(1) << RansQ); ++F)
@@ -1633,8 +1389,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
   struct rframe
   {
     const uint16_t* K;
-    int S0, Last;
-    uint32_t Dm; // set D: the frame's byte (the symbols at steps 0, 1, 2 and the d count)
+    uint32_t Dm; // the frame's byte (the symbols at steps 0, 1 and the d count)
   };
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
@@ -1663,16 +1418,8 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
           for (int I = 0; I < Uu.NFr[D]; ++I)
           {
             const uint8_t B = Uu.Fr[F++];
-            if (DS)
-            {
-              const int NK = Popc32(B & 3u) + int(B >> 2);
-              Dl[size_t(D)].push_back({ K, 0, 0, B }); // (set D: the steps from B)
-              K += NK;
-              continue;
-            }
-            const int S0 = B >> 7, Last = int(B & 63) - 1;
-            Dl[size_t(D)].push_back({ K, S0, Last, 0 });
-            K += std::max(0, Last - S0 + 1);
+            Dl[size_t(D)].push_back({ K, B });
+            K += Popc32(B & 3u) + int(B >> 2);
           }
           if (Uu.NFr[D])
             ND = std::max(ND, D + 1);
@@ -1691,126 +1438,87 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
         {
           const rframe* F = Fl.data() + size_t(R) * 32;
           const int NLn = std::min(32, int(Fl.size()) - R * 32);
-          if (DS)
-          { /* set D: the d steps (the lanes with more than J d symbols code their J-th at step 2 + J), S (step 1), M
-            (step 0); backwards: steps and lanes in reverse */
-            const uint16_t* Kq[32];
-            alignas(32) uint8_t Db[32] = {};
+          /* the d steps (the lanes with more than J d symbols code their J-th at step 2 + J), S (step 1), M (step 0);
+          backwards: steps and lanes in reverse */
+          const uint16_t* Kq[32];
+          alignas(32) uint8_t Db[32] = {};
 #if defined(IDX2V6_SSE2)
-            if (R > 0) // (the keys of the next round: long out of the caches)
-              for (int Ln = 0; Ln < 32; Ln += 2)
-                _mm_prefetch((const char*)F[Ln - 32].K, _MM_HINT_T0);
+          if (R > 0) // (the keys of the next round: long out of the caches)
+            for (int Ln = 0; Ln < 32; Ln += 2)
+              _mm_prefetch((const char*)F[Ln - 32].K, _MM_HINT_T0);
 #endif
-            for (int Ln = 0; Ln < NLn; ++Ln)
-            {
-              const uint32_t B = F[Ln].Dm;
-              Db[Ln] = uint8_t(B);
-              Kq[Ln] = F[Ln].K + Popc32(B & 3u);
-            }
-            /* the lanes of each step: M, S, the J-th d (more than J d symbols) */
-            uint32_t MmM = 0, MmS = 0, Act[8];
-#if defined(IDX2V6_AVX2)
-            {
-              const __m256i Dv = _mm256_load_si256((const __m256i*)Db);
-              MmM = uint32_t(_mm256_movemask_epi8(_mm256_slli_epi16(Dv, 7)));
-              MmS = uint32_t(_mm256_movemask_epi8(_mm256_slli_epi16(Dv, 6)));
-              const __m256i Nd = _mm256_and_si256(_mm256_srli_epi16(Dv, 2), _mm256_set1_epi8(0x3F));
-              for (int J = 0; J < 8; ++J)
-                Act[J] = uint32_t(_mm256_movemask_epi8(_mm256_cmpgt_epi8(Nd, _mm256_set1_epi8(char(J)))));
-            }
-#else
-            for (int J = 0; J < 8; ++J)
-              Act[J] = 0;
-            for (int Ln = 0; Ln < NLn; ++Ln)
-            {
-              const uint32_t B = Db[Ln];
-              MmM |= (B & 1u) << Ln;
-              MmS |= ((B >> 1) & 1u) << Ln;
-              for (int J = 0; J < 8; ++J)
-                Act[J] |= uint32_t((B >> 2) > uint32_t(J)) << Ln;
-            }
-#endif
-            /* the round's (lane, key) in coding order (d steps from the last, S, M; lanes from the last), filled from
-            each step's end (lanes in increasing order: no bit-scan-reverse chain); then the states */
-            uint32_t Sq[32 * 10];
-            int Ns = 0;
-            for (int J = 7; J >= 0; --J)
-            {
-              int P = Ns + Popc32(Act[J]);
-              Ns = P;
-              for (uint32_t Am = Act[J]; Am; Am &= Am - 1)
-              {
-                const int Ln = Ctz32(Am);
-                Sq[--P] = uint32_t(Ln) << 16 | Kq[Ln][J];
-              }
-            }
-            {
-              int P = Ns + Popc32(MmS);
-              Ns = P;
-              for (uint32_t Am = MmS; Am; Am &= Am - 1)
-              {
-                const int Ln = Ctz32(Am);
-                Sq[--P] = uint32_t(Ln) << 16 | F[Ln].K[F[Ln].Dm & 1u];
-              }
-            }
-            {
-              int P = Ns + Popc32(MmM);
-              Ns = P;
-              for (uint32_t Am = MmM; Am; Am &= Am - 1)
-              {
-                const int Ln = Ctz32(Am);
-                Sq[--P] = uint32_t(Ln) << 16 | F[Ln].K[0];
-              }
-            }
-            for (int I = 0; I < Ns; ++I)
-            { // (branch-free: the renormalizations are data-dependent)
-              const uint32_t Ln = Sq[I] >> 16;
-              const ekey Ek = EK[Sq[I] & 0xFFFFu];
-              uint32_t Xs = X[Ln];
-              const uint32_t Rn = uint32_t(uint64_t(Xs) >= (uint64_t(Ek.F) << (32 - RansQ))); // (F = 1 << RansQ: never)
-              *Rp = uint16_t(Xs);
-              Rp += Rn;
-              Xs >>= 16 * Rn;
-              const uint32_t Qt = uint32_t(MulHi45(Xs, Rcp[Ek.F]));
-              X[Ln] = (Qt << RansQ) + (Xs - Qt * uint32_t(Ek.F)) + Ek.Cm;
-            }
-            continue;
-          }
-          int MaxL = -1;
-          uint32_t Enter[34] = {}, S0m = 0;
           for (int Ln = 0; Ln < NLn; ++Ln)
           {
-            MaxL = std::max(MaxL, F[Ln].Last);
-            if (F[Ln].Last >= 0)
-              Enter[F[Ln].Last] |= 1u << Ln;
-            S0m |= uint32_t(F[Ln].S0) << Ln;
+            const uint32_t B = F[Ln].Dm;
+            Db[Ln] = uint8_t(B);
+            Kq[Ln] = F[Ln].K + Popc32(B & 3u);
           }
-          uint32_t Act = 0;
-          for (int St = MaxL; St >= 0; --St)
+          /* the lanes of each step: M, S, the J-th d (more than J d symbols) */
+          uint32_t MmM = 0, MmS = 0, Act[8];
+#if defined(IDX2V6_AVX2)
           {
-            Act |= Enter[St];
-            uint32_t Am0 = St == 0 ? Act & ~S0m : Act;
-            if (DS && St < 2)
-            { // set D: the lanes with a symbol at step St
-              uint32_t Has = 0;
-              for (uint32_t Am = Am0; Am; Am &= Am - 1)
-                Has |= ((F[Ctz32(Am)].Dm >> St) & 1u) << Ctz32(Am);
-              Am0 = Has;
-            }
-            for (uint32_t Am = Am0; Am; Am &= ~(1u << (31 - Clz32(Am))))
+            const __m256i Dv = _mm256_load_si256((const __m256i*)Db);
+            MmM = uint32_t(_mm256_movemask_epi8(_mm256_slli_epi16(Dv, 7)));
+            MmS = uint32_t(_mm256_movemask_epi8(_mm256_slli_epi16(Dv, 6)));
+            const __m256i Nd = _mm256_and_si256(_mm256_srli_epi16(Dv, 2), _mm256_set1_epi8(0x3F));
+            for (int J = 0; J < 8; ++J)
+              Act[J] = uint32_t(_mm256_movemask_epi8(_mm256_cmpgt_epi8(Nd, _mm256_set1_epi8(char(J)))));
+          }
+#else
+          for (int J = 0; J < 8; ++J)
+            Act[J] = 0;
+          for (int Ln = 0; Ln < NLn; ++Ln)
+          {
+            const uint32_t B = Db[Ln];
+            MmM |= (B & 1u) << Ln;
+            MmS |= ((B >> 1) & 1u) << Ln;
+            for (int J = 0; J < 8; ++J)
+              Act[J] |= uint32_t((B >> 2) > uint32_t(J)) << Ln;
+          }
+#endif
+          /* the round's (lane, key) in coding order (d steps from the last, S, M; lanes from the last), filled from
+          each step's end (lanes in increasing order: no bit-scan-reverse chain); then the states */
+          uint32_t Sq[32 * 10];
+          int Ns = 0;
+          for (int J = 7; J >= 0; --J)
+          {
+            int P = Ns + Popc32(Act[J]);
+            Ns = P;
+            for (uint32_t Am = Act[J]; Am; Am &= Am - 1)
             {
-              const int Ln = 31 - Clz32(Am);
-              const rframe& Fr = F[Ln];
-              const int Ki = !DS ? St - Fr.S0 : St < 2 ? Popc32(Fr.Dm & ((1u << St) - 1u)) : Popc32(Fr.Dm & 3u) + St - 2;
-              const ekey& Ek = EK[Fr.K[Ki]];
-              uint32_t Xs = X[Ln];
-              const bool Rn = uint64_t(Xs) >= (uint64_t(Ek.F) << (32 - RansQ)); // (F = 1 << RansQ: never)
-              *Rp = uint16_t(Xs);
-              Rp += Rn;
-              Xs = Rn ? Xs >> 16 : Xs;
-              const uint32_t Qt = uint32_t(MulHi45(Xs, Rcp[Ek.F]));
-              X[Ln] = (Qt << RansQ) + (Xs - Qt * uint32_t(Ek.F)) + Ek.Cm;
+              const int Ln = Ctz32(Am);
+              Sq[--P] = uint32_t(Ln) << 16 | Kq[Ln][J];
             }
+          }
+          {
+            int P = Ns + Popc32(MmS);
+            Ns = P;
+            for (uint32_t Am = MmS; Am; Am &= Am - 1)
+            {
+              const int Ln = Ctz32(Am);
+              Sq[--P] = uint32_t(Ln) << 16 | F[Ln].K[F[Ln].Dm & 1u];
+            }
+          }
+          {
+            int P = Ns + Popc32(MmM);
+            Ns = P;
+            for (uint32_t Am = MmM; Am; Am &= Am - 1)
+            {
+              const int Ln = Ctz32(Am);
+              Sq[--P] = uint32_t(Ln) << 16 | F[Ln].K[0];
+            }
+          }
+          for (int I = 0; I < Ns; ++I)
+          { // (branch-free: the renormalizations are data-dependent)
+            const uint32_t Ln = Sq[I] >> 16;
+            const ekey Ek = EK[Sq[I] & 0xFFFFu];
+            uint32_t Xs = X[Ln];
+            const uint32_t Rn = uint32_t(uint64_t(Xs) >= (uint64_t(Ek.F) << (32 - RansQ))); // (F = 1 << RansQ: never)
+            *Rp = uint16_t(Xs);
+            Rp += Rn;
+            Xs >>= 16 * Rn;
+            const uint32_t Qt = uint32_t(MulHi45(Xs, Rcp[Ek.F]));
+            X[Ln] = (Qt << RansQ) + (Xs - Qt * uint32_t(Ek.F)) + Ek.Cm;
           }
         }
       }
@@ -1954,8 +1662,6 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
 {
   const plan_desc& D = Ly.Plan.Desc;
   const int NU = D.NUnits;
-  const bool JR = (Hd.Flags & 1) != 0, DS = (Hd.Flags & 2) != 0;
-  const symset Ss = SymSet(DS);
   prof Pf;
   /* the unit tables */
   std::vector<uint8_t> Exps(size_t(NU), 0);
@@ -2028,16 +1734,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   std::unique_ptr<dec_model> Dm(new dec_model());
   {
     bit_in Br{ M + Pos, size_t(Hd.ModelBytes) - Pos, 0 };
-    if (!ParseModelC(Br, Ss, Dm.get(), Err))
+    if (!ParseModelC(Br, Dm.get(), Err))
       return false;
   }
   dec_tabs_d DT;
-  if (DS)
   {
-    static const int LutBitsD = getenv("IDX2V6_DLUT") ? atoi(getenv("IDX2V6_DLUT")) : 9;
-    DecTablesD(*Dm, LutBitsD, &DT);
+    static const int LutBits = getenv("IDX2V6_DLUT") ? atoi(getenv("IDX2V6_DLUT")) : 9; // (decoder LUT bits)
+    DecTablesD(*Dm, LutBits, &DT);
   }
-  /* set D: the d steps' table by (leaf, parent plane, symbol): the child's byte (plane | leaves at plane >= 1: 0x40 |
+  /* the d steps' table by (leaf, parent plane, symbol): the child's byte (plane | leaves at plane >= 1: 0x40 |
   refinement bit << 5) | a d beyond the parent's plane << 8 | the next d's context offset (previous-d bucket x NN0)
   << 16 */
   static const std::vector<uint32_t> DByte = [] {
@@ -2094,7 +1799,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       const uint32_t* DE = DT.E.data();
       const uint8_t* Ar = (const uint8_t*)DT.Arena.data();
       uint32_t Miss = 0;
-      /* set D: one symbol of lane Ln in the context of entry E (DecTablesD); the CDF search counts 3 boundaries at once */
+      /* one symbol of lane Ln in the context of entry E (DecTablesD); the CDF search counts 3 boundaries at once */
       auto DecE = [&](int Ln, uint32_t E) -> uint32_t {
         Miss |= E;
         const uint8_t* Cb = Ar + (E >> 5);
@@ -2122,241 +1827,120 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         const unit_geo* CG = nullptr;
         const tree_desc* CT = nullptr;
         int8_t* CBase = nullptr;
-        int CNc = 0, CH = 0, CMB0 = 0;
-        bool CJr = false;
-        if (DS)
-        { /* symbol set D, a round of 32 frames: M at step 0 (a single existing child: implied), S at 1 (leaves: with
-          the refinement bits of M0), the d of the j-th significant other at 2 + j (the lanes of each d step are known
-          after S); the children's bytes go straight to the node planes */
-          int CHc = 0;
-          uint32_t CLf = 0;
-          for (size_t R = 0; R < FA.size(); R += 32)
+        int CNc = 0, CH = 0;
+        /* a round of 32 frames: M at step 0 (a single existing child: implied), S at 1 (leaves: with the refinement
+        bits of M0), the d of the j-th significant other at 2 + j (the lanes of each d step are known after S); the
+        children's bytes go straight to the node planes */
+        int CHc = 0;
+        uint32_t CLf = 0;
+        for (size_t R = 0; R < FA.size(); R += 32)
+        {
+          const int NLn = int(std::min<size_t>(32, FA.size() - R));
+          int8_t* Pk[32];
+          const uint32_t* Dq[32]; // (d: the lane's context entries; Pd: the offset of the previous-d bucket)
+          const uint32_t* Tb[32]; // (d: DByte of the lane's leaf flag and plane)
+          uint32_t Ex[32], M0[32], Sig[32], Rem[32], Pd[32];
+          int Ep[32], Hc[32], Nc[32];
+          uint32_t LeafM = 0, Enter[9] = {}, Bd = 0;
+          for (int Ln = 0; Ln < NLn; ++Ln)
           {
-            const int NLn = int(std::min<size_t>(32, FA.size() - R));
-            int8_t* Pk[32];
-            const uint32_t* Dq[32]; // (d: the lane's context entries; Pd: the offset of the previous-d bucket)
-            const uint32_t* Tb[32]; // (d: DByte of the lane's leaf flag and plane)
-            uint32_t Ex[32], M0[32], Sig[32], Rem[32], Pd[32];
-            int Ep[32], Hc[32], Nc[32];
-            uint32_t LeafM = 0, Enter[9] = {}, Bd = 0;
-            for (int Ln = 0; Ln < NLn; ++Ln)
+            const wframe& Wf = FA[R + size_t(Ln)];
+            if (Wf.U != CU)
             {
-              const wframe& Wf = FA[R + size_t(Ln)];
-              if (Wf.U != CU)
-              {
-                CU = Wf.U;
-                CG = &Ly.U[size_t(CU)];
-                CT = &Ly.Plan.Trees[size_t(CG->Tree)];
-                CNc = CT->NChildren[Dp];
-                CH = CT->Height;
-                CBase = V + Ly.NodeOff[size_t(CU)] + CT->NodeBase[Dp + 1];
-                CHc = std::min(CH - Dp - 1, 3);
-                CLf = Dp + 1 == CH;
-              }
-              Ep[Ln] = Wf.Ps;
-              Hc[Ln] = CHc;
-              Nc[Ln] = CNc;
-              Pk[Ln] = CBase + Wf.Node * CNc;
-              LeafM |= CLf << Ln;
-              uint32_t E = (1u << CNc) - 1u;
-              if (!CG->Full)
-              {
-                E = 0;
-                for (int C = 0; C < CNc; ++C)
-                  if (ChildExists(Ly, *CG, *CT, Dp, Wf.Node, C))
-                    E |= 1u << C;
-              }
-              Ex[Ln] = E;
+              CU = Wf.U;
+              CG = &Ly.U[size_t(CU)];
+              CT = &Ly.Plan.Trees[size_t(CG->Tree)];
+              CNc = CT->NChildren[Dp];
+              CH = CT->Height;
+              CBase = V + Ly.NodeOff[size_t(CU)] + CT->NodeBase[Dp + 1];
+              CHc = std::min(CH - Dp - 1, 3);
+              CLf = Dp + 1 == CH;
             }
-            for (int Ln = 0; Ln < NLn; ++Ln)
-            { // step 0
-              const uint32_t E = Ex[Ln];
-              const int NEx = St.Pop[E];
-              M0[Ln] = NEx >= 2 ? St.Exp[E << 8 | DecE(Ln, DE[dset::CtxM(Hc[Ln], PlaneBucket(Ep[Ln]), NEx)])] : E;
-            }
-            for (int Ln = 0; Ln < NLn; ++Ln)
-            { // step 1; the bytes of M0 and of the significant others at plane 0, the d counts
-              const uint32_t M = M0[Ln], Rr = Ex[Ln] & ~M;
-              const int P = Ep[Ln];
-              const uint32_t Lf = (LeafM >> Ln) & 1u;
-              uint64_t K = ~St.BM[M] | (St.BM[M] & (uint64_t(uint32_t(P)) * 0x0101010101010101ull));
-              uint32_t SR = 0;
-              if (P >= 1 && (Lf || Rr))
-              {
-                const int NR = St.Pop[Rr], Psb = PlaneBucket(P);
-                const uint32_t Sv = DecE(Ln, DE[Lf ? dset::CtxSF(Psb, NR) : dset::CtxS(Hc[Ln], Psb, NR)]);
-                SR = St.Exp[Rr << 8 | (Sv & ((1u << NR) - 1u))];
-                if (Lf) // (the refinement bits of M0: flags 0x40, value 0x20)
-                  K |= (St.BM[M] & 0x4040404040404040ull) | (St.BM[St.Exp[M << 8 | (Sv >> NR)]] & 0x2020202020202020ull);
-              }
-              Sig[Ln] = M | SR;
-              K &= ~(P == 1 ? St.BM[SR] : 0ull); // (at plane 0)
-              if (Nc[Ln] == 8)
-                memcpy(Pk[Ln], &K, 8);
-              else
-                for (int C = 0; C < Nc[Ln]; ++C)
-                  Pk[Ln][C] = int8_t(uint8_t(K >> (8 * C)));
-              const uint32_t Rm = P >= 2 ? SR : 0u;
-              Rem[Ln] = Rm;
-              Enter[St.Pop[Rm]] |= 1u << Ln;
-              const int Pq = std::min(std::max(P, 2), 31);
-              Dq[Ln] = DE + dset::CtxD(Hc[Ln], dset::PsClass(Pq), 0, dset::N0B(St.Pop[M]));
-              Tb[Ln] = DByte.data() + (Lf * 32 + uint32_t(Pq)) * 64;
-              Pd[Ln] = 0;
-            }
-            int MaxC = 8;
-            while (MaxC > 0 && !Enter[MaxC])
-              --MaxC;
-            uint32_t Act[8];
+            Ep[Ln] = Wf.Ps;
+            Hc[Ln] = CHc;
+            Nc[Ln] = CNc;
+            Pk[Ln] = CBase + Wf.Node * CNc;
+            LeafM |= CLf << Ln;
+            uint32_t E = (1u << CNc) - 1u;
+            if (!CG->Full)
             {
-              uint32_t A = 0;
-              for (int C = MaxC; C >= 1; --C)
-              {
-                A |= Enter[C];
-                Act[C - 1] = A;
-              }
+              E = 0;
+              for (int C = 0; C < CNc; ++C)
+                if (ChildExists(Ly, *CG, *CT, Dp, Wf.Node, C))
+                  E |= 1u << C;
             }
-            for (int J = 0; J < MaxC; ++J)
-              for (uint32_t Am = Act[J]; Am; Am &= Am - 1)
-              { // step 2 + J
-                const int Ln = Ctz32(Am);
-                const uint32_t Sv = DecE(Ln, Dq[Ln][Pd[Ln]]);
-                const uint32_t T = Tb[Ln][Sv & 63u];
-                Bd |= T;
-                Pd[Ln] = T >> 16;
-                const uint32_t Rm = Rem[Ln];
-                Rem[Ln] = Rm & (Rm - 1);
-                Pk[Ln][Ctz32(Rm)] = int8_t(uint8_t(T));
-              }
-            if ((Bd & 0x100u) || (Miss & 16u))
-              Bad = 1; // (a d beyond the parent's plane, a context without a table)
-            if (LeafM != (NLn >= 32 ? 0xFFFFFFFFu : (1u << NLn) - 1u))
-              for (int Ln = 0; Ln < NLn; ++Ln)
-                if (!((LeafM >> Ln) & 1u))
-                  for (uint32_t Mm = Sig[Ln]; Mm; Mm &= Mm - 1)
-                  {
-                    const int C = Ctz32(Mm);
-                    FB.push_back({ FA[R + size_t(Ln)].U, FA[R + size_t(Ln)].Node * Nc[Ln] + C, int(uint8_t(Pk[Ln][C])) });
-                  }
+            Ex[Ln] = E;
           }
-        }
-        else
-        { // (the per-plane masks)
-          for (size_t R = 0; R < FA.size(); R += 32)
+          for (int Ln = 0; Ln < NLn; ++Ln)
+          { // step 0
+            const uint32_t E = Ex[Ln];
+            const int NEx = St.Pop[E];
+            M0[Ln] = NEx >= 2 ? St.Exp[E << 8 | DecE(Ln, DE[dset::CtxM(Hc[Ln], PlaneBucket(Ep[Ln]), NEx)])] : E;
+          }
+          for (int Ln = 0; Ln < NLn; ++Ln)
+          { // step 1; the bytes of M0 and of the significant others at plane 0, the d counts
+            const uint32_t M = M0[Ln], Rr = Ex[Ln] & ~M;
+            const int P = Ep[Ln];
+            const uint32_t Lf = (LeafM >> Ln) & 1u;
+            uint64_t K = ~St.BM[M] | (St.BM[M] & (uint64_t(uint32_t(P)) * 0x0101010101010101ull));
+            uint32_t SR = 0;
+            if (P >= 1 && (Lf || Rr))
+            {
+              const int NR = St.Pop[Rr], Psb = PlaneBucket(P);
+              const uint32_t Sv = DecE(Ln, DE[Lf ? dset::CtxSF(Psb, NR) : dset::CtxS(Hc[Ln], Psb, NR)]);
+              SR = St.Exp[Rr << 8 | (Sv & ((1u << NR) - 1u))];
+              if (Lf) // (the refinement bits of M0: flags 0x40, value 0x20)
+                K |= (St.BM[M] & 0x4040404040404040ull) | (St.BM[St.Exp[M << 8 | (Sv >> NR)]] & 0x2020202020202020ull);
+            }
+            Sig[Ln] = M | SR;
+            K &= ~(P == 1 ? St.BM[SR] : 0ull); // (at plane 0)
+            if (Nc[Ln] == 8)
+              memcpy(Pk[Ln], &K, 8);
+            else
+              for (int C = 0; C < Nc[Ln]; ++C)
+                Pk[Ln][C] = int8_t(uint8_t(K >> (8 * C)));
+            const uint32_t Rm = P >= 2 ? SR : 0u;
+            Rem[Ln] = Rm;
+            Enter[St.Pop[Rm]] |= 1u << Ln;
+            const int Pq = std::min(std::max(P, 2), 31);
+            Dq[Ln] = DE + dset::CtxD(Hc[Ln], dset::PsClass(Pq), 0, dset::N0B(St.Pop[M]));
+            Tb[Ln] = DByte.data() + (Lf * 32 + uint32_t(Pq)) * 64;
+            Pd[Ln] = 0;
+          }
+          int MaxC = 8;
+          while (MaxC > 0 && !Enter[MaxC])
+            --MaxC;
+          uint32_t Act[8];
           {
-            struct lane
+            uint32_t A = 0;
+            for (int C = MaxC; C >= 1; --C)
             {
-              uint64_t Kd;
-              uint32_t Cand, Sig;
-              int Ep, Psb, MBase, Nc, H;
-              bool JRf;
-              int8_t* Pk;
-            } Ls[32];
-            const int NLn = int(std::min<size_t>(32, FA.size() - R));
-            uint32_t Alive = NLn >= 32 ? 0xFFFFFFFFu : ((1u << NLn) - 1u);
-            for (int Ln = 0; Ln < NLn; ++Ln)
-            {
-              lane& L = Ls[Ln];
-              const wframe& Wf = FA[R + size_t(Ln)];
-              if (Wf.U != CU)
-              {
-                CU = Wf.U;
-                CG = &Ly.U[size_t(CU)];
-                CT = &Ly.Plan.Trees[size_t(CG->Tree)];
-                CNc = CT->NChildren[Dp];
-                CH = CT->Height;
-                CBase = V + Ly.NodeOff[size_t(CU)] + CT->NodeBase[Dp + 1];
-                const int Hc = std::min(CH - Dp - 1, 3);
-                CMB0 = Hc * NS * NCandV * NPsb;
-                CJr = JR && Hc == 0;
-              }
-              L.Ep = Wf.Ps;
-              L.H = CH;
-              L.Nc = CNc;
-              L.Pk = CBase + Wf.Node * CNc;
-              uint32_t Ex = (1u << CNc) - 1u;
-              if (!CG->Full)
-              {
-                Ex = 0;
-                for (int C = 0; C < CNc; ++C)
-                  if (ChildExists(Ly, *CG, *CT, Dp, Wf.Node, C))
-                    Ex |= 1u << C;
-              }
-              L.Cand = Ex;
-              L.Sig = 0;
-              L.Kd = ~uint64_t(0);
-              L.JRf = CJr && L.Ep >= 1;
-              L.Psb = PlaneBucket(L.Ep);
-              L.MBase = CMB0 + L.Psb;
-            }
-            for (int S = 0; Alive; ++S)
-            {
-              const int S3 = (S < 3 ? S : 3) * NCandV;
-              for (uint32_t Am = Alive; Am; Am &= Am - 1)
-              {
-                const int Ln = Ctz32(Am);
-                lane& L = Ls[Ln];
-                const int Bp = L.Ep - S;
-                const bool Joint = L.JRf && S == 1;
-                if (Bp < 0 || (!L.Cand && !Joint))
-                {
-                  Alive &= ~(1u << Ln); // (done)
-                  continue;
-                }
-                const int NC = St.Pop[L.Cand];
-                uint32_t Newly;
-                if (S == 0 && NC == 1)
-                  Newly = L.Cand; // (implied)
-                else
-                {
-                  const int Cx = Joint ? JointCtx(NC, L.Psb) : L.MBase + (S3 + NC) * NPsb;
-                  const dec_ctx& C = Dm->C[Cx];
-                  if (C.Off < 0)
-                  {
-                    Bad = 1;
-                    Alive &= ~(1u << Ln);
-                    continue;
-                  }
-                  const uint16_t* Cc = &Dm->Cum[size_t(C.Off)];
-                  uint32_t Xs = X[Ln];
-                  const uint32_t Slot = Xs & ((1u << RansQ) - 1u);
-                  uint32_t Sv = Dm->Lut[size_t(C.Lut) + (Slot >> (RansQ - C.LB))];
-                  while (Cc[Sv + 1] <= Slot)
-                    ++Sv;
-                  Xs = (uint32_t(Cc[Sv + 1]) - Cc[Sv]) * (Xs >> RansQ) + Slot - Cc[Sv];
-                  const bool Rn = Xs < RansLC;
-                  const uint32_t Wv = WdS[Ptr < WLast ? Ptr : WLast];
-                  X[Ln] = Rn ? ((Xs << 16) | (Ptr < NWd ? Wv : 0u)) : Xs;
-                  Ptr += Rn;
-                  Newly = St.Exp[L.Cand << 8 | (Sv & ((1u << NC) - 1u))];
-                  if (Joint)
-                  {
-                    const uint32_t Rf = St.Exp[L.Sig << 8 | (Sv >> NC)];
-                    L.Kd |= (St.BM[L.Sig] & 0x4040404040404040ull) | (St.BM[Rf] & 0x2020202020202020ull);
-                  }
-                }
-                const uint64_t Bm = St.BM[Newly];
-                L.Kd = (L.Kd & ~Bm) | (Bm & (uint64_t(uint32_t(Bp)) * 0x0101010101010101ull));
-                L.Sig |= Newly;
-                L.Cand &= ~Newly;
-              }
-            }
-            for (int Ln = 0; Ln < NLn; ++Ln)
-            {
-              const lane& L = Ls[Ln];
-              if (L.Nc == 8)
-                memcpy(L.Pk, &L.Kd, 8);
-              else
-                for (int C = 0; C < L.Nc; ++C)
-                  L.Pk[C] = int8_t(uint8_t(L.Kd >> (8 * C)));
-              if (Dp + 1 < L.H)
-                for (uint32_t M = L.Sig; M; M &= M - 1)
-                {
-                  const int C = Ctz32(M);
-                  FB.push_back({ FA[R + size_t(Ln)].U, FA[R + size_t(Ln)].Node * L.Nc + C, int(uint8_t(L.Kd >> (8 * C))) });
-                }
+              A |= Enter[C];
+              Act[C - 1] = A;
             }
           }
+          for (int J = 0; J < MaxC; ++J)
+            for (uint32_t Am = Act[J]; Am; Am &= Am - 1)
+            { // step 2 + J
+              const int Ln = Ctz32(Am);
+              const uint32_t Sv = DecE(Ln, Dq[Ln][Pd[Ln]]);
+              const uint32_t T = Tb[Ln][Sv & 63u];
+              Bd |= T;
+              Pd[Ln] = T >> 16;
+              const uint32_t Rm = Rem[Ln];
+              Rem[Ln] = Rm & (Rm - 1);
+              Pk[Ln][Ctz32(Rm)] = int8_t(uint8_t(T));
+            }
+          if ((Bd & 0x100u) || (Miss & 16u))
+            Bad = 1; // (a d beyond the parent's plane, a context without a table)
+          if (LeafM != (NLn >= 32 ? 0xFFFFFFFFu : (1u << NLn) - 1u))
+            for (int Ln = 0; Ln < NLn; ++Ln)
+              if (!((LeafM >> Ln) & 1u))
+                for (uint32_t Mm = Sig[Ln]; Mm; Mm &= Mm - 1)
+                {
+                  const int C = Ctz32(Mm);
+                  FB.push_back({ FA[R + size_t(Ln)].U, FA[R + size_t(Ln)].Node * Nc[Ln] + C, int(uint8_t(Pk[Ln][C])) });
+                }
         }
         std::swap(FA, FB);
       }
@@ -2525,9 +2109,7 @@ bool
 Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, const cpu_options& Oi,
          std::vector<uint8_t>* Out, std::string* Err)
 {
-  cpu_options O = Oi;
-  if (const char* E = getenv("IDX2V6_DSET")) // (the symbol set: 1 set D (default), 0 the per-plane masks)
-    O.SymSet = atoi(E);
+  const cpu_options& O = Oi;
   layout Ly;
   const int SepBrick = O.SepBrick > 0 ? O.SepBrick : DefaultSepBrick();
   if (!BuildLayout(Dims, F64Input, O.SepAxes, O.NLevels, SepBrick, &Ly))
@@ -2586,11 +2168,7 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
   Hd.Min = Lo;
   Hd.Max = Hi;
   Hd.Center = Sum;
-  {
-    static const int ShiftEnv = getenv("IDX2GPU_F32_SHIFT") ? atoi(getenv("IDX2GPU_F32_SHIFT")) : 0;
-    const int Shift = ShiftEnv ? ShiftEnv : (F64Input ? 14 : 17);
-    Hd.F32Transform = (Tolerance >= std::ldexp(Sq, -Shift)) ? 1 : 0;
-  }
+  Hd.F32Transform = (Tolerance >= std::ldexp(Sq, F64Input ? -14 : -17)) ? 1 : 0; // (float transform: the GPU's rule)
   Hd.SepAxes = O.SepAxes;
   Hd.NLevels = O.NLevels;
   Hd.Cut = CutFromTolerance(Tolerance);
@@ -2599,15 +2177,11 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
   Hd.Tolerance = Tolerance;
   Hd.NUnits = D.NUnits;
   Hd.NChunks = D.NChunks;
-  Hd.Flags = (O.JR ? 1 : 0) | (O.SymSet == 1 ? 2 : 0);
-  Hd.Reserved6[0] = int32_t(SymSet(O.SymSet == 1).Hash);
+  Hd.Flags = 3; // (joint first refinement, symbol set D)
+  Hd.Reserved6[0] = int32_t(dset::PriorHash);
   Hd.Reserved6[1] = SepBrick;
-  const bool Ok = Hd.F32Transform ? CompressT<float>(In, Dims, F64Input, Tolerance, O, Ly, &Hd, Out, Err)
-                                  : CompressT<double>(In, Dims, F64Input, Tolerance, O, Ly, &Hd, Out, Err);
-#if defined(IDX2V6_STUDY)
-  v6study::Report(Out->size());
-#endif
-  return Ok;
+  return Hd.F32Transform ? CompressT<float>(In, Dims, F64Input, Tolerance, O, Ly, &Hd, Out, Err)
+                         : CompressT<double>(In, Dims, F64Input, Tolerance, O, Ly, &Hd, Out, Err);
 }
 
 bool
@@ -2625,7 +2199,12 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
     *Err = "not a v6 stream";
     return false;
   }
-  if (uint32_t(Hd.Reserved6[0]) != SymSet((Hd.Flags & 2) != 0).Hash)
+  if (Hd.Flags != 3)
+  {
+    *Err = "v6 stream with an unsupported symbol set (only set D)";
+    return false;
+  }
+  if (uint32_t(Hd.Reserved6[0]) != dset::PriorHash)
   {
     *Err = "v6 stream coded with another default model";
     return false;
