@@ -1,18 +1,17 @@
 #pragma once
 
 /*
-Format v1.1 brick coding:
-- Transform: separable CDF 5/3 or 9/7 lifting on the *valid* region of a dense brick, with
-  whole-sample symmetric extension at the boundary (no extrapolation, no extended 2^n+1 bricks).
-  The layout is interleaved and in place: after pass k (lattice stride 2^k), the low-pass
-  coefficients sit on the even lattice points and the high-pass ones on the odd lattice points,
-  so the subband grids are exactly those produced by BuildSubbands(BrickDims3, ...).
-- Coder: each (brick, subband) is coded by an octree set-partitioning bit-plane coder (similar to
-  SPECK): one exponent (the top bit plane) per brick-subband, then for every bit plane, significance
-  tests of octree nodes, signs and refinement bits. Bits of bit plane B go to the stream of plane
-  group B / BitPlanesPerChunk, so each group can be stored in its own chunk and decoding can stop
-  at any group (precision progressive). The encoder and the decoder each do a single depth-first
-  traversal; within a group stream the bits appear in depth-first order.
+The progressive (format 1.2) coder:
+- Transform: separable CDF 9/7 lifting, each level of the hierarchy transformed as a whole (the bricks only
+  partition the coefficients), with polynomial extension at the boundaries. The layout is interleaved and in place:
+  after pass k (lattice stride 2^k), the low-pass coefficients sit on the even lattice points and the high-pass
+  ones on the odd lattice points, so the subband grids are exactly those produced by BuildSubbands(BrickDims3, ...).
+  Separable axes (whose depth differs from the others') are decomposed on their own first (1D, Mallat order).
+- Coder: each (brick, subband) is coded by an octree set-partitioning bit-plane coder: one exponent (the top bit
+  plane) per brick-subband, then the joint significance masks of every significant node's children (Huffman codes
+  per context, see "Joint significance coding" in idx2BrickCoder.cpp), signs and refinement bits. Bits of bit plane
+  B go to the stream of plane group B / BitPlanesPerChunk, so each group can be stored in its own chunk and
+  decoding can stop at any group (precision progressive).
 */
 
 #include "Common.h"
@@ -26,58 +25,37 @@ namespace idx2
 {
 
 
-enum class wavelet_kind : i8
-{
-  Cdf53 = 0,
-  Cdf97 = 1
-};
-
-
-/* Forward/inverse lifting of the valid region (Valid3) of a dense brick volume (f64).
-NPasses dyadic passes are performed; pass k works on the lattice with stride 2^k. */
+/* Forward/inverse CDF 9/7 lifting of the valid region (Valid3) of a volume (f32 or f64). NPasses dyadic passes
+are performed; pass k works on the lattice with stride 2^k. */
 void
-ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask = 7);
+ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask = 7);
 
 void
-InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask = 7);
+InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask = 7);
 
 
 /* L2 norm of the 1D synthesis basis function at a given depth (1 = finest), low or high pass */
 f64
-BasisNorm(wavelet_kind Kind, int Depth, bool High);
+BasisNorm(int Depth, bool High);
 
 
-/* Weight that a coefficient of subband S (Level = level of the brick) is multiplied by before
-quantization so that a uniform quantization step gives a uniform contribution to the MSE */
-f64
-SubbandWeight(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3);
-
-
-/* Per-axis weights of the coefficients of subband S of a brick on the given level. The weight of
-the coefficient at (I, J, K) in the subband grid is W[0][I] * W[1][J] * W[2][K]. It is the L2 norm
-of its synthesis basis function, including the boundary effects within the brick (computed
-exactly in 1D for the valid length of the brick along each axis). Each W[D] has Dims(S.Grid)[D]
-entries. */
+/* Per-axis weights of the coefficients of subband S of a brick on the given level: the weight of the coefficient
+at (I, J, K) in the subband grid is W[0][I] * W[1][J] * W[2][K], the L2 norm of its synthesis basis function. The
+brick starts at Origin3 in a level array of dims LevelDims3; the boundary corrections only apply at the edges of
+the level array. Each W[D] has Dims(S.Grid)[D] entries. */
 void
-SubbandAxisWeights(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
-                   const v3i& Valid3, f64* W[3]);
-
-/* Same, for the global (whole-level) transform: the brick starts at Origin3 in a level array of
-dims LevelDims3, and the boundary corrections only apply at the edges of the level array */
-void
-SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
-                         const v3i& Origin3, const v3i& LevelDims3, f64* W[3], int SepAxes = 0,
-                         int SepPasses = 0);
+SubbandAxisWeightsGlobal(int Level, const subband& S, const v3i& BrickDims3, const v3i& Origin3,
+                         const v3i& LevelDims3, f64* W[3], int SepAxes = 0, int SepPasses = 0);
 
 /* Number of threads used by the lifting of large (global) arrays */
 void
 SetLiftThreads(int N);
 
 /* Whether the transform can run in single precision: the rounding noise of f32 lifting must stay far below
-the quantization step. The smallest tolerance kept in f32, as a power of 2 of the value range: v1.1 (float32
-data, not centered): 2^-15 (IDX2_F32_SHIFT); v1.2 (Centered: the data minus their mean): float32 data 2^-16
-(<= 0.034 dB on 8 SDRBench fields; 2^-18 cost up to 0.5 dB), float64 data 2^-12 (IDX2_F32_SHIFT64; Miranda
-density lost 0.11 dB at 2^-14: its coarse coefficients stay large). IDX2_F32=0 turns it off. */
+the quantization step. The smallest tolerance kept in f32, as a power of 2 of the value range: not centered
+(stream v6, float32 data): 2^-15; Centered (the data minus their mean, format 1.2): float32 data 2^-16 (<= 0.034 dB
+on 8 SDRBench fields; 2^-18 cost up to 0.5 dB), float64 data 2^-12 (Miranda density lost 0.11 dB at 2^-14: its
+coarse coefficients stay large). */
 bool
 UseF32Transform(f64 Tolerance, f64 Range, bool F64Input = false, bool Centered = false);
 
@@ -86,17 +64,7 @@ GetLiftThreads();
 
 /* Multi-level 1D lifting along one axis of a whole volume (the separable axes) */
 void
-SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind);
-
-
-/* Wavelet packets inside a subband (experimental, IDX2_PKT): which axes of a subband of dims D3 are
-decomposed further, and the forward/inverse transform of a raster array R (dims D3, valid V3). The
-result is in Mallat order and already multiplied by the synthesis norms of the extra transform. */
-int
-PacketAxes(const subband& S, const v3i& D3);
-
-void
-PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3i& V3, int AxisMask);
+SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses);
 
 
 /* Number of valid coefficients of a subband (grid) given the valid extent of the brick */
@@ -167,11 +135,9 @@ ReaderBitPos(const bit_reader& Br, const u8* Base)
 struct brick_coder_ws
 {
   array<f64> Vals;     // coefficient values in tree order
-  array<f64> Raster;   // coefficient values in raster order (wavelet packets)
   array<u64> Mags;     // quantized magnitudes in tree order
   array<u8> Signs;     // signs in tree order
   array<u64> Ors[10];  // OR of the magnitudes of each node, per depth
-  array<i8> LowPlane;  // lowest decoded plane of each leaf (decoder)
   bit_writer Writers[64];
   bit_reader Readers[64];
 };
@@ -191,7 +157,7 @@ struct subband_code
 };
 
 
-/* (v1.2) Joint significance coding (see "Joint significance coding" in idx2BrickCoder.cpp): the decisions of
+/* Joint significance coding (see "Joint significance coding" in idx2BrickCoder.cpp): the decisions of
 a node's children at one plane form one symbol (a mask), coded with static Huffman codes per context. */
 constexpr int SigNCtx = 8 * 8 * 9 * 6; // (children height, planes since the parent, candidates, parent plane bucket)
 constexpr int SigEsc = 256;            // escape symbol: the mask follows raw
@@ -220,7 +186,7 @@ SignCtx(int NNew, int Prev)
   return SigNCtx + (NNew - 1) * 3 + Prev;
 }
 
-/* Joint first refinement contexts (after the sign contexts; model files version 4): in a leaf group, at the plane
+/* Joint first refinement contexts (after the sign contexts): in a leaf group, at the plane
 below the group's top plane Ps, the mask of the candidates and the first refinement bits of the leaves significant
 at Ps form one symbol (candidates' bits low, refinement bits high; <= 8 bits). Context: the number of candidates,
 the bucket of Ps. (A leaf that becomes significant at its group's top plane is usually in the lower half of its
@@ -264,16 +230,11 @@ struct sig_model
   u32 TabOff[SigNCtxAll] = {};
   std::vector<u16> Tab;           // decoding tables: entry = symbol | length << 9
   bool AnySign = false;           // a sign context has codes (else the signs are raw bits)
-  bool JointRef = false;          // joint first refinement symbols (model file version 4)
 };
-
-/* (encoder) joint first refinement symbols in new models (IDX2_SIG_JREF=0: off) */
-bool
-SigJointRefEnabled();
 
 struct sig_coder
 {
-  const sig_model* Model = nullptr; // null: raw masks
+  const sig_model* Model = nullptr; // the codes (unused when counting)
   sig_counts* Counts = nullptr;     // set: only count the masks (nothing is written)
 };
 
@@ -301,11 +262,11 @@ FinishSigModel(sig_model* Model);
 
 
 /* Encode the values in Ws->Vals (tree order, already weighted; invalid leaves must be 0).
-Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group.
-Sc (v1.2): joint significance coding (null: the v1.1 bit order). */
+Cut is the absolute lowest bit plane to code (global), Bpc the number of bit planes per group, Rounding the
+quantizer's rounding offset (in steps). Sc: the codes, or the counts to accumulate (nothing written). */
 subband_code
-EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
-                  f64 Rounding = 0, const sig_coder* Sc = nullptr);
+EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc, f64 Rounding,
+                  const sig_coder& Sc);
 
 /* Bytes of the stream of group G after EncodeSubbandTree */
 idx2_Inline i64
@@ -323,24 +284,11 @@ WriterData(bit_writer* W);
 LowAbs is the absolute lowest plane to decode (>= the encoded cut, at a group boundary).
 Writes the reconstructed (still weighted) values into Ws->Vals (tree order). */
 void
-DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
-                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding = 0, const sig_coder* Sc = nullptr);
+DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs, i16 CutAbs, i16 LowAbs,
+                  int Bpc, f64 RecOffset, f64 Rounding, const sig_model& Model);
 
 
-/* Measurement (IDX2_SIG_STATS): the level and brick of the next coded unit */
-void
-SetSigStatsUnit(int Level, u64 Brick);
-
-/* (debug, IDX2_SIG_DEBUG) mask coding statistics of the run */
-void
-PrintSigDebug();
-
-/* Print bit statistics (only when compiled with IDX2_CODER_STATS) */
-void
-PrintCoderStats();
-
-
-/* plane-key helpers (same convention as v1.0: BpKey = (plane + bias) / Bpc) */
+/* plane keys: BpKey = (plane + bias) / Bpc */
 idx2_Inline i16
 PlaneKey(int PlaneAbs, int Bpc)
 {

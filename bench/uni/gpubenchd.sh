@@ -1,6 +1,6 @@
 #!/bin/bash
 # GPU stream only (gpu6) of the in-memory benchmark: master v5 vs this branch, interleaved rounds, the branch's run
-# with env ENVU (e.g. "IDX2GPU_V6D=1"): gpubenchd.sh <idx2Bench master> <idx2Bench unified> <out.jsonl>
+# with env ENVU (e.g. "IDX2GPU_BFS_WPB=8"): gpubenchd.sh <idx2Bench master> <idx2Bench unified> <out.jsonl>
 # (env FIELDS, KS, REPS16 (6), ROUNDS (5)); summary: python3 bench/uni/gpusum.py <out.jsonl>
 D=/tmp/idx2bench/data; BM=$1; BU=$2; OUT=$3
 KS=${KS:-4,6,8,10,12,14,16,18,20}; R=${REPS16:-6}

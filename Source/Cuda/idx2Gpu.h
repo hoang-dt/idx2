@@ -1,9 +1,9 @@
 #pragma once
 
-/* idx2 v1.1 on the GPU: the same transform (global CDF 9/7 lifting per level with polynomial boundary
-extension, separable axes), the same weights, quantizer and octree bit-plane coder as the CPU v1.1, with
-the bits of each bit plane reordered so that a thread block can decode a coding unit with prefix sums
-(refinement bits, then significance bits depth by depth, then signs). The set of coded bits is the CPU's.
+/* The idx2 GPU codec. Progressive off: stream v6 (Source/Core/idx2Stream.h, idx2V6.h), the same stream the CPU codec
+(Source/Core/idx2V6Codec.h) writes and reads. Progressive on: the v1.2 files, coded and decoded on the GPU through the
+low-level calls below (idx2GpuV12.h drives them). The transform, weights and quantizer are the CPU's (the same plan:
+Source/Core/idx2Plan.h).
 
 Data stay on the GPU: Compress takes a device array (float or double) and produces a device buffer;
 Decompress the reverse. */

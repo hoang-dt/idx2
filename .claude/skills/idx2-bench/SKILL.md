@@ -22,7 +22,7 @@ csh login shell -> always pipe a `bash -s` heredoc, use `builtin cd`).
 ## Commands
 ```bash
 bash bench/sync.sh                                   # from the Windows repo root
-python3 -I bench/bench.py --fields miranda/velocityx --codecs idx2 --idx2-extra "--wavelet cdf97" \
+python3 -I bench/bench.py --fields miranda/velocityx --codecs idx2 --idx2-extra "--threads 1" \
    --tag mytag --out /tmp/x.jsonl --kmin 8 --kmax 20 --kstep 6 --core 31     # tol = range * 2^-k
 bash bench/run_variant.sh TAG "EXTRA ARGS" dev FIRST_CORE /path/idx2App      # whole set, 1 core per field, background
 bash bench/run_baselines.sh dev "tthresh szx idx2"                          # references (tthresh is slow: ~20 s/run on Miranda)
@@ -30,8 +30,8 @@ python3 -I bench/analyze.py "results/*.jsonl" --ref idx2-base [--tags a,b] [--sp
 ```
 Field sets live in `bench.py` (`SETS`: tiny, dev, miranda, hurricane, nyx, scale, full).
 
-Feature checks (region, downsampled, progressive-precision, parallel and v1.0 decodes) after any decoder or
-transform change: `bash bench/feature_tests.sh <idx2App> [<idx2App-master>]` (region output must equal the
+Feature checks (region, downsampled, progressive-precision, multi-thread decodes; removed variants refused) after any
+decoder or transform change: `bash bench/feature_tests.sh <idx2App> [<old idx2App>]` (region output must equal the
 full-decode crop, maxdiff 0). Region cost vs the original: `python3 -I bench/roi_study.py <core>` (bytes read
 via strace on the chunk files, region time, exactness; writes results/roi_study.json).
 - Region reads are only I/O-selective if chunks are smaller than a level: the default `--bricks_per_chunk 4096`
@@ -39,7 +39,6 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
   both versions. With the global transform the decoder also decodes a 12-sample lifting margin per level
   (3x3x3 bricks at the finest level for a 32^3 region), the whole coarsest level, and whole columns along a
   separable axis: 32^3 region at 1 thread 0.07-0.19 s (original 0.02-0.03 s), still 8-27x below a full decode.
-- `--brick_map` output is not supported with the global transform (`--transform brick` still is).
 
 ## Gotchas
 - Do NOT stage data in `/dev/shm`: systemd RemoveIPC wipes the user's /dev/shm files when the last ssh session ends
@@ -48,13 +47,11 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
   with `--reps 3` (best of).
 - idx2's decoder used to `msync(MS_SYNC)` the output mapping on unmap (~0.6 s for 300 MB); removed in Volume.cpp.
 - `IDX2_PROF=1` prints encoder (`prof:`) and decoder (`dprof:`) stage timings.
-- Experiment knobs (env): `IDX2_EXT_P/IDX2_EXT_U` (lifting boundary extrapolation order, default 2),
-  `IDX2_CUT_OFFSET` (shift the quantization step), `IDX2_REC_OFFSET` (reconstruction point in the last bin, default 0.5).
 - perf is not usable (perf_event_paranoid=4); use the built-in timers.
 - Writing python patch scripts through a bash heredoc can mangle `\n` in C string literals; write the script with a file tool instead.
-- v1.1 chunks are zstd-compressed (level 1) when that saves >= 2%: `IDX2_CHUNK_ZSTD=0` turns it off (A/B the coder
-  itself), `IDX2_CHUNK_ZSTD_MIN` sets the threshold in percent. Decoded data do not depend on it. xz/bzip2 gain
-  only 0.1-0.3% more than zstd -1 on the raw chunks: byte-level redundancy is exhausted.
+- Bit plane chunks are zstd-compressed (level 1) when that saves >= 2% (fixed in the format cleanup; the
+  IDX2_CHUNK_ZSTD knobs are gone). xz/bzip2 gain only 0.1-0.3% more than zstd -1 on the raw chunks: byte-level
+  redundancy is exhausted.
 - Size accounting: `bench.py` counts only the data files; the `.idx2` metadata (~0.6 KB of S-expression; the encoder
   appends a statistics text that the decoder ignores) is added by `bench/export_csv.py` from
   `results/idx2_meta_bytes.json` (made by a `meta_size.py` run). Always include it when comparing with other codecs.
@@ -74,12 +71,12 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
   `python bench/speedcmp.py speed.csv` compares throughput at equal PSNR (idx2's timed points vs each codec,
   log-linear interpolation, no extrapolation) and counts the points idx2 wins: use it, not medians, for speed claims.
 - Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.
-- Speed knobs (env, all default on, all bit-identical; set to 0 to A/B): `IDX2_ROW_EO` (X lines lifted on even/odd
-  halves), `IDX2_FUSE_XY` (X+Y per plane), `IDX2_FUSE_SEP` (separable axis lift+deinterleave in one sweep),
-  `IDX2_ZCHUNK` (bytes of contiguous X rows per Z-lifting chunk, default 32768; 0 = old 256-wide tiles),
-  `IDX2_THP` (madvise huge pages on buffers >= 8 MB; THP is "madvise" on marie), `IDX2_POPULATE` (MAP_POPULATE).
+- The lifting's fast paths (X lines lifted on even/odd halves, X+Y per plane, separable axis lift + deinterleave
+  in one sweep, Z lines in 32 KB chunks of contiguous X rows) are the only paths since the format cleanup (their
+  IDX2_ROW_EO / FUSE_XY / FUSE_SEP / ZCHUNK knobs are gone). Memory knobs: `IDX2_THP` (madvise huge pages on
+  buffers >= 8 MB; THP is "madvise" on marie), `IDX2_POPULATE` (MAP_POPULATE).
   Power-of-two planes (Nyx 512^2 f32 = 1 MiB) + huge pages made narrow Z tiles slow (same DRAM bank per row).
-- Stage profile: `IDX2_PROF=1` prints `prof: gather copy tform parent blocks meta flush` (encoder) and
+- Stage profile: `IDX2_PROF=1` prints `prof: choose gather copy tform parent blocks meta flush sig` (encoder) and
   `dprof: exp locate tree scatter lift parent brick out` (decoder; brick includes tree+scatter). Profile 1-thread
   runs pinned to an idle core; at 1 thread the coder (blocks/tree) is the largest stage after E8.
 - Bit-identity check of a speed change: run `bench.py --set full --codecs idx2 --kmin 10 --kmax 18 --kstep 8` with the

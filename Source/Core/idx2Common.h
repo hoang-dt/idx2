@@ -16,18 +16,8 @@
 #endif
 
 /* ---------------------- MACROS ----------------------*/
-// Get non-extrapolated dims
-#define idx2_NonExtDims(P3) v3i(P3.X - (P3.X > 1), P3.Y - (P3.Y > 1), P3.Z - (P3.Z > 1))
+// Get extended (2^n+1) dims
 #define idx2_ExtDims(P3) v3i(P3.X + (P3.X > 1), P3.Y + (P3.Y > 1), P3.Z + (P3.Z > 1))
-
-#define idx2_NextMorton(Morton, Row3, Dims3)                                                       \
-  if (!(Row3 < Dims3))                                                                             \
-  {                                                                                                \
-    int B = Lsb(Morton);                                                                           \
-    idx2_Assert(B >= 0);                                                                           \
-    Morton = (((Morton >> (B + 1)) + 1) << (B + 1)) - 1;                                           \
-    continue;                                                                                      \
-  }
 
 
 /* ---------------------- ENUMS ----------------------*/
@@ -78,13 +68,8 @@ struct params
   volume NasaMask;
   action Action = action::__Invalid__;
   metadata Meta;
-  v2i Version = v2i(1, 2); // 1.2 = v1.1 coder, compact container (idx2Container12.h); 1.1 = new brick coder
-                           // (idx2BrickCoder.h); 1.0 = original format
-  int BrickGroup = 0;      // (v1.2) bricks per group in the chunk offset tables (0 = automatic)
-  int SigCoder = -1;       // (v1.2) 0 = v1.1 bit order, 1 = joint masks (raw), 2 = joint masks, Huffman (-1 = auto)
-  int WaveletKind = 1;      // (v1.1) 0 = CDF 5/3, 1 = CDF 9/7 (default)
-  int GlobalTransform = 1;  // (v1.1) 1 = whole-level transform (default), 0 = brick-local transform
-  int SeparableAxes = -1;   // (v1.1) mask of separable axes (-1 = automatic)
+  int BrickGroup = 0;      // bricks per group in the chunk offset tables (0 = automatic)
+  int SeparableAxes = -1;  // mask of separable axes (-1 = automatic)
   // v3i Dims3 = v3i(256);
   v3i BrickDims3 = v3i(32);
   array<stack_array<char, 256>> InputFiles;
@@ -108,12 +93,10 @@ struct params
   {
     RegularGridFile,// write a regular grid to a file (resolution decided by DownsamplingFactor3)
     RegularGridMem, // output a regular grid in memory (resolution decided by DownsamplingFactor3)
-    HashMap,        // a hashmap where each element is a brick, at a potentially different resolution
     NoOutput
   };
   out_mode OutMode = out_mode::RegularGridMem;
-  bool ParallelDecode = false;
-  int NThreads = 1; // (v1.1) number of threads for encoding / parallel decoding
+  int NThreads = 1; // number of threads for encoding / decoding
   int Progressive = 1; // 1: bit-plane progressive files (v1.2); 0: one stream file (v6, the GPU codec's format: fastest,
                        // no precision / resolution / region decoding)
   int Gpu = 0;         // (builds with the GPU codec) encode / decode on the GPU
@@ -144,13 +127,8 @@ struct idx2_file
   v3i DownsamplingFactor3 = v3i(0);
   dtype DType = dtype::__Invalid__;
   v3i BrickDims3 = v3i(32);
-  v3i BrickDimsExt3 = v3i(33);
-  v3i BlockDims3 = v3i(4);
-  v2<i16> BitPlaneRange = v2<i16>(traits<i16>::Max, traits<i16>::Min);
   static constexpr int NTformPasses = 1;
   u64 TransformOrder = 0;
-  stack_array<u8, MaxLevels> DecodeSubbandMasks; // one subband mask per level
-  stack_array<array<v3i>, MaxLevels> DecodeSubbandSpacings; // how much to subsample each subband
   stack_array<v3i, MaxLevels> NBricks3; // number of bricks per level
   stack_array<v3i, MaxLevels> NChunks3;
   stack_array<v3i, MaxLevels> NFiles3;
@@ -174,32 +152,25 @@ struct idx2_file
   stack_array<int, MaxLevels> BricksPerChunk = { { 4096 } };
   stack_array<int, MaxLevels> ChunksPerFile = { { 4096 } };
   stack_array<int, MaxLevels> BricksPerFile = { { 512 * 4096 } };
-  v2i Version = v2i(1, 0);
-  array<subband> Subbands;       // based on BrickDimsExt3
-  array<subband> SubbandsNonExt; // based on BrickDims3
+  array<subband> Subbands;       // the subbands of a brick (one transform pass)
   v3i GroupBrick3; // how many bricks in the current level form a brick in the next level
   stack_array<v3i, MaxLevels> BricksPerChunk3s = { { v3i(8) } };
   stack_array<v3i, MaxLevels> ChunksPerFile3s = { { v3i(16) } };
-  transform_info TransformDetails;           // used for normal transform
-  transform_info TransformDetailsExtrapolate; // used only for extrapolation
   stref Dir; // the directory containing the idx2 dataset
   v2d ValueRange = v2d(traits<f64>::Max, traits<f64>::Min);
-  /* format v1.1 (see idx2BrickCoder.h) */
+  /* the coder (see idx2BrickCoder.h) */
   array<subband> SubbandsCoarse; // subbands of the coarsest level (full in-brick decomposition)
   int NPassesCoarse = 1;         // number of transform passes done on the coarsest level
-  i8 WaveletKind = 0;            // 0 = CDF 5/3, 1 = CDF 9/7
   static constexpr int UnsetBitPlane = -32768;
   int MinBitPlane = UnsetBitPlane; // lowest coded (absolute) bit plane
   f64 RecOffset = 0.5;           // reconstruction point inside the last decoded quantization bin
-  i8 GlobalTransform = 0;        // 1: each level is transformed as a whole (bricks are only coding units)
   u8 SeparableAxes = 0;          // axes fully decomposed (1D, before the level hierarchy) instead of by levels
   int Rounding64 = 0;            // quantizer rounding offset, in 1/64 of the step (0 = truncation)
   int SeparablePasses = 0;       // number of 1D transform passes along the separable axes
-  int BrickGroup = 1;             // (v1.2) bricks per group in the bit plane chunk offset tables
-  int SigCoder = 0;               // (v1.2) significance coding: 0 = v1.1, 1 = joint masks raw, 2 = Huffman
-  f64 Center = 0;                 // (v1.2) subtracted from the data before the transform, added back after
-  i8 F32Transform = -1;           // (v1.2) whether the encoder transformed in f32 (-1: unknown)
-  mutable const sig_model* SigModel = nullptr; // (v1.2, SigCoder 2) the Huffman codes (model.bin)
+  int BrickGroup = 1;            // bricks per group in the bit plane chunk offset tables
+  f64 Center = 0;                // subtracted from the data before the transform, added back after
+  i8 F32Transform = -1;          // whether the encoder transformed in f32 (-1: unknown)
+  mutable const sig_model* SigModel = nullptr; // the Huffman codes of the significance masks (model.bin)
 
 #if VISUS_IDX2
 
@@ -212,31 +183,13 @@ struct idx2_file
 };
 
 
-/* ---------------------- GLOBALS ----------------------*/
-extern free_list_allocator BrickAlloc_;
-
-
 /* ---------------------- FUNCTIONS ----------------------*/
 
-/* Whether the file uses the v1.1 brick coder (see idx2BrickCoder.h) */
-idx2_Inline bool
-IsV11(const idx2_file& Idx2)
-{
-  return Idx2.Version[0] > 1 || (Idx2.Version[0] == 1 && Idx2.Version[1] >= 1);
-}
-
-/* Whether the file uses the v1.2 container (see idx2Container12.h) */
-idx2_Inline bool
-IsV12(const idx2_file& Idx2)
-{
-  return Idx2.Version[0] > 1 || (Idx2.Version[0] == 1 && Idx2.Version[1] >= 2);
-}
-
-/* The subbands of a given level (the coarsest level has a full in-brick decomposition in v1.1) */
+/* The subbands of a given level (the coarsest level has a full in-brick decomposition) */
 idx2_Inline const array<subband>&
 LevelSubbands(const idx2_file& Idx2, int Level)
 {
-  return (IsV11(Idx2) && Level + 1 == Idx2.NLevels) ? Idx2.SubbandsCoarse : Idx2.Subbands;
+  return Level + 1 == Idx2.NLevels ? Idx2.SubbandsCoarse : Idx2.Subbands;
 }
 
 /* Mask of the axes that are transformed (those along which bricks have more than one sample) */
@@ -251,12 +204,8 @@ TransformAxes(const idx2_file& Idx2)
 idx2_Inline int
 LevelPasses(const idx2_file& Idx2, int Level)
 {
-  return (IsV11(Idx2) && Level + 1 == Idx2.NLevels) ? Idx2.NPassesCoarse : 1;
+  return Level + 1 == Idx2.NLevels ? Idx2.NPassesCoarse : 1;
 }
-
-/* Valid (non padded) dims of a brick on a given level (v1.1): each level halves the dims (ceil) */
-v3i
-BrickValidDims(const idx2_file& Idx2, int Level, const v3i& Brick3);
 
 void // TODO: should also return an error?
 WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName);
@@ -279,9 +228,6 @@ SetName(idx2_file* Idx2, cstr Name);
 
 void
 SetField(idx2_file* Idx2, cstr Field);
-
-void
-SetVersion(idx2_file* Idx2, const v2i& Ver);
 
 void
 SetDimensions(idx2_file* Idx2, const v3i& Dims3);
@@ -315,15 +261,6 @@ SetBitPlanesPerFile(idx2_file* Idx2, int BitPlanesPerFile);
 
 void
 SetDir(idx2_file* Idx2, stref Dir);
-
-void
-SetGroupLevels(idx2_file* Idx2, bool GroupLevels);
-
-void
-SetGroupSubLevels(idx2_file* Idx2, bool GroupSubLevels);
-
-void
-SetGroupBitPlanes(idx2_file* Idx2, bool GroupBitPlanes);
 
 void
 SetDownsamplingFactor(idx2_file* Idx2, const v3i& DownsamplingFactor3);

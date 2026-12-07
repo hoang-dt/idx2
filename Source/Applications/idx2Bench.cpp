@@ -7,8 +7,7 @@ decoders read from it and write the samples to memory.
             [--ks 4,6,...] (tolerance = value range x 2^-k) [--threads 1,16] [--reps 3] [--tag name]
 
 Modes (those of this build): cpu12 = CPU, progressive on (v1.2 files); cpu6 = CPU, progressive off (stream v6);
-gpu12 = GPU, progressive on (v1.2 files, coded on the GPU); gpu6 = GPU, progressive off (this build's GPU stream:
-v6, or v5 on master). Timing: a warm-up run, then <reps> runs (best and median reported).
+gpu12 = GPU, progressive on (v1.2 files, coded on the GPU); gpu6 = GPU, progressive off (stream v6). Timing: a warm-up run, then <reps> runs (best and median reported).
 - cpu12 encode: idx2_file setup + Encode (files into the store); decode: Init (metadata from the store) + Decode
   into a host array (the significance model is read again for each decode).
 - cpu6: idx2v6::Compress into a host vector; Decompress into a host array.
@@ -22,17 +21,11 @@ Output: one line per (mode, threads, k): "@@ {json}". */
 
 #include "../idx2.h"
 #include "../Core/MemFiles.h"
-#if __has_include("../Core/idx2V6Codec.h")
 #include "../Core/idx2V6Codec.h"
-#define IDX2BENCH_V6 1
-#endif
 #if IDX2_HAVE_GPU
 #include "../Cuda/idx2Gpu.h"
-#include <cuda_runtime.h>
-#if __has_include("../Cuda/idx2GpuV12.h")
 #include "../Cuda/idx2GpuV12.h"
-#define IDX2BENCH_GPU12 1
-#endif
+#include <cuda_runtime.h>
 #endif
 
 #include <algorithm>
@@ -125,9 +118,6 @@ SetParams(idx2_file* Idx2, params* P)
 {
   SetName(Idx2, P->Meta.Name);
   SetField(Idx2, P->Meta.Field);
-  SetVersion(Idx2, P->Version);
-  Idx2->WaveletKind = i8(P->WaveletKind);
-  Idx2->GlobalTransform = i8(P->GlobalTransform);
   SetDimensions(Idx2, P->Meta.Dims3);
   SetDataType(Idx2, P->Meta.DType);
   SetBrickSize(Idx2, P->BrickDims3);
@@ -256,7 +246,6 @@ RunCpu12(const field& F, double Tol, int Threads, int Reps, mem_files* Store)
   return R;
 }
 
-#if IDX2BENCH_V6
 /* ---------------- CPU, progressive off (stream v6) ---------------- */
 
 static result
@@ -297,7 +286,6 @@ RunCpu6(const field& F, double Tol, int Threads, int Reps)
   R.Psnr = Psnr(F, Out.data());
   return R;
 }
-#endif
 
 #if IDX2_HAVE_GPU
 /* ---------------- GPU, progressive off (the GPU codec's stream) ---------------- */
@@ -348,9 +336,7 @@ RunGpu6(const field& F, double Tol, int Reps, const void* DIn, void* DOut, idx2g
   R.Psnr = Psnr(F, Out.data());
   return R;
 }
-#endif
 
-#if IDX2BENCH_GPU12
 /* ---------------- GPU, progressive on (v1.2 files) ---------------- */
 
 static const int GpuHostThreads = 16;
@@ -370,7 +356,7 @@ EncodeGpu12(const field& F, double Tol, const void* DIn, idx2gpu::codec& C, cuda
     volume Vol(buffer((const byte*)F.Host.data(), i64(F.Host.size())), F.Meta.Dims3, F.Meta.DType);
     brick_copier Copier(&Vol);
     SetLiftThreads(P.NThreads);
-    if (ErrorExists(ChooseSeparableAxesV11(&Idx2, P, Copier)))
+    if (ErrorExists(ChooseSeparableAxes(&Idx2, P, Copier)))
     {
       Dealloc(&Idx2);
       *Err = "separable axes";
@@ -450,6 +436,7 @@ RunGpu12(const field& F, double Tol, int Reps, const void* DIn, void* DOut, idx2
   R.Psnr = Psnr(F, Out.data());
   return R;
 }
+
 #endif
 
 int
@@ -539,9 +526,7 @@ main(int Argc, const char* Argv[])
   {
   idx2gpu::codec C6; // (set up once: the plan is reused)
   bool C6Init = false;
-#if IDX2BENCH_GPU12
   idx2gpu::codec C12;
-#endif
 #endif
 
   for (int K : Ks)
@@ -551,10 +536,8 @@ main(int Argc, const char* Argv[])
     {
       if (Has("cpu12"))
         Print(Tag.c_str(), "cpu12", F, T, K, Tol, RunCpu12(F, Tol, T, Reps, &Store));
-#if IDX2BENCH_V6
       if (Has("cpu6"))
         Print(Tag.c_str(), "cpu6", F, T, K, Tol, RunCpu6(F, Tol, T, Reps));
-#endif
     }
     Store.Clear();
 #if IDX2_HAVE_GPU
@@ -567,13 +550,11 @@ main(int Argc, const char* Argv[])
         R = RunGpu6(F, Tol, Reps, DIn, DOut, C6, S);
       Print(Tag.c_str(), "gpu6", F, 0, K, Tol, R);
     }
-#if IDX2BENCH_GPU12
     if (Has("gpu12"))
     {
       Print(Tag.c_str(), "gpu12", F, 0, K, Tol, RunGpu12(F, Tol, Reps, DIn, DOut, C12, S, &Store));
       Store.Clear();
     }
-#endif
 #endif
   }
 #if IDX2_HAVE_GPU

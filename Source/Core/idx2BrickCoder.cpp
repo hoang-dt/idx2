@@ -8,7 +8,6 @@
 #include <mutex>
 #include <algorithm>
 #include <vector>
-#include <tuple>
 #include <array>
 #include <stdio.h>
 #include <map>
@@ -39,52 +38,41 @@ static constexpr f64 Delta97_ = 0.443506852043971;
 static constexpr f64 K97_ = 1.230174104914001; // DC gain of the low pass after the 4 lifting steps
 
 
-/* Boundary extension order used by the lifting steps that update odd (predict) and even (update)
-positions: 0 = whole-sample symmetric, 1 = linear, 2 = quadratic, 3 = cubic extrapolation of the
-missing neighbor from the in-range samples of the same parity. Any choice is perfectly invertible
-since a lifting step only reads samples of the other parity. */
-static int ExtOrderPredict_ = []() { const char* E = getenv("IDX2_EXT_P"); return E ? atoi(E) : 2; }();
-static int ExtOrderUpdate_ = []() { const char* E = getenv("IDX2_EXT_U"); return E ? atoi(E) : 2; }();
+/* Boundary extension of the lifting steps: the missing neighbor is extrapolated (quadratic) from the in-range
+samples of the same parity (linear on lines of 4-5 samples, constant below). Perfectly invertible: a lifting step
+only reads samples of the other parity. */
 
-
-/* Extrapolate the value at position -1 from positions 1, 3, 5, 7 (X1 points to position 1) */
+/* Extrapolate the value at position -1 from positions 1, 3, 5 (X1 points to position 1) */
 template <typename Real> static idx2_Inline Real
-ExtLeft(const Real* X1, i64 St, int N, int Order)
+ExtLeft(const Real* X1, i64 St, int N)
 {
-  if (Order >= 3 && N >= 8)
-    return 4 * X1[0] - 6 * X1[2 * St] + 4 * X1[4 * St] - X1[6 * St];
-  if (Order >= 2 && N >= 6)
+  if (N >= 6)
     return 3 * X1[0] - 3 * X1[2 * St] + X1[4 * St];
-  if (Order >= 1 && N >= 4)
+  if (N >= 4)
     return 2 * X1[0] - X1[2 * St];
   return X1[0];
 }
 
 
-/* Extrapolate the value at position N from positions N-2, N-4, N-6, N-8 (Xm points to N-2) */
+/* Extrapolate the value at position N from positions N-2, N-4, N-6 (Xm points to N-2) */
 template <typename Real> static idx2_Inline Real
-ExtRight(const Real* Xm, i64 St, int N, int Order)
+ExtRight(const Real* Xm, i64 St, int N)
 {
-  if (Order >= 3 && N >= 8)
-    return 4 * Xm[0] - 6 * Xm[-2 * St] + 4 * Xm[-4 * St] - Xm[-6 * St];
-  if (Order >= 2 && N >= 6)
+  if (N >= 6)
     return 3 * Xm[0] - 3 * Xm[-2 * St] + Xm[-4 * St];
-  if (Order >= 1 && N >= 4)
+  if (N >= 4)
     return 2 * Xm[0] - Xm[-2 * St];
   return Xm[0];
 }
 
 
-/* One lifting step on a set of lines. Each line has N samples at stride St (elements). The lines
-are enumerated by an inner (vector) index A in [0, Na) with stride Sa. For each position
-I = Start, Start + 2, ... < N: X[I] += Coef * (X[I - 1] + X[I + 1]), where the neighbors outside
-[0, N) are extended (see ExtLeft/ExtRight). */
-/* One lifting step on row I: X[I] += Coef * (X[I - 1] + X[I + 1]) (extended at the boundaries) */
+/* One lifting step on row I of a set of lines: X[I] += Coef * (X[I - 1] + X[I + 1]) (extended at the boundaries).
+Each line has N samples at stride St (elements); the lines are enumerated by an inner (vector) index A in [0, Na)
+with stride Sa. */
 template <typename Real> static idx2_Inline void
 StepRow(Real* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int I, f64 CoefD)
 {
   const Real Coef = Real(CoefD);
-  const int Order = (I & 1) ? ExtOrderPredict_ : ExtOrderUpdate_;
   {
     Real* X = P + I * St;
     if (I > 0 && I + 1 < N)
@@ -107,8 +95,8 @@ StepRow(Real* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, int I, f64 CoefD)
       for (int A = 0; A < Na; ++A)
       {
         Real* Xa = X + A * Sa;
-        Real L = I > 0 ? Xa[-St] : ExtLeft(P + St + A * Sa, St, N, Order);
-        Real R = I + 1 < N ? Xa[St] : ExtRight(P + (N - 2) * St + A * Sa, St, N, Order);
+        Real L = I > 0 ? Xa[-St] : ExtLeft(P + St + A * Sa, St, N);
+        Real R = I + 1 < N ? Xa[St] : ExtRight(P + (N - 2) * St + A * Sa, St, N);
         Xa[0] += Coef * (L + R);
       }
     }
@@ -146,31 +134,9 @@ ScaleRow(Real* idx2_Restrict P, i64 St, int Na, i64 Sa, int I, f64 SD)
 is still in cache when all steps touch it. The lag covers the boundary extension, which reads up to
 row 5 (and N - 6) of the previous step. Results are identical to the step-by-step version. */
 template <typename Real> static void
-FusedLift(bool Forward, wavelet_kind Kind, Real* P, int N, i64 St, int Na, i64 Sa)
+FusedLift(bool Forward, Real* P, int N, i64 St, int Na, i64 Sa)
 {
   constexpr int Lag = 6;
-  if (Kind == wavelet_kind::Cdf53)
-  {
-    for (int W = 0; W < N + Lag; ++W)
-    {
-      int R0 = W, R1 = W - Lag;
-      if (Forward)
-      {
-        if (R0 < N && (R0 & 1))
-          StepRow(P, N, St, Na, Sa, R0, -0.5);
-        if (R1 >= 0 && R1 < N && !(R1 & 1))
-          StepRow(P, N, St, Na, Sa, R1, 0.25);
-      }
-      else
-      {
-        if (R0 < N && !(R0 & 1))
-          StepRow(P, N, St, Na, Sa, R0, -0.25);
-        if (R1 >= 0 && R1 < N && (R1 & 1))
-          StepRow(P, N, St, Na, Sa, R1, 0.5);
-      }
-    }
-    return;
-  }
   for (int W = 0; W < N + 4 * Lag; ++W)
   {
     int R[5] = { W, W - Lag, W - 2 * Lag, W - 3 * Lag, W - 4 * Lag };
@@ -225,52 +191,32 @@ ScaleStep(Real* idx2_Restrict P, int N, i64 St, int Na, i64 Sa, f64 EvenScale, f
 }
 
 
-static bool FusedLift_ = []() { const char* E = getenv("IDX2_FUSED"); return E ? atoi(E) != 0 : true; }();
-
-/* Lines shorter than this are not transformed (short lines are dominated by the boundaries) */
-static int MinLiftLen_ = []() { const char* E = getenv("IDX2_MINLEN"); return E ? atoi(E) : 2; }();
-
+/* CDF 9/7 lifting of a set of lines (long lines: the fused sweep) */
 template <typename Real> static void
-LiftLines(bool Forward, wavelet_kind Kind, Real* P, int N, i64 St, int Na, i64 Sa)
+LiftLines(bool Forward, Real* P, int N, i64 St, int Na, i64 Sa)
 {
-  if (N < 2 || N < MinLiftLen_ || Na <= 0)
+  if (N < 2 || Na <= 0)
     return;
-  if (N >= 16 && FusedLift_)
+  if (N >= 16)
   {
-    FusedLift(Forward, Kind, P, N, St, Na, Sa);
+    FusedLift(Forward, P, N, St, Na, Sa);
     return;
   }
-  if (Kind == wavelet_kind::Cdf53)
+  if (Forward)
   {
-    if (Forward)
-    {
-      LiftStep(P, N, St, Na, Sa, 1, -0.5);
-      LiftStep(P, N, St, Na, Sa, 0, 0.25);
-    }
-    else
-    {
-      LiftStep(P, N, St, Na, Sa, 0, -0.25);
-      LiftStep(P, N, St, Na, Sa, 1, 0.5);
-    }
+    LiftStep(P, N, St, Na, Sa, 1, Alpha97_);
+    LiftStep(P, N, St, Na, Sa, 0, Beta97_);
+    LiftStep(P, N, St, Na, Sa, 1, Gamma97_);
+    LiftStep(P, N, St, Na, Sa, 0, Delta97_);
+    ScaleStep(P, N, St, Na, Sa, 1.0 / K97_, K97_);
   }
   else
   {
-    if (Forward)
-    {
-      LiftStep(P, N, St, Na, Sa, 1, Alpha97_);
-      LiftStep(P, N, St, Na, Sa, 0, Beta97_);
-      LiftStep(P, N, St, Na, Sa, 1, Gamma97_);
-      LiftStep(P, N, St, Na, Sa, 0, Delta97_);
-      ScaleStep(P, N, St, Na, Sa, 1.0 / K97_, K97_);
-    }
-    else
-    {
-      ScaleStep(P, N, St, Na, Sa, K97_, 1.0 / K97_);
-      LiftStep(P, N, St, Na, Sa, 0, -Delta97_);
-      LiftStep(P, N, St, Na, Sa, 1, -Gamma97_);
-      LiftStep(P, N, St, Na, Sa, 0, -Beta97_);
-      LiftStep(P, N, St, Na, Sa, 1, -Alpha97_);
-    }
+    ScaleStep(P, N, St, Na, Sa, K97_, 1.0 / K97_);
+    LiftStep(P, N, St, Na, Sa, 0, -Delta97_);
+    LiftStep(P, N, St, Na, Sa, 1, -Gamma97_);
+    LiftStep(P, N, St, Na, Sa, 0, -Beta97_);
+    LiftStep(P, N, St, Na, Sa, 1, -Alpha97_);
   }
 }
 
@@ -294,59 +240,52 @@ GetLiftThreads()
 bool
 UseF32Transform(f64 Tolerance, f64 Range, bool F64Input, bool Centered)
 {
-  static int Enabled = [] { const char* E = getenv("IDX2_F32"); return E ? atoi(E) : 1; }();
-  static int Shift = [] { const char* E = getenv("IDX2_F32_SHIFT"); return E ? atoi(E) : 0; }();
-  static int Shift64 = [] { const char* E = getenv("IDX2_F32_SHIFT64"); return E ? atoi(E) : 12; }();
-  if (F64Input && !Centered) // (v1.1: float64 data always in f64)
+  if (F64Input && !Centered) // (float64 data not centered: always in f64)
     return false;
-  const int S = F64Input ? Shift64 : Shift > 0 ? Shift : Centered ? 16 : 15;
-  return Enabled && S > 0 && Range > 0 && Tolerance >= ldexp(Range, -S);
+  const int S = F64Input ? 12 : Centered ? 16 : 15;
+  return Range > 0 && Tolerance >= ldexp(Range, -S);
 }
 
 
-static int LanesX_ = []() { const char* E = getenv("IDX2_LANES"); return E ? atoi(E) : 32; }();
-static int TileYZ_ = []() { const char* E = getenv("IDX2_TILE"); return E ? atoi(E) : 256; }();
+static constexpr int LanesX_ = 32;  // lines lifted together along X (transposed into a buffer)
+static constexpr int TileYZ_ = 256; // samples along X per tile of the lines along Y or Z
 
 
 /* ExtLeft/ExtRight on a half line that holds the samples of one parity at stride S: H[0] is the
 sample next to the boundary, H[-+S] the next one of the same parity, ... (same arithmetic) */
 template <typename Real> static idx2_Inline Real
-ExtLeftS(const Real* H, i64 S, int N, int Order)
+ExtLeftS(const Real* H, i64 S, int N)
 {
-  if (Order >= 3 && N >= 8)
-    return 4 * H[0] - 6 * H[S] + 4 * H[2 * S] - H[3 * S];
-  if (Order >= 2 && N >= 6)
+  if (N >= 6)
     return 3 * H[0] - 3 * H[S] + H[2 * S];
-  if (Order >= 1 && N >= 4)
+  if (N >= 4)
     return 2 * H[0] - H[S];
   return H[0];
 }
 
 
 template <typename Real> static idx2_Inline Real
-ExtRightS(const Real* H, i64 S, int N, int Order)
+ExtRightS(const Real* H, i64 S, int N)
 {
-  if (Order >= 3 && N >= 8)
-    return 4 * H[0] - 6 * H[-S] + 4 * H[-2 * S] - H[-3 * S];
-  if (Order >= 2 && N >= 6)
+  if (N >= 6)
     return 3 * H[0] - 3 * H[-S] + H[-2 * S];
-  if (Order >= 1 && N >= 4)
+  if (N >= 4)
     return 2 * H[0] - H[-S];
   return H[0];
 }
 
 
 template <typename Real> static idx2_Inline Real
-ExtLeftH(const Real* H, int N, int Order)
+ExtLeftH(const Real* H, int N)
 {
-  return ExtLeftS(H, 1, N, Order);
+  return ExtLeftS(H, 1, N);
 }
 
 
 template <typename Real> static idx2_Inline Real
-ExtRightH(const Real* H, int J, int N, int Order)
+ExtRightH(const Real* H, int J, int N)
 {
-  return ExtRightS(H + J, 1, N, Order);
+  return ExtRightS(H + J, 1, N);
 }
 
 
@@ -358,25 +297,23 @@ StepEO(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, int Parity, f64 Coef
 {
   const Real Coef = Real(CoefD);
   const int NE = (N + 1) / 2, NO = N / 2;
-  const int Order = Parity ? ExtOrderPredict_ : ExtOrderUpdate_;
   if (Parity)
   { // odd target 2k+1: neighbors E[k], E[k+1]
     const int NI = Min(NO, NE - 1);
     for (int K = 0; K < NI; ++K)
       O[K] += Coef * (E[K] + E[K + 1]);
     if (NO == NE) // N even: the last odd sample has no right neighbor
-      O[NO - 1] += Coef * (E[NO - 1] + ExtRightH(E, NE - 1, N, Order));
+      O[NO - 1] += Coef * (E[NO - 1] + ExtRightH(E, NE - 1, N));
   }
   else
   { // even target 2k: neighbors O[k-1], O[k]
-    E[0] += Coef * (ExtLeftH(O, N, Order) + (NO > 0 ? O[0] : ExtRightH(O, NO - 1, N, Order)));
+    E[0] += Coef * (ExtLeftH(O, N) + (NO > 0 ? O[0] : ExtRightH(O, NO - 1, N)));
     for (int K = 1; K < NO; ++K)
       E[K] += Coef * (O[K - 1] + O[K]);
     if (NE > NO && NE > 1) // N odd: the last even sample has no right neighbor
-      E[NE - 1] += Coef * (O[NE - 2] + ExtRightH(O, NO - 1, N, Order));
+      E[NE - 1] += Coef * (O[NE - 2] + ExtRightH(O, NO - 1, N));
   }
 }
-
 
 template <typename Real> static idx2_Inline void
 ScaleEO(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, f64 EvenScale, f64 OddScale)
@@ -437,17 +374,13 @@ LiftRowEO(bool Forward, Real* idx2_Restrict X, int N, Real* idx2_Restrict E, Rea
 }
 
 
-static bool RowEO_ = []() { const char* E = getenv("IDX2_ROW_EO"); return E ? atoi(E) != 0 : true; }();
-
-
-/* Lines along X of one Z plane of the lattice. Contiguous lines (CDF 9/7) are lifted one at a time
-on their even/odd halves; otherwise groups of lines are transposed into a small buffer so the
-lifting vectorizes. */
+/* Lines along X of one Z plane of the lattice. Contiguous lines are lifted one at a time on their even/odd halves;
+otherwise groups of lines are transposed into a small buffer so the lifting vectorizes. */
 template <typename Real> static void
-LiftPlaneX(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
+LiftPlaneX(bool Forward, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
 {
   int N = n3.X;
-  if (RowEO_ && Sx == 1 && Kind == wavelet_kind::Cdf97 && N >= 2 && N >= MinLiftLen_)
+  if (Sx == 1 && N >= 2)
   {
     static thread_local std::vector<Real> EOBuf;
     if (i64(EOBuf.size()) < i64(N) + 2)
@@ -473,7 +406,7 @@ LiftPlaneX(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, 
     for (int L = Nl; L < Lanes; ++L) // unused lanes: keep them finite (no NaN/denormal slowdowns)
       for (int I = 0; I < N; ++I)
         T[I * Lanes + L] = 0;
-    LiftLines(Forward, Kind, T, N, Lanes, Lanes, 1);
+    LiftLines(Forward, T, N, Lanes, Lanes, 1);
     for (int L = 0; L < Nl; ++L)
       for (int I = 0; I < N; ++I)
         P[L * Sy + I * Sx] = T[I * Lanes + L];
@@ -481,17 +414,17 @@ LiftPlaneX(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, 
 }
 
 
-static int ZChunkBytes_ = []() { const char* E = getenv("IDX2_ZCHUNK"); return E ? atoi(E) : 32768; }();
+static constexpr int ZChunkBytes_ = 32768; // rows of a plane lifted together along Z
 
 
 /* Lines along Y of one Z plane of the lattice, vector over X (tiles of X keep the working set in
 cache) */
 template <typename Real> static void
-LiftPlaneY(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
+LiftPlaneY(bool Forward, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
 {
   const int Tile = TileYZ_;
   for (int X0 = 0; X0 < n3.X; X0 += Tile)
-    LiftLines(Forward, Kind, Plane + X0 * Sx, n3.Y, Sy, Min(Tile, n3.X - X0), Sx);
+    LiftLines(Forward, Plane + X0 * Sx, n3.Y, Sy, Min(Tile, n3.X - X0), Sx);
 }
 
 
@@ -499,7 +432,7 @@ LiftPlaneY(bool Forward, wavelet_kind Kind, Real* Plane, const v3i& n3, i64 Sx, 
 cache for its second axis: one sweep over memory and one parallel region instead of two (the
 result is the same as two LiftAxis calls) */
 template <typename Real> static void
-LiftAxesXY(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& Valid3, int S)
+LiftAxesXY(bool Forward, Real* Base, const v3i& N3, const v3i& Valid3, int S)
 {
   v3i n3((Valid3.X + S - 1) / S, (Valid3.Y + S - 1) / S, (Valid3.Z + S - 1) / S);
   i64 Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
@@ -509,24 +442,21 @@ LiftAxesXY(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i
     Real* Plane = Base + Z * Sz;
     if (Forward)
     {
-      LiftPlaneX(true, Kind, Plane, n3, Sx, Sy);
-      LiftPlaneY(true, Kind, Plane, n3, Sx, Sy);
+      LiftPlaneX(true, Plane, n3, Sx, Sy);
+      LiftPlaneY(true, Plane, n3, Sx, Sy);
     }
     else
     {
-      LiftPlaneY(false, Kind, Plane, n3, Sx, Sy);
-      LiftPlaneX(false, Kind, Plane, n3, Sx, Sy);
+      LiftPlaneY(false, Plane, n3, Sx, Sy);
+      LiftPlaneX(false, Plane, n3, Sx, Sy);
     }
   }
 }
 
 
-static bool FuseXY_ = []() { const char* E = getenv("IDX2_FUSE_XY"); return E ? atoi(E) != 0 : true; }();
-
-
 /* Lift along axis D, on the lattice with stride S, restricted to the valid region */
 template <typename Real> static void
-LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& Valid3, int S, int D)
+LiftAxis(bool Forward, Real* Base, const v3i& N3, const v3i& Valid3, int S, int D)
 {
   v3i n3((Valid3.X + S - 1) / S, (Valid3.Y + S - 1) / S, (Valid3.Z + S - 1) / S);
   i64 Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
@@ -534,15 +464,15 @@ LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& 
   {
 #pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
     for (int Z = 0; Z < n3.Z; ++Z)
-      LiftPlaneX(Forward, Kind, Base + Z * Sz, n3, Sx, Sy);
+      LiftPlaneX(Forward, Base + Z * Sz, n3, Sx, Sy);
   }
   else if (D == 1)
   {
 #pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
     for (int Z = 0; Z < n3.Z; ++Z)
-      LiftPlaneY(Forward, Kind, Base + Z * Sz, n3, Sx, Sy);
+      LiftPlaneY(Forward, Base + Z * Sz, n3, Sx, Sy);
   }
-  else if (ZChunkBytes_ > 0 && Sx == 1 && n3.X == N3.X)
+  else if (Sx == 1 && n3.X == N3.X)
   { // lines along Z, vector over whole X rows: a chunk of consecutive rows of a plane is contiguous,
     // so every lifting step streams long runs of memory (short runs one plane apart thrash DRAM
     // banks when planes are a power of two bytes apart)
@@ -552,7 +482,7 @@ LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& 
     for (int C = 0; C < NC; ++C)
     {
       int Y0 = C * Ky, Y1 = Min(n3.Y, Y0 + Ky);
-      LiftLines(Forward, Kind, Base + Y0 * Sy, n3.Z, Sz, (Y1 - Y0) * n3.X, 1);
+      LiftLines(Forward, Base + Y0 * Sy, n3.Z, Sz, (Y1 - Y0) * n3.X, 1);
     }
   }
   else
@@ -561,13 +491,13 @@ LiftAxis(bool Forward, wavelet_kind Kind, Real* Base, const v3i& N3, const v3i& 
 #pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Y > 1)
     for (int Y = 0; Y < n3.Y; ++Y)
       for (int X0 = 0; X0 < n3.X; X0 += Tile)
-        LiftLines(Forward, Kind, Base + Y * Sy + X0 * Sx, n3.Z, Sz, Min(Tile, n3.X - X0), Sx);
+        LiftLines(Forward, Base + Y * Sy + X0 * Sx, n3.Z, Sz, Min(Tile, n3.X - X0), Sx);
   }
 }
 
 
 template <typename Real> static void
-ForwardBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+ForwardBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 {
   v3i N3 = Dims(*Vol);
   Real* Base = (Real*)Vol->Buffer.Data;
@@ -575,34 +505,34 @@ ForwardBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind
   {
     int S = 1 << K;
     bool DoX = N3.X > 1 && (AxisMask & 1), DoY = N3.Y > 1 && (AxisMask & 2);
-    if (DoX && DoY && FuseXY_)
-      LiftAxesXY(true, Kind, Base, N3, Valid3, S);
+    if (DoX && DoY)
+      LiftAxesXY(true, Base, N3, Valid3, S);
     else
     {
       if (DoX)
-        LiftAxis(true, Kind, Base, N3, Valid3, S, 0);
+        LiftAxis(true, Base, N3, Valid3, S, 0);
       if (DoY)
-        LiftAxis(true, Kind, Base, N3, Valid3, S, 1);
+        LiftAxis(true, Base, N3, Valid3, S, 1);
     }
     if (N3.Z > 1 && (AxisMask & 4))
-      LiftAxis(true, Kind, Base, N3, Valid3, S, 2);
+      LiftAxis(true, Base, N3, Valid3, S, 2);
   }
 }
 
 
 void
-ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 {
   idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
   if (Vol->Type == dtype::float32)
-    ForwardBrickLiftT<f32>(Vol, Valid3, NPasses, Kind, AxisMask);
+    ForwardBrickLiftT<f32>(Vol, Valid3, NPasses, AxisMask);
   else
-    ForwardBrickLiftT<f64>(Vol, Valid3, NPasses, Kind, AxisMask);
+    ForwardBrickLiftT<f64>(Vol, Valid3, NPasses, AxisMask);
 }
 
 
 template <typename Real> static void
-InverseBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+InverseBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 {
   v3i N3 = Dims(*Vol);
   Real* Base = (Real*)Vol->Buffer.Data;
@@ -610,29 +540,29 @@ InverseBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind
   {
     int S = 1 << K;
     if (N3.Z > 1 && (AxisMask & 4))
-      LiftAxis(false, Kind, Base, N3, Valid3, S, 2);
+      LiftAxis(false, Base, N3, Valid3, S, 2);
     bool DoX = N3.X > 1 && (AxisMask & 1), DoY = N3.Y > 1 && (AxisMask & 2);
-    if (DoX && DoY && FuseXY_)
-      LiftAxesXY(false, Kind, Base, N3, Valid3, S);
+    if (DoX && DoY)
+      LiftAxesXY(false, Base, N3, Valid3, S);
     else
     {
       if (DoY)
-        LiftAxis(false, Kind, Base, N3, Valid3, S, 1);
+        LiftAxis(false, Base, N3, Valid3, S, 1);
       if (DoX)
-        LiftAxis(false, Kind, Base, N3, Valid3, S, 0);
+        LiftAxis(false, Base, N3, Valid3, S, 0);
     }
   }
 }
 
 
 void
-InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, wavelet_kind Kind, int AxisMask)
+InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 {
   idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
   if (Vol->Type == dtype::float32)
-    InverseBrickLiftT<f32>(Vol, Valid3, NPasses, Kind, AxisMask);
+    InverseBrickLiftT<f32>(Vol, Valid3, NPasses, AxisMask);
   else
-    InverseBrickLiftT<f64>(Vol, Valid3, NPasses, Kind, AxisMask);
+    InverseBrickLiftT<f64>(Vol, Valid3, NPasses, AxisMask);
 }
 
 
@@ -645,12 +575,12 @@ static constexpr int ExactNormDepth_ = 11;
 
 struct basis_norm_table
 {
-  f64 Norms[2][2][MaxNormDepth_ + 1]; // [kind][high][depth]
+  f64 Norms[2][MaxNormDepth_ + 1]; // [high][depth]
 };
 
 
 static f64
-ComputeNorm(wavelet_kind Kind, int Depth, bool High)
+ComputeNorm(int Depth, bool High)
 {
   int N = 1 << (Depth + 5);
   array<f64> X;
@@ -661,7 +591,7 @@ ComputeNorm(wavelet_kind Kind, int Depth, bool High)
   for (int K = Depth - 1; K >= 0; --K)
   {
     int S = 1 << K;
-    LiftLines(false, Kind, Begin(X), N / S, S, 1, 1);
+    LiftLines(false, Begin(X), N / S, S, 1, 1);
   }
   f64 Sum = 0;
   for (int I = 0; I < N; ++I)
@@ -677,17 +607,14 @@ GetNormTable()
   static const basis_norm_table Table = []()
   {
     basis_norm_table T = {};
-    for (int Kd = 0; Kd < 2; ++Kd)
+    for (int H = 0; H < 2; ++H)
     {
-      for (int H = 0; H < 2; ++H)
-      {
-        T.Norms[Kd][H][0] = 1;
-        for (int Dp = 1; Dp <= ExactNormDepth_; ++Dp)
-          T.Norms[Kd][H][Dp] = ComputeNorm(wavelet_kind(Kd), Dp, H == 1);
-        f64 Ratio = T.Norms[Kd][H][ExactNormDepth_] / T.Norms[Kd][H][ExactNormDepth_ - 1];
-        for (int Dp = ExactNormDepth_ + 1; Dp <= MaxNormDepth_; ++Dp)
-          T.Norms[Kd][H][Dp] = T.Norms[Kd][H][Dp - 1] * Ratio;
-      }
+      T.Norms[H][0] = 1;
+      for (int Dp = 1; Dp <= ExactNormDepth_; ++Dp)
+        T.Norms[H][Dp] = ComputeNorm(Dp, H == 1);
+      f64 Ratio = T.Norms[H][ExactNormDepth_] / T.Norms[H][ExactNormDepth_ - 1];
+      for (int Dp = ExactNormDepth_ + 1; Dp <= MaxNormDepth_; ++Dp)
+        T.Norms[H][Dp] = T.Norms[H][Dp - 1] * Ratio;
     }
     return T;
   }();
@@ -696,39 +623,23 @@ GetNormTable()
 
 
 f64
-BasisNorm(wavelet_kind Kind, int Depth, bool High)
+BasisNorm(int Depth, bool High)
 {
   Depth = Min(Max(Depth, 0), MaxNormDepth_);
-  return GetNormTable().Norms[int(Kind)][High ? 1 : 0][Depth];
-}
-
-
-f64
-SubbandWeight(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3)
-{
-  f64 W = 1;
-  for (int D = 0; D < 3; ++D)
-  {
-    if (BrickDims3[D] <= 1)
-      continue;
-    bool High = S.LowHigh3[D] != 0;
-    int Depth = Level + S.Level3Rev[D] + (High ? 1 : 0);
-    W *= BasisNorm(Kind, Depth, High);
-  }
-  return W;
+  return GetNormTable().Norms[High ? 1 : 0][Depth];
 }
 
 
 /* Norms of the synthesis basis functions of every position of a line of N samples transformed with
 D passes (with the boundary extension in use) */
 static const f64*
-GetLineNorms(wavelet_kind Kind, int N, int D)
+GetLineNorms(int N, int D)
 {
   static std::mutex Mutex;
-  static std::map<std::tuple<int, int, int>, std::vector<f64>> Cache;
+  static std::map<std::pair<int, int>, std::vector<f64>> Cache;
   idx2_Assert(N >= 1 && D >= 0 && D < 20);
   std::lock_guard<std::mutex> Lock(Mutex);
-  std::vector<f64>& Out = Cache[std::make_tuple(int(Kind), N, D)];
+  std::vector<f64>& Out = Cache[std::make_pair(N, D)];
   if (Out.empty())
   {
     Out.resize(N);
@@ -739,7 +650,7 @@ GetLineNorms(wavelet_kind Kind, int N, int D)
       for (int Ps = D - 1; Ps >= 0; --Ps)
       {
         int S = 1 << Ps;
-        LiftLines(false, Kind, X.data(), (N + S - 1) / S, S, 1, 1);
+        LiftLines(false, X.data(), (N + S - 1) / S, S, 1, 1);
       }
       f64 Sum = 0;
       for (int I = 0; I < N; ++I)
@@ -752,7 +663,7 @@ GetLineNorms(wavelet_kind Kind, int N, int D)
     norms at a few positions (any difference: all exact). Was O(N^2): ~0.2 s, serial, for N = 3072. */
     const i64 P = i64(1) << D, Mg = i64(64) << D;
     bool Done = false;
-    if (N >= 2 * Mg + 4 * P && !getenv("IDX2_NORMS_EXACT"))
+    if (N >= 2 * Mg + 4 * P)
     {
       for (i64 K = 0; K < Mg + P; ++K)
         Out[K] = Exact(int(K));
@@ -772,12 +683,41 @@ GetLineNorms(wavelet_kind Kind, int N, int D)
 }
 
 
-static const f64* GetMallatNorms(wavelet_kind Kind, int N, int Passes);
+/* Synthesis norms of the separable transform along an axis (N samples, Passes levels), in Mallat order (cached) */
+static const f64*
+GetMallatNorms(int N, int Passes)
+{
+  static std::mutex Mutex;
+  static std::map<std::pair<int, int>, std::vector<f64>> Cache;
+  std::lock_guard<std::mutex> Lock(Mutex);
+  std::vector<f64>& Out = Cache[std::make_pair(N, Passes)];
+  if (Out.empty())
+  {
+    Out.resize(N);
+    f64* W = Out.data();
+    const f64* Nu = GetLineNorms(N, Passes); // (locks the line-norm cache: a different mutex)
+    for (int I = 0; I < N; ++I)
+      W[I] = Nu[I];
+    std::vector<f64> TmpV(N);
+    f64* Tmp = TmpV.data();
+    int E = N;
+    for (int L = 0; L < Passes && E >= 2; ++L)
+    {
+      int H = (E + 1) / 2;
+      for (int I = 0; I < E; ++I)
+        Tmp[I] = W[I];
+      for (int I = 0; I < E; ++I)
+        W[(I & 1) ? H + I / 2 : I / 2] = Tmp[I];
+      E = H;
+    }
+  }
+  return Out.data();
+}
+
 
 void
-SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
-                         const v3i& Origin3, const v3i& LevelDims3, f64* W[3], int SepAxes,
-                         int SepPasses)
+SubbandAxisWeightsGlobal(int Level, const subband& S, const v3i& BrickDims3, const v3i& Origin3,
+                         const v3i& LevelDims3, f64* W[3], int SepAxes, int SepPasses)
 {
   v3i F3 = From(S.Grid), S3 = Strd(S.Grid), D3 = Dims(S.Grid);
   for (int A = 0; A < 3; ++A)
@@ -790,7 +730,7 @@ SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v
     }
     if (SepAxes & (1 << A))
     { // decomposed on its own (1D, global): the norms of that transform
-      const f64* Nu = GetMallatNorms(Kind, LevelDims3[A], SepPasses);
+      const f64* Nu = GetMallatNorms(LevelDims3[A], SepPasses);
       for (int I = 0; I < D3[A]; ++I)
       {
         int K = Origin3[A] + F3[A] + I * S3[A];
@@ -800,10 +740,10 @@ SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v
     }
     bool High = S.LowHigh3[A] != 0;
     int Dp = S.Level3Rev[A] + (High ? 1 : 0);
-    f64 Interior = BasisNorm(Kind, Dp, High);
-    f64 Base = BasisNorm(Kind, Level + Dp, High) / Interior;
+    f64 Interior = BasisNorm(Dp, High);
+    f64 Base = BasisNorm(Level + Dp, High) / Interior;
     int N = LevelDims3[A];
-    const f64* Nu = GetLineNorms(Kind, N, Dp);
+    const f64* Nu = GetLineNorms(N, Dp);
     for (int I = 0; I < D3[A]; ++I)
     {
       int K = Origin3[A] + F3[A] + I * S3[A];
@@ -813,246 +753,9 @@ SubbandAxisWeightsGlobal(wavelet_kind Kind, int Level, const subband& S, const v
 }
 
 
-void
-SubbandAxisWeights(wavelet_kind Kind, int Level, const subband& S, const v3i& BrickDims3,
-                   const v3i& Valid3, f64* W[3])
-{
-  v3i F3 = From(S.Grid), S3 = Strd(S.Grid), D3 = Dims(S.Grid);
-  for (int A = 0; A < 3; ++A)
-  {
-    if (BrickDims3[A] <= 1)
-    {
-      for (int I = 0; I < D3[A]; ++I)
-        W[A][I] = 1;
-      continue;
-    }
-    bool High = S.LowHigh3[A] != 0;
-    int Dp = S.Level3Rev[A] + (High ? 1 : 0);
-    f64 Interior = BasisNorm(Kind, Dp, High);
-    f64 Base = BasisNorm(Kind, Level + Dp, High) / Interior;
-    int N = Valid3[A];
-    const f64* Nu = N >= 1 ? GetLineNorms(Kind, N, Dp) : nullptr;
-    for (int I = 0; I < D3[A]; ++I)
-    {
-      int K = F3[A] + I * S3[A];
-      W[A][I] = Base * ((K < N) ? Nu[K] : Interior);
-    }
-  }
-}
-
-
 /* ------------------------------------------------------------------------------------------------
-Wavelet packets inside a subband
+Separable axes: multi-level 1D lifting of whole lines, in Mallat order
 ------------------------------------------------------------------------------------------------ */
-
-static int PacketMode_ = []() { const char* E = getenv("IDX2_PKT"); return E ? atoi(E) : 0; }();
-static int PacketLevels_ = []() { const char* E = getenv("IDX2_PKT_LEVELS"); return E ? atoi(E) : 1; }();
-
-
-int
-PacketAxes(const subband& S, const v3i& D3)
-{
-  int Mask = 0;
-  for (int A = 0; A < 3; ++A)
-  {
-    if (D3[A] < 8)
-      continue;
-    bool High = S.LowHigh3[A] != 0;
-    if ((High && (PacketMode_ & 2)) || (!High && (PacketMode_ & 1)))
-      Mask |= 1 << A;
-  }
-  return Mask;
-}
-
-
-/* Move the even samples of each line along axis A (within [0, E3[A])) to the front */
-template <typename Real> static void
-Deinterleave(Real* R, const v3i& D3, const v3i& E3, int A, bool Forward)
-{
-  if (A > 0)
-  { /* permute whole X rows (contiguous) */
-    int N = E3[A];
-    int H = (N + 1) / 2;
-    i64 RowLen = E3.X;
-    i64 St = A == 1 ? D3.X : i64(D3.X) * D3.Y;            // stride between rows along A
-    i64 So = A == 1 ? i64(D3.X) * D3.Y : D3.X;            // stride along the other axis
-    int NO = A == 1 ? E3.Z : E3.Y;
-    static thread_local std::vector<Real> RowBuf;
-    if (i64(RowBuf.size()) < i64(N) * RowLen)
-      RowBuf.resize(i64(N) * RowLen);
-#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && NO > 1)
-    for (int O = 0; O < NO; ++O)
-    {
-      static thread_local std::vector<Real> RowBufT;
-      if (i64(RowBufT.size()) < i64(N) * RowLen)
-        RowBufT.resize(i64(N) * RowLen);
-      Real* Tmp = RowBufT.data();
-      Real* L = R + O * So;
-      for (int I = 0; I < N; ++I)
-        memcpy(Tmp + I * RowLen, L + I * St, RowLen * sizeof(Real));
-      for (int I = 0; I < N; ++I)
-      {
-        int J = (I & 1) ? H + I / 2 : I / 2;
-        if (Forward)
-          memcpy(L + J * St, Tmp + I * RowLen, RowLen * sizeof(Real));
-        else
-          memcpy(L + I * St, Tmp + J * RowLen, RowLen * sizeof(Real));
-      }
-    }
-    return;
-  }
-  static thread_local std::vector<Real> TmpBuf;
-  if (i64(TmpBuf.size()) < E3[A])
-    TmpBuf.resize(E3[A]);
-  Real* Tmp = TmpBuf.data();
-  int N = E3[A];
-  int H = (N + 1) / 2;
-  i64 St = A == 0 ? 1 : A == 1 ? D3.X : i64(D3.X) * D3.Y;
-  int B = A == 0 ? 1 : 0, C = A == 2 ? 1 : 2; // the two other axes
-  i64 Sb = B == 0 ? 1 : B == 1 ? D3.X : i64(D3.X) * D3.Y;
-  i64 Sc = C == 0 ? 1 : C == 1 ? D3.X : i64(D3.X) * D3.Y;
-  for (int K = 0; K < E3[C]; ++K)
-    for (int J = 0; J < E3[B]; ++J)
-    {
-      Real* L = R + J * Sb + K * Sc;
-      for (int I = 0; I < N; ++I)
-        Tmp[I] = L[I * St];
-      if (Forward)
-      {
-        for (int I = 0; I < N; ++I)
-          L[((I & 1) ? H + I / 2 : I / 2) * St] = Tmp[I];
-      }
-      else
-      {
-        for (int I = 0; I < N; ++I)
-          L[I * St] = Tmp[(I & 1) ? H + I / 2 : I / 2];
-      }
-    }
-}
-
-
-/* Lift the lines along axis A within the box [0, E3) of a raster array of dims D3 */
-template <typename Real> static void
-LiftBox(bool Forward, wavelet_kind Kind, Real* R, const v3i& D3, const v3i& E3, int A)
-{
-  i64 Sx = 1, Sy = D3.X, Sz = i64(D3.X) * D3.Y;
-  constexpr int Tile = 64;
-  if (A == 0)
-  {
-#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Z > 1)
-    for (int Z = 0; Z < E3.Z; ++Z)
-      LiftLines(Forward, Kind, R + Z * Sz, E3.X, Sx, E3.Y, Sy);
-  }
-  else if (A == 1)
-  {
-#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Z > 1)
-    for (int Z = 0; Z < E3.Z; ++Z)
-      for (int X0 = 0; X0 < E3.X; X0 += Tile)
-        LiftLines(Forward, Kind, R + Z * Sz + X0, E3.Y, Sy, Min(Tile, E3.X - X0), Sx);
-  }
-  else
-  {
-#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && E3.Y > 1)
-    for (int Y = 0; Y < E3.Y; ++Y)
-      for (int X0 = 0; X0 < E3.X; X0 += Tile)
-        LiftLines(Forward, Kind, R + Y * Sy + X0, E3.Z, Sz, Min(Tile, E3.X - X0), Sx);
-  }
-}
-
-
-/* Synthesis norms of the packet transform along one axis, in Mallat (deinterleaved) order */
-static void
-PacketAxisNorms(wavelet_kind Kind, int N, int Levels, f64* W)
-{
-  const f64* Nu = GetLineNorms(Kind, N, Levels);
-  for (int I = 0; I < N; ++I)
-    W[I] = Nu[I];
-  std::vector<f64> TmpV(N);
-  f64* Tmp = TmpV.data();
-  int E = N;
-  for (int L = 0; L < Levels && E >= 2; ++L)
-  {
-    int H = (E + 1) / 2;
-    for (int I = 0; I < E; ++I)
-      Tmp[I] = W[I];
-    for (int I = 0; I < E; ++I)
-      W[(I & 1) ? H + I / 2 : I / 2] = Tmp[I];
-    E = H;
-  }
-}
-
-
-void
-PacketTransform(bool Forward, wavelet_kind Kind, f64* R, const v3i& D3, const v3i& V3, int AxisMask)
-{
-  if (!AxisMask)
-    return;
-  int Levels = PacketLevels_;
-  f64 Wn[3][256];
-  for (int A = 0; A < 3; ++A)
-    if (AxisMask & (1 << A))
-      PacketAxisNorms(Kind, Max(V3[A], 1), Levels, Wn[A]);
-  i64 Sy = D3.X, Sz = i64(D3.X) * D3.Y;
-  auto ApplyNorms = [&](bool Multiply)
-  {
-    for (int Z = 0; Z < V3.Z; ++Z)
-      for (int Y = 0; Y < V3.Y; ++Y)
-        for (int X = 0; X < V3.X; ++X)
-        {
-          f64 W = 1;
-          if (AxisMask & 1)
-            W *= Wn[0][X];
-          if (AxisMask & 2)
-            W *= Wn[1][Y];
-          if (AxisMask & 4)
-            W *= Wn[2][Z];
-          f64& V = R[X + Y * Sy + Z * Sz];
-          V = Multiply ? V * W : V / W;
-        }
-  };
-  if (Forward)
-  {
-    v3i E3 = V3;
-    for (int L = 0; L < Levels; ++L)
-    {
-      for (int A = 0; A < 3; ++A)
-      {
-        if (!(AxisMask & (1 << A)) || E3[A] < 2)
-          continue;
-        LiftBox(true, Kind, R, D3, E3, A);
-        Deinterleave(R, D3, E3, A, true);
-      }
-      for (int A = 0; A < 3; ++A)
-        if (AxisMask & (1 << A))
-          E3[A] = (E3[A] + 1) / 2;
-    }
-    ApplyNorms(true);
-  }
-  else
-  {
-    ApplyNorms(false);
-    v3i Ext[16];
-    v3i E3 = V3;
-    for (int L = 0; L < Levels; ++L)
-    {
-      Ext[L] = E3;
-      for (int A = 0; A < 3; ++A)
-        if (AxisMask & (1 << A))
-          E3[A] = (E3[A] + 1) / 2;
-    }
-    for (int L = Levels - 1; L >= 0; --L)
-    {
-      for (int A = 2; A >= 0; --A)
-      {
-        if (!(AxisMask & (1 << A)) || Ext[L][A] < 2)
-          continue;
-        Deinterleave(R, D3, Ext[L], A, false);
-        LiftBox(false, Kind, R, D3, Ext[L], A);
-      }
-    }
-  }
-}
-
 
 /* StepEO for Na lines at once: row K of the even (odd) half of the lines is at E + K * Rs
 (O + K * Rs), with the Na lines contiguous in a row (same arithmetic as StepRow) */
@@ -1061,7 +764,6 @@ StepEOLanes(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, int Parity, f64
 {
   const Real Coef = Real(CoefD);
   const int NE = (N + 1) / 2, NO = N / 2;
-  const int Order = Parity ? ExtOrderPredict_ : ExtOrderUpdate_;
   if (Parity)
   {
     const int NI = Min(NO, NE - 1);
@@ -1078,13 +780,13 @@ StepEOLanes(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, int Parity, f64
       Real* T = O + (NO - 1) * Rs;
       const Real* L = E + (NO - 1) * Rs;
       for (int A = 0; A < Na; ++A)
-        T[A] += Coef * (L[A] + ExtRightS(E + (NE - 1) * Rs + A, Rs, N, Order));
+        T[A] += Coef * (L[A] + ExtRightS(E + (NE - 1) * Rs + A, Rs, N));
     }
   }
   else
   {
     for (int A = 0; A < Na; ++A)
-      E[A] += Coef * (ExtLeftS(O + A, Rs, N, Order) + O[A]);
+      E[A] += Coef * (ExtLeftS(O + A, Rs, N) + O[A]);
     for (int K = 1; K < NO; ++K)
     {
       Real* idx2_Restrict T = E + K * Rs;
@@ -1098,7 +800,7 @@ StepEOLanes(Real* idx2_Restrict E, Real* idx2_Restrict O, int N, int Parity, f64
       Real* T = E + (NE - 1) * Rs;
       const Real* L = O + (NE - 2) * Rs;
       for (int A = 0; A < Na; ++A)
-        T[A] += Coef * (L[A] + ExtRightS(O + (NO - 1) * Rs + A, Rs, N, Order));
+        T[A] += Coef * (L[A] + ExtRightS(O + (NO - 1) * Rs + A, Rs, N));
     }
   }
 }
@@ -1138,8 +840,7 @@ LiftEOLanes(bool Forward, Real* E, Real* O, int N, int Na, i64 Rs)
 
 /* One level of the separable transform along axis A in one sweep (CDF 9/7): forward = lift the lines
 then move the even samples to the front (Mallat order); inverse = the reverse. Tiles of lines are
-copied into a buffer in even/odd order, lifted there, and written back in the output order. Same
-results as LiftBox + Deinterleave. */
+copied into a buffer in even/odd order, lifted there, and written back in the output order. */
 template <typename Real> static void
 LiftDeinterleave(bool Forward, Real* R, const v3i& D3, const v3i& E3, int A)
 {
@@ -1213,14 +914,12 @@ LiftDeinterleave(bool Forward, Real* R, const v3i& D3, const v3i& E3, int A)
 }
 
 
-static bool FuseSep_ = []() { const char* E = getenv("IDX2_FUSE_SEP"); return E ? atoi(E) != 0 : true; }();
-
 
 /* Multi-level 1D lifting along one axis of a whole volume, with the result in Mallat order along that
 axis (the low pass first, then the high-pass bands from coarse to fine), so that every scale is a
 contiguous range of positions */
 template <typename Real> static void
-SeparableLiftT(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind)
+SeparableLiftT(bool Forward, volume* Vol, int Axis, int NPasses)
 {
   v3i D3 = Dims(*Vol);
   Real* R = (Real*)Vol->Buffer.Data;
@@ -1231,68 +930,32 @@ SeparableLiftT(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Ki
     Ext[K] = E3;
     E3[Axis] = (E3[Axis] + 1) / 2;
   }
-  auto Fused = [&](int K) {
-    return FuseSep_ && Kind == wavelet_kind::Cdf97 && Ext[K][Axis] >= MinLiftLen_;
-  };
   if (Forward)
   {
     for (int K = 0; K < NPasses; ++K)
     {
       if (Ext[K][Axis] < 2)
         break;
-      if (Fused(K))
-        LiftDeinterleave(true, R, D3, Ext[K], Axis);
-      else
-      {
-        LiftBox(true, Kind, R, D3, Ext[K], Axis);
-        Deinterleave(R, D3, Ext[K], Axis, true);
-      }
+      LiftDeinterleave(true, R, D3, Ext[K], Axis);
     }
   }
   else
   {
     for (int K = NPasses - 1; K >= 0; --K)
-    {
-      if (Ext[K][Axis] < 2)
-        continue;
-      if (Fused(K))
+      if (Ext[K][Axis] >= 2)
         LiftDeinterleave(false, R, D3, Ext[K], Axis);
-      else
-      {
-        Deinterleave(R, D3, Ext[K], Axis, false);
-        LiftBox(false, Kind, R, D3, Ext[K], Axis);
-      }
-    }
   }
 }
 
 
 void
-SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses, wavelet_kind Kind)
+SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses)
 {
   idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
   if (Vol->Type == dtype::float32)
-    SeparableLiftT<f32>(Forward, Vol, Axis, NPasses, Kind);
+    SeparableLiftT<f32>(Forward, Vol, Axis, NPasses);
   else
-    SeparableLiftT<f64>(Forward, Vol, Axis, NPasses, Kind);
-}
-
-
-/* Synthesis norms of the separable transform along an axis, in Mallat order (cached) */
-static const f64*
-GetMallatNorms(wavelet_kind Kind, int N, int Passes)
-{
-  static std::mutex Mutex;
-  static std::map<std::tuple<int, int, int>, std::vector<f64>> Cache;
-  std::lock_guard<std::mutex> Lock(Mutex);
-  std::vector<f64>& Out = Cache[std::make_tuple(int(Kind), N, Passes)];
-  if (Out.empty())
-  {
-    Out.resize(N);
-    // PacketAxisNorms locks the line-norm cache (a different mutex)
-    PacketAxisNorms(Kind, N, Passes, Out.data());
-  }
-  return Out.data();
+    SeparableLiftT<f64>(Forward, Vol, Axis, NPasses);
 }
 
 
@@ -1517,19 +1180,16 @@ void
 Dealloc(brick_coder_ws* Ws)
 {
   Dealloc(&Ws->Vals);
-  Dealloc(&Ws->Raster);
   Dealloc(&Ws->Mags);
   Dealloc(&Ws->Signs);
   for (int I = 0; I < 10; ++I)
     Dealloc(&Ws->Ors[I]);
-  Dealloc(&Ws->LowPlane);
   for (int I = 0; I < 64; ++I)
   {
     free(Ws->Writers[I].Data);
     Ws->Writers[I] = bit_writer();
   }
 }
-
 
 /* ------------------------------------------------------------------------------------------------
 Octree coder
@@ -1560,95 +1220,6 @@ NodeExists(const tree_ctx& C, int Depth, int Node)
   return X < C.Valid3.X && Y < C.Valid3.Y && Z < C.Valid3.Z;
 }
 
-
-static void EncChildren(tree_ctx& C, int Depth, int Node, int Ps);
-
-static idx2_Inline void
-EncNode(tree_ctx& C, int Depth, int Node, int Ps, bool Implied)
-{
-  u64 Or = C.Ors[Depth][Node];
-  int Sig = Or ? Msb(Or) : -1;
-  int B = Ps;
-  if (Sig < 0)
-  {
-    for (; B >= 0; --B)
-      Put(&C.W[C.Group[B]], 0);
-    return;
-  }
-  for (; B > Sig; --B)
-    Put(&C.W[C.Group[B]], 0);
-  if (!Implied)
-    Put(&C.W[C.Group[Sig]], 1);
-  if (Depth == C.T->Height)
-  {
-    Put(&C.W[C.Group[Sig]], C.Signs[Node]);
-    u64 M = C.Mags[Node];
-    for (B = Sig - 1; B >= 0; --B)
-      Put(&C.W[C.Group[B]], (M >> B) & 1);
-  }
-  else
-  {
-    EncChildren(C, Depth, Node, Sig);
-  }
-}
-
-
-/* Children are leaves: emit their bits plane by plane (same stream contents as calling EncNode on
-each leaf, since within a plane stream the leaves' bits are in leaf order) */
-/* Nibble tables (groups of 4 leaves) for the leaf-level bit-plane coding.
-Decoder: index [significance mask (4)][next 8 bits] -> consumed bits | newly significant << 4 |
-value bits (bit B of each magnitude) << 8 | signs of the newly significant << 12.
-Encoder: index [newly (4) | value bits (4) << 4 | signs (4) << 8] -> bits | count << 8. */
-struct leaf_tables
-{
-  u16 Dec[16][256];
-  u16 Enc[4096];
-};
-
-static const leaf_tables&
-GetLeafTables()
-{
-  static const leaf_tables* Tables = []()
-  {
-    leaf_tables* T = new leaf_tables;
-    for (int Sg = 0; Sg < 16; ++Sg)
-      for (int W = 0; W < 256; ++W)
-      {
-        int Pos = 0, Newly = 0, Vb = 0, Sn = 0;
-        for (int K = 0; K < 4; ++K)
-        {
-          int Bit = (W >> Pos++) & 1;
-          if ((Sg >> K) & 1)
-          {
-            Vb |= Bit << K;
-          }
-          else if (Bit)
-          {
-            Newly |= 1 << K;
-            Vb |= 1 << K;
-            Sn |= ((W >> Pos++) & 1) << K;
-          }
-        }
-        T->Dec[Sg][W] = u16(Pos | (Newly << 4) | (Vb << 8) | (Sn << 12));
-      }
-    for (int I = 0; I < 4096; ++I)
-    {
-      int Newly = I & 15, Vb = (I >> 4) & 15, Sn = (I >> 8) & 15;
-      int Bits = 0, N = 0;
-      for (int K = 0; K < 4; ++K)
-      {
-        Bits |= ((Vb >> K) & 1) << N++;
-        if ((Newly >> K) & 1)
-          Bits |= ((Sn >> K) & 1) << N++;
-      }
-      T->Enc[I] = u16(Bits | (N << 8));
-    }
-    return T;
-  }();
-  return *Tables;
-}
-
-
 /* Transpose the 8x8 bit matrix held in X (bit j of byte i <-> bit i of byte j) */
 static idx2_Inline u64
 Transpose8x8(u64 X)
@@ -1662,392 +1233,22 @@ Transpose8x8(u64 X)
   return X;
 }
 
-
-static bool RefineT_ = []() { const char* E = getenv("IDX2_REFINE_T"); return E ? atoi(E) != 0 : true; }();
-
-
-static void
-EncLeafGroup(tree_ctx& C, int Depth, int Node, int Ps)
-{
-  int Nc = C.T->NChildren[Depth];
-  int C0 = Node * Nc;
-  int Idx[8], Ne = 0;
-  for (int I = 0; I < Nc; ++I)
-    if (C.Full || NodeExists(C, Depth + 1, C0 + I))
-      Idx[Ne++] = C0 + I;
-  u64 M[8];
-  u32 SignMask = 0;
-  for (int K = 0; K < Ne; ++K)
-  {
-    M[K] = C.Mags[Idx[K]];
-    SignMask |= u32(C.Signs[Idx[K]]) << K;
-  }
-  /* At plane B, the first bit of every leaf is bit B of its magnitude: a refinement bit if the
-  leaf is already significant, otherwise its significance. A newly significant leaf is followed by
-  its sign. At plane Ps the significance of the last leaf is implied if no earlier leaf is
-  significant (some child must be, since the parent became significant at Ps). */
-  u32 Sig = 0;
-  const u32 EarlierMask = (u32(1) << (Ne - 1)) - 1;
-  const leaf_tables& LeafTabs = GetLeafTables();
-  for (int B = Ps; B >= 0; --B)
-  {
-    u32 BVec = 0;
-    for (int K = 0; K < Ne; ++K)
-      BVec |= u32((M[K] >> B) & 1) << K;
-    u32 Newly = BVec & ~Sig;
-    Sig |= BVec;
-    bit_writer* W = &C.W[C.Group[B]];
-    if (!Newly)
-    {
-      PutBits(W, BVec, Ne);
-      continue;
-    }
-    bool Implied = (B == Ps) && !(BVec & EarlierMask);
-    if (!Implied && (Ne == 8 || Ne == 4))
-    {
-      const u16* Enc = LeafTabs.Enc;
-      u32 E0 = Enc[(Newly & 15) | ((BVec & 15) << 4) | ((SignMask & 15) << 8)];
-      u64 Chunk = E0 & 255;
-      int Nb = E0 >> 8;
-      if (Ne == 8)
-      {
-        u32 E1 = Enc[((Newly >> 4) & 15) | (((BVec >> 4) & 15) << 4) | (((SignMask >> 4) & 15) << 8)];
-        Chunk |= u64(E1 & 255) << Nb;
-        Nb += E1 >> 8;
-      }
-      PutBits(W, Chunk, Nb);
-      continue;
-    }
-    u64 Chunk = 0;
-    int Nb = 0;
-    for (int K = 0; K < Ne; ++K)
-    {
-      if (!(Implied && K == Ne - 1))
-      {
-        Chunk |= u64((BVec >> K) & 1) << Nb;
-        ++Nb;
-      }
-      if ((Newly >> K) & 1)
-      {
-        Chunk |= u64((SignMask >> K) & 1) << Nb;
-        ++Nb;
-      }
-    }
-    PutBits(W, Chunk, Nb);
-  }
-}
-
-
-static void
-EncChildren(tree_ctx& C, int Depth, int Node, int Ps)
-{
-  if (Depth + 1 == C.T->Height)
-  {
-    EncLeafGroup(C, Depth, Node, Ps);
-    return;
-  }
-  int Nc = C.T->NChildren[Depth];
-  int C0 = Node * Nc;
-  int Last = Nc - 1;
-  if (!C.Full)
-  {
-    Last = -1;
-    for (int I = 0; I < Nc; ++I)
-      if (NodeExists(C, Depth + 1, C0 + I))
-        Last = I;
-  }
-  bool AnySig = false;
-  for (int I = 0; I <= Last; ++I)
-  {
-    if (!C.Full && !NodeExists(C, Depth + 1, C0 + I))
-      continue;
-    u64 Or = C.Ors[Depth + 1][C0 + I];
-    bool Implied = (I == Last) && !AnySig;
-    idx2_Assert(!Implied || (Or && Msb(Or) == Ps));
-    EncNode(C, Depth + 1, C0 + I, Ps, Implied);
-    AnySig = AnySig || (Or && Msb(Or) == Ps);
-  }
-}
-
-
-#if defined(IDX2_CODER_STATS)
-/* Bit statistics with candidate contexts, to estimate what adaptive entropy coding would gain.
-Mirrors the bits emitted by EncNode (same order, same implied bits). */
-struct coder_stats
-{
-  u64 Sig[10][4][3][2]; // [depth][min(Ps - B, 3)][min(#earlier siblings significant at >= B, 2)][bit]
-  u64 Sign[3][2];       // [previous significant sibling: none/+/-][bit]
-  u64 Ref[2][2];        // [first refinement][bit]
-  u64 Implied = 0;
-};
-coder_stats CoderStats_ = {};
-
-static void
-StatsNode(tree_ctx& C, int Depth, int Node, int Ps, bool Implied, const int* SibSig, int NSib, int PrevSign)
-{
-  u64 Or = C.Ors[Depth][Node];
-  int Sig = Or ? Msb(Or) : -1;
-  int Lo = Sig < 0 ? 0 : Sig;
-  for (int B = Ps; B >= Lo; --B)
-  {
-    int Bit = (B == Sig);
-    if (Implied && B == Ps)
-    {
-      ++CoderStats_.Implied;
-      continue;
-    }
-    int NS = 0;
-    for (int K = 0; K < NSib; ++K)
-      NS += SibSig[K] >= B;
-    ++CoderStats_.Sig[Depth][Min(Ps - B, 3)][Min(NS, 2)][Bit];
-  }
-  if (Sig < 0)
-    return;
-  if (Depth == C.T->Height)
-  {
-    ++CoderStats_.Sign[PrevSign][C.Signs[Node]];
-    for (int B = Sig - 1; B >= 0; --B)
-      ++CoderStats_.Ref[B == Sig - 1][(C.Mags[Node] >> B) & 1];
-    return;
-  }
-  int Nc = C.T->NChildren[Depth];
-  int C0 = Node * Nc;
-  int Last = -1;
-  for (int I = 0; I < Nc; ++I)
-    if (NodeExists(C, Depth + 1, C0 + I))
-      Last = I;
-  bool AnySig = false;
-  int Sibs[8], NS = 0, PS = 0;
-  for (int I = 0; I <= Last; ++I)
-  {
-    if (!NodeExists(C, Depth + 1, C0 + I))
-      continue;
-    u64 COr = C.Ors[Depth + 1][C0 + I];
-    int CSig = COr ? Msb(COr) : -1;
-    bool CImplied = (I == Last) && !AnySig;
-    StatsNode(C, Depth + 1, C0 + I, Sig, CImplied, Sibs, NS, PS);
-    Sibs[NS++] = CSig;
-    if (CSig >= 0 && Depth + 1 == C.T->Height)
-      PS = C.Signs[C0 + I] ? 2 : 1;
-    AnySig = AnySig || (CSig == Sig);
-  }
-}
-
-static f64
-Entropy2(u64 N0, u64 N1)
-{
-  f64 N = f64(N0 + N1);
-  if (N0 == 0 || N1 == 0)
-    return 0;
-  f64 P = N0 / N;
-  return -N * (P * log2(P) + (1 - P) * log2(1 - P));
-}
-
-void
-PrintCoderStats()
-{
-  const coder_stats& S = CoderStats_;
-  f64 RawSig = 0, HSig = 0, HSigDepth = 0;
-  for (int D = 0; D < 10; ++D)
-  {
-    u64 D0 = 0, D1 = 0;
-    for (int A = 0; A < 4; ++A)
-      for (int B = 0; B < 3; ++B)
-      {
-        RawSig += f64(S.Sig[D][A][B][0] + S.Sig[D][A][B][1]);
-        HSig += Entropy2(S.Sig[D][A][B][0], S.Sig[D][A][B][1]);
-        D0 += S.Sig[D][A][B][0];
-        D1 += S.Sig[D][A][B][1];
-      }
-    HSigDepth += Entropy2(D0, D1);
-    if (D0 + D1)
-      printf("stats: depth %d sig bits %llu p1 %.3f\n", D, (unsigned long long)(D0 + D1), f64(D1) / (D0 + D1));
-  }
-  f64 RawSign = f64(S.Sign[0][0] + S.Sign[0][1] + S.Sign[1][0] + S.Sign[1][1] + S.Sign[2][0] + S.Sign[2][1]);
-  f64 HSign = Entropy2(S.Sign[0][0], S.Sign[0][1]) + Entropy2(S.Sign[1][0], S.Sign[1][1]) + Entropy2(S.Sign[2][0], S.Sign[2][1]);
-  f64 RawRef = f64(S.Ref[0][0] + S.Ref[0][1] + S.Ref[1][0] + S.Ref[1][1]);
-  f64 HRef = Entropy2(S.Ref[0][0], S.Ref[0][1]) + Entropy2(S.Ref[1][0], S.Ref[1][1]);
-  f64 Raw = RawSig + RawSign + RawRef;
-  printf("stats: raw bits sig %.0f (%.1f%%) sign %.0f (%.1f%%) ref %.0f (%.1f%%) implied %llu\n", RawSig,
-         100 * RawSig / Raw, RawSign, 100 * RawSign / Raw, RawRef, 100 * RawRef / Raw,
-         (unsigned long long)S.Implied);
-  printf("stats: ideal sig (depth ctx) %.0f (full ctx) %.0f; sign %.0f; ref %.0f; total %.0f vs raw %.0f (%.1f%% saved)\n",
-         HSigDepth, HSig, HSign, HRef, HSig + HSign + HRef, Raw, 100 * (1 - (HSig + HSign + HRef) / Raw));
-}
-#else
-void
-PrintCoderStats()
-{
-}
-#endif
-
-
-extern u64 SigDbg_[6];
-void
-PrintSigDebug()
-{
-  if (getenv("IDX2_SIG_DEBUG"))
-    printf("sigdbg: coded %llu masks %llu bits | escaped %llu masks %llu bits | raw %llu masks %llu bits\n",
-           (unsigned long long)SigDbg_[0], (unsigned long long)SigDbg_[1], (unsigned long long)SigDbg_[2],
-           (unsigned long long)SigDbg_[3], (unsigned long long)SigDbg_[4], (unsigned long long)SigDbg_[5]);
-}
-
-
-/* Measurement (IDX2_SIG_STATS=<file>, 1 thread): histograms of the coded decisions with candidate contexts,
-written at exit, for the entropy-coding study (bench/sig_study.py). The contexts only use what a decoder
-working plane by plane knows: the planes of every sibling above the current plane, and the decisions of the
-earlier siblings at the current plane.
-B hc r ps ns na last bit n : significance decision of a child (height hc above the leaves) at plane B,
-  r = Ps - B (planes since the parent became significant), ps = Ps (parent plane above the cut),
-  ns / na = earlier siblings significant at >= B / all siblings significant above B (clipped 3)
-J hc r ncand mask psb lv smp n : the same decisions of one node's candidates at one plane as a joint mask
-  (lv: level of the unit, smp: whether the unit is in the 1/8 sample of bricks, see SetSigStatsUnit)
-S prev bit n               : sign of a newly significant leaf (prev: sign of the group's last new leaf, 0 none)
-R d q bit n                : refinement bit d planes below the leaf's top (clipped 3), q = Ps - leaf plane */
-struct sig_stats
-{
-  std::map<u64, u64> B, J, S, R;
-  u64 Implied = 0;
-  FILE* Fp = nullptr;
-  ~sig_stats()
-  {
-    if (!Fp)
-      return;
-    for (auto& [K, N] : B)
-      fprintf(Fp, "B %d %d %d %d %d %d %d %llu\n", int(K & 7), int((K >> 3) & 15), int((K >> 7) & 63),
-              int((K >> 13) & 3), int((K >> 15) & 3), int((K >> 17) & 1), int((K >> 18) & 1), (unsigned long long)N);
-    for (auto& [K, N] : J)
-      fprintf(Fp, "J %d %d %d %d %d %d %d %llu\n", int(K & 7), int((K >> 3) & 7), int((K >> 6) & 15),
-              int((K >> 10) & 255), int((K >> 18) & 7), int((K >> 22) & 31), int((K >> 21) & 1), (unsigned long long)N);
-    for (auto& [K, N] : S)
-      fprintf(Fp, "S %d %d %llu\n", int(K & 3), int((K >> 2) & 1), (unsigned long long)N);
-    for (auto& [K, N] : R)
-      fprintf(Fp, "R %d %d %d %llu\n", int(K & 3), int((K >> 2) & 3), int((K >> 4) & 1), (unsigned long long)N);
-    fprintf(Fp, "I %llu\n", (unsigned long long)Implied);
-    fclose(Fp);
-  }
-};
-
-static sig_stats* SigStats_ = []() -> sig_stats* {
-  const char* E = getenv("IDX2_SIG_STATS");
-  if (!E)
-    return nullptr;
-  static sig_stats S;
-  S.Fp = fopen(E, "w");
-  return S.Fp ? &S : nullptr;
-}();
-
-
-static thread_local u64 SigStatsTag_ = 0; // level << 1 | sample
-
-void
-SetSigStatsUnit(int Level, u64 Brick)
-{
-  SigStatsTag_ = (u64(Level) << 1) | u64(((Brick * 0x9E3779B97F4A7C15ull) >> 61) == 0);
-}
-
-
 static idx2_Inline int
 PlaneBucket(int Ep)
 {
   return Ep <= 2 ? Ep : Ep <= 4 ? 3 : Ep <= 7 ? 4 : 5;
 }
 
-
-/* node (Depth, Node) is significant from plane Ps (relative to the cut) */
-static void
-SigStatsNode(const tree_ctx& C, int Depth, int Node, int Ps)
-{
-  sig_stats& St = *SigStats_;
-  const subband_tree& T = *C.T;
-  int Nc = T.NChildren[Depth];
-  int C0 = Node * Nc;
-  int Ch[8], Pl[8], Ne = 0;
-  for (int I = 0; I < Nc; ++I)
-    if (C.Full || NodeExists(C, Depth + 1, C0 + I))
-    {
-      Ch[Ne] = C0 + I;
-      u64 Or = C.Ors[Depth + 1][C0 + I];
-      Pl[Ne] = Or ? Msb(Or) : -1;
-      ++Ne;
-    }
-  const bool Leaves = Depth + 1 == T.Height;
-  const u64 Hc = u64(Min(T.Height - (Depth + 1), 7));
-  bool AnyAtPs = false;
-  for (int K = 0; K + 1 < Ne; ++K)
-    AnyAtPs = AnyAtPs || Pl[K] == Ps;
-  int LastSign = 0;
-  for (int B = Ps; B >= 0; --B)
-  {
-    const u64 R = u64(Min(Ps - B, 15)), Pc = u64(Min(Ps, 63));
-    int Na = 0;
-    for (int K = 0; K < Ne; ++K)
-      Na += Pl[K] > B;
-    u32 Mask = 0;
-    int NCand = 0;
-    int NsB = 0; // earlier siblings significant at >= B
-    for (int K = 0; K < Ne; ++K)
-    {
-      if (Pl[K] > B)
-      {
-        ++NsB;
-        continue;
-      }
-      const bool Bit = Pl[K] == B;
-      Mask |= u32(Bit) << NCand;
-      ++NCand;
-      const bool Implied = B == Ps && K == Ne - 1 && !AnyAtPs;
-      if (Implied)
-        ++St.Implied;
-      else
-      {
-        u64 Key = Hc | (R << 3) | (Pc << 7) | (u64(Min(NsB, 3)) << 13) | (u64(Min(Na, 3)) << 15) |
-                  (u64(K == Ne - 1) << 17) | (u64(Bit) << 18);
-        ++St.B[Key];
-      }
-      if (Bit)
-      {
-        ++NsB;
-        if (Leaves)
-        {
-          int Sg = C.Signs[Ch[K]];
-          ++St.S[u64(LastSign) | (u64(Sg) << 2)];
-          LastSign = Sg ? 2 : 1;
-        }
-      }
-    }
-    if (NCand > 0)
-    {
-      u64 Key = Hc | (u64(Min(Ps - B, 7)) << 3) | (u64(NCand) << 6) | (u64(Mask) << 10) | (u64(PlaneBucket(Ps)) << 18) |
-                (SigStatsTag_ << 21);
-      ++St.J[Key];
-    }
-  }
-  for (int K = 0; K < Ne; ++K)
-  {
-    if (Pl[K] < 0)
-      continue;
-    if (Leaves)
-    {
-      u64 M = C.Mags[Ch[K]];
-      for (int B = Pl[K] - 1; B >= 0; --B)
-        ++St.R[u64(Min(Pl[K] - 1 - B, 3)) | (u64(Min(Ps - Pl[K], 3)) << 2) | (((M >> B) & 1) << 4)];
-    }
-    else
-      SigStatsNode(C, Depth + 1, Ch[K], Pl[K]);
-  }
-}
-
-
 /* ------------------------------------------------------------------------------------------------
-Joint significance coding (v1.2): for every significant internal node (plane Ps), the decisions of its children
+Joint significance coding: for every significant internal node (plane Ps), the decisions of its children
 at each plane B = Ps .. cut form one symbol: the mask of the candidates (the existing children not significant
 above B) that become significant at B. All the masks of a node come first (each in the stream of its plane), then
 the children's subtrees, in order. Leaf groups: per plane, the mask of the candidates, then the signs of the
 newly significant leaves, then the refinement bits (bit B) of the leaves significant above B. Context of a
 mask: the children's height above the leaves (<= 7), Ps - B (<= 7), the number of candidates, the bucket of Ps.
 A mask is coded with the context's static Huffman code (sig_model) or raw (the last candidate is implied at B = Ps
-when no earlier one is set). The streams of each plane keep the property that a decoder stopping at any plane
+when no earlier one is set). Leaf groups: the symbol at Ps - 1 also holds the first refinement bits of the leaves
+significant at Ps (joint first refinement). The streams of each plane keep the property that a decoder stopping at any plane
 reads exactly the bits of the planes above (precision progressive).
 ------------------------------------------------------------------------------------------------ */
 #if defined(_MSC_VER)
@@ -2076,53 +1277,22 @@ Tzcnt(u32 V)
 }
 #endif
 
-
-/* IDX2_SIG_SIGNS=0: signs never coded (not counted, so no sign context gets codes) */
-static bool SigSigns_ = !(getenv("IDX2_SIG_SIGNS") && atoi(getenv("IDX2_SIG_SIGNS")) == 0);
-/* IDX2_SIG_JREF=0: no joint first refinement symbols in new models */
-static bool SigJointRef_ = !(getenv("IDX2_SIG_JREF") && atoi(getenv("IDX2_SIG_JREF")) == 0);
-
-bool
-SigJointRefEnabled()
-{
-  return SigJointRef_;
-}
-
-/* (debug, IDX2_SIG_DEBUG, 1 thread) masks and bits coded with codes / escaped / raw */
-static bool SigDebug_ = getenv("IDX2_SIG_DEBUG") != nullptr;
-u64 SigDbg_[6] = {};
-
 static idx2_Inline void
-EmitMask(const sig_model* M, bit_writer* W, int Ctx, u32 Mask, int NCand, bool AtPs)
+EmitMask(const sig_model& M, bit_writer* W, int Ctx, u32 Mask, int NCand, bool AtPs)
 {
-  if (M && M->Has[Ctx])
+  if (M.Has[Ctx])
   {
-    const int L = M->Len[Ctx][Mask];
+    const int L = M.Len[Ctx][Mask];
     if (L)
     {
-      if (SigDebug_)
-      {
-        ++SigDbg_[0];
-        SigDbg_[1] += L;
-      }
-      PutBits(W, M->Code[Ctx][Mask], L);
+      PutBits(W, M.Code[Ctx][Mask], L);
       return;
     }
-    if (SigDebug_)
-    {
-      ++SigDbg_[2];
-      SigDbg_[3] += M->Len[Ctx][SigEsc] + NCand;
-    }
-    PutBits(W, M->Code[Ctx][SigEsc], M->Len[Ctx][SigEsc]);
+    PutBits(W, M.Code[Ctx][SigEsc], M.Len[Ctx][SigEsc]);
     PutBits(W, Mask, NCand);
     return;
   }
   const u32 Low = Mask & ((1u << (NCand - 1)) - 1);
-  if (SigDebug_)
-  {
-    ++SigDbg_[4];
-    SigDbg_[5] += (AtPs && !Low) ? NCand - 1 : NCand;
-  }
   if (AtPs && !Low)
     PutBits(W, 0, NCand - 1); // the last candidate is implied
   else
@@ -2131,11 +1301,11 @@ EmitMask(const sig_model* M, bit_writer* W, int Ctx, u32 Mask, int NCand, bool A
 
 
 static idx2_Inline u32
-ReadMask(const sig_model* M, bit_reader* R, int Ctx, int NCand, bool AtPs)
+ReadMask(const sig_model& M, bit_reader* R, int Ctx, int NCand, bool AtPs)
 {
-  if (M && M->Has[Ctx])
+  if (M.Has[Ctx])
   {
-    const u32 E = M->Tab[M->TabOff[Ctx] + u32(Peek(R, M->MaxLen[Ctx]))];
+    const u32 E = M.Tab[M.TabOff[Ctx] + u32(Peek(R, M.MaxLen[Ctx]))];
     Consume(R, int(E >> 9));
     const u32 Sym = E & 511;
     if (Sym != SigEsc)
@@ -2206,7 +1376,7 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
   const bool Leaves = Depth + 1 == T.Height;
   const int Hc = Min(T.Height - (Depth + 1), 7), Psb = PlaneBucket(Ps);
   const u32 All = (1u << Ne) - 1;
-  const sig_model* M = Sc->Model;
+  const sig_model* M = Sc->Model; // (null when counting)
   /* Pb[B]: the children whose plane mask has bit B (leaves: bit B of the magnitude; internal nodes: the
   children whose significance plane is B) */
   u8 Pb[64];
@@ -2242,12 +1412,10 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
       SignBits |= u32(C.Signs[Ch[K]]) << K;
   int LastSign = 0; // the sign of the group's last leaf that became significant (0: none, 1: +, 2: -)
   u32 Sig = 0; // the children significant above the current plane
-  /* (leaves) joint first refinement at Ps - 1 (counting: decided by the encoder's setting; the model is not built) */
-  const bool JR = Leaves && (Count ? SigJointRef_ : (M && M->JointRef));
   for (int B = Ps; B >= 0; --B)
   {
     const u32 Bv = Pb[B];
-    const bool Joint = JR && B == Ps - 1;
+    const bool Joint = Leaves && B == Ps - 1; // (leaves) joint first refinement at Ps - 1
     if (Sig == All && !Joint)
     {
       if (!Leaves || Count)
@@ -2271,7 +1439,7 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
     {
       ++Sc->Counts->N[Ctx][Mask];
       Sc->Counts->Used[Ctx] = 1;
-      if (Leaves && Newly && SigSigns_)
+      if (Leaves && Newly)
       {
         const int SCtx = SignCtx(Popcnt(Newly), LastSign);
         ++Sc->Counts->N[SCtx][Bt.Compress[Newly][SignBits]];
@@ -2281,14 +1449,14 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
     else
     {
       bit_writer* W = &C.W[C.Group[B]];
-      EmitMask(M, W, Ctx, Mask, Width, B == Ps);
+      EmitMask(*M, W, Ctx, Mask, Width, B == Ps);
       if (Leaves)
       {
         if (Newly)
         {
           const int Nn = Popcnt(Newly);
-          if (M && M->AnySign)
-            EmitMask(M, W, SignCtx(Nn, LastSign), Bt.Compress[Newly][SignBits], Nn, false);
+          if (M->AnySign)
+            EmitMask(*M, W, SignCtx(Nn, LastSign), Bt.Compress[Newly][SignBits], Nn, false);
           else
             PutBits(W, Bt.Compress[Newly][SignBits], Nn);
         }
@@ -2296,7 +1464,7 @@ EncNodeJ(tree_ctx& C, const sig_coder* Sc, int Depth, int Node, int Ps)
           PutBits(W, Bt.Compress[Sig][Bv], Popcnt(Sig));
       }
     }
-    if (Leaves && Newly && (Count || (M && M->AnySign)))
+    if (Leaves && Newly && (Count || M->AnySign))
       LastSign = ((SignBits >> Msb(u32(Newly))) & 1) ? 2 : 1;
     Sig |= Newly;
   }
@@ -2345,21 +1513,21 @@ DecPlaneJ(dec_group& G, int B)
   u32 Mask, Ref = 0;
   if constexpr (Joint)
   {
-    const u32 Sym = ReadMask(G.M, R, RefJCtx(NCand, G.Psb), NCand + Popcnt(G.Sig), false);
+    const u32 Sym = ReadMask(*G.M, R, RefJCtx(NCand, G.Psb), NCand + Popcnt(G.Sig), false);
     Mask = Sym & ((1u << NCand) - 1);
     Ref = Bt.Expand[G.Sig][Sym >> NCand];
   }
   else
-    Mask = ReadMask(G.M, R, SigCtx(G.Hc, Min(G.Ps - B, 7), NCand, G.Psb), NCand, AtPs);
+    Mask = ReadMask(*G.M, R, SigCtx(G.Hc, Min(G.Ps - B, 7), NCand, G.Psb), NCand, AtPs);
   const u32 Newly = Bt.Expand[Cand][Mask];
   if constexpr (Leaves)
   {
     if (Newly)
     {
       const int Nn = Popcnt(Newly);
-      if (G.M && G.M->AnySign)
+      if (G.M->AnySign)
       {
-        G.SignBits |= Bt.Expand[Newly][ReadMask(G.M, R, SignCtx(Nn, G.LastSign), Nn, false)];
+        G.SignBits |= Bt.Expand[Newly][ReadMask(*G.M, R, SignCtx(Nn, G.LastSign), Nn, false)];
         G.LastSign = ((G.SignBits >> Msb(u32(Newly))) & 1) ? 2 : 1;
       }
       else
@@ -2410,7 +1578,7 @@ DecGroupJ(tree_ctx& C, const sig_model* M, int Depth, int Ps, const int* Ch, int
   if (B >= Low)
     DecPlaneJ<Leaves, true, false>(G, B--);
   if constexpr (Leaves)
-    if (B >= Low && M && M->JointRef)
+    if (B >= Low)
       DecPlaneJ<true, false, true>(G, B--);
   for (; B >= Low; --B)
     if (!DecPlaneJ<Leaves, false, false>(G, B))
@@ -2709,8 +1877,7 @@ bool
 TrainSigPrior(const char* Dir, const char* Out)
 {
   /* every dump counts the same (normalized to its total), then scaled to integers. Dumps: the mask contexts, then
-  the joint first refinement contexts (IDX2_SIG_DUMP); the model is written with joint first refinement
-  (version 4: the coder uses it, the signs have no codes). */
+  the joint first refinement contexts (IDX2_SIG_DUMP); the signs have no codes. */
   const int NC = SigNCtx + RefJNCtx;
   std::vector<f64> Sum(size_t(NC) * 257, 0.0);
   std::vector<u32> N(size_t(NC) * 257);
@@ -2756,7 +1923,6 @@ TrainSigPrior(const char* Dir, const char* Out)
   }
   std::unique_ptr<sig_model> Mo(new sig_model());
   BuildSigModel(*Cnt, nullptr, 1e9, Mo.get());
-  Mo->JointRef = true;
   std::vector<u8> Bytes;
   EncodeSigModel12(*Mo, &Bytes, 0);
   FILE* Fp = fopen(Out, "wb");
@@ -2772,15 +1938,9 @@ TrainSigPrior(const char* Dir, const char* Out)
 }
 
 
-/* the significance-coding study of the unified codec's design (bench/uni/study.sh): build with -DIDX2_UNI_STUDY.
-Not in default builds: the hook in EncodeSubbandTree made the encoder's subband coding ~40% slower at low rates. */
-#if defined(IDX2_UNI_STUDY)
-#include "idx2UniStudy.inc"
-#endif
-
 subband_code
-EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc,
-                  f64 Rounding, const sig_coder* Sc)
+EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, int Cut, int Bpc, f64 Rounding,
+                  const sig_coder& Sc)
 {
   subband_code Res;
   const int N = T.NLeaves;
@@ -2836,15 +1996,11 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
     C.Ors[Dp] = Dst;
   }
   idx2_Assert(Msb(C.Ors[0][0]) == P);
-#if defined(IDX2_UNI_STUDY)
-  if (UniStudy_ && !(Sc && Sc->Counts))
-    UniStudyUnit(C, P);
-#endif
 
-  if (Sc && Sc->Counts)
+  if (Sc.Counts)
   { /* count the masks only */
     if (T.Height > 0)
-      EncNodeJ<true>(C, Sc, 0, 0, P);
+      EncNodeJ<true>(C, &Sc, 0, 0, P);
     Res.Empty = false;
     Res.TopAbs = i16(TopAbs);
     Res.CutAbs = i16(CutAbs);
@@ -2873,25 +2029,10 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
     Put(&C.W[C.Group[P]], Signs[0]);
     for (int B = P - 1; B >= 0; --B)
       Put(&C.W[C.Group[B]], (Mags[0] >> B) & 1);
-    if (SigStats_)
-    {
-      ++SigStats_->S[u64(Signs[0]) << 2];
-      for (int B = P - 1; B >= 0; --B)
-        ++SigStats_->R[u64(Min(P - 1 - B, 3)) | (((Mags[0] >> B) & 1) << 4)];
-    }
-  }
-  else if (Sc)
-  {
-    EncNodeJ<false>(C, Sc, 0, 0, P);
   }
   else
   {
-    EncChildren(C, 0, 0, P);
-    if (SigStats_)
-      SigStatsNode(C, 0, 0, P);
-#if defined(IDX2_CODER_STATS)
-    StatsNode(C, 0, 0, P, true, nullptr, 0, 0);
-#endif
+    EncNodeJ<false>(C, &Sc, 0, 0, P);
   }
 
   Res.Empty = false;
@@ -2902,179 +2043,10 @@ EncodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   return Res;
 }
 
-
-static void DecChildren(tree_ctx& C, int Depth, int Node, int Ps);
-
-static idx2_Inline int
-DecNode(tree_ctx& C, int Depth, int Node, int Ps, bool Implied)
-{
-  int Sig = -1;
-  for (int B = Ps; B >= C.Low; --B)
-  {
-    u64 Bit = (Implied && B == Ps) ? 1 : Get(&C.R[C.Group[B]]);
-    if (Bit)
-    {
-      Sig = B;
-      break;
-    }
-  }
-  if (Sig < 0)
-    return -1;
-  if (Depth == C.T->Height)
-  {
-    C.Signs[Node] = u8(Get(&C.R[C.Group[Sig]]));
-    u64 M = u64(1) << Sig;
-    for (int B = Sig - 1; B >= C.Low; --B)
-      M |= Get(&C.R[C.Group[B]]) << B;
-    C.Mags[Node] = M;
-  }
-  else
-  {
-    DecChildren(C, Depth, Node, Sig);
-  }
-  return Sig;
-}
-
-
-static void
-DecLeafGroup(tree_ctx& C, int Depth, int Node, int Ps)
-{
-  int Nc = C.T->NChildren[Depth];
-  int C0 = Node * Nc;
-  int Idx[8], Ne = 0;
-  for (int I = 0; I < Nc; ++I)
-    if (C.Full || NodeExists(C, Depth + 1, C0 + I))
-      Idx[Ne++] = C0 + I;
-  u64 M[8] = {};
-  u32 Sig = 0, SignMask = 0;
-  const u32 All = (u32(1) << Ne) - 1;
-  const leaf_tables& Tabs = GetLeafTables();
-  for (int B = Ps; B >= C.Low; --B)
-  {
-    if (Sig == All && RefineT_)
-    { // every leaf is significant: Ne refinement bits per plane, 8 planes at a time
-      while (B >= C.Low)
-      {
-        int Lo = Max(C.Low, B - 7);
-        u64 X = 0;
-        for (int Pl = B; Pl >= Lo; --Pl)
-        {
-          bit_reader* Rp = &C.R[C.Group[Pl]];
-          X |= Peek(Rp, Ne) << (8 * (Pl - Lo));
-          Consume(Rp, Ne);
-        }
-        X = Transpose8x8(X); // byte K: the bits of leaf K for planes Lo.. Lo + 7
-        for (int K = 0; K < Ne; ++K)
-          M[K] |= ((X >> (8 * K)) & 0xFF) << Lo;
-        B = Lo - 1;
-      }
-      break;
-    }
-    bit_reader* R = &C.R[C.Group[B]];
-    if (B < Ps)
-    {
-      if (Ne == 8 || Ne == 4)
-      { // table-driven: two nibbles of 4 leaves
-        u64 W = Peek(R, 16);
-        u32 E0 = Tabs.Dec[Sig & 15][W & 255];
-        int C0n = E0 & 15;
-        u32 Newly = (E0 >> 4) & 15, Vb = (E0 >> 8) & 15, Sn = E0 >> 12;
-        int Used = C0n;
-        if (Ne == 8)
-        {
-          u32 E1 = Tabs.Dec[(Sig >> 4) & 15][(W >> C0n) & 255];
-          Used += E1 & 15;
-          Newly |= ((E1 >> 4) & 15) << 4;
-          Vb |= ((E1 >> 8) & 15) << 4;
-          Sn |= (E1 >> 12) << 4;
-        }
-        Consume(R, Used);
-        Sig |= Newly;
-        SignMask |= Sn;
-        for (int K = 0; K < Ne; ++K)
-          M[K] |= u64((Vb >> K) & 1) << B;
-        continue;
-      }
-      // fast path: no leaf becomes significant in this plane -> exactly Ne bits
-      u32 W = u32(Peek(R, Ne));
-      if ((W & ~Sig & All) == 0)
-      {
-        Consume(R, Ne);
-        for (int K = 0; K < Ne; ++K)
-          M[K] |= u64((W >> K) & 1) << B;
-        continue;
-      }
-    }
-    bool AnySig = false;
-    for (int K = 0; K < Ne; ++K)
-    {
-      if ((Sig >> K) & 1)
-      {
-        M[K] |= Get(R) << B;
-      }
-      else
-      {
-        u64 Bit = (B == Ps && K == Ne - 1 && !AnySig) ? 1 : Get(R);
-        if (Bit)
-        {
-          Sig |= u32(1) << K;
-          M[K] = u64(1) << B;
-          SignMask |= u32(Get(R)) << K;
-          AnySig = true;
-        }
-      }
-    }
-  }
-  for (int K = 0; K < Ne; ++K)
-  {
-    C.Mags[Idx[K]] = M[K];
-    C.Signs[Idx[K]] = u8((SignMask >> K) & 1);
-  }
-}
-
-
-static void
-DecChildren(tree_ctx& C, int Depth, int Node, int Ps)
-{
-  if (Depth + 1 == C.T->Height)
-  {
-    DecLeafGroup(C, Depth, Node, Ps);
-    return;
-  }
-  int Nc = C.T->NChildren[Depth];
-  int C0 = Node * Nc;
-  int Last = Nc - 1;
-  if (!C.Full)
-  {
-    Last = -1;
-    for (int I = 0; I < Nc; ++I)
-      if (NodeExists(C, Depth + 1, C0 + I))
-        Last = I;
-  }
-  bool AnySig = false;
-  for (int I = 0; I <= Last; ++I)
-  {
-    if (!C.Full && !NodeExists(C, Depth + 1, C0 + I))
-      continue;
-    bool Implied = (I == Last) && !AnySig;
-    int Sig = DecNode(C, Depth + 1, C0 + I, Ps, Implied);
-    AnySig = AnySig || (Sig == Ps);
-  }
-}
-
-
-u64 DecCyc_[4] = {};
 void
-PrintDecCycles()
+DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs, i16 CutAbs, i16 LowAbs,
+                  int Bpc, f64 RecOffset, f64 Rounding, const sig_model& Model)
 {
-  printf("deccyc: setup %.3g dfs %.3g deq %.3g (Gcycles)\n", DecCyc_[0] * 1e-9, DecCyc_[1] * 1e-9, DecCyc_[2] * 1e-9);
-}
-
-void
-DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, i16 TopAbs,
-                  i16 CutAbs, i16 LowAbs, int Bpc, f64 RecOffset, f64 Rounding, const sig_coder* Sc)
-{
-  u64 Cy0 = __rdtsc();
   const int N = T.NLeaves;
   Resize(&Ws->Vals, N);
   f64* Vals = &Ws->Vals[0];
@@ -3103,8 +2075,6 @@ DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
   for (int B = Low; B <= P; ++B)
     C.Group[B] = i8(TopKey - PlaneKey(CutAbs + B, Bpc));
 
-  u64 Cy1 = __rdtsc();
-  DecCyc_[0] += Cy1 - Cy0;
   if (T.Height == 0)
   {
     C.Signs[0] = u8(Get(&C.R[C.Group[P]]));
@@ -3113,17 +2083,11 @@ DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
       M |= Get(&C.R[C.Group[B]]) << B;
     Mags[0] = M;
   }
-  else if (Sc)
-  {
-    DecNodeJ(C, Sc->Model, 0, 0, P);
-  }
   else
   {
-    DecChildren(C, 0, 0, P);
+    DecNodeJ(C, &Model, 0, 0, P);
   }
 
-  u64 Cy2 = __rdtsc();
-  DecCyc_[1] += Cy2 - Cy1;
   /* dequantize */
   f64 Scale = ldexp(1.0, CutAbs);
   f64 Bias = RecOffset * f64(u64(1) << Low) - Rounding;
@@ -3153,8 +2117,8 @@ DecodeSubbandTree(brick_coder_ws* Ws, const subband_tree& T, const v3i& Valid3, 
       Vals[I] = Signs[I] ? -V : V;
     }
   }
-  DecCyc_[2] += __rdtsc() - Cy2;
 }
 
 
 } // namespace idx2
+

@@ -25,10 +25,9 @@ bool
 EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& P, cudaStream_t S, std::string* Err)
 {
   using namespace idx2;
-  if (!IsV12(*Idx2) || Idx2->SigCoder != 2 || !Idx2->GlobalTransform || Idx2->BitPlanesPerChunk != 1)
+  if (Idx2->BitPlanesPerChunk != 1)
   {
-    *Err = "GPU progressive encoding: v1.2 with Huffman significance coding, the global transform and 1 bit plane per "
-           "chunk only";
+    *Err = "GPU progressive encoding: 1 bit plane per chunk only";
     return false;
   }
   const int Dims[3] = { Idx2->Dims3.X, Idx2->Dims3.Y, Idx2->Dims3.Z };
@@ -43,15 +42,14 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
     return std::chrono::duration<double, std::milli>(B - A).count();
   };
   const auto T0 = Now();
-  /* statistics: the exact range and the centre (EncodeV11Global: the mean of every 1021st value, an f32 value) */
+  /* statistics: the exact range and the centre (as the CPU encoder: the mean of every 1021st value, an f32 value) */
   double Lo = 0, Hi = 0, Mean = 0;
   if (!C.V12Stats(DIn, Dims, F64, &Lo, &Hi, &Mean, S))
   {
     *Err = C.Error();
     return false;
   }
-  const bool Centered = !(getenv("IDX2_CENTER") && atoi(getenv("IDX2_CENTER")) == 0);
-  Idx2->Center = Centered ? f64(f32(Mean)) : 0.0;
+  Idx2->Center = f64(f32(Mean));
   Idx2->ValueRange.Min = Lo;
   Idx2->ValueRange.Max = Hi;
   const bool F32 = UseF32Transform(Idx2->Tolerance, Hi - Lo, F64, true);
@@ -119,11 +117,10 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
     return false;
   }
   const auto T2 = Now();
-  /* the model from the sample's counts (EncodeV11Global's procedure) */
+  /* the model from the sample's counts (the CPU encoder's procedure) */
   const size_t NC = size_t(SigNCtxAll) * 257;
   std::vector<uint32_t> Cnt(2 * NC);
-  const int Signs = !(getenv("IDX2_SIG_SIGNS") && atoi(getenv("IDX2_SIG_SIGNS")) == 0);
-  if (!C.V12Count(SampleH.data(), SigJointRefEnabled() ? 1 : 0, Signs, Cnt.data(), S))
+  if (!C.V12Count(SampleH.data(), 1, 1, Cnt.data(), S))
   {
     *Err = C.Error();
     return false;
@@ -146,7 +143,6 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
   static std::unique_ptr<sig_model> Model;
   Model.reset(new sig_model());
   BuildSigModel(*Ca, Shift == 0 ? nullptr : Cb.get(), f64(u64(1) << Shift), Model.get(), GetSigPrior());
-  Model->JointRef = SigJointRefEnabled();
   Idx2->SigModel = Model.get();
   std::vector<u8> ModelBytes;
   EncodeSigModel12(*Model, &ModelBytes, GetSigPrior() ? SigPriorHash() : 0);
@@ -165,7 +161,7 @@ EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& 
   }
   std::vector<uint8_t> Rec;
   std::vector<uint64_t> Off;
-  if (!C.V12Code(Has.data(), Len.data(), Code.data(), Model->AnySign ? 1 : 0, Model->JointRef ? 1 : 0, ULevel.data(),
+  if (!C.V12Code(Has.data(), Len.data(), Code.data(), Model->AnySign ? 1 : 0, 1, ULevel.data(),
                  USb.data(), UBrick.data(), Order.data(), &Rec, &Off, S))
   {
     *Err = C.Error();
@@ -200,10 +196,9 @@ DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DO
           double* HostMs, double* GpuMs)
 {
   using namespace idx2;
-  if (!IsV12(Idx2) || Idx2.SigCoder != 2 || !Idx2.GlobalTransform || Idx2.BitPlanesPerChunk != 1)
+  if (Idx2.BitPlanesPerChunk != 1)
   {
-    *Err = "GPU progressive decoding: v1.2 with Huffman significance coding, the global transform and 1 bit plane per "
-           "chunk only";
+    *Err = "GPU progressive decoding: 1 bit plane per chunk only";
     return false;
   }
   const auto T0 = std::chrono::steady_clock::now();
@@ -225,7 +220,7 @@ DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DO
   J.Dims[1] = Idx2.Dims3.Y;
   J.Dims[2] = Idx2.Dims3.Z;
   J.F64 = Idx2.DType == dtype::float64;
-  /* the transform precision: the encoder's at the encoded precision, else decided again (DecodeV11Global) */
+  /* the transform precision: the encoder's at the encoded precision, else decided again (as the CPU decoder) */
   const f64 Tolerance = Max(Idx2.Tolerance, P.DecodeTolerance);
   J.F32 = (Idx2.F32Transform >= 0 && !(P.DecodeTolerance > Idx2.Tolerance))
             ? Idx2.F32Transform == 1
@@ -257,7 +252,7 @@ DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DO
   J.Tab = M->Tab.data();
   J.NTab = M->Tab.size();
   J.AnySign = M->AnySign ? 1 : 0;
-  J.JointRef = M->JointRef ? 1 : 0;
+  J.JointRef = 1;
   J.Bytes = Jb.BytesPtr;
   J.NBytes = Jb.NBytes;
   const size_t NU = Jb.Units.size();

@@ -1,18 +1,14 @@
 /* ------------------------------------------------------------------------------------------------
-Stream v6 with symbol set D (header Flags bit 1; Source/Core/idx2V6.h dset): per frame the children at Ps (M), the
-significant others (S; leaves: with the refinement bits of M) and their d, at fixed steps of the frame's round (M 0,
-S 1, d 2 + j). Every symbol of a frame comes from its children's planes once per frame (v5's structure: no per-plane
-steps), so the encoder is v5's pipeline: KEncode5<2> (counts, every leaf's first refinement bit flagged in the leaf
-planes, tails without them) -> KRecordD (9-byte frame records and the histogram by set-D compact key) -> KNormFreq6 /
-KTabScan6 / KTabWrite6 (set D) -> KRansEncD (v5's KRansEncR rounds: a round's table entries are loaded one round
-ahead). Decoder: ParseModel6 (set D: tables end at their last symbol with a frequency, LUT bits per context) -> KBfsD
-(v5's frame loop with the fixed steps). Included by idx2Gpu.cu after idx2GpuV6.cuh.
+Stream v6, symbol set D (Source/Core/idx2V6.h dset): per frame the children at Ps (M), the significant others (S;
+leaves: with the refinement bits of M) and their d, at fixed steps of the frame's round (M 0, S 1, d 2 + j). Every
+symbol of a frame comes from its children's planes once per frame. Encoder: KEncode5<V6> (counts, every leaf's first
+refinement bit flagged in the leaf planes, tails without them) -> KRecordD (9-byte frame records and the histogram by
+compact key) -> KNormFreq6 / KTabScan6 / KTabWrite6 (idx2GpuV6.cuh) -> KRansEncD (a warp's rounds backwards; a round's
+table entries are loaded one round ahead). Decoder: ParseModel6 (tables end at their last symbol with a frequency, LUT
+bits per context) -> KBfsD (breadth-first frames with the fixed steps). Included by idx2Gpu.cu after idx2GpuV6.cuh.
 ------------------------------------------------------------------------------------------------ */
 
 constexpr int VDHistWords = (dset::NKeys + 1) / 2;
-#if defined(IDX2GPU_VDSTAT)
-__device__ unsigned long long GVDStat[4]; // (debug: KBfsD decodes, CDF search iterations)
-#endif
 
 /* one count of key K: 16-bit counters, two per word in shared memory; a carry out of a counter goes to Hist */
 __device__ __forceinline__ void
@@ -132,7 +128,7 @@ VDKids(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Node, 
   return LoadKids8(B.V + Ui.NodeOff + T.VBase[D + 1] + Node * Nc, Nc);
 }
 
-/* the frame records (9 bytes: Rec[i], Rec7[i]; KRecordV's structure: a warp per unit, the significant nodes of a depth
+/* the frame records (9 bytes: Rec[i], Rec7[i]; a warp per unit, the significant nodes of a depth
 queued per warp, framed 32 at a time) and the histogram by set-D key (Hist null: the records only) */
 __global__ void __launch_bounds__(1024)
 KRecordD(bfs_args B, unsigned* Hist, const uint32_t* GS, uint64_t* Rec, uint8_t* Rec7, int* Ctr)
@@ -272,7 +268,7 @@ VDRoundTab(uint64_t W, uint32_t D7, bool Has, const uint4* ETab, const int4* KBs
   }
 }
 
-/* rANS encoder over the 9-byte records (KRansEncR's order: a warp's rounds from the deepest depth and the last round
+/* rANS encoder over the 9-byte records (a warp's rounds from the deepest depth and the last round
 backwards; a frame's symbols at the fixed steps M 0, S 1, d 2 + j, coded backwards); entries one round ahead */
 __global__ void __launch_bounds__(128)
 KRansEncD(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint32_t* States, const uint32_t* GS,
@@ -382,8 +378,8 @@ KRansEncD(bfs_args B, const uint4* ETab, uint16_t* Words, uint32_t* NWords, uint
   }
 }
 
-/* decoder: v5's breadth-first frames with set D's fixed steps (M 0, S 1, d 2 + j; a step no lane uses is skipped).
-Tables as KBfs6 (packed, Tb.NCtx contexts; the LUT bits in the offset word); Sh: in shared memory */
+/* decoder: breadth-first frames with set D's fixed steps (M 0, S 1, d 2 + j; a step no lane uses is skipped). Tables:
+v6_dec_tabs (packed, Tb.NCtx contexts; the LUT bits in the offset word); Sh: in shared memory */
 template <bool Sh> __global__ void __launch_bounds__(1024)
 KBfsD(bfs_args B, v6_dec_tabs Tb)
 {
@@ -456,9 +452,6 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
       guess. A boundary counts only after the ones before it (Cum[N] = 2^RansQ > the slot: the loads past a table's end
       never count) */
       const uint32_t C0 = Cc[S], C1 = Cc[S + 1], C2 = Cc[S + 2], C3 = Cc[S + 3];
-#if defined(IDX2GPU_VDSTAT)
-      const uint32_t S0 = S;
-#endif
       const bool G1 = C1 <= Slot, G2 = G1 && C2 <= Slot, G3 = G2 && C3 <= Slot;
       const uint32_t N = uint32_t(G1) + uint32_t(G2) + uint32_t(G3);
       S += N;
@@ -475,10 +468,6 @@ KBfsD(bfs_args B, v6_dec_tabs Tb)
         }
       }
       X = (Cb - Ca) * (X >> RansQ) + Slot - Ca;
-#if defined(IDX2GPU_VDSTAT)
-      atomicAdd(&GVDStat[0], 1ull);
-      atomicAdd(&GVDStat[1], (unsigned long long)(S - S0));
-#endif
     }
     return S;
   };
