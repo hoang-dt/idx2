@@ -58,7 +58,9 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
 - Reference codecs (all built under `.../ext`): SZ3 `install-marie/bin/sz3`, SPERR `build-marie/bin/sperr3d`
   (built with USE_OMP=ON), MGARD `install-marie/bin/mgard-x` (deps in `ext/mgard-deps/install`; very slow).
 - Long job pools: `bench/run_jobs.py --cores A-B --jobs jobs.txt` (one bench.py per line, skips finished (field, tag));
-  final timing: `bench/run_speed.sh <idx2 binary>` run alone after everything else. marie is shared (load ~10 from
+  check for idle with `ps -u duongh -o args= | grep run_jobs` filtered for the ssh's own `bash -c` line (`pgrep -f`
+  matches the checking command itself); final timing: in memory (bench/cbench, below), run alone after everything
+  else (old whole-command timing: `bench/run_speed.sh <idx2 binary>`). marie is shared (load ~10 from
   other users): pick cores first with `read C1 C16 < <(bash bench/pick_cores.sh)` (idlest physical cores whose SMT
   sibling N+32 is idle too) and pass `C1=$C1 C16=$C16`; `ONLY="idx2 sz3"` re-times a subset. To time a new idx2
   build against all codecs in one session: `IT=idx2-v12 X0=$S/bin/idx2App-base ONLY="idx2 base szx sz3 sperr mgard
@@ -66,8 +68,29 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
   `X0` = reference idx2 timed at 1 thread as `idx2base-1t`; ~65 min). A busy core inside the
   16-thread set stalls idx2's lifting barriers (Hurricane 16t was 2-4x slower than 8t on the same core set).
 - `bench/export_csv.py <results dir> <out dir> [speed jsonl ...]` writes the `rd.csv`/`speed.csv` used by the
-  report dashboard and the PR figures (speed files default to `speed_final.jsonl`; tag -> codec name in
-  `SPEED_NAMES`, RD sweeps in `RD_SOURCES`, metadata keys in `META_KEY`).
+  report dashboard and the PR figures (speed files default to `fig/cpu_mem.jsonl` + `fig/cpu_mem_p.jsonl`, the
+  in-memory session below; tag -> codec name in `SPEED_NAMES` / `MEM_NAMES`, RD sweeps in `RD_SOURCES`, metadata
+  keys in `META_KEY`). With `IDX2_BENCH_META=1` bench.py counts every idx2 file incl. the `.idx2` metadata (without
+  its statistics text; needed for `--progressive 0`, whose whole stream is the `.idx2` file): rows get
+  `"incl_meta": true` and export_csv adds nothing.
+
+## Timing without file I/O, every codec alike (bench/cbench; use this for speed comparisons)
+Master's `idx2Bench` times idx2 in memory (input read first, v1.2 files into an in-memory store via `FOpen`,
+decodes into an array; warm-up + best of N). The other codecs are timed under the same rules by one harness each
+(`bench/cbench/cb_{sz3,szx,sperr,mgard,tthresh}.cpp` on `cb_common.h`, linked to the library the tool uses, the
+tool's settings and compile flags), the original idx2 by `idx2BenchV10` (0ce4423 + `idx2v10_memfiles.patch`, tree
+at `$S/srcv10`). Whole-command timing (bench.py / run_speed.sh) includes file I/O and process start and, for MGARD,
+a decompress + error statistics inside "mgard-x -z": do not mix the two kinds in one comparison.
+- Build: copy `bench/cbench` to `$S/cbench`, `bash $S/cbench/build.sh` (-> `$S/bin/cb_*`, `idx2BenchV10`); a
+  CPU-only idx2Bench: `cmake --build <tree>/build-marie --target idx2Bench` (no CUDA init in CPU timings).
+- Check (sizes and PSNR must equal the tools' RD records): `python3 -I $S/cbench/check.py` -> CHECK_OK.
+- Session (alone, ~2.5 h): `bash $S/cbench/speed.sh results/fig/cpu_mem.jsonl`, then the 16-thread runs again
+  with `T1=0 ROUNDB=0 OMP_WAIT_POLICY=passive` (idx2App re-execs itself with passive, libgomp spins by default;
+  export_csv keeps each codec's faster policy, speed_policy.json). Rows: idx2Bench's keys + `run`, `omp`.
+- Harness usage: `cb_<codec> <raw> nx ny nz f32|f64 --field n/f --param p --values a,b [--rel 1] [--threads T]
+  [--reps R]`; prints `@@ {json}` per value (enc/dec best + median ms, sizes, PSNR).
+- Remote launches: the ssh of `setsid nohup ... &` may hang until the job ends; wrap it in `timeout 60` (the job
+  survives) and redirect inside the script (`exec > log 2>&1`): csh breaks redirects in the ssh string.
   `python bench/speedcmp.py speed.csv` compares throughput at equal PSNR (idx2's timed points vs each codec,
   log-linear interpolation, no extrapolation) and counts the points idx2 wins: use it, not medians, for speed claims.
 - Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.

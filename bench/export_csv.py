@@ -4,33 +4,47 @@
 rd.csv:    one row per (codec, field, setting): bits/value, PSNR, ratio, max error.
 speed.csv: one row per timing run: codec, threads, field, PSNR, bits/value, encode/decode MB/s.
 Usage: python3 -I export_csv.py <results dir> <out dir> [speed jsonl in the results dir ...]
-       (default speed_final.jsonl; speed_v12.jsonl has idx2 v1.2, the original idx2 and the other codecs timed in
-       one session)
+       (default fig/cpu_mem.jsonl: master's two idx2 modes, the original idx2 and the other codecs timed in one
+       session in memory, bench/cbench/speed.sh: library calls only, no file I/O, the same rules for every codec;
+       + fig/cpu_mem_p.jsonl: the 16-thread runs again with OMP_WAIT_POLICY=passive, each codec keeps its faster
+       wait policy (written to speed_policy.json); earlier whole-command sessions (bench/run_speed.sh, incl. I/O and process start): speed_v12.jsonl (idx2 v1.2),
+       speed_final.jsonl (v1.1))
+idx2 is master's: progressive on (format 1.2) and progressive off (stream v6), swept with IDX2_BENCH_META=1 (rows
+with "incl_meta": the bytes already include the .idx2 file).
 """
-import csv, glob, json, math, os, sys
+import collections, csv, glob, json, math, os, sys
 
 R, OUT = sys.argv[1], sys.argv[2]
-SPEED_FILES = sys.argv[3:] or ["speed_final.jsonl"]
+SPEED_FILES = sys.argv[3:] or ["fig/cpu_mem.jsonl", "fig/cpu_mem_p.jsonl"]
 os.makedirs(OUT, exist_ok=True)
 
-# bench.py counted idx2's data files only; add the metadata file the decoder also reads
-# (measured per field by meta_size.py; the statistics text the encoder appends is not counted)
-META = json.load(open(os.path.join(R, "idx2_meta_bytes.json")))
+# earlier bench.py runs counted idx2's data files only: add the metadata file the decoder also reads (measured per
+# field by meta_size.py; the statistics text the encoder appends is not counted). Rows with "incl_meta" (bench.py
+# with IDX2_BENCH_META=1, every run of bench/repro.sh) already count it.
+_meta = os.path.join(R, "idx2_meta_bytes.json")
+META = json.load(open(_meta)) if os.path.exists(_meta) else {}
 META_KEY = {"idx2 v1.2": "v12", "idx2 v1.1": "v11", "idx2 (original)": "base"}
 
 
 def with_meta(codec, r):
   """bytes, bits/value and ratio of a row, counting idx2's metadata file."""
   nb = r["bytes"]
-  if codec in META_KEY:
+  if codec in META_KEY and not r.get("incl_meta"):
     nb += META[META_KEY[codec]][r["field"]]
   nvals = r["raw_bytes"] / (4 if r["dtype"] == "float32" else 8)
   return nb, 8.0 * nb / nvals, r["raw_bytes"] / nb
 
-# tag in the JSONL -> codec name in the report
+# tag in the JSONL -> codec name in the report; the first source of a (codec, field, setting) wins: the sweeps of
+# bench/repro.sh (fig/rd_*.jsonl), then the earlier runs' files (same codec builds)
 RD_SOURCES = [
-  ("v12h/rd.jsonl", {"idx2-v12": "idx2 v1.2"}),
-  ("final_idx2d.jsonl", {"idx2-v11": "idx2 v1.1"}),
+  ("fig/rd_on.jsonl", {"idx2-on": "idx2 progressive on"}),
+  ("fig/rd_off.jsonl", {"idx2-off": "idx2 progressive off"}),
+  ("fig/rd_v10.jsonl", {"idx2-v10": "idx2 (original)"}),
+  ("fig/rd_sperr.jsonl", {"sperr": "SPERR"}),
+  ("fig/rd_sz3.jsonl", {"sz3": "SZ3"}),
+  ("fig/rd_mgard.jsonl", {"mgard": "MGARD"}),
+  ("fig/rd_tthresh.jsonl", {"tthresh": "tthresh"}),
+  ("fig/rd_szx.jsonl", {"szx": "SZx"}),
   ("ref_idx2_*.jsonl", {"idx2-base": "idx2 (original)"}),
   ("full_base.jsonl", {"idx2-base": "idx2 (original)"}),
   ("ref_tthresh_*.jsonl", {"tthresh": "tthresh"}),
@@ -78,16 +92,68 @@ with open(os.path.join(OUT, "rd.csv"), "w", newline="") as fo:
       n += 1
   print("rd rows", n)
 
-SPEED_NAMES = {"idx2": "idx2 v1.1", "idx2-v12": "idx2 v1.2", "idx2base": "idx2 (original)", "szx": "SZx",
-               "sz3": "SZ3", "sperr": "SPERR", "mgard": "MGARD", "tthresh": "tthresh"}
+SPEED_NAMES = {"idx2on": "idx2 progressive on", "idx2off": "idx2 progressive off", "idx2base": "idx2 (original)",
+               "szx": "SZx", "sz3": "SZ3", "sperr": "SPERR", "mgard": "MGARD", "tthresh": "tthresh",
+               "idx2": "idx2 v1.1", "idx2-v12": "idx2 v1.2"}  # (the last two: earlier sessions' tags)
+# in-memory sessions (bench/cbench/speed.sh): run tag prefix (mode for idx2Bench rows) -> codec name; "idx2B" rows
+# (a second idx2 pass, run-to-run check) are skipped
+MEM_NAMES = {("idx2", "cpu12"): "idx2 progressive on", ("idx2", "cpu6"): "idx2 progressive off",
+             "v10": "idx2 (original)", "szx": "SZx", "sz3": "SZ3", "sperr": "SPERR", "mgard": "MGARD",
+             "tthresh": "tthresh"}
+
+
+def mem_row(r):
+  """a row of an in-memory session (idx2Bench or bench/cbench harness; sizes include idx2's metadata file) ->
+  speed.csv's columns, or None"""
+  name, thr = r["run"].rsplit("-", 1)
+  codec = MEM_NAMES.get((name, r["mode"])) or MEM_NAMES.get(name)
+  if not codec or r.get("error") or not math.isfinite(r["psnr"]):
+    return None
+  field = r["field"] if "/" in r["field"] else r["field"].replace("-", "/", 1)
+  setting = f'tol=2^-{r["k"]}' if "k" in r else f'{r["param"]}={r["value"]:.6g}'
+  raw = r["raw_bytes"]
+  bpv = 8.0 * r["bytes"] / (raw / (8 if r["f64"] else 4))
+  es, ds = r["enc_ms"] / 1e3, r["dec_ms"] / 1e3
+  return [codec, int(thr.rstrip("t")), field, setting, f'{r["psnr"]:.4f}', f'{bpv:.6g}', f'{es:.4f}', f'{ds:.4f}',
+          f'{raw / 1e6 / es:.2f}', f'{raw / 1e6 / ds:.2f}', f'{raw / 1e6:.1f}']
+
+
+def pick_policies(mem):
+  """mem: [(omp policy, speed.csv row)]. A codec timed under several OpenMP wait policies (16-thread runs) keeps
+  the rows of its faster one: the larger geometric mean of sqrt(encode MB/s x decode MB/s) over the points timed
+  under every policy. Returns (rows, {"codec threads": {policy: score, "chosen": policy}})."""
+  by = collections.defaultdict(dict)  # (codec, threads) -> policy -> {(field, setting): row}
+  for pol, row in mem:
+    by[(row[0], row[1])].setdefault(pol, {})[(row[2], row[3])] = row
+  out, notes = [], {}
+  for (codec, thr), pols in sorted(by.items()):
+    chosen = next(iter(pols))
+    if len(pols) > 1:
+      common = set.intersection(*(set(p) for p in pols.values()))
+      score = {p: math.exp(sum(0.5 * (math.log(float(rs[k][8])) + math.log(float(rs[k][9]))) for k in common)
+                           / max(1, len(common))) for p, rs in pols.items()}
+      chosen = max(score, key=score.get)
+      notes[f"{codec} {thr}t"] = dict(score, points=len(common), chosen=chosen)
+    out += pols[chosen].values()
+  return out, notes
+
+
 with open(os.path.join(OUT, "speed.csv"), "w", newline="") as fo:
   w = csv.writer(fo)
   w.writerow(["codec", "threads", "field", "setting", "psnr_db", "bits_per_value", "encode_s", "decode_s",
               "encode_mb_s", "decode_mb_s", "raw_mb"])
   n = 0
+  mem = []
   for r in (r for f in SPEED_FILES for r in rows(f)):
+    if "run" in r:
+      row = mem_row(r)
+      if row:
+        mem.append((r.get("omp", "default"), row))
+      continue
     name, thr = r["tag"].rsplit("-", 1)
     psnr = r.get("psnr")
+    if name not in SPEED_NAMES:  # (e.g. idx2onB: a second pass, run-to-run check only)
+      continue
     if psnr is None or not math.isfinite(psnr):
       continue
     nb, bpv, ratio = with_meta(SPEED_NAMES[name], r)
@@ -95,4 +161,13 @@ with open(os.path.join(OUT, "speed.csv"), "w", newline="") as fo:
                 f'{psnr:.4f}', f'{bpv:.6g}', f'{r["enc_s"]:.4f}', f'{r["dec_s"]:.4f}',
                 f'{r["enc_mbs"]:.2f}', f'{r["dec_mbs"]:.2f}', f'{r["raw_bytes"] / 1e6:.1f}'])
     n += 1
+  if mem:
+    kept, notes = pick_policies(mem)
+    for row in kept:
+      w.writerow(row)
+    n += len(kept)
+    with open(os.path.join(OUT, "speed_policy.json"), "w") as fp:
+      json.dump(notes, fp, indent=1)
+    for k, v in notes.items():
+      print("OpenMP wait policy", k, v)
   print("speed rows", n)
