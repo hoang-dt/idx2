@@ -26,16 +26,20 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
 - [x] F3. CPU RD sweeps, 31 fields x 2 modes (results/fig/rd_on.jsonl 310 rows, rd_off.jsonl 216 rows).
 - [-] F4a. CPU speed as PR #1 (whole command incl. I/O): rejected, master times without file I/O; mixed rules
       would not compare codecs alike (PR #1's MGARD encode time even included a decompress + error statistics).
-- [~] F4. CPU speed in memory, every codec alike (bench/cbench/speed.sh -> results/fig/cpu_mem.jsonl).
+- [x] F4. CPU speed in memory, every codec alike (bench/cbench/speed.sh -> results/fig/cpu_mem1t + cpu_mem16).
   - [x] F4.1 Session 1 (22:03-01:02): 1 + 16 threads, cores picked once, default OpenMP policy. 1-thread rows kept.
   - [-] F4.2 16-thread rows of session 1 + a passive-policy pass: rejected. idx2's run-to-run pass differed up to
         4x at 16 threads (1 thread: 3%); SZx ran fast mode 3 = serial (16t time = 1t time at every point).
-  - [~] F4.3 Session 2 (from 01:16): 16 threads only, 3 rounds x both policies, cores picked per invocation, SZx
+  - [x] F4.3 Session 2 (01:16-04:59): 16 threads only, 3 rounds x both policies, cores picked per invocation, SZx
         mode 4 -> results/fig/cpu_mem16.jsonl; best over rounds, then each codec's faster policy.
 - [x] F5. GPU session: idx2Bench gpu12 + gpu6, cusz_bench, run-to-run pass, idx2GpuBench cross-check.
-  - [~] F5.1 GPU session again in 3 rounds with host cores picked per invocation, passive (results/fig/gpu_r_*).
-- [ ] F6. Figures (make_figures.py: cpu_bits, cpu_speed, cpu_rd, gpu_summary, gpu_rd, gpu_speed; light / dark),
-      summary.json, figures branch.
+  - [x] F5.1 GPU session again in 3 rounds with host cores picked per invocation, passive (results/fig/gpu_r_*).
+- [x] F6. Figures (make_figures.py: cpu_bits, cpu_speed, cpu_rd, gpu_summary, gpu_rd, gpu_speed; light / dark),
+      summary.json, titles.json, README with findings (working dir scratchpad/fig/new -> figures branch).
+- [~] F7. From-scratch test of the branch (repro_test.sh: clone of a bundle, every repro.sh step, short sessions).
+  - [x] F7.1 Run 1 (05:05): REPRO_FAIL codecs: cuSZ needs CUPTI's include dir / library named (see log).
+  - [ ] F7.2 Run 2 with the fixed get_codecs.sh.
+- [ ] F8. Push bench-comparison + the figures branch, open the PR.
 
 ## Log
 - F3: progressive off fails at the tightest 2-4 tolerances of the k = 5..32 sweep on every field ("more than 32 bit
@@ -52,6 +56,20 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
 - F4.2: SZx's szx_defines.h: 3 = RANDOMACCESS (serial), 4 = OPENMP; the tool's help comment swaps them. Mode 4 on
   Nyx: encode 251 -> 149 ms, decode 130 -> 20 ms at 16 threads; same stream at 1 and 16 threads.
 
+- F4.3 (04:59): 480 rows, no errors, same stream size in every round. For the policies shown, a second round
+  reproduces a point's best within 2-9% (median; max 1.5x, SZx). Round 3 met another user's job (04:00-05:00):
+  idx2's Nyx / SCALE calls up to 22x slower, the others up to 2x (seconds-long calls average it out); the best over
+  rounds removes it. Under libgomp's default policy idx2's 16-thread times jump 1-4x from round to round (passive:
+  stable); policies chosen: idx2 both modes + SPERR passive, SZx + tthresh default (within 2%).
+- F5.1 (05:05): 192 idx2 + 432 cuSZ rows. idx2 GPU streams identical in all rounds; cuSZ hicr / hitp streams vary
+  by a few bytes between runs (< 0.1%, same PSNR): make_figures.py takes the median size. gpu6 times agree with the
+  earlier session within 1-5%; gpu12 (host work) within +-15%.
+- F7.1: the codecs step built SZ3..tthresh, then cuSZ failed: `CUDA::cupti` target not found (FindCUDAToolkit finds
+  libcupti only with $CUDA_HOME/bin on PATH) and `cupti_activity.h` not found (cuSZ adds no CUPTI include dir).
+  get_codecs.sh now passes CUDA_cupti_LIBRARY and the CUPTI -I / -L flags (the original build had them by hand).
+
 ## Summary (kept up to date)
-- RD data done. CPU 1-thread timing done (session 1). Session 2 (16-thread rounds, then GPU rounds, then the
-  from-scratch test of the branch) running on marie from 01:16 (cbench/s2.log).
+- RD data, CPU timing (1 thread: session 1; 16 threads: session 2 rounds), GPU rounds and all six figures done.
+  Findings: CPU BD-rate vs SPERR +14% (on) / +8.5% (off), SZ3 +69%, tthresh +60%, MGARD +129%, v1.0 +167%, SZx
+  +613%; CPU speed vs SPERR 4.5x / 3.4x (1t), 6.5x / 5.6x (16t, on); GPU: cuSZ needs 2.6-12x more bits,
+  progressive off runs at cuSZ's speed. Remaining: the from-scratch test with the cuSZ fix, then push + PR.

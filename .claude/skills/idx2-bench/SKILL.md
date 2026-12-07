@@ -100,6 +100,17 @@ a decompress + error statistics inside "mgard-x -z": do not mix the two kinds in
 - SPERR parallelizes over chunks (tool default 256^3): Miranda 384x384x256 is a single chunk, no 16-thread speedup.
 - Sanity check of any multi-threaded timing: compare each codec's 16-thread and 1-thread times point by point; a
   ratio of exactly 1.0 means the threads were not used.
+- Judge the rounds by second-best / best (does another round reproduce the minimum?), not slowest / best: one round
+  that meets another user's job makes idx2's 40-400 ms 16-thread calls up to 22x slower, seconds-long calls of the
+  other codecs only up to 2x. export_csv.py prints both per codec and policy.
+- cuSZ hicr / hitp write streams that differ by a few bytes from run to run (< 0.1%, same PSNR); lrz, spl and idx2's
+  GPU streams are identical. make_figures.py accepts that for cuSZ only (median size of the rounds).
+- Building cuSZ from scratch (get_codecs.sh cusz): it includes <cupti_activity.h> without CUPTI's include dir, and
+  FindCUDAToolkit finds libcupti (CUDA::cupti, the examples) only when $CUDA_HOME/bin is on PATH. Pass
+  `-DCUDA_cupti_LIBRARY=...` and the CUPTI -I / -L flags (get_codecs.sh does); a login shell with CUDA on PATH hides it.
+- From-scratch test of the whole pipeline: `repro_test.sh` on Z: (clone of a git bundle into /tmp/idx2repro, every
+  repro.sh step, short sessions; prints REPRO_TEST_DONE or REPRO_FAIL <step>). Make the bundle with
+  `git bundle create Z:/idx2bench/idx2.bundle bench-comparison master` after committing.
 - Harness usage: `cb_<codec> <raw> nx ny nz f32|f64 --field n/f --param p --values a,b [--rel 1] [--threads T]
   [--reps R]`; prints `@@ {json}` per value (enc/dec best + median ms, sizes, PSNR).
 - Remote launches: the ssh of `setsid nohup ... &` may hang until the job ends; wrap it in `timeout 60` (the job

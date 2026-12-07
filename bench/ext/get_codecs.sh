@@ -70,8 +70,13 @@ mgard() {
 cusz() {
   fetch cuSZ https://github.com/szcompressor/cuSZ.git b63d8c68d3f8ce657a2cec1f3caa5e80e8ee95ed  # 0.19 + 1
   git -C $E/cuSZ submodule update -q --init --depth 1
+  # cuSZ includes <cupti_activity.h> without adding CUPTI's include directory, and CMake's FindCUDAToolkit finds
+  # CUPTI (the examples link CUDA::cupti) only when $CUDA_HOME/bin is on PATH: name both
+  local P=$CUDA_HOME/extras/CUPTI
   cm $E/cuSZ $E/cuSZ/build-$H -DPSZ_BACKEND=cuda -DPSZ_BUILD_EXAMPLES=on -DCMAKE_CUDA_ARCHITECTURES="$IDX2BENCH_CUDA_ARCHS" \
-    -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc
+    -DCMAKE_CUDA_COMPILER=$CUDA_HOME/bin/nvcc -DCUDAToolkit_ROOT=$CUDA_HOME -DCUDA_cupti_LIBRARY=$P/lib64/libcupti.so \
+    -DCMAKE_CXX_FLAGS=-I$P/include -DCMAKE_CUDA_FLAGS=-I$P/include -DCMAKE_EXE_LINKER_FLAGS=-L$P/lib64 \
+    -DCMAKE_SHARED_LINKER_FLAGS=-L$P/lib64
 }
 
 for c in ${*:-sz3 szx sperr mgard tthresh}; do
