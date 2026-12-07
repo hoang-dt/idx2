@@ -36,10 +36,11 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
   - [x] F5.1 GPU session again in 3 rounds with host cores picked per invocation, passive (results/fig/gpu_r_*).
 - [x] F6. Figures (make_figures.py: cpu_bits, cpu_speed, cpu_rd, gpu_summary, gpu_rd, gpu_speed; light / dark),
       summary.json, titles.json, README with findings (working dir scratchpad/fig/new -> figures branch).
-- [~] F7. From-scratch test of the branch (repro_test.sh: clone of a bundle, every repro.sh step, short sessions).
+- [x] F7. From-scratch test of the branch (repro_test.sh: clone of a bundle, every repro.sh step, short sessions).
   - [x] F7.1 Run 1 (05:05): REPRO_FAIL codecs: cuSZ needs CUPTI's include dir / library named (see log).
-  - [ ] F7.2 Run 2 with the fixed get_codecs.sh.
-- [ ] F8. Push bench-comparison + the figures branch, open the PR.
+  - [x] F7.2 Run 2 (05:15-05:42, 3cc3514): REPRO_TEST_DONE, every step passed (codecs 5.5 min, build 1.5,
+        build-gpu 2.5, check 7 min incl. SZx's OpenMP mode).
+- [x] F8. Pushed bench-comparison + bench-comparison-figures (29a06b6), opened PR #6.
 
 ## Log
 - F3: progressive off fails at the tightest 2-4 tolerances of the k = 5..32 sweep on every field ("more than 32 bit
@@ -72,4 +73,4 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
 - RD data, CPU timing (1 thread: session 1; 16 threads: session 2 rounds), GPU rounds and all six figures done.
   Findings: CPU BD-rate vs SPERR +14% (on) / +8.5% (off), SZ3 +69%, tthresh +60%, MGARD +129%, v1.0 +167%, SZx
   +613%; CPU speed vs SPERR 4.5x / 3.4x (1t), 6.5x / 5.6x (16t, on); GPU: cuSZ needs 2.6-12x more bits,
-  progressive off runs at cuSZ's speed. Remaining: the from-scratch test with the cuSZ fix, then push + PR.
+  progressive off runs at cuSZ's speed. From-scratch test passed; PR #6 open (figures: bench-comparison-figures).
