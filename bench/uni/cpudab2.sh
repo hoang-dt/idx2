@@ -2,7 +2,7 @@
 # Two CPU v6 tool builds on symbol set D (the default): identical streams and decodes, then interleaved timing.
 # cpudab2.sh <toolA> <toolB> [ks] [fields] [threads] [rounds] [first core]
 # Prints per point: stream SAME/DIFF, decode SAME/DIFF, best-of (rounds x 3 reps) enc / dec seconds of A and B, B/A.
-# env ENVA / ENVB: extra env for A / B (e.g. ENVA=IDX2V6_DSET=0: A on the masks; then streams differ: only times);
+# env ENVA / ENVB: extra env for A / B (e.g. ENVA=IDX2V6_DLUT=8; streams that differ: only times);
 # CPUS: a taskset cpu list (default first core .. + threads - 1).
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; A=$1; B=$2; KS=${3:-"12 16 20"}
 FL=${4:-"hurricane miranda nyx scale"}; TH=${5:-1}; RD=${6:-2}; CORE=${7:-20}

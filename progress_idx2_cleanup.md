@@ -38,7 +38,25 @@ master 27e766e built on marie as bin/*-m27 (tree srcm27, build-gpu: idx2App, idx
       (xtest, appcross, gpu12dec); in-memory benchmark A/B (no regression).
 
 ## Log
-- 2026-12-06: branch `cleanup-formats` off master 27e766e.
+- 2026-12-06: branch `cleanup-formats` off master 27e766e. C2 done (2426386: CPU v6 set D only; streams and decodes
+  identical to master at 4 fields x k 6/12/16/20, 1 and 16 threads; speed equal or slightly faster).
+- GPU baseline: master built WITHOUT nvCOMP fails every v6 encode ("output overflow"): DRaw (the payload buffer) was
+  allocated only in the `#if IDX2_GPU_NVCOMP` block. bin/*-m27 are rebuilt with nvCOMP (tmpcl/buildnv.sh,
+  build-gpunv). The cleanup allocates DRaw unconditionally (no nvCOMP dependency left).
+- GPU cleanup method: python patches of the drivers (scratchpad gp1..gp6.py: Compress / Decompress / EncodeT / DecodeT /
+  EncodeSymbols / RecordPre / ParseModel6 / KEncode5 / idx2GpuV6.cuh), then a reference-count dead-code pass (dce.py:
+  column-0 functions / kernels / structs / constants with no reference outside their own span; dce2.py: codec_impl
+  members). Pitfalls of the span finder: an opening brace line `{ // comment` and a trailing `// comment` after `;`
+  both have to be handled, or a span swallows the code after it (seen: orphaned kernel bodies, a struct's head).
+  Kernels referenced only in comments (KBfs, KRecordV, KRansEnc*, KBfs6, KRecordV6, ...) removed by name.
+- First GPU build of the cleaned tree (cl2): v6 streams differed from master (model region 284 vs 1441 bytes):
+  RecordPre used to set `DevTab = true`, which tells KTailModel to append the device-written tables; now
+  unconditional. Then GPU v6: 36 / 36 points (4 fields x k 4..20 step 2) streams and GPU decodes byte-identical to
+  m27 (tmpcl/gid.sh); GPU v1.2 (idx2App --gpu): 20 / 20 points files and GPU decodes (full, x16 coarser) identical
+  (tmpcl/a12id.sh); CPU <-> GPU cross decodes 132-292 dB (xtest.sh, as before).
+- Bench scripts removed (only exercised removed formats / knobs): bench/gpu gpu_ans*, gpu_dectest, gpu_fusedcmp,
+  gpu_hist, gpu_stats*, nsys_v4, v5test, axt, bal, band, df, f32hi, gpu_axes, gpu_check, gpu_dump_sizes,
+  gpu_f32test2, gpu_units*, nsysbal, nsysdf; bench/uni cpudab, cpusweep, dtest, study6, v6test, v6prior.py.
 
 ## Summary (kept up to date)
 (in progress)

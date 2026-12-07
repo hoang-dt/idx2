@@ -1,6 +1,6 @@
 #!/bin/bash
 # Training dumps for the default model of symbol set D: every field of the full set except the evaluation fields,
-# k = 6..24 step 3, the CPU v6 encoder with IDX2V6_DSET=1 IDX2V6_HIST (u32 histogram by compact key per encode).
+# k = 6..24 step 3, the CPU v6 encoder with IDX2V6_HIST (u32 histogram by compact key per encode).
 # Usage: v6trainD.sh <idx2V6Tool> <out dir> [cores a-b]   (then bench/uni/v6priord.py <out dir> <.cpp>)
 X=$1; O=$2; CORES=${3:-32-47}
 EVAL="miranda/velocityx hurricane/TC nyx/temperature scale/T"
@@ -24,7 +24,7 @@ import sys; sys.path.insert(0, '.'); import bench
 p, d, t = bench.stage('$F'); print(p, d[0], d[1], d[2], 'f32' if t == 'float32' else 'f64')")
   E=$(python3 -I -c "print(repr(2.0**-$K))")
   rm -f $O/${N}_$K.tmp
-  IDX2V6_DSET=1 IDX2V6_HIST=$O/${N}_$K.tmp taskset -c $C $X c "$P" $NX $NY $NZ $TY $E "" 1 1 > /dev/null 2>&1 && mv $O/${N}_$K.tmp $O/${N}_$K.hist
+  IDX2V6_HIST=$O/${N}_$K.tmp taskset -c $C $X c "$P" $NX $NY $NZ $TY $E "" 1 1 > /dev/null 2>&1 && mv $O/${N}_$K.tmp $O/${N}_$K.hist
 }
 export -f run_one; export O X B
 NC=$(python3 -I -c "

@@ -1,5 +1,5 @@
 #!/bin/bash
-# (bench/uni copy: default binary srcuni; env IDX2GPU_V6=0 for v5)
+# (bench/uni copy: default binary srcuni)
 # Encoder GPU time per kernel (summed over launches) for one Compress, several field/tolerance cases.
 # usage: etrace.sh nyx:1e-2,nyx:1e-4,scale:1e-4 [binary]
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; T=/tmp/idx2bench/nsys; mkdir -p $T

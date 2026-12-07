@@ -1,6 +1,6 @@
 #!/bin/bash
 # ncu summary of one kernel (instructions, IPC, occupancy, top stall reasons): ncuk.sh <binary> <kernel regex> <skip> <field> <tol>
-# (env passes through: IDX2GPU_V6=0 etc.)
+# (env passes through: IDX2GPU_* knobs)
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; T=/tmp/idx2bench/ncu$$; mkdir -p $T
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PATH=/usr/local/cuda-13.1.0/bin:$PATH
 B=$1
