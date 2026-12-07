@@ -1,0 +1,8 @@
+{
+ "TITLE_BITS": "CPU: both idx2 modes need fewer bits than every other codec on most fields",
+ "TITLE_SPEED": "CPU: idx2 outpaces SPERR, MGARD and tthresh at equal PSNR; SZx decodes faster",
+ "TITLE_RD": "CPU rate-distortion: up and to the left is better",
+ "TITLE_GSUM": "GPU: idx2 needs 2.6–12× fewer bits than the cuSZ pipelines; progressive off runs at cuSZ's speed",
+ "TITLE_GRD": "GPU rate-distortion: idx2 on the GPU matches the CPU in both modes (the curves coincide)",
+ "TITLE_GSPEED": "GPU: progressive off runs at 44–277 GB/s; progressive on also does host work on its v1.2 files"
+}
