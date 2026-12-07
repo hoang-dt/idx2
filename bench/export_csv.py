@@ -120,21 +120,27 @@ def mem_row(r):
 def best_of_rounds(mem):
   """mem: [(omp policy, key, value)]; 16-thread points are timed in several rounds (bench/cbench/speed.sh): a point
   keeps its best encode and its best decode time over the rounds (each round: a warm-up then the best of REPS), as
-  the runs of one invocation do. Returns ({(policy, key): value}, {"codec threads policy": spread of the rounds})."""
+  the runs of one invocation do. Returns ({(policy, key): value}, {"codec threads policy": spread of the rounds}):
+  per point the larger of the encode and decode ratios; second_over_best = how closely another round reproduces
+  the best time, slowest_over_best = the worst round (a round that met another user's job)."""
   by = collections.defaultdict(list)
   for pol, key, v in mem:
     by[(pol, key)].append(v)
-  out, spread = {}, collections.defaultdict(list)
+  out, second, slowest = {}, collections.defaultdict(list), collections.defaultdict(list)
   for (pol, key), vs in by.items():
     if len({v["bytes"] for v in vs}) > 1:
       sys.exit(f"stream size changed between rounds: {pol} {key} {[v['bytes'] for v in vs]}")
     out[(pol, key)] = dict(vs[0], enc_s=min(v["enc_s"] for v in vs), dec_s=min(v["dec_s"] for v in vs),
                            rounds=len(vs))
     if len(vs) > 1:
-      spread[f"{key[0]} {key[1]}t {pol}"].append(max(max(v["enc_s"] for v in vs) / out[(pol, key)]["enc_s"],
-                                                     max(v["dec_s"] for v in vs) / out[(pol, key)]["dec_s"]))
-  notes = {k: dict(points=len(v), median_slowest_over_best=round(sorted(v)[len(v) // 2], 3),
-                   max_slowest_over_best=round(max(v), 3)) for k, v in sorted(spread.items())}
+      t = [sorted(v[k] for v in vs) for k in ("enc_s", "dec_s")]
+      name = f"{key[0]} {key[1]}t {pol}"
+      second[name].append(max(x[1] / x[0] for x in t))
+      slowest[name].append(max(x[-1] / x[0] for x in t))
+  med = lambda v: round(sorted(v)[len(v) // 2], 3)
+  notes = {k: dict(points=len(v), median_second_over_best=med(v), max_second_over_best=round(max(v), 3),
+                   median_slowest_over_best=med(slowest[k]), max_slowest_over_best=round(max(slowest[k]), 3))
+           for k, v in sorted(second.items())}
   return out, notes
 
 
