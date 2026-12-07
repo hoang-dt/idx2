@@ -4,18 +4,18 @@
 rd.csv:    one row per (codec, field, setting): bits/value, PSNR, ratio, max error.
 speed.csv: one row per timing run: codec, threads, field, PSNR, bits/value, encode/decode MB/s.
 Usage: python3 -I export_csv.py <results dir> <out dir> [speed jsonl in the results dir ...]
-       (default fig/cpu_mem.jsonl: master's two idx2 modes, the original idx2 and the other codecs timed in one
-       session in memory, bench/cbench/speed.sh: library calls only, no file I/O, the same rules for every codec;
-       + fig/cpu_mem_p.jsonl: the 16-thread runs again with OMP_WAIT_POLICY=passive, each codec keeps its faster
-       wait policy (written to speed_policy.json); earlier whole-command sessions (bench/run_speed.sh, incl. I/O and process start): speed_v12.jsonl (idx2 v1.2),
-       speed_final.jsonl (v1.1))
+       (default fig/cpu_mem.jsonl: master's two idx2 modes, the original idx2 and the other codecs timed in memory,
+       bench/cbench/speed.sh: library calls only, no file I/O, the same rules for every codec; its 16-thread points,
+       timed in rounds under two OpenMP wait policies, keep the best over the rounds, then each codec its faster
+       policy (speed_policy.json: the policy scores and the spread of the rounds). Earlier whole-command sessions
+       (bench/run_speed.sh, incl. I/O and process start): speed_v12.jsonl (idx2 v1.2), speed_final.jsonl (v1.1))
 idx2 is master's: progressive on (format 1.2) and progressive off (stream v6), swept with IDX2_BENCH_META=1 (rows
 with "incl_meta": the bytes already include the .idx2 file).
 """
 import collections, csv, glob, json, math, os, sys
 
 R, OUT = sys.argv[1], sys.argv[2]
-SPEED_FILES = sys.argv[3:] or ["fig/cpu_mem.jsonl", "fig/cpu_mem_p.jsonl"]
+SPEED_FILES = sys.argv[3:] or ["fig/cpu_mem.jsonl"]
 os.makedirs(OUT, exist_ok=True)
 
 # earlier bench.py runs counted idx2's data files only: add the metadata file the decoder also reads (measured per
@@ -104,7 +104,7 @@ MEM_NAMES = {("idx2", "cpu12"): "idx2 progressive on", ("idx2", "cpu6"): "idx2 p
 
 def mem_row(r):
   """a row of an in-memory session (idx2Bench or bench/cbench harness; sizes include idx2's metadata file) ->
-  speed.csv's columns, or None"""
+  ((codec, threads, field, setting), {bytes, psnr, bpv, enc_s, dec_s, raw}), or None"""
   name, thr = r["run"].rsplit("-", 1)
   codec = MEM_NAMES.get((name, r["mode"])) or MEM_NAMES.get(name)
   if not codec or r.get("error") or not math.isfinite(r["psnr"]):
@@ -112,29 +112,56 @@ def mem_row(r):
   field = r["field"] if "/" in r["field"] else r["field"].replace("-", "/", 1)
   setting = f'tol=2^-{r["k"]}' if "k" in r else f'{r["param"]}={r["value"]:.6g}'
   raw = r["raw_bytes"]
-  bpv = 8.0 * r["bytes"] / (raw / (8 if r["f64"] else 4))
-  es, ds = r["enc_ms"] / 1e3, r["dec_ms"] / 1e3
-  return [codec, int(thr.rstrip("t")), field, setting, f'{r["psnr"]:.4f}', f'{bpv:.6g}', f'{es:.4f}', f'{ds:.4f}',
-          f'{raw / 1e6 / es:.2f}', f'{raw / 1e6 / ds:.2f}', f'{raw / 1e6:.1f}']
+  return (codec, int(thr.rstrip("t")), field, setting), dict(
+    bytes=r["bytes"], psnr=r["psnr"], bpv=8.0 * r["bytes"] / (raw / (8 if r["f64"] else 4)), enc_s=r["enc_ms"] / 1e3,
+    dec_s=r["dec_ms"] / 1e3, raw=raw)
 
 
-def pick_policies(mem):
-  """mem: [(omp policy, speed.csv row)]. A codec timed under several OpenMP wait policies (16-thread runs) keeps
-  the rows of its faster one: the larger geometric mean of sqrt(encode MB/s x decode MB/s) over the points timed
-  under every policy. Returns (rows, {"codec threads": {policy: score, "chosen": policy}})."""
-  by = collections.defaultdict(dict)  # (codec, threads) -> policy -> {(field, setting): row}
-  for pol, row in mem:
-    by[(row[0], row[1])].setdefault(pol, {})[(row[2], row[3])] = row
+def best_of_rounds(mem):
+  """mem: [(omp policy, key, value)]; 16-thread points are timed in several rounds (bench/cbench/speed.sh): a point
+  keeps its best encode and its best decode time over the rounds (each round: a warm-up then the best of REPS), as
+  the runs of one invocation do. Returns ({(policy, key): value}, {"codec threads policy": spread of the rounds})."""
+  by = collections.defaultdict(list)
+  for pol, key, v in mem:
+    by[(pol, key)].append(v)
+  out, spread = {}, collections.defaultdict(list)
+  for (pol, key), vs in by.items():
+    if len({v["bytes"] for v in vs}) > 1:
+      sys.exit(f"stream size changed between rounds: {pol} {key} {[v['bytes'] for v in vs]}")
+    out[(pol, key)] = dict(vs[0], enc_s=min(v["enc_s"] for v in vs), dec_s=min(v["dec_s"] for v in vs),
+                           rounds=len(vs))
+    if len(vs) > 1:
+      spread[f"{key[0]} {key[1]}t {pol}"].append(max(max(v["enc_s"] for v in vs) / out[(pol, key)]["enc_s"],
+                                                     max(v["dec_s"] for v in vs) / out[(pol, key)]["dec_s"]))
+  notes = {k: dict(points=len(v), median_slowest_over_best=round(sorted(v)[len(v) // 2], 3),
+                   max_slowest_over_best=round(max(v), 3)) for k, v in sorted(spread.items())}
+  return out, notes
+
+
+def mbs(v, k):
+  return v["raw"] / 1e6 / v[k]
+
+
+def pick_policies(best):
+  """best: {(omp policy, (codec, threads, field, setting)): value}. A codec timed under several OpenMP wait policies
+  (16-thread runs) keeps the points of its faster one: the larger geometric mean of sqrt(encode MB/s x decode MB/s)
+  over the points timed under every policy. Returns (rows, {"codec threads": {policy: score, "chosen": policy}})."""
+  by = collections.defaultdict(dict)  # (codec, threads) -> policy -> {(field, setting): value}
+  for (pol, key), v in sorted(best.items()):
+    by[key[:2]].setdefault(pol, {})[key] = v
   out, notes = [], {}
   for (codec, thr), pols in sorted(by.items()):
     chosen = next(iter(pols))
     if len(pols) > 1:
-      common = set.intersection(*(set(p) for p in pols.values()))
-      score = {p: math.exp(sum(0.5 * (math.log(float(rs[k][8])) + math.log(float(rs[k][9]))) for k in common)
+      common = set.intersection(*({k[2:] for k in p} for p in pols.values()))
+      score = {p: math.exp(sum(0.5 * (math.log(mbs(rs[(codec, thr) + k], "enc_s")) +
+                                      math.log(mbs(rs[(codec, thr) + k], "dec_s"))) for k in common)
                            / max(1, len(common))) for p, rs in pols.items()}
       chosen = max(score, key=score.get)
       notes[f"{codec} {thr}t"] = dict(score, points=len(common), chosen=chosen)
-    out += pols[chosen].values()
+    for key, v in sorted(pols[chosen].items()):
+      out.append([*key, f'{v["psnr"]:.4f}', f'{v["bpv"]:.6g}', f'{v["enc_s"]:.4f}', f'{v["dec_s"]:.4f}',
+                  f'{mbs(v, "enc_s"):.2f}', f'{mbs(v, "dec_s"):.2f}', f'{v["raw"] / 1e6:.1f}'])
   return out, notes
 
 
@@ -146,9 +173,9 @@ with open(os.path.join(OUT, "speed.csv"), "w", newline="") as fo:
   mem = []
   for r in (r for f in SPEED_FILES for r in rows(f)):
     if "run" in r:
-      row = mem_row(r)
-      if row:
-        mem.append((r.get("omp", "default"), row))
+      kv = mem_row(r)
+      if kv:
+        mem.append((r.get("omp", "default"), *kv))
       continue
     name, thr = r["tag"].rsplit("-", 1)
     psnr = r.get("psnr")
@@ -162,12 +189,15 @@ with open(os.path.join(OUT, "speed.csv"), "w", newline="") as fo:
                 f'{r["enc_mbs"]:.2f}', f'{r["dec_mbs"]:.2f}', f'{r["raw_bytes"] / 1e6:.1f}'])
     n += 1
   if mem:
-    kept, notes = pick_policies(mem)
+    best, spread = best_of_rounds(mem)
+    kept, notes = pick_policies(best)
     for row in kept:
       w.writerow(row)
     n += len(kept)
     with open(os.path.join(OUT, "speed_policy.json"), "w") as fp:
-      json.dump(notes, fp, indent=1)
+      json.dump(dict(notes, rounds=spread), fp, indent=1)
     for k, v in notes.items():
       print("OpenMP wait policy", k, v)
+    for k, v in spread.items():
+      print("rounds", k, v)
   print("speed rows", n)

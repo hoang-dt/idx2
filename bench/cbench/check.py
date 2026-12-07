@@ -18,6 +18,8 @@ CODECS = [
   ("sz3", "cb_sz3", "eb", [2 ** -9, 2 ** -15], True, [], lambda p, *a: bench.codec_sz3(bench.TOOLS["sz3"], p, *a, [])),
   ("szx", "cb_szx", "eb", [1e-3, 1e-4], True, ["--fast-mode", "2"],
    lambda p, *a: bench.codec_szx(bench.TOOLS["szx"], p, *a, ["2", "1"])),
+  ("szx-omp", "cb_szx", "eb", [1e-3, 1e-4], True, ["--fast-mode", "4", "--threads", "16"],  # (OpenMP mode, 16 threads)
+   lambda p, *a: bench.codec_szx(bench.TOOLS["szx"], p, *a, ["4", "16"])),
   ("sperr", "cb_sperr", "psnr", [80.0, 100.0], False, [],
    lambda p, *a: bench.codec_sperr(bench.TOOLS["sperr"], p, *a, [], mode="psnr", threads=1)),
   ("mgard", "cb_mgard", "tol", [2 ** -9, 2 ** -15], True, [],

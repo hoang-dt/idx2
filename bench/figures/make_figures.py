@@ -181,7 +181,9 @@ for m in MODES:
                                              max(float(r[f"{k}_mb_s"]) for r in mine)] for k in ("encode", "decode")}
 
 # ---------------------------------------------------------------- GPU data
-gpu = collections.defaultdict(list)
+# bench/gpu/session.sh times every point in several rounds ("round"): a point keeps its best compression and its
+# best decompression over the rounds (each round: a warm-up then the best of 5); the stream must not change
+rounds = collections.defaultdict(list)  # (field, codec, setting) -> [point of one round]
 for l in open(os.path.join(D, "gpu_idx2.jsonl")):
   if not l.startswith("{"):
     continue
@@ -192,15 +194,28 @@ for l in open(os.path.join(D, "gpu_idx2.jsonl")):
   f = f"{ds}/{fld}"
   n = r["raw_bytes"] / (8 if r["f64"] else 4)
   c = GON if r["mode"] == "gpu12" else GOFF
-  gpu[(f, c)].append(dict(psnr_db=r["psnr"], bits_per_value=8.0 * r["bytes"] / n, enc=r["raw_bytes"] / r["enc_ms"] / 1e6,
-                          dec=r["raw_bytes"] / r["dec_ms"] / 1e6, k=r["k"], range=r["range"]))
+  rounds[(f, c, r["k"])].append(dict(psnr_db=r["psnr"], bits_per_value=8.0 * r["bytes"] / n, bytes=r["bytes"],
+                                     enc=r["raw_bytes"] / r["enc_ms"] / 1e6, dec=r["raw_bytes"] / r["dec_ms"] / 1e6,
+                                     k=r["k"], range=r["range"]))
 for l in open(os.path.join(D, "gpu_cusz.jsonl")):
   if l.startswith("{"):
     r = json.loads(l)
     if "error" in r:
       continue
-    gpu[(r["field"], r["codec"].replace("cuSZ-", "cuSZ "))].append(
-      dict(psnr_db=r["psnr"], bits_per_value=r["bpv"], enc=r["enc_gbs"], dec=r["dec_gbs"], eb=r["rel_eb"]))
+    c = r["codec"].replace("cuSZ-", "cuSZ ")
+    rounds[(r["field"], c, r["rel_eb"])].append(
+      dict(psnr_db=r["psnr"], bits_per_value=r["bpv"], bytes=r["bytes"], enc=r["enc_gbs"], dec=r["dec_gbs"],
+           eb=r["rel_eb"]))
+gpu = collections.defaultdict(list)
+gpu_spread = collections.defaultdict(list)  # codec -> slowest round / best round, per point and direction
+for (f, c, _), vs in sorted(rounds.items(), key=lambda kv: str(kv[0])):
+  if len({v["bytes"] for v in vs}) > 1:
+    sys.exit(f"GPU stream size changed between rounds: {f} {c} {[v['bytes'] for v in vs]}")
+  best = dict(vs[0], enc=max(v["enc"] for v in vs), dec=max(v["dec"] for v in vs), rounds=len(vs))
+  gpu[(f, c)].append(best)
+  if len(vs) > 1:
+    gpu_spread[c] += [best["enc"] / min(v["enc"] for v in vs), best["dec"] / min(v["dec"] for v in vs)]
+
 
 def same_tol(f, gm):
   """[(k, GPU bits / CPU bits, GPU PSNR - CPU PSNR)] at the tolerances (range x 2^-k) of both sweeps"""
@@ -252,6 +267,9 @@ summary["gpu_points"] = {f"{m} {k} vs {c}": dict(n=len(v), won=sum(x > 1 for x i
 offon = {f: bd(curve(cs[OFF]), curve(cs[ON])) for f, cs in rd_by.items() if ON in cs and OFF in cs}
 summary["cpu_off_vs_on_bd"] = dict(median=med([v for v in offon.values() if v is not None]),
                                    per_field=offon)
+summary["gpu_rounds"] = {c: dict(rounds=max(r["rounds"] for f in FIELDS for r in gpu[(f, c)]),
+                                median_slowest_over_best=med(v), max_slowest_over_best=max(v))
+                         for c, v in sorted(gpu_spread.items())}
 json.dump(summary, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
 
 

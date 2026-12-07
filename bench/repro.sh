@@ -8,9 +8,9 @@
 #   check      each timing harness codes what its codec's tool codes (bench/cbench/check.py)
 #   rd         rate-distortion sweeps, 31 fields x 8 codecs (bench.py through run_jobs.py; many hours: tthresh and
 #              MGARD are slow; RD_CORES = number of cores, default 24)
-#   cpu        CPU timing in memory, every codec alike (bench/cbench/speed.sh), then the 16-thread runs again
-#              with OMP_WAIT_POLICY=passive (~3.5 h; run alone)
-#   gpu        GPU timing: idx2 and cuSZ in one session (bench/gpu/session.sh; run alone)
+#   cpu        CPU timing in memory, every codec alike (bench/cbench/speed.sh): 1 thread, then 16 threads in 3
+#              rounds under both OpenMP wait policies (~5 h; run alone)
+#   gpu        GPU timing: idx2 and cuSZ in one session, 3 rounds (bench/gpu/session.sh; ~30 min; run alone)
 #   figures    export the CSVs and draw the figures into $RES/fig/out (bench/figures/make_figures.py)
 set -e
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
@@ -64,17 +64,14 @@ EOF
   IDX2_BENCH_META=1 python3 -I $REPO/bench/run_jobs.py --cores "$C1,$CS" --jobs $jobs
 }
 
-step_cpu() {
-  bash $REPO/bench/cbench/speed.sh $RES/fig/cpu_mem.jsonl
-  T1=0 ROUNDB=0 OMP_WAIT_POLICY=passive bash $REPO/bench/cbench/speed.sh $RES/fig/cpu_mem_p.jsonl
-}
+step_cpu() { bash $REPO/bench/cbench/speed.sh $RES/fig/cpu_mem.jsonl; }
 
 step_gpu() { bash $REPO/bench/gpu/session.sh $RES/fig/gpu; }
 
 step_figures() {
   local W=$RES/fig/out
   mkdir -p $W/data
-  python3 -I $REPO/bench/export_csv.py $RES $W/data fig/cpu_mem.jsonl fig/cpu_mem_p.jsonl
+  python3 -I $REPO/bench/export_csv.py $RES $W/data fig/cpu_mem.jsonl
   cp $RES/fig/gpu_idx2.jsonl $W/data/gpu_idx2.jsonl
   cp $RES/fig/gpu_cusz.jsonl $W/data/gpu_cusz.jsonl
   python3 -I $REPO/bench/figures/make_figures.py $W
