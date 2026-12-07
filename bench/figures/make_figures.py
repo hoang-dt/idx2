@@ -82,6 +82,18 @@ def xfmt(v, _=None):
   return f"1/{round(1 / v):d}×" if v < 1 else f"{v:g}×"
 
 
+def rfmt(v):
+  """a ratio for the notes: 2 significant digits below 10, whole numbers above"""
+  return f"{v:.2g}" if v < 10 else f"{v:.0f}"
+
+
+def log2_ticks(vals, max_span=10):
+  """powers of 2 covering vals: a tick per factor 2, or per factor 4 on wide ranges (labels must not collide)"""
+  e0, e1 = math.floor(math.log2(min(vals))), math.ceil(math.log2(max(vals)))
+  step = 1 if e1 - e0 <= max_span else 2
+  return [2.0 ** e for e in range(e0 - e0 % step, e1 + step, step)]
+
+
 def bpvfmt(v, _=None):
   return f"{v:g}"
 
@@ -335,17 +347,21 @@ def fig_cpu_bits(mode):
 def fig_cpu_speed(mode):
   T = THEMES[mode]
   style(T)
-  fig, axs = plt.subplots(2, 2, figsize=(12, 7.6))
-  fig.subplots_adjust(left=0.11, right=0.86, top=0.79, bottom=0.08, hspace=0.42, wspace=0.62)
-  ticks = [0.5, 1, 2, 4, 8, 16, 32, 64, 128]
+  fig, axs = plt.subplots(2, 2, figsize=(13.2, 7.6))
+  fig.subplots_adjust(left=0.105, right=0.87, top=0.79, bottom=0.08, hspace=0.42, wspace=0.92)
+  panels = {}
+  for t in (1, 16):
+    for kind in ("Compression", "Decompression"):
+      cs = [c for c in ["SZx", "SZ3", "SPERR", "idx2 (original)", "MGARD", "tthresh"]
+            if any(spd.get((m, t, kind, c)) for m in MODES)]
+      panels[(t, kind)] = [(lab(c), {m: spd.get((m, t, kind, c), []) for m in MODES}) for c in cs]
+  ticks = log2_ticks([1] + [x for rows in panels.values() for _, by in rows for v in by.values() for x in v], 7)
   for i, t in enumerate((1, 16)):
     for j, kind in enumerate(("Compression", "Decompression")):
       ax = axs[i][j]
-      cs = [c for c in ["SZx", "SZ3", "SPERR", "idx2 (original)", "MGARD", "tthresh"]
-            if any(spd.get((m, t, kind, c)) for m in MODES)]
-      rows = [(lab(c), {m: spd.get((m, t, kind, c), []) for m in MODES}) for c in cs]
+      rows = panels[(t, kind)]
       strip2(ax, rows, T, {m: color(T, m) for m in MODES}, ticks,
-             lambda c, m, v: f"{st.median(v):.2g}× · faster at {sum(x > 1 for x in v)}/{len(v)}")
+             lambda c, m, v: f"{rfmt(st.median(v))}× · faster at {sum(x > 1 for x in v)}/{len(v)}")
       ax.set_title(f"{kind}, {t} thread{'s' if t > 1 else ''}", pad=8)
   fig.text(0.5, 0.012, "idx2 throughput ÷ other codec's throughput at the same PSNR (log scale; right of 1× = idx2 "
            "faster)", ha="center", fontsize=9.5, color=T["ink2"])
@@ -406,18 +422,14 @@ def fig_gpu_summary(mode):
   style(T)
   fig, axs = plt.subplots(3, 1, figsize=(11, 10.4))
   fig.subplots_adjust(left=0.12, right=0.76, top=0.80, bottom=0.085, hspace=0.55)
-  lo = min(min(v) for v in gsum.values())
-  hi = max(max(v) for v in gsum.values())
-  e0, e1 = math.floor(math.log2(lo)), math.ceil(math.log2(hi))
-  step = 1 if e1 - e0 <= 10 else 2  # (a tick per factor 2, or 4 on wide ranges: labels must not collide)
-  ticks = [2.0 ** e for e in range(e0 - e0 % step, e1 + step, step)]
+  ticks = log2_ticks([1] + [x for v in gsum.values() for x in v])
   for ax, (k, ttl, note) in zip(axs, (("bits", "Bits cuSZ needs ÷ bits idx2 needs", "smaller"),
                                       ("enc", "idx2 compression GB/s ÷ cuSZ's", "faster"),
                                       ("dec", "idx2 decompression GB/s ÷ cuSZ's", "faster"))):
     rows = [(c, {gm: gsum.get((gm, k, c), []) for gm in (GON, GOFF)}) for c in GPU_CODECS[2:]
             if any(gsum.get((gm, k, c)) for gm in (GON, GOFF))]
     strip2(ax, rows, T, {gm: color(T, gm) for gm in (GON, GOFF)}, ticks,
-           lambda c, m, v, note=note: f"{st.median(v):.2g}× · {note} at {sum(x > 1 for x in v)}/{len(v)}")
+           lambda c, m, v, note=note: f"{rfmt(st.median(v))}× · {note} at {sum(x > 1 for x in v)}/{len(v)}")
     ax.set_title(ttl, pad=8)
   fig.text(0.012, 0.016, f"At each idx2 GPU point (4 fields × {ntol()} tolerances), the cuSZ pipeline interpolated "
            "at the same PSNR, no extrapolation.\nLog scale; right of 1× = idx2 better. "
