@@ -1474,10 +1474,9 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
     for (int64_t I = 0; I < NV; ++I)
       Dst[I] = (F64In ? Real(((const double*)In)[I]) : Real(((const float*)In)[I])) - C;
   }
-  const idx2::wavelet_kind Kind = idx2::wavelet_kind::Cdf97;
   for (int Ax = 0; Ax < 3; ++Ax)
     if (D.SepAxes & (1 << Ax))
-      idx2::SeparableLift(true, &A0, Ax, D.SepPasses, Kind);
+      idx2::SeparableLift(true, &A0, Ax, D.SepPasses);
   Pf.Mark("center+sep");
   const int Cut = Hd->Cut;
   const double Rounding = D.Rounding64 / 64.0;
@@ -1494,7 +1493,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
   for (int L = 0; L < D.NLevels; ++L)
   {
     const level_desc& Lv = D.Levels[L];
-    idx2::ForwardBrickLift(&Cur, v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Lv.Passes, Kind, D.Axes);
+    idx2::ForwardBrickLift(&Cur, v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Lv.Passes, D.Axes);
     Pf.Mark("lift");
     if (const char* Dp = getenv("IDX2V6_DUMPL")) // debug: the coefficients of each level
       DumpLevel(Dp, "enc", L, Cur.Buffer.Data, size_t(Lv.D[0]) * Lv.D[1] * Lv.D[2] * sizeof(Real));
@@ -2389,7 +2388,6 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   std::vector<double> RWeights(Ly.Plan.Weights.size());
   for (size_t K = 0; K < RWeights.size(); ++K)
     RWeights[K] = 1.0 / Ly.Plan.Weights[K];
-  const idx2::wavelet_kind Kind = idx2::wavelet_kind::Cdf97;
   const int Cut = Hd.Cut;
   const double Rounding = Hd.Rounding64 / 64.0, Bias = Hd.RecOffset - Rounding, ScaleC = std::ldexp(1.0, Cut);
   idx2::SetLiftThreads(NT);
@@ -2478,7 +2476,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       }
     }
     Pf.Mark("recon");
-    idx2::InverseBrickLift(&Cur, v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Lv.Passes, Kind, D.Axes);
+    idx2::InverseBrickLift(&Cur, v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Lv.Passes, D.Axes);
     Pf.Mark("lift");
     Prev = Cur;
     for (int A = 0; A < 3; ++A)
@@ -2486,7 +2484,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   for (int Ax = 2; Ax >= 0; --Ax)
     if (D.SepAxes & (1 << Ax))
-      idx2::SeparableLift(false, &Prev, Ax, D.SepPasses, Kind);
+      idx2::SeparableLift(false, &Prev, Ax, D.SepPasses);
   const int64_t NV = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
   const Real* Src = (const Real*)Prev.Buffer.Data;
   const double C0 = Hd.Center;

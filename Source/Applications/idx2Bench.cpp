@@ -125,9 +125,6 @@ SetParams(idx2_file* Idx2, params* P)
 {
   SetName(Idx2, P->Meta.Name);
   SetField(Idx2, P->Meta.Field);
-  SetVersion(Idx2, P->Version);
-  Idx2->WaveletKind = i8(P->WaveletKind);
-  Idx2->GlobalTransform = i8(P->GlobalTransform);
   SetDimensions(Idx2, P->Meta.Dims3);
   SetDataType(Idx2, P->Meta.DType);
   SetBrickSize(Idx2, P->BrickDims3);
@@ -370,7 +367,7 @@ EncodeGpu12(const field& F, double Tol, const void* DIn, idx2gpu::codec& C, cuda
     volume Vol(buffer((const byte*)F.Host.data(), i64(F.Host.size())), F.Meta.Dims3, F.Meta.DType);
     brick_copier Copier(&Vol);
     SetLiftThreads(P.NThreads);
-    if (ErrorExists(ChooseSeparableAxesV11(&Idx2, P, Copier)))
+    if (ErrorExists(ChooseSeparableAxes(&Idx2, P, Copier)))
     {
       Dealloc(&Idx2);
       *Err = "separable axes";

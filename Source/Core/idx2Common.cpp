@@ -31,9 +31,6 @@
 namespace idx2
 {
 
-free_list_allocator BrickAlloc_;
-
-
 void
 Dealloc(params* P)
 {
@@ -51,13 +48,6 @@ void
 SetField(idx2_file* Idx2, cstr Field)
 {
   snprintf(Idx2->Field, sizeof(Idx2->Field), "%s", Field);
-}
-
-
-void
-SetVersion(idx2_file* Idx2, const v2i& Ver)
-{
-  Idx2->Version = Ver;
 }
 
 
@@ -163,7 +153,7 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
   fprintf(Fp, "    (accuracy %.20f)\n", Idx2.Tolerance);
   fprintf(Fp, "  )\n"); // end common)
   fprintf(Fp, "  (format\n");
-  fprintf(Fp, "    (version %d %d)\n", Idx2.Version[0], Idx2.Version[1]);
+  fprintf(Fp, "    (version 1 2)\n");
   fprintf(Fp, "    (brick-size %d %d %d)\n", idx2_PrV3i(Idx2.BrickDims3));
   char TransformOrder[128];
   DecodeTransformOrder(Idx2.TransformOrder, TransformOrder);
@@ -174,27 +164,23 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
   fprintf(Fp, "    (chunks-per-file %d)\n", Idx2.ChunksPerFileIn);
   fprintf(Fp, "    (files-per-directory %d)\n", Idx2.FilesPerDir);
   fprintf(Fp, "    (bit-planes-per-chunk %d)\n", Idx2.BitPlanesPerChunk);
-  if (IsV11(Idx2))
-  {
-    fprintf(Fp, "    (wavelet %d)\n", int(Idx2.WaveletKind));
-    fprintf(Fp, "    (min-bit-plane %d)\n", Idx2.MinBitPlane);
-    fprintf(Fp, "    (transform-domain %d)\n", int(Idx2.GlobalTransform));
-    fprintf(Fp, "    (separable-axes %d)\n", int(Idx2.SeparableAxes));
-    fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
-    fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
+  /* (wavelet 1: CDF 9/7, transform-domain 1: the whole-level transform, sig-coder 2: the Huffman-coded joint
+  significance masks: the only choices, written for the readers, which check them) */
+  fprintf(Fp, "    (wavelet 1)\n");
+  fprintf(Fp, "    (min-bit-plane %d)\n", Idx2.MinBitPlane);
+  fprintf(Fp, "    (transform-domain 1)\n");
+  fprintf(Fp, "    (separable-axes %d)\n", int(Idx2.SeparableAxes));
+  fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
+  fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
+  fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
+  fprintf(Fp, "    (sig-coder 2)\n");
+  { // the center is an f32 value: its bits (the metadata parser reads floats in f32 and no exponents)
+    f32 Cf = f32(Idx2.Center);
+    i32 Cb;
+    memcpy(&Cb, &Cf, 4);
+    fprintf(Fp, "    (center-bits %d)\n", Cb);
   }
-  if (IsV12(Idx2))
-  {
-    fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
-    fprintf(Fp, "    (sig-coder %d)\n", Idx2.SigCoder);
-    { // the center is an f32 value: its bits (the metadata parser reads floats in f32 and no exponents)
-      f32 Cf = f32(Idx2.Center);
-      i32 Cb;
-      memcpy(&Cb, &Cf, 4);
-      fprintf(Fp, "    (center-bits %d)\n", Cb);
-    }
-    fprintf(Fp, "    (f32-transform %d)\n", int(Idx2.F32Transform));
-  }
+  fprintf(Fp, "    (f32-transform %d)\n", int(Idx2.F32Transform));
   fprintf(Fp, "  )\n"); // end format)
   fprintf(Fp, ")\n");   // end )
   fclose(Fp);
@@ -223,6 +209,10 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
     // result.expr contains the successfully parsed SExpr
     //    printf("parse .idx2 file successfully\n");
     PushBack(&Stack, Result.expr);
+    /* the format: version 1.2 with the CDF 9/7 wavelet, the whole-level transform and the Huffman-coded joint
+    significance masks (older files and other choices are not supported) */
+    v2i Version(0, 0);
+    int Wavelet = -1, Domain = -1, SigCoder = -1;
     bool GotId = false;
     SExpr* LastExpr = nullptr;
     while (Size(Stack) > 0)
@@ -236,12 +226,11 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "version"))
         {
           idx2_Assert(Expr->type == SE_INT);
-          Idx2->Version[0] = Expr->i;
+          Version[0] = int(Expr->i);
           idx2_Assert(Expr->next);
           Expr = Expr->next;
           idx2_Assert(Expr->type == SE_INT);
-          Idx2->Version[1] = Expr->i;
-          //          printf("Version = %d.%d\n", Idx2->Version[0], Idx2->Version[1]);
+          Version[1] = int(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "name"))
         {
@@ -350,7 +339,7 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "wavelet"))
         {
           idx2_Assert(Expr->type == SE_INT);
-          Idx2->WaveletKind = i8(Expr->i);
+          Wavelet = int(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "rounding-64ths"))
         {
@@ -370,7 +359,7 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "transform-domain"))
         {
           idx2_Assert(Expr->type == SE_INT);
-          Idx2->GlobalTransform = i8(Expr->i);
+          Domain = int(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "min-bit-plane"))
         {
@@ -385,7 +374,7 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "sig-coder"))
         {
           idx2_Assert(Expr->type == SE_INT);
-          Idx2->SigCoder = int(Expr->i);
+          SigCoder = int(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "f32-transform"))
         {
@@ -416,6 +405,11 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
         GotId = false;
       }
     }
+    if (!(Version == v2i(1, 2) && Wavelet == 1 && Domain == 1 && SigCoder == 2))
+      return idx2_Error(idx2_err_code::NotSupportedInVersion,
+                        "only format 1.2 (CDF 9/7, whole-level transform, sig-coder 2) is supported; the file: version "
+                        "%d.%d, wavelet %d, transform-domain %d, sig-coder %d\n",
+                        Version[0], Version[1], Wavelet, Domain, SigCoder);
   }
   return idx2_Error(idx2_err_code::NoError);
 }
@@ -461,97 +455,25 @@ ComputeTransformOrder(idx2_file* Idx2, const params& P, char* TformOrder)
     DecodeTransformOrder(Idx2->TransformOrder, Idx2->NTformPasses, Idx2->TransformOrderFull.Data);
 }
 
-const char* bit_rep[16] = { "0000", "0001", "0010", "0011",
-                            "0100", "0101", "0110", "0111",
-                            "1000", "1001", "1010", "1011",
-                            "1100", "1101", "1110", "1111" };
-
-void
-print_byte(uint8_t byte)
-{
-  printf("%s%s", bit_rep[byte >> 4], bit_rep[byte & 0x0F]);
-}
-
-
-/* Build the subbands, including which subbands to decode, depending on P.DownsamplingFactor3*/
+/* Build the subbands: those of a brick (one transform pass) and those of the coarsest level (fully decomposed
+inside each brick) */
 static void
 BuildSubbands(idx2_file* Idx2, const params& P)
 {
-  if (IsV11(*Idx2))
-  { // no extended (2^n+1) bricks; the coarsest level is fully decomposed inside each brick
-    Idx2->BrickDimsExt3 = Idx2->BrickDims3;
-    int MinDim = traits<int>::Max;
-    idx2_For (int, D, 0, 3)
-      if (TransformAxes(*Idx2) & (1 << D))
-        MinDim = Min(MinDim, Idx2->BrickDims3[D]);
-    Idx2->NPassesCoarse = MinDim == traits<int>::Max ? 1 : Max(1, int(Log2Floor(MinDim)));
-    BuildSubbands(Idx2->BrickDims3, Idx2->NPassesCoarse, Idx2->TransformOrder, &Idx2->SubbandsCoarse);
-  }
-  else
-  {
-    Idx2->BrickDimsExt3 = idx2_ExtDims(Idx2->BrickDims3);
-  }
-  BuildSubbands(Idx2->BrickDimsExt3, Idx2->NTformPasses, Idx2->TransformOrder, &Idx2->Subbands);
-  BuildSubbands(Idx2->BrickDims3, Idx2->NTformPasses, Idx2->TransformOrder, &Idx2->SubbandsNonExt);
-
-
-  /* compute the list of subbands to decode given the downsampling factor */
-  v3i Spacing3 = v3i(1) << P.DownsamplingFactor3;
-  //printf("target spacing " idx2_PrStrV3i "\n", idx2_PrV3i(Spacing3));
-  array<array<v3i>> SubbandFroms3;
-  array<array<v3i>> SubbandSpacings3;
-  Resize(&SubbandFroms3, Idx2->NLevels);
-  Resize(&SubbandSpacings3, Idx2->NLevels);
-  idx2_For (int, I, 0, Idx2->NLevels)
-  {
-    Resize(&SubbandSpacings3[I], Size(Idx2->Subbands));
-    Resize(&SubbandFroms3[I], Size(Idx2->Subbands));
-    u8 Mask = 0xFF;
-    //printf("level %d\n", I);
-    Resize(&Idx2->DecodeSubbandSpacings[I], Size(Idx2->Subbands));
-    idx2_For (int, Sb, 0, Size(SubbandSpacings3[I]))
-    {
-      v3i F3 = SubbandFroms3[I][Sb] = From(Idx2->Subbands[Sb].Grid) * (I > 0 ? SubbandSpacings3[I - 1][0] : v3i(1));
-      v3i S3 = SubbandSpacings3[I][Sb] = Strd(Idx2->Subbands[Sb].Grid) * (I > 0 ? SubbandSpacings3[I - 1][0] : v3i(1));
-      //printf("subband %d from " idx2_PrStrV3i "\n", Sb, idx2_PrV3i(F3));
-      //printf("subband %d spacing " idx2_PrStrV3i "\n", Sb, idx2_PrV3i(S3));
-      Idx2->DecodeSubbandSpacings[I][Sb] = v3i(1);
-      for (int D = 0; D < 3; ++D)
-      {
-        // check if a grid1 that starts at F3 with spacing S3 is a subgrid
-        // of a grid2 that starts at 0 with spacing Spacing3
-        if ((F3[D] % Spacing3[D]) == 0)
-        {
-          if ((S3[D] % Spacing3[D]) != 0)
-            Idx2->DecodeSubbandSpacings[I][Sb][D] = Spacing3[D] / S3[D];
-        }
-        else // skip the subband
-        {
-          Mask = UnsetBit(Mask, Sb);
-        }
-      }
-      //printf("subband decode spacing = " idx2_PrStrV3i "\n", idx2_PrV3i(Idx2->DecodeSubbandSpacings[I][Sb]));
-    }
-    if (I + 1 < Idx2->NLevels && Mask == 1)
-      Mask = 0; // explicitly disable subband 0 if it is the only subband to decode
-    Idx2->DecodeSubbandMasks[I] = Mask;
-    //print_byte(Mask);
-    //printf("\n");
-  }
-
-  idx2_ForEach (Elem, SubbandSpacings3)
-    Dealloc(Elem);
-  Dealloc(&SubbandSpacings3);
-  idx2_ForEach (Elem, SubbandFroms3)
-    Dealloc(Elem);
-  Dealloc(&SubbandFroms3);
+  int MinDim = traits<int>::Max;
+  idx2_For (int, D, 0, 3)
+    if (TransformAxes(*Idx2) & (1 << D))
+      MinDim = Min(MinDim, Idx2->BrickDims3[D]);
+  Idx2->NPassesCoarse = MinDim == traits<int>::Max ? 1 : Max(1, int(Log2Floor(MinDim)));
+  BuildSubbands(Idx2->BrickDims3, Idx2->NPassesCoarse, Idx2->TransformOrder, &Idx2->SubbandsCoarse);
+  BuildSubbands(Idx2->BrickDims3, Idx2->NTformPasses, Idx2->TransformOrder, &Idx2->Subbands);
 }
 
 
 static void
 ComputeNumBricksPerLevel(idx2_file* Idx2, const params& P)
 {
-  Idx2->GroupBrick3 = Idx2->BrickDims3 / Dims(Idx2->SubbandsNonExt[0].Grid);
+  Idx2->GroupBrick3 = Idx2->BrickDims3 / Dims(Idx2->Subbands[0].Grid);
   v3i NBricks3 = (Idx2->Dims3 + Idx2->BrickDims3 - 1) / Idx2->BrickDims3;
   v3i NBricksPerLevel3 = NBricks3;
   idx2_For (int, I, 0, Idx2->NLevels)
@@ -574,7 +496,7 @@ ComputeGlobalBricksOrder(idx2_file* Idx2, const params& P, const char* TformOrde
     int MinLogN3 = Min(LogN3.X, LogN3.Y, LogN3.Z);
     v3i Tf3(Idx2->BrickDims3.X > 1, Idx2->BrickDims3.Y > 1, Idx2->BrickDims3.Z > 1);
     if (Idx2->SeparableAxes)
-    { // (v1.1) separable axes are not part of the level hierarchy
+    { // separable axes are not part of the level hierarchy
       int Ax = TransformAxes(*Idx2);
       Tf3 = v3i((Ax & 1) != 0, (Ax & 2) != 0, (Ax & 4) != 0);
       MinLogN3 = traits<int>::Max;
@@ -749,52 +671,29 @@ ComputeFileDirDepths(idx2_file* Idx2, const params& P)
 }
 
 
-/* compute the transform details, for both the normal transform and for extrapolation */
-static void
-ComputeWaveletTransformDetails(idx2_file* Idx2)
-{
-  ComputeTransformDetails(&Idx2->TransformDetails, Idx2->BrickDimsExt3, Idx2->NTformPasses, Idx2->TransformOrder);
-  int NLevels = Log2Floor(Max(Max(Idx2->BrickDims3.X, Idx2->BrickDims3.Y), Idx2->BrickDims3.Z));
-  ComputeTransformDetails(&Idx2->TransformDetailsExtrapolate, Idx2->BrickDims3, NLevels, Idx2->TransformOrder);
-}
-
-
-/* TODO NEXT: this function needs revision */
+/* Use as many levels as the brick ordering allows (each level needs at least one bit of brick order per
+transformed axis), so that thin dimensions do not limit the hierarchy */
 static void
 GuessNumLevelsIfNeeded(idx2_file* Idx2)
 {
-  if (Idx2->NLevels == 0 && IsV11(*Idx2))
-  { /* v1.1: use as many levels as the brick ordering allows (each level needs at least one bit of
-    brick order per transformed axis), so that thin dimensions do not limit the hierarchy */
-    int NAxes = 0;
-    idx2_For (int, D, 0, 3)
-      NAxes += (TransformAxes(*Idx2) >> D) & 1;
-    v3i NBricks3 = (Idx2->Dims3 + Idx2->BrickDims3 - 1) / Idx2->BrickDims3;
-    while (Idx2->NLevels < idx2_file::MaxLevels)
-    {
-      int Bits = 0;
-      idx2_For (int, D, 0, 3)
-        Bits += (TransformAxes(*Idx2) & (1 << D)) ? Log2Ceil(NBricks3[D]) : 0;
-      if (Bits < NAxes)
-        break;
-      ++Idx2->NLevels;
-      idx2_For (int, D, 0, 3)
-        NBricks3[D] = (TransformAxes(*Idx2) & (1 << D)) ? (NBricks3[D] + 1) / 2 : NBricks3[D];
-    }
-    Idx2->NLevels = Max(Idx2->NLevels, i8(1));
-  }
-  else if (Idx2->NLevels == 0)
+  if (Idx2->NLevels != 0)
+    return;
+  int NAxes = 0;
+  idx2_For (int, D, 0, 3)
+    NAxes += (TransformAxes(*Idx2) >> D) & 1;
+  v3i NBricks3 = (Idx2->Dims3 + Idx2->BrickDims3 - 1) / Idx2->BrickDims3;
+  while (Idx2->NLevels < idx2_file::MaxLevels)
   {
-    v3i BrickDims3 = Idx2->BrickDims3;
-    while (BrickDims3 <= Idx2->Dims3)
-    {
-      BrickDims3.X = BrickDims3.X == 1 ? BrickDims3.X : BrickDims3.X * 2;
-      BrickDims3.Y = BrickDims3.Y == 1 ? BrickDims3.Y : BrickDims3.Y * 2;
-      BrickDims3.Z = BrickDims3.Z == 1 ? BrickDims3.Z : BrickDims3.Z * 2;
-      if (BrickDims3 <= Idx2->Dims3)
-        ++Idx2->NLevels;
-    }
+    int Bits = 0;
+    idx2_For (int, D, 0, 3)
+      Bits += (TransformAxes(*Idx2) & (1 << D)) ? Log2Ceil(NBricks3[D]) : 0;
+    if (Bits < NAxes)
+      break;
+    ++Idx2->NLevels;
+    idx2_For (int, D, 0, 3)
+      NBricks3[D] = (TransformAxes(*Idx2) & (1 << D)) ? (NBricks3[D] + 1) / 2 : NBricks3[D];
   }
+  Idx2->NLevels = Max(Idx2->NLevels, i8(1));
 }
 
 
@@ -846,7 +745,7 @@ Finalize(idx2_file* Idx2, params* P)
   idx2_PropagateIfError(CheckBrickSize(Idx2, *P));
   P->Tolerance = Max(fabs(P->Tolerance), Idx2->Tolerance);
   //printf("tolerance = %.16f\n", P->Tolerance);
-  if (IsV11(*Idx2) && Idx2->GlobalTransform && P->Action == action::Encode)
+  if (P->Action == action::Encode)
   { /* separable axes: an axis whose (1D) wavelet depth differs from the others is decomposed on its
     own before the level hierarchy (like SPERR's wavelet packets); -1 = automatic */
     auto Depth = [](int Len) { int K = 0; while (Len >= 9 && K < 6) { ++K; Len -= Len / 2; } return K; };
@@ -892,53 +791,20 @@ Finalize(idx2_file* Idx2, params* P)
 
   idx2_PropagateIfError(ComputeFileDirDepths(Idx2, *P));
 
-  ComputeWaveletTransformDetails(Idx2);
-
-  if (IsV11(*Idx2) && Idx2->MinBitPlane == idx2_file::UnsetBitPlane)
-  { // quantization step = largest power of two <= tolerance (shifted by IDX2_CUT_OFFSET if set)
-    int Offset = 0;
-    if (cstr Env = getenv("IDX2_CUT_OFFSET"))
-      Offset = atoi(Env);
-    Idx2->MinBitPlane = Exponent(Idx2->Tolerance) - 1 + Offset;
-  }
-  if (IsV11(*Idx2) && P->Action == action::Encode)
-  { // quantizer rounding offset (21/64 ~ 1/3 of the step: about -1.4% bits at equal PSNR)
+  if (Idx2->MinBitPlane == idx2_file::UnsetBitPlane) // quantization step = largest power of two <= tolerance
+    Idx2->MinBitPlane = Exponent(Idx2->Tolerance) - 1;
+  if (P->Action == action::Encode)
+  { /* the quantizer rounding offset (21/64 ~ 1/3 of the step: about -1.4% bits at equal PSNR); bricks per group of
+    the chunk offset tables (the decoder decodes a group's bricks in order: region decoding decodes the earlier
+    bricks of the group too) */
     Idx2->Rounding64 = 21;
-    if (cstr Env = getenv("IDX2_ROUND64"))
-      Idx2->Rounding64 = atoi(Env);
-  }
-  if (IsV12(*Idx2) && P->Action == action::Encode)
-  { /* bricks per group of the chunk offset tables: the decoder decodes a group's bricks in order (region
-    decoding decodes the earlier bricks of the group too). The brick-local transform: one brick per group. */
     int G = P->BrickGroup > 0 ? P->BrickGroup : 8;
     if (cstr Env = getenv("IDX2_BRICK_GROUP"))
       G = Max(1, atoi(Env));
-    Idx2->BrickGroup = Idx2->GlobalTransform ? G : 1;
-    /* significance coding: joint masks with Huffman codes need the global transform (the model comes from a
-    counting pass over all levels before any is coded) */
-    int Sig = P->SigCoder >= 0 ? P->SigCoder : 2;
-    if (cstr Env = getenv("IDX2_SIG_CODER"))
-      Sig = atoi(Env);
-    if (Sig == 2 && !Idx2->GlobalTransform)
-      Sig = 1;
-    Idx2->SigCoder = Sig;
+    Idx2->BrickGroup = G;
   }
-  if (cstr Env = getenv("IDX2_REC_OFFSET"))
-    Idx2->RecOffset = atof(Env);
 
   return idx2_Error(idx2_err_code::NoError);
-}
-
-
-v3i
-BrickValidDims(const idx2_file& Idx2, int Level, const v3i& Brick3)
-{
-  v3i D3 = Idx2.Dims3;
-  for (int L = 0; L < Level; ++L)
-    idx2_For (int, D, 0, 3)
-      if (TransformAxes(Idx2) & (1 << D))
-        D3[D] = (D3[D] + 1) / 2;
-  return Min(Idx2.BrickDims3, D3 - Brick3 * Idx2.BrickDims3);
 }
 
 
@@ -949,10 +815,7 @@ Dealloc(idx2_file* Idx2)
   Dealloc(&Idx2->ChunksOrderStr);
   Dealloc(&Idx2->FilesOrderStr);
   Dealloc(&Idx2->Subbands);
-  Dealloc(&Idx2->SubbandsNonExt);
   Dealloc(&Idx2->SubbandsCoarse);
-  idx2_ForEach (Elem ,Idx2->DecodeSubbandSpacings)
-    Dealloc(Elem);
 }
 
 
@@ -969,11 +832,7 @@ GetGrid(const idx2_file& Idx2, const extent& Ext)
   v3i Last3 = Last(CroppedExt);
   Last3 = ((Last3 + Strd3 - 1) / Strd3) * Strd3; // move last to the right
   First3 = (First3 / Strd3) * Strd3; // move first to the left
-  if (IsV11(Idx2))
-  { // v1.1 has no extrapolated sample past the end of the volume: stay inside it
-    v3i MaxLast3 = ((Idx2.Dims3 - 1) / Strd3) * Strd3;
-    Last3 = Min(Last3, MaxLast3);
-  }
+  Last3 = Min(Last3, ((Idx2.Dims3 - 1) / Strd3) * Strd3); // no sample past the end of the volume
 
   return grid(First3, (Last3 - First3) / Strd3 + 1, Strd3);
 }

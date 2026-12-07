@@ -279,19 +279,16 @@ DecodeExponentChunk12(const u8* In, i64 Bytes, bitstream* Out)
 
 
 /* ------------------------------------------------------------------------------------------------
-Significance model (sig_model): "IDXM", a version byte, then range coded: per context (with candidates) a
-"has codes" bit, and for those, the code length (0..15) of every mask and of the escape (4-bit tree; context:
+Significance model (sig_model): "IDXM", a version byte, then range coded: per context (with candidates) a choice,
+and for the contexts with stored codes, the code length (0..15) of every mask and of the escape (4-bit tree; context:
 number of candidates, whether the previous length was 0)
 ------------------------------------------------------------------------------------------------ */
 struct sig_model_coder
 {
-  u16 Has[9];
   u16 Choice[11][4]; // [9]: sign contexts, [10]: joint first refinement contexts
   u16 Tree[11][2][16];
   sig_model_coder()
   {
-    for (u16& P : Has)
-      P = 1024;
     for (auto& A : Choice)
       for (u16& P : A)
         P = 1024;
@@ -303,15 +300,10 @@ struct sig_model_coder
 };
 
 
-/* version 1: per context "has codes" and the lengths; version 2 (PriorHash != 0): per context a choice
-(0 raw, 1 the default model, 2 stored lengths, 2-bit tree) and the lengths of the stored ones; version 3: + the
-sign contexts; version 4: + the joint first refinement contexts (and the coder uses joint first refinement) */
-static int
-SigModelContexts(int Version)
-{
-  return Version >= 4 ? SigNCtxAll : Version == 3 ? RefJCtx0 : SigNCtx;
-}
-
+/* version 4 (the only one read and written; 1-3 were earlier models without the sign contexts, the joint first
+refinement contexts or the default model): the default model's hash (4 bytes, 0: none), then range coded, per context
+(masks, signs, joint first refinement) a choice (0 raw, 1 the default model, 2 stored lengths, 2-bit tree) and the
+lengths of the stored ones */
 static int
 SigModelCoderIndex(int Ctx)
 {
@@ -321,38 +313,23 @@ SigModelCoderIndex(int Ctx)
 void
 EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 {
-  bool Signs = false;
-  for (int Ctx = SigNCtx; Ctx < RefJCtx0; ++Ctx)
-    Signs = Signs || M.Has[Ctx];
-  const u8 Version = M.JointRef ? 4 : Signs ? 3 : PriorHash ? 2 : 1;
-  Out->assign({ 'I', 'D', 'X', 'M', Version });
-  if (Version >= 2)
-    for (int B = 0; B < 4; ++B)
-      Out->push_back(u8(PriorHash >> (8 * B)));
+  Out->assign({ 'I', 'D', 'X', 'M', 4 });
+  for (int B = 0; B < 4; ++B)
+    Out->push_back(u8(PriorHash >> (8 * B)));
   rc_encoder E;
   E.Out = Out;
   sig_model_coder Mc;
-  const int NCtx = SigModelContexts(Version);
-  for (int Ctx = 0; Ctx < NCtx; ++Ctx)
+  for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
     const int NCand = SigCtxBits(Ctx);
     const int Mc9 = SigModelCoderIndex(Ctx); // the model of the choice / lengths
     if (NCand == 0)
       continue;
-    if (Version >= 2)
-    {
-      const int Ch = M.Choice[Ctx];
-      EncodeBit(&E, &Mc.Choice[Mc9][1], Ch >> 1);
-      EncodeBit(&E, &Mc.Choice[Mc9][2 + (Ch >> 1)], Ch & 1);
-      if (Ch != 2)
-        continue;
-    }
-    else
-    {
-      EncodeBit(&E, &Mc.Has[NCand], M.Has[Ctx]);
-      if (!M.Has[Ctx])
-        continue;
-    }
+    const int Ch = M.Choice[Ctx];
+    EncodeBit(&E, &Mc.Choice[Mc9][1], Ch >> 1);
+    EncodeBit(&E, &Mc.Choice[Mc9][2 + (Ch >> 1)], Ch & 1);
+    if (Ch != 2)
+      continue;
     int Prev0 = 0;
     for (int S = 0; S <= (1 << NCand); ++S)
     {
@@ -374,58 +351,38 @@ EncodeSigModel12(const sig_model& M, std::vector<u8>* Out, u32 PriorHash)
 bool
 DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, u32 PriorHash)
 {
-  if (Bytes < 5 || memcmp(In, "IDXM", 4) != 0 || In[4] < 1 || In[4] > 4)
+  if (Bytes < 9 || memcmp(In, "IDXM", 4) != 0 || In[4] != 4)
     return false;
-  const int Version = In[4];
-  i64 Pos = 5;
-  if (Version >= 2)
-  {
-    if (Bytes < 9)
-      return false;
-    u32 H = u32(In[5]) | (u32(In[6]) << 8) | (u32(In[7]) << 16) | (u32(In[8]) << 24);
-    if (H && (!Prior || H != PriorHash))
-      return false; // written with another default model
-    Pos = 9;
-  }
+  u32 H = u32(In[5]) | (u32(In[6]) << 8) | (u32(In[7]) << 16) | (u32(In[8]) << 24);
+  if (H && (!Prior || H != PriorHash))
+    return false; // written with another default model
   rc_decoder D;
-  InitDecoder(&D, In + Pos, In + Bytes);
+  InitDecoder(&D, In + 9, In + Bytes);
   sig_model_coder Mc;
   for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
     M->Has[Ctx] = false;
     M->Choice[Ctx] = 0;
   }
-  M->JointRef = Version >= 4;
-  const int NCtx = SigModelContexts(Version);
-  for (int Ctx = 0; Ctx < NCtx; ++Ctx)
+  for (int Ctx = 0; Ctx < SigNCtxAll; ++Ctx)
   {
     const int NCand = SigCtxBits(Ctx);
     const int Mc9 = SigModelCoderIndex(Ctx);
     if (NCand == 0)
       continue;
-    if (Version >= 2)
+    const int Hi = DecodeBit(&D, &Mc.Choice[Mc9][1]);
+    const int Ch = (Hi << 1) | DecodeBit(&D, &Mc.Choice[Mc9][2 + Hi]);
+    M->Choice[Ctx] = u8(Ch);
+    M->Has[Ctx] = Ch != 0;
+    if (Ch == 1)
     {
-      const int Hi = DecodeBit(&D, &Mc.Choice[Mc9][1]);
-      const int Ch = (Hi << 1) | DecodeBit(&D, &Mc.Choice[Mc9][2 + Hi]);
-      M->Choice[Ctx] = u8(Ch);
-      M->Has[Ctx] = Ch != 0;
-      if (Ch == 1)
-      {
-        if (!Prior->Has[Ctx])
-          return false;
-        for (int S = 0; S < 257; ++S)
-          M->Len[Ctx][S] = Prior->Len[Ctx][S];
-      }
-      if (Ch != 2)
-        continue;
+      if (!Prior || !Prior->Has[Ctx])
+        return false;
+      for (int S = 0; S < 257; ++S)
+        M->Len[Ctx][S] = Prior->Len[Ctx][S];
     }
-    else
-    {
-      M->Has[Ctx] = DecodeBit(&D, &Mc.Has[NCand]) != 0;
-      M->Choice[Ctx] = M->Has[Ctx] ? 2 : 0;
-      if (!M->Has[Ctx])
-        continue;
-    }
+    if (Ch != 2)
+      continue;
     int Prev0 = 0;
     for (int S = 0; S <= (1 << NCand); ++S)
     {
@@ -530,7 +487,7 @@ const sig_model*
 GetSigPrior()
 {
   static const sig_model* Prior = []() -> const sig_model* {
-    if (SigPriorSize == 0 || getenv("IDX2_SIG_NOPRIOR"))
+    if (SigPriorSize == 0)
       return nullptr;
     sig_model* M = new sig_model();
     if (!DecodeSigModel12(SigPriorData, SigPriorSize, M))

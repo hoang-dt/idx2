@@ -62,17 +62,12 @@ BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pl
       if ((SepAxes & (1 << A)) && InDims[A] > 1)
         P.BrickDims3[A] = SepBrick;
   P.Tolerance = 1; // the layout does not depend on the tolerance (the cut is set per compression)
-  P.WaveletKind = 1;
-  P.GlobalTransform = 1;
   P.SeparableAxes = SepAxes;
   P.NLevels = NLevels;
   snprintf(P.Meta.Name, sizeof(P.Meta.Name), "gpu");
   snprintf(P.Meta.Field, sizeof(P.Meta.Field), "f");
   SetName(&Idx2, P.Meta.Name);
   SetField(&Idx2, P.Meta.Field);
-  SetVersion(&Idx2, v2i(1, 1));
-  Idx2.WaveletKind = 1;
-  Idx2.GlobalTransform = 1;
   SetDimensions(&Idx2, P.Meta.Dims3);
   SetDataType(&Idx2, P.Meta.DType);
   SetBrickSize(&Idx2, P.BrickDims3);
@@ -106,7 +101,7 @@ BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pl
   D.Axes = TransformAxes(Idx2);
   D.SepAxes = Idx2.SeparableAxes;
   D.SepPasses = Idx2.SeparablePasses;
-  D.Rounding64 = 21; // the CPU encoder default (Finalize sets it only for action::Encode with v1.1)
+  D.Rounding64 = 21; // the CPU encoder default (Finalize sets it only for action::Encode)
   if (Idx2.Rounding64 > 0)
     D.Rounding64 = Idx2.Rounding64;
   D.RecOffset = Idx2.RecOffset;
@@ -207,8 +202,7 @@ BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pl
         {
           v3i Origin3(0);
           Origin3[A] = B * Idx2.BrickDims3[A];
-          SubbandAxisWeightsGlobal(wavelet_kind(Idx2.WaveletKind), L, S, Idx2.BrickDims3, Origin3, LD, W3,
-                                   Idx2.SeparableAxes, Idx2.SeparablePasses);
+          SubbandAxisWeightsGlobal(L, S, Idx2.BrickDims3, Origin3, LD, W3, Idx2.SeparableAxes, Idx2.SeparablePasses);
           if (B == 0 && Coarsest && getenv("IDX2GPU_PLAN_PRINT"))
             printf("plan L%d sb%d axis %d: level3rev %d lowhigh %d w0 %.9g LD %d npc %d sep %d seppasses %d\n", L, Sb, A,
                    int(S.Level3Rev[A]), int(S.LowHigh3[A]), W3[A][0], LD[A], Idx2.NPassesCoarse, int(Idx2.SeparableAxes),
