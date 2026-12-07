@@ -84,9 +84,22 @@ a decompress + error statistics inside "mgard-x -z": do not mix the two kinds in
 - Build: copy `bench/cbench` to `$S/cbench`, `bash $S/cbench/build.sh` (-> `$S/bin/cb_*`, `idx2BenchV10`); a
   CPU-only idx2Bench: `cmake --build <tree>/build-marie --target idx2Bench` (no CUDA init in CPU timings).
 - Check (sizes and PSNR must equal the tools' RD records): `python3 -I $S/cbench/check.py` -> CHECK_OK.
-- Session (alone, ~2.5 h): `bash $S/cbench/speed.sh results/fig/cpu_mem.jsonl`, then the 16-thread runs again
-  with `T1=0 ROUNDB=0 OMP_WAIT_POLICY=passive` (idx2App re-execs itself with passive, libgomp spins by default;
-  export_csv keeps each codec's faster policy, speed_policy.json). Rows: idx2Bench's keys + `run`, `omp`.
+- Session (alone, ~5 h): `bash bench/repro.sh cpu` = `bench/cbench/speed.sh results/fig/cpu_mem.jsonl`: 1 thread
+  on one core, then 16 threads in `R16` (3) rounds x both OpenMP wait policies (`POLS16`), the 16 idlest physical
+  cores picked right before each invocation, codec/policy order rotated per round. export_csv keeps per point the
+  best over the rounds, then each codec's faster policy (speed_policy.json: scores + spread of the rounds). Rows:
+  idx2Bench's keys + `run`, `omp`, `round`. GPU: `bench/gpu/session.sh` (3 rounds, best over rounds in
+  make_figures.py). Dry run: `FIELDS=hurricane/TC REPS=1 R16=1 T1=0 ROUNDB=0`, `FIELDS=hurricane/TC R=1` (~4 min).
+- 16-thread timing on shared marie (~140 users, load ~10): with the cores picked once per session, the same
+  idx2 point differed up to 4x between two passes, the slow state lasting a whole invocation (a co-runner on one
+  core holds up every parallel loop); 1-thread runs agreed within 3%. Always time 16 threads in spaced rounds on
+  freshly picked cores, the same for every codec, and check run-to-run spread before trusting a ratio.
+- SZx fast modes (szx_defines.h): 1 no block, 2 blocked serial, 3 RANDOMACCESS (serial), 4 OPENMP. The szx tool's
+  help comment says "3: blocked+openmp, 4: randomaccess" - wrong: `-m 3` at 16 threads runs serially (same time as
+  1 thread). Use mode 4 for multi-threaded SZx; its stream is the same at any thread count (~0.4% larger than mode 2).
+- SPERR parallelizes over chunks (tool default 256^3): Miranda 384x384x256 is a single chunk, no 16-thread speedup.
+- Sanity check of any multi-threaded timing: compare each codec's 16-thread and 1-thread times point by point; a
+  ratio of exactly 1.0 means the threads were not used.
 - Harness usage: `cb_<codec> <raw> nx ny nz f32|f64 --field n/f --param p --values a,b [--rel 1] [--threads T]
   [--reps R]`; prints `@@ {json}` per value (enc/dec best + median ms, sizes, PSNR).
 - Remote launches: the ssh of `setsid nohup ... &` may hang until the job ends; wrap it in `timeout 60` (the job

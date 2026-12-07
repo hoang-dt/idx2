@@ -27,7 +27,13 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
 - [-] F4a. CPU speed as PR #1 (whole command incl. I/O): rejected, master times without file I/O; mixed rules
       would not compare codecs alike (PR #1's MGARD encode time even included a decompress + error statistics).
 - [~] F4. CPU speed in memory, every codec alike (bench/cbench/speed.sh -> results/fig/cpu_mem.jsonl).
+  - [x] F4.1 Session 1 (22:03-01:02): 1 + 16 threads, cores picked once, default OpenMP policy. 1-thread rows kept.
+  - [-] F4.2 16-thread rows of session 1 + a passive-policy pass: rejected. idx2's run-to-run pass differed up to
+        4x at 16 threads (1 thread: 3%); SZx ran fast mode 3 = serial (16t time = 1t time at every point).
+  - [~] F4.3 Session 2 (from 01:16): 16 threads only, 3 rounds x both policies, cores picked per invocation, SZx
+        mode 4 -> results/fig/cpu_mem16.jsonl; best over rounds, then each codec's faster policy.
 - [x] F5. GPU session: idx2Bench gpu12 + gpu6, cusz_bench, run-to-run pass, idx2GpuBench cross-check.
+  - [~] F5.1 GPU session again in 3 rounds with host cores picked per invocation, passive (results/fig/gpu_r_*).
 - [ ] F6. Figures (make_figures.py: cpu_bits, cpu_speed, cpu_rd, gpu_summary, gpu_rd, gpu_speed; light / dark),
       summary.json, figures branch.
 
@@ -40,5 +46,12 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
   2 fields x 2 points for SZ3, SZx, SPERR, MGARD, tthresh and the original idx2; the patched 0ce4423 tree writes the
   same files as bin/idx2App-base.
 
+- F4.1 (01:02): 272 rows, no errors. idx2 1-thread pass 2 / pass 1: median 1.00-1.01, max 1.18 (one decode);
+  16 threads: 0.30x .. 4.5x, bimodal within an invocation (e.g. Miranda off k12 decode 40 ms vs 170 ms in all
+  runs of one invocation). SPERR 16t = 1t on Miranda (one 256^3 chunk: its tool's default), expected.
+- F4.2: SZx's szx_defines.h: 3 = RANDOMACCESS (serial), 4 = OPENMP; the tool's help comment swaps them. Mode 4 on
+  Nyx: encode 251 -> 149 ms, decode 130 -> 20 ms at 16 threads; same stream at 1 and 16 threads.
+
 ## Summary (kept up to date)
-- RD and GPU data done; CPU in-memory timing session running (started 22:03).
+- RD data done. CPU 1-thread timing done (session 1). Session 2 (16-thread rounds, then GPU rounds, then the
+  from-scratch test of the branch) running on marie from 01:16 (cbench/s2.log).
