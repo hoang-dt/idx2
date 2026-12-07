@@ -21,20 +21,21 @@ master 27e766e built on marie as bin/*-m27 (tree srcm27, build-gpu: idx2App, idx
 
 ## Idea tree
 (status: [ ] todo, [~] in progress, [x] done, [-] rejected)
-- [ ] C1. GPU (Source/Cuda): v6 set D + v1.2 only.
-  - [ ] C1a. Encoder: drop v4 (KEncode bit-plane coder, BIC tables, unit moves, ANS), v5 symbol pipeline, v6 masks
+- [x] C1. GPU (Source/Cuda): v6 set D + v1.2 only (4546c6b; idx2Gpu.cu 11.7k -> 7.5k lines).
+  - [x] C1a. Encoder: drop v4 (KEncode bit-plane coder, BIC tables, unit moves, ANS), v5 symbol pipeline, v6 masks
         (KRecordV6 / KRansEncK6*), alternative transform paths (per-axis path, IDX2GPU_FUSED=0, ...).
-  - [ ] C1b. Decoder: drop v4 / v5 / masks decoders (KDecode, KBfs, KBfs6 masks), refuse other versions / flags.
-  - [ ] C1c. Knobs: keep tuning + dumps + timing; remove alternatives.
-  - [ ] C1d. idx2GpuCheck.cu (v0 layout check), nvCOMP CMake option.
-- [ ] C2. CPU v6 (idx2V6Codec, idx2V6.h, idx2V6Tool): drop the per-plane masks (IDX2V6_DSET), idx2V6Prior.cpp,
+  - [x] C1b. Decoder: drop v4 / v5 / masks decoders (KDecode, KBfs, KBfs6 masks), refuse other versions / flags.
+  - [x] C1c. Knobs: keep tuning + dumps + timing; remove alternatives.
+  - [x] C1d. idx2GpuCheck.cu (v0 layout check), nvCOMP CMake option.
+- [x] C2. CPU v6 (idx2V6Codec, idx2V6.h, idx2V6Tool): drop the per-plane masks (IDX2V6_DSET), idx2V6Prior.cpp,
       idx2V6Study.inc (IDX2V6_STUDY), alternative knobs.
-- [ ] C3. CPU v1.2 (idx2Encode / Decode / BrickCoder / Container12 / Common / Read / Write / Parallel*): drop v1.0
-      (zfp blocks), v1.1, sig-coder 0 / 1, brick-local transform, CDF 5/3, IDX2_UNI_STUDY, IDX2_CODER_STATS, knobs.
-      App options --version / --wavelet / --transform.
-- [ ] C4. Applications: idx2Bench (__has_include gating for the base branch), idx2App, idx2V6Tool, idx2GpuBench.
-- [ ] C5. Bench scripts / skills / README: delete scripts that only compare removed formats; update skills.
-- [ ] C6. Verification: byte-identical files / streams (CPU 1 + 16 threads, GPU) and decodes vs m27; cross decodes
+- [x] C3. CPU v1.2 (a parallel agent in a worktree: 1029dcf, 446c043; merged adec495) (idx2Encode / Decode /
+      BrickCoder / Container12 / Common / Read / Write / ParallelDecode): drop v1.0 (zfp blocks), v1.1, sig-coder 0 / 1,
+      brick-local transform, CDF 5/3, wavelet packets, IDX2_UNI_STUDY, IDX2_CODER_STATS, knobs; idx2App options
+      --version / --wavelet / --transform / --brick_map / --parallel (--threads N decodes with N threads).
+- [x] C4. Applications: idx2Bench (no __has_include gating), idx2App (C3), idx2V6Tool / idx2GpuBench (unchanged).
+- [x] C5. Bench scripts / skills / README: delete scripts that only compare removed formats; update skills.
+- [x] C6. Verification: byte-identical files / streams (CPU 1 + 16 threads, GPU) and decodes vs m27; cross decodes
       (xtest, appcross, gpu12dec); in-memory benchmark A/B (no regression).
 
 ## Log
@@ -58,5 +59,30 @@ master 27e766e built on marie as bin/*-m27 (tree srcm27, build-gpu: idx2App, idx
   gpu_hist, gpu_stats*, nsys_v4, v5test, axt, bal, band, df, f32hi, gpu_axes, gpu_check, gpu_dump_sizes,
   gpu_f32test2, gpu_units*, nsysbal, nsysdf; bench/uni cpudab, cpusweep, dtest, study6, v6test, v6prior.py.
 
+- Merge of C3 (adec495), build cl4: vs m27 GPU v6 36 / 36 streams + decodes identical; GPU v1.2 20 / 20 files +
+  decodes identical; CPU v1.2 20 / 20 files (16-thread encode) + decodes (full, x16 coarser) identical; CPU v6 32 / 32
+  (1 + 16 threads) identical; appcross (CPU / GPU encoded v6 decoded on both: 132-292 dB) and gpu12dec (GPU vs CPU
+  v1.2 decodes 133-261 dB, CPU 16 threads == 1 thread) as before (tmpcl/final.sh).
+- Speed (in-memory idx2Bench, B/A = cleaned / master, tmpcl/mb.sh + bench/uni/mbsum.py): gpu6 encode 0.977-1.012
+  (median 0.994), decode 0.969-1.043 (median 1.003); gpu12 encode median 0.993 with outliers both ways (0.86-1.20:
+  host-threaded phases on a shared machine; the warm stage profile of the worst point, hurricane k12, is equal: best
+  31.1-31.3 ms vs 31.1-32.1 ms), decode 0.951-1.043 (median 0.989). C3's own A/B (CPU-only builds): cpu12 1 thread
+  encode 0.957-1.006 (median 0.982), decode 0.954-1.012 (median 0.976); 16 threads medians 0.97 / 0.98-1.0; cpu6
+  medians 0.973 / 1.003.
+- Open: Source/idx2.hpp (the quom single-header amalgamation, advertised in the README) is a stale snapshot of the
+  v1.0 library (Core/Core.cpp's include list has none of the v1.2 / v6 sources): regenerate (needs quom) or remove.
+
 ## Summary (kept up to date)
-(in progress)
+One format per mode, everything else removed; all kept formats byte-identical to master 27e766e.
+- Progressive on = format 1.2 with its defaults (CDF 9/7 of whole levels, sig-coder 2 with the built-in default
+  model, the compact container): CPU encoder / decoder (any thread count, coarse precision / resolution / region
+  decodes) and the GPU encoder / decoder. v1.0 (zfp blocks), v1.1, the brick-local transform, CDF 5/3, sig-coders 0 /
+  1 and wavelet packets are gone; their files are refused.
+- Progressive off = stream v6 with symbol set D (Version 6, Flags 3) on CPU and GPU; the per-plane masks (and their
+  default model), GPU streams v4 / v5, the nvCOMP ANS stage and idx2GpuCheck are gone; other streams are refused.
+- Study builds (IDX2_UNI_STUDY, IDX2V6_STUDY, IDX2_CODER_STATS, IDX2GPU_VDSTAT) and ~100 env knobs that selected
+  variants or alternative implementations are removed; tuning parameters, debug dumps, profiling and the default-model
+  training paths stay. Source shrinks by ~10k lines (idx2Gpu.cu 11.7k -> 7.5k).
+- Fixed on the way: GPU builds without nvCOMP failed every v6 encode (DRaw allocated only in the nvCOMP block).
+- Checks: GPU v6 36 points, GPU / CPU v1.2 20 points each, CPU v6 32 points (1 + 16 threads) byte-identical streams /
+  files and decodes; cross decodes as before; speed neutral (all four modes within noise of master).
