@@ -28,6 +28,19 @@ If the input raw file name is not in this form, please additionally provide `--n
 <!-- Most of the time, the only options that should be customized are `--input` (the input raw file), `--out_dir` (the output directory), `--num_levels` (the number of resolution levels) and `--tolerance` (the absolute error tolerance).
 The outputs will be multiple files written to the `out_dir/Name` directory, and the main metadata is stored in `out_dir/Name/Field.idx2`. -->
 
+# Formats: progressive on / off
+`idx2App` writes one of two formats:
+
+- `--progressive 1` (the default): bit-plane progressive files (format 1.2: compact chunk container, Huffman-coded
+  joint significance masks, CDF 9/7 transform of whole levels). Decoding can stop at a coarser precision
+  (`--tolerance`), resolution (`--downsampling`) or region (`--first` / `--last`).
+- `--progressive 0`: one stream file (stream v6: rANS-coded significance symbols, raw leaf tails), the fastest to
+  encode and decode, always decoded whole.
+
+`--threads N` encodes / decodes with N CPU threads; in builds with the CUDA codec (`-DIDX2_CUDA=ON`), `--gpu` encodes or
+decodes on the GPU (either format; the CPU and the GPU read each other's files). Files written by earlier versions of
+idx2 (formats 1.0 and 1.1) cannot be read.
+
 # Using the `idx2App` command line tool to decode idx2 to raw
 ```
 idx2App --decode Miranda/Viscosity.idx2 --downsampling 1 1 1 --tolerance 0.001

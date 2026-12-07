@@ -4,7 +4,7 @@ significance masks Huffman-coded per context, signs, refinement bits, joint firs
 encoder's unit pipeline leaves on the device (KEncode5<false>: node planes in DV, exponents, tails = sign + bits below
 the MSB).
 A block per unit. Mode 0: count the masks of the model's sample (two halves); mode 1: the bits of every plane
-stream; mode 2: the unit's record (EncodeSubbandV11's recorder format) with its plane streams. The plane streams are
+stream; mode 2: the unit's record (idx2Encode.cpp EncodeSubband's recorder format) with its plane streams. The plane streams are
 coded plane by plane, the nodes in preorder (the order of EncNodeJ's depth-first traversal within each stream).
 Included by idx2Gpu.cu (uses uinfo, tree_desc, GetRun, v6_bits / V6Pext8).
 ------------------------------------------------------------------------------------------------ */

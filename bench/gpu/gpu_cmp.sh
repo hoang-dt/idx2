@@ -8,7 +8,7 @@ RNG=$(python3 -c "
 import numpy as np; a=np.fromfile('$F',dtype='$DT'); print(repr(float(a.max())-float(a.min())))")
 TOL=$(python3 -c "print(repr($RNG*$REL))")
 IDX2GPU_DUMP=$T/gpu $B/Source/Cuda/idx2GpuBench "$F" $DIMS $( [ $DT = float64 ] && echo f64 || echo f32 ) 1 -1 $REL | cut -c1-300
-IDX2_CHUNK_ZSTD=0 $B/Source/Applications/idx2App --encode "$F" --tolerance $TOL --out_dir $T/c > /dev/null 2>&1
+$B/Source/Applications/idx2App --encode "$F" --tolerance $TOL --out_dir $T/c > /dev/null 2>&1
 $B/Source/Applications/idx2App --decode $T/c/$NAME/$FIELD.idx2 --in_dir $T/c --out_dir $T --out_file cpu.raw --tolerance $TOL > /dev/null 2>&1
 echo "cpu bytes (zstd off): $(du -sb $T/c/$NAME | cut -f1)"
 grep -E "brick (sizes|deltas)|bit plane chunk: total" $T/c/$NAME/$FIELD.idx2
