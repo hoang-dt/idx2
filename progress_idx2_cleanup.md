@@ -71,8 +71,9 @@ master 27e766e built on marie as bin/*-m27 (tree srcm27, build-gpu: idx2App, idx
   medians 0.973 / 1.003. Merged build cl4, 1 thread pinned (tmpcl/mbcpu.sh, 4 fields x k 6/12/20): cpu12 encode
   0.949-1.006 (median 0.982), decode 0.953-1.000 (median 0.979); cpu6 encode 0.954-1.025 (median 0.990), decode
   0.972-1.019 (median 0.991).
-- Open: Source/idx2.hpp (the quom single-header amalgamation, advertised in the README) is a stale snapshot of the
-  v1.0 library (Core/Core.cpp's include list has none of the v1.2 / v6 sources): regenerate (needs quom) or remove.
+- Source/idx2.hpp (the quom single-header amalgamation, advertised in the README) was a stale snapshot of the v1.0
+  library (Core/Core.cpp's include list had none of the v1.2 / v6 sources): removed (user decision) with its generator
+  input idx2Gen.hpp and Core/Core.cpp (not part of the CMake build); the README points to the CMake library.
 
 ## Summary (kept up to date)
 One format per mode, everything else removed; all kept formats byte-identical to master 27e766e.
@@ -85,6 +86,7 @@ One format per mode, everything else removed; all kept formats byte-identical to
 - Study builds (IDX2_UNI_STUDY, IDX2V6_STUDY, IDX2_CODER_STATS, IDX2GPU_VDSTAT) and ~100 env knobs that selected
   variants or alternative implementations are removed; tuning parameters, debug dumps, profiling and the default-model
   training paths stay. Source shrinks by ~10k lines (idx2Gpu.cu 11.7k -> 7.5k).
+- The stale header-only library Source/idx2.hpp (v1.0 only) and its generator files are removed.
 - Fixed on the way: GPU builds without nvCOMP failed every v6 encode (DRaw allocated only in the nvCOMP block).
 - Checks: GPU v6 36 points, GPU / CPU v1.2 20 points each, CPU v6 32 points (1 + 16 threads) byte-identical streams /
   files and decodes; cross decodes as before; speed neutral (all four modes within noise of master).
