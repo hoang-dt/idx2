@@ -2807,6 +2807,23 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   static const char* WStatF = getenv("IDX2V7_WARPSTAT");
   std::vector<std::array<uint64_t, 6>> WStat(WStatF ? size_t(NW) : 0);
   std::atomic<int> NextW(WA0);
+  /* the warps handed out by decreasing estimated work (largest first: less imbalance at the end; IDX2V7_LPT=0: in
+  order; the estimate: words + tail bytes / 2 + units x IDX2V7_LPTU) */
+  static const bool LptOn = !getenv("IDX2V7_LPT") || atoi(getenv("IDX2V7_LPT")) != 0;
+  static const int LptU = getenv("IDX2V7_LPTU") ? atoi(getenv("IDX2V7_LPTU")) : 64;
+  std::vector<int> WOrd;
+  if (LptOn && NT > 1 && !Ovl)
+  {
+    WOrd.resize(size_t(WA1 - WA0));
+    std::vector<uint64_t> Ce(size_t(WA1 - WA0));
+    for (int W = WA0; W < WA1; ++W)
+    {
+      WOrd[size_t(W - WA0)] = W;
+      Ce[size_t(W - WA0)] = uint64_t(NWords[size_t(W)]) + TailB[size_t(W)] / 2 +
+                            uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]) * uint64_t(LptU);
+    }
+    std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) { return Ce[size_t(A - WA0)] > Ce[size_t(B - WA0)]; });
+  }
   /* (overlap, level 0) a layer of bricks: its warps not done yet; the planes handed out / lifted */
   const bool OvlR = Ovl && Rg == 1;
   const int* LD0 = D.Levels[0].D;
@@ -2863,8 +2880,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const int W = NextW.fetch_add(1, std::memory_order_relaxed);
           if (W < WA1)
           {
-            LastW = W;
-            return W;
+            LastW = WOrd.empty() ? W : WOrd[size_t(W - WA0)];
+            return LastW;
           }
         }
         if (!OvlR || PlanesDone.load(std::memory_order_acquire) >= NZ0)
