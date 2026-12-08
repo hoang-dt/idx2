@@ -49,7 +49,16 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
       3.9 cycles, inverse XY 7.6 / 3.3, Z 3.1-3.8 / 1.8-2.0. [ ] register-pipelined XY (column strips in bands, ~3x
       fewer instructions); [ ] separable Z of Hurricane / SCALE with the new pipeline (old sweep: memcpy, 14 ms at 16
       threads on SCALE); [-] software prefetch in Z (no gain).
-- [ ] S5. Threading / memory traffic at 16 threads (decode scales ~9x: memory-bound passes).
+  - [-] S4.1 register column pipeline for Y / Z (each vector of lanes walks the rows with its stages in registers,
+        rows in bands; bit-identical): 1.1-3x SLOWER on 512^3 (power-of-two row / plane strides: a band of rows maps
+        to the same L1 / L2 sets; the 7-row window of the lag-1 pipeline just fits). [-] S4.2 X lifting of 8 rows at
+        once (8x8 transposes into an L1 buffer + the register pipeline along x): bit-identical, no faster (7.9 -> 8.0
+        instructions / value: the per-pair edge conditionals). The XY lifting stays at ~8 instructions, ~3.5 cycles
+        per value.
+- [~] S5. Threading / memory traffic at 16 threads: [x] all levels' warps in one loop, LL inserted during the
+      lifting; [x] per-warp profile counters (shared atomics per round: 1.5x at 16 threads); [x] parallel model
+      tables; [-] streaming stores (no gain). SCALE 16 threads: the L0 XY and the separable Z run at ~90-98 GB/s
+      (memory bound, 12 ms each).
 
 ## Log
 - S0 (stage profile, 1 thread, Hurricane 2^-16, 431 ms decode): symbols 189 ms, recon (tails + dequantize + scatter
@@ -84,6 +93,10 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
   (SZx 20% slower there): 1t enc 1.24 / dec 1.01, 16t enc 4.99 / dec 0.85 (homer numbers, optimistic).
 - Profile (nyx 2^-16, encode + decode, inline-attributed): decoder AVX2 steps 9.2%, values 7.5%, interleave 3%, leaf
   scatter 2.3%, round setup 1.7%; encoder rANS 9%, tails 6.7%, frames 5.7%, quantize 5.6%; lifting 17.8%.
+
+- 2026-12-07 session v7c (marie, 3aa81c2 + model): 1t enc median 1.09 (min 0.69) / dec 0.84 (min 0.61); 16t enc
+  3.54 / dec 0.96 (min 0.64). Then: lean leaf step (steps -13%), 8-slot buckets (symbols -5..8%), separable Z with
+  the lag-1 kernels (small gain), AVX2 input rows.
 
 ## Summary (kept up to date)
 - v7 stream works (same PSNR as v6, sizes within +1.65%). Speed vs SZx (latest, homer session; marie will be lower):
