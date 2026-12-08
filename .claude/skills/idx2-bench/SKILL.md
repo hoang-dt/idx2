@@ -132,3 +132,9 @@ a decompress + error statistics inside "mgard-x -z": do not mix the two kinds in
   (`IDX2_NO_REEXEC=1` skips it). The default spinning policy made 16-thread runs 1.2-3x slower on shared marie.
   When timing other OpenMP programs, try both policies before blaming the code.
 - `prof:` also prints `choose` (separable layout trial, before the transform).
+- Speed ratios that moved between two sessions: `bench/figures/session_change.py <old speed.csv> <new speed.csv>`
+  gives each codec's own change at equal PSNR, so a ratio change can be blamed on idx2 or on the other codec. PR #2
+  (cpu-v12-figures) timed whole commands and ran SZx at 16 threads in its serial mode 3: against it, the in-memory
+  session made SZx / SZ3 decompression 4.5x / 2.8x faster (1t) but idx2 only 1.4x. To A/B idx2 code across commits,
+  time both idx2App builds the same way (alternating runs, cores picked before each 16-thread run: picking once per
+  point gave 1.2x false slowdowns).

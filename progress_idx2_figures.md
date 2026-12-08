@@ -41,6 +41,11 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
   - [x] F7.2 Run 2 (05:15-05:42, 3cc3514): REPRO_TEST_DONE, every step passed (codecs 5.5 min, build 1.5,
         build-gpu 2.5, check 7 min incl. SZx's OpenMP mode).
 - [x] F8. Pushed bench-comparison + bench-comparison-figures (29a06b6), opened PR #6.
+- [x] F9. User question: is idx2 slower than in PR #2, or did removing the file I/O move the ratios? (2026-12-07)
+  - [x] F9.1 Same codec, same field, equal PSNR, PR #2's data vs ours (bench/figures/session_change.py).
+  - [x] F9.2 Code A/B: idx2App of 9a717e7 (PR #2's build) vs master 1d3ca15, whole commands as PR #2 timed them.
+- [x] F10. User request: the library sets OMP_WAIT_POLICY=passive itself (branch omp-passive, 01cf17d; skill
+      idx2-omp-wait-policy).
 
 ## Log
 - F3: progressive off fails at the tightest 2-4 tolerances of the k = 5..32 sweep on every field ("more than 32 bit
@@ -68,9 +73,23 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
 - F7.1: the codecs step built SZ3..tthresh, then cuSZ failed: `CUDA::cupti` target not found (FindCUDAToolkit finds
   libcupti only with $CUDA_HOME/bin on PATH) and `cupti_activity.h` not found (cuSZ adds no CUPTI include dir).
   get_codecs.sh now passes CUDA_cupti_LIBRARY and the CUPTI -I / -L flags (the original build had them by hand).
+- F9.1: ours / PR #2's MB/s at equal PSNR (median): idx2 progressive on 1.07x / 1.40x (1t enc / dec), 1.68x / 3.14x
+  (16t): faster everywhere. The others gained more: SZx 1.9x / 4.5x (1t), 4.6x / 46x (16t: PR #2 ran mode 3, which is
+  serial), SZ3 1.23x / 2.8x, MGARD 2.2x / 1.2x (mgard-x -z also decompressed), SPERR 1.10x / 1.43x (16t 1.34x /
+  2.2x), tthresh ~1.0x (16t 1.4x / 1.3x). So the ratios vs SZx / SZ3 dropped, vs SPERR / tthresh rose.
+- F9.2 (srcab_pr2 / srcab_mst, bin/idx2App-abpr2 / -abmst, results/v12ab*.txt): 4 fields x k 8..20, 1 and 16
+  threads, best of 5 alternating runs: identical files and decoded output at all 32 points; master / PR #2 time
+  medians 0.985 / 0.970 (1t enc / dec), 0.972 / 0.984 (16t). Three 16t encodes looked 1.14-1.26x slower (cores
+  picked once per point); rerun with cores picked before each of 10 runs: best 0.92-1.02, medians 0.95-1.01.
+- F10: setenv in .preinit_array is lost under glibc (environ is set after it, to the kernel's array); the hook puts
+  the variable into that array in the slot of "_" / SHLVL / OLDPWD and the first constructor restores it. idx2Bench
+  16t (ompab.sh, 3 rounds): on 1552 MB/s with the hook / 1187 master / 1599 master + passive; off 1450 / 1476 / 1485.
 
 ## Summary (kept up to date)
 - RD data, CPU timing (1 thread: session 1; 16 threads: session 2 rounds), GPU rounds and all six figures done.
   Findings: CPU BD-rate vs SPERR +14% (on) / +8.5% (off), SZ3 +69%, tthresh +60%, MGARD +129%, v1.0 +167%, SZx
   +613%; CPU speed vs SPERR 4.5x / 3.4x (1t), 6.5x / 5.6x (16t, on); GPU: cuSZ needs 2.6-12x more bits,
   progressive off runs at cuSZ's speed. From-scratch test passed; PR #6 open (figures: bench-comparison-figures).
+- vs PR #2: idx2 is not slower (same files, master 1.5-3% faster); its ratios moved because the other codecs lost
+  their file I/O and process start (SZx, SZ3 decompress most) and SZx now runs its OpenMP mode at 16 threads.
+- OMP_WAIT_POLICY=passive is now set by the library for executables (branch omp-passive, not pushed yet).
