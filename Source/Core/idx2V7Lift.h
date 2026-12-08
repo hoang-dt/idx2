@@ -21,6 +21,10 @@ template <typename Real> struct low_pass
   const Real* P = nullptr;
   int64_t RowStride = 0, PlaneStride = 0;
   int NX = 0, NY = 0, ZShift = 0;
+  /* (inverse) bricks of BX x BY x BZ positions the decoder did not write (all zero): one byte per brick (1: empty), x
+  fastest, NBx x NBy per layer of bricks; their row segments are zero-filled as the rows enter */
+  const uint8_t* Empty = nullptr;
+  int BX = 0, BY = 0, BZ = 0, NBx = 0, NBy = 0;
 };
 
 /* X and Y lifting of the planes [Z0, Z1) of an NX x NY x ... array (x fastest, rows RowStride elements apart, planes
@@ -43,6 +47,11 @@ minus Center when Src is not null. Inverse: AddC (when not 0) added to the final
 template <typename Real>
 void Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1,
                 const void* Src, bool SrcF64, double Center, double AddC, int ChunkLanes = 0);
+
+/* Lift97ZSep, inverse, float: the last pass hands each final row to Out(Ctx, plane, first lane, row, lanes) instead of
+writing it back */
+void Lift97ZSepInvOut(float* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, int ChunkLanes,
+                      void (*Out)(void*, int, int64_t, const float*, int), void* Ctx);
 
 /* the chunk of lanes of Lift97ZSep (version 2) for NZ planes (its buffers in about half of L2) */
 int SepChunk(int NZ, int RealBytes);

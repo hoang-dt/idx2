@@ -651,9 +651,31 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
     Real* P = A + int64_t(Z) * PlaneStride;
     const int64_t SrcOff = int64_t(Z) * PlaneStride;
     const Real* Lp = LL && LL->P && !(LL->ZShift && (Z & 1)) ? LL->P + int64_t(Z >> LL->ZShift) * LL->PlaneStride : nullptr;
+    const uint8_t* EmptyL = !Forward && LL && LL->Empty
+                              ? LL->Empty + int64_t(Z / LL->BZ) * LL->NBy * LL->NBx
+                              : nullptr; // (this layer of bricks)
     auto Arrive = [&](int R) {
       if (!Forward)
-      { // (inverse: the low pass into the even samples of the even rows)
+      { // (inverse: the empty bricks' segments zeroed, the low pass into the even samples of the even rows)
+        if (EmptyL)
+        {
+          const uint8_t* E = EmptyL + int64_t(R / LL->BY) * LL->NBx;
+          Real* Rw = P + int64_t(R) * RowStride;
+          for (int B = 0; B < LL->NBx;)
+          {
+            if (!E[B])
+            {
+              ++B;
+              continue;
+            }
+            int B1 = B + 1;
+            while (B1 < LL->NBx && E[B1])
+              ++B1;
+            const int X0 = B * LL->BX, X1 = std::min(NX, B1 * LL->BX);
+            memset(Rw + X0, 0, size_t(X1 - X0) * sizeof(Real));
+            B = B1;
+          }
+        }
         if (Lp && !(R & 1) && (R >> 1) < LL->NY)
           PutEven(P + int64_t(R) * RowStride, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX);
         return;
@@ -714,7 +736,8 @@ SepChunk(int NZ, int RealBytes)
 the scale fused into the arrival (inverse) / the final write (forward), the center add into the final write */
 template <typename Real> void
 Lift97ZSep2(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, const void* Src,
-            bool SrcF64, double Center, double AddC, int ChunkLanes)
+            bool SrcF64, double Center, double AddC, int ChunkLanes,
+            void (*Out)(void*, int, int64_t, const Real*, int) = nullptr, void* OutCtx = nullptr)
 {
   static const int MinPipe = getenv("IDX2V7_SEPPIPE") ? atoi(getenv("IDX2V7_SEPPIPE")) : 32;
   static const bool AddInDouble = getenv("IDX2V7_ADDD") && atoi(getenv("IDX2V7_ADDD")) != 0;
@@ -825,6 +848,11 @@ Lift97ZSep2(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int
       auto Final = [&](int R) {
         if (!Last)
           return;
+        if (Out)
+        {
+          Out(OutCtx, R, C0, Wk + size_t(R) * Na, Na);
+          return;
+        }
         Real* Dst = ARow(R);
         if (PfD > 0 && R + PfD < N)
           PfRow(ARow(R + PfD), RB, true);
@@ -841,6 +869,13 @@ Lift97ZSep2(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int
       Pipe(false, Wk, N, int64_t(Na), Na, Arrive, Final, MinPipe, true);
     }
   }
+}
+
+void
+Lift97ZSepInvOut(float* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, int ChunkLanes,
+                 void (*Out)(void*, int, int64_t, const float*, int), void* Ctx)
+{
+  Lift97ZSep2<float>(false, A, NZ, PlaneStride, NPasses, L0, L1, nullptr, false, 0, 0, ChunkLanes, Out, Ctx);
 }
 
 template <typename Real> void

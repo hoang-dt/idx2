@@ -37,6 +37,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include "Memory.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -50,6 +51,9 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
+#endif
+#if defined(__linux__)
+#include <sys/mman.h>
 #endif
 #ifdef _OPENMP
 #include <omp.h>
@@ -897,6 +901,20 @@ struct scratch
       }
     }
     Cap = (Bytes + 64 + 63) / 64 * 64; // (64 bytes of slack: vector loads read past the end)
+#if defined(__linux__)
+    /* large buffers on 2 MB pages (madvise before the first touch): the brick-ordered accesses of the coders touch a
+    4 KB page per row of a brick (TLB misses), and fewer page faults (IDX2V7_HUGESCR=0: off) */
+    static const bool Huge = !getenv("IDX2V7_HUGESCR") || atoi(getenv("IDX2V7_HUGESCR")) != 0;
+    const size_t HP = size_t(2) << 20;
+    if (Huge && Cap >= 2 * HP)
+    {
+      Cap = (Cap + HP - 1) / HP * HP;
+      P = aligned_alloc(HP, Cap);
+      if (P)
+        madvise(P, Cap, MADV_HUGEPAGE);
+      return;
+    }
+#endif
     P = aligned_alloc(64, Cap);
   }
   ~scratch()
@@ -2335,6 +2353,33 @@ struct col_ctx
   }
 };
 
+/* a column of bricks (separable Z, column order): the final rows of its Z lifting (lanes y CRow + x) to the level array */
+struct col_out
+{
+  float* LA;
+  int64_t RowZ, RowY;
+  int O0, O1, Vx, Vy, CRow;
+  static void Out(void* C, int Z, int64_t L0, const float* Row, int Na)
+  {
+    const col_out& X = *(const col_out*)C;
+    for (int64_t L = L0; L < L0 + Na; L += X.CRow)
+    {
+      const int Y = int(L / X.CRow);
+      if (Y >= X.Vy)
+        break;
+      float* D = X.LA + int64_t(Z) * X.RowZ + (int64_t(X.O1) + Y) * X.RowY + X.O0;
+      const float* S = Row + (L - L0);
+      int I = 0;
+#if defined(__AVX2__)
+      for (; I + 8 <= X.Vx; I += 8)
+        _mm256_storeu_ps(D + I, _mm256_loadu_ps(S + I));
+#endif
+      for (; I < X.Vx; ++I)
+        D[I] = S[I];
+    }
+  }
+};
+
 /* a decoding thread's buffers */
 struct dec_ws
 {
@@ -2528,6 +2573,47 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   for (int Lev = 0; Lev < NLv; ++Lev)
     for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1]; ++W)
       WLev[size_t(W)] = Lev;
+  /* empty bricks of brick-path levels lifted by Lift97XY first (no separable Z before it): not written by the warps,
+  zero-filled by the XY lifting as their rows enter (IDX2V7_SKIPEMPTY=0: written) */
+  std::vector<std::vector<uint8_t>> EmptyM(static_cast<size_t>(NLv));
+  std::vector<std::array<int, 3>> NBv(static_cast<size_t>(NLv));
+#if defined(__AVX2__)
+  {
+    static const bool SkipOff = getenv("IDX2V7_SKIPEMPTY") && atoi(getenv("IDX2V7_SKIPEMPTY")) == 0;
+    static const bool ZFirstEnv = getenv("IDX2V7_INVZFIRST") && atoi(getenv("IDX2V7_INVZFIRST")) != 0;
+    static const bool ColDbgE = getenv("IDX2V7_COLDBG") != nullptr || (getenv("IDX2V7_COL3D") && atoi(getenv("IDX2V7_COL3D")) != 0);
+    const int* BD = D.BrickD;
+    for (int Lev = 0; Lev < NLv && !SkipOff && !ZFirstEnv && !ColDbgE; ++Lev)
+    {
+      if (!LvBrick[size_t(Lev)] || !NewLiftLevel(D, Lev) || (PerLevelZ && D.Levels[Lev].Passes != 1))
+        continue;
+      const int* LD = D.Levels[Lev].D;
+      std::array<int, 3>& Nb = NBv[size_t(Lev)];
+      for (int A = 0; A < 3; ++A)
+        Nb[size_t(A)] = (LD[A] + BD[A] - 1) / BD[A];
+      std::vector<uint8_t>& Em = EmptyM[size_t(Lev)];
+      Em.assign(size_t(Nb[0]) * size_t(Nb[1]) * size_t(Nb[2]), 1);
+      for (int U = ULo[size_t(Lev)]; U < ULo[size_t(Lev) + 1]; ++U)
+        if (Exps[size_t(U)])
+        {
+          const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
+          Em[(size_t(G.O[2] / BD[2]) * size_t(Nb[1]) + size_t(G.O[1] / BD[1])) * size_t(Nb[0]) + size_t(G.O[0] / BD[0])] = 0;
+        }
+      if (PerLevelZ)
+      { /* (its separable Z in the warps' columns) a brick counts as empty when its whole column is */
+        const size_t NC = size_t(Nb[0]) * size_t(Nb[1]);
+        for (size_t C = 0; C < NC; ++C)
+        {
+          uint8_t All = 1;
+          for (int Bz = 0; Bz < Nb[2]; ++Bz)
+            All &= Em[size_t(Bz) * NC + C];
+          for (int Bz = 0; Bz < Nb[2]; ++Bz)
+            Em[size_t(Bz) * NC + C] = All;
+        }
+      }
+    }
+  }
+#endif
   /* 3D plans in column order: the levels coarse to fine; a warp assembles its columns brick by brick (the low pass
   from the next level's reconstruction), lifts their z as the planes arrive, writes the final planes; then the level's
   XY lifting */
@@ -2544,8 +2630,13 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   for (size_t Rg = 0; Rg < WRanges.size() && !Bad; ++Rg)
   {
   const int WA0 = WRanges[Rg].first, WA1 = WRanges[Rg].second;
+  std::vector<uint64_t> BusyT(size_t(std::max(NT, 1)), 0), WarpsT(size_t(std::max(NT, 1)), 0);
+  /* (IDX2V7_WARPSTAT=<file>: per warp words, tail bytes, coefficients, symbol / value cycles, units) */
+  static const char* WStatF = getenv("IDX2V7_WARPSTAT");
+  std::vector<std::array<uint64_t, 6>> WStat(WStatF ? size_t(NW) : 0);
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
+    uint64_t ThrBusy = 0, ThrWarps = 0;
     static thread_local dec_ws Dw; // (kept across levels and calls: no allocation, no page faults)
     std::vector<uinfo>& Ui = Dw.Ui;
     std::vector<dframe>&FA = Dw.FA, &FB = Dw.FB;
@@ -3094,9 +3185,22 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         if (Cols && ColBuf.size() < size_t(CPl) * size_t(LD[2]) + 16)
           ColBuf.resize(size_t(CPl) * size_t(LD[2]) + 16);
         float* CB = Cols ? ColBuf.data() : nullptr;
+        const uint8_t* EmL = EmptyM[size_t(Lev)].empty() || Cols3 || (Cols && !PerLevelZ) ? nullptr : EmptyM[size_t(Lev)].data();
+        const std::array<int, 3>& NbL = NBv[size_t(Lev)];
         for (int Ub = 0; Ub < NWu; Ub += NSubL)
         {
           const unit_geo& Gb = *Ui[size_t(Ub)].G;
+          if (EmL && EmL[(size_t(Gb.O[2] / BD[2]) * size_t(NbL[1]) + size_t(Gb.O[1] / BD[1])) * size_t(NbL[0]) + size_t(Gb.O[0] / BD[0])])
+          { /* an empty brick (column order: an empty column, skipped whole): zero-filled by the lifting */
+            if (Cols)
+            {
+              int Un = Ub + NSubL;
+              while (Un < NWu && !Ly.CStart[size_t(U0 + Un)])
+                Un += NSubL;
+              Ub = Un - NSubL;
+            }
+            continue;
+          }
           const int V0x = std::min(BD[0], LD[0] - Gb.O[0]), V0y = std::min(BD[1], LD[1] - Gb.O[1]),
                     V0z = std::min(BD[2], LD[2] - Gb.O[2]);
           static const int DstPf = getenv("IDX2V7_DSTPF") ? atoi(getenv("IDX2V7_DSTPF")) : 0;
@@ -3444,12 +3548,23 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             ZS.Advance(Gb.O[2] + V0z);
           }
           else if (Cols && (Ub + NSubL >= NWu || Ly.CStart[size_t(U0 + Ub + NSubL)]))
-          { /* the column's last brick: its separable Z, then its rows to the level array */
-            Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
-            for (int Z = 0; Z < LD[2]; ++Z)
-              for (int Y = 0; Y < V0y; ++Y)
-                memcpy((float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0], CB + Z * CPl + Y * CRow,
-                       size_t(V0x) * 4);
+          { /* the column's last brick: its separable Z, the final rows to the level array */
+            /* (IDX2V7_COLOUT=1: the last pass writes the level array directly: 5-9% slower at 16 threads, the rows of a
+            plane written in several visits) */
+            static const bool ColOut = getenv("IDX2V7_COLOUT") && atoi(getenv("IDX2V7_COLOUT")) != 0;
+            if (ColOut && ColLanes % CRow == 0)
+            {
+              col_out Co{ (float*)LA, RowZ, RowY, Gb.O[0], Gb.O[1], V0x, V0y, int(CRow) };
+              Lift97ZSepInvOut(CB, LD[2], CPl, D.SepPasses, 0, CPl, ColLanes, &col_out::Out, &Co);
+            }
+            else
+            {
+              Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
+              for (int Z = 0; Z < LD[2]; ++Z)
+                for (int Y = 0; Y < V0y; ++Y)
+                  memcpy((float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0], CB + Z * CPl + Y * CRow,
+                         size_t(V0x) * 4);
+            }
           }
         }
       }
@@ -3606,8 +3721,54 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         ANLeafS += NLeafS;
         ANInnerS += NInnerS;
         ANGenS += NGenS;
+        ThrBusy += CySym + CyVal;
+        ++ThrWarps;
+        if (WStat.size())
+        {
+          uint64_t Nc = 0;
+          for (int U = 0; U < NWu; ++U)
+            Nc += uint64_t(Ui[size_t(U)].T->NLeaves);
+          WStat[size_t(W)] = { NWords[size_t(W)], TailB[size_t(W)], Nc, CySym, CyVal, uint64_t(NWu) };
+        }
       }
     }
+    if (ProfOn)
+    {
+#ifdef _OPENMP
+      const int Tn = omp_get_thread_num();
+#else
+      const int Tn = 0;
+#endif
+      if (Tn < int(BusyT.size()))
+      {
+        BusyT[size_t(Tn)] = ThrBusy;
+        WarpsT[size_t(Tn)] = ThrWarps;
+      }
+    }
+  }
+  if (WStatF && WStat.size())
+    if (FILE* Fw = fopen(WStatF, "w"))
+    {
+      for (const auto& X : WStat)
+        fprintf(Fw, "%llu %llu %llu %llu %llu %llu\n", (unsigned long long)X[0], (unsigned long long)X[1], (unsigned long long)X[2],
+                (unsigned long long)X[3], (unsigned long long)X[4], (unsigned long long)X[5]);
+      fclose(Fw);
+    }
+  if (ProfOn)
+  {
+    uint64_t Mx = 0, Sm = 0, Mn = ~uint64_t(0);
+    int Nt = 0;
+    for (size_t I = 0; I < BusyT.size(); ++I)
+      if (WarpsT[I])
+      {
+        Mx = std::max(Mx, BusyT[I]);
+        Mn = std::min(Mn, BusyT[I]);
+        Sm += BusyT[I];
+        ++Nt;
+      }
+    if (Nt)
+      fprintf(stderr, "v7 dec balance: %d warps, %d threads busy, Mcycles per thread max %.1f avg %.1f min %.1f\n", WA1 - WA0, Nt,
+              double(Mx) / 1e6, double(Sm) / 1e6 / Nt, double(Mn) / 1e6);
   }
   if (Col3D && !Bad)
   { /* the level just decoded: its XY lifting (its z in the warps' columns), else its whole lifting */
@@ -3668,6 +3829,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         Lp.RowStride = Dn[0];
         Lp.PlaneStride = int64_t(Dn[0]) * Dn[1];
         Lp.ZShift = (D.Axes & 4) ? 1 : 0;
+      }
+      if (!EmptyM[size_t(Lev)].empty())
+      {
+        Lp.Empty = EmptyM[size_t(Lev)].data();
+        Lp.BX = D.BrickD[0];
+        Lp.BY = D.BrickD[1];
+        Lp.BZ = D.BrickD[2];
+        Lp.NBx = NBv[size_t(Lev)][0];
+        Lp.NBy = NBv[size_t(Lev)][1];
       }
       LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, Lev == 0 && FuseCenter ? Hd.Center : 0, &Lp);
     }
