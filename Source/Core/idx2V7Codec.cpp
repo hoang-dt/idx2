@@ -2259,6 +2259,57 @@ struct dframe
   dframe(int u, int n, int p) : U(u), Node(n), Ps(p) {}
 };
 
+#if defined(__AVX2__)
+/* the tail bits of N (a multiple of 32) leaf bytes: per significant leaf (byte != 0xFF) plane - refinement flag + 1 */
+inline uint64_t
+LeafTailBits(const uint8_t* L, int N)
+{
+  const __m256i KFF = _mm256_set1_epi8(-1), K31 = _mm256_set1_epi8(31), K1 = _mm256_set1_epi8(1);
+  __m256i Acc = _mm256_setzero_si256();
+  for (int I = 0; I < N; I += 32)
+  {
+    const __m256i B = _mm256_loadu_si256((const __m256i*)(L + I));
+    const __m256i Jr = _mm256_and_si256(_mm256_srli_epi16(B, 6), K1); // (bit 6 of each byte)
+    const __m256i W = _mm256_andnot_si256(_mm256_cmpeq_epi8(B, KFF),
+                                          _mm256_add_epi8(_mm256_sub_epi8(_mm256_and_si256(B, K31), Jr), K1));
+    Acc = _mm256_add_epi64(Acc, _mm256_sad_epu8(W, _mm256_setzero_si256()));
+  }
+  alignas(32) uint64_t T[4];
+  _mm256_store_si256((__m256i*)T, Acc);
+  return T[0] + T[1] + T[2] + T[3];
+}
+
+/* 8 values of a row of 16-leaf units (magnitudes below 2^31) from their leaf bytes and the tails at bit Pr */
+inline __m256
+Vals8(const uint8_t* L8, __m256 Wv, uint64_t& Pr, const uint8_t* Tp, __m256 BiasV)
+{
+  const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
+                KFF = _mm256_set1_epi32(0xFF), K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32);
+  const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
+  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
+  const __m256i Pl = _mm256_and_si256(Bb, K31);
+  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
+  const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
+  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
+  __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+  Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+  Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+  const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+  const uint8_t* Wb = Tp + (Pr >> 3);
+  const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+  const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+  __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
+                                _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
+  Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+  Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+  const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
+                                     _mm256_srli_epi32(Val, 1));
+  const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
+  return _mm256_castsi256_ps(
+    _mm256_and_si256(_mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+}
+#endif
+
 struct uinfo
 {
   const unit_geo* G;
@@ -2996,6 +3047,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       KFF = _mm256_set1_epi32(0xFF);
         const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f);
         static const bool Rows16Off = getenv("IDX2V7_ROWS16") && atoi(getenv("IDX2V7_ROWS16")) == 0;
+        static const bool PairOff = getenv("IDX2V7_PAIRS") && atoi(getenv("IDX2V7_PAIRS")) == 0;
         /* column order: a column of bricks assembled in a buffer (BD[0] x BD[1] x the level's planes), its separable Z
         lifted there, then written to the level array */
         static const bool ColDbg = getenv("IDX2V7_COLDBG") && atoi(getenv("IDX2V7_COLDBG")) != 0;
@@ -3021,6 +3073,116 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   __builtin_prefetch(Dr + B8, 1, 3);
               }
           }
+          /* full bricks of 16-wide units with magnitudes below 2^31: the x-low / x-high units of each (y, z) parity
+          decoded row by row together (their tails' starts from the leaf bytes), interleaved in registers, stored to
+          the level array (or the column buffer): no brick buffer */
+          bool PairDone = false;
+          if (!PairOff && Tx && SB0 == 16 && V0x == BD[0] && V0y == BD[1] && V0z == BD[2] && NSubL <= 8)
+          {
+            int USb[8];
+            uint64_t PrU[8];
+            bool Ok = true;
+            uint64_t P = Pr;
+            for (int K = 0; K < 8; ++K)
+              USb[K] = -1;
+            for (int U = Ub; U < Ub + NSubL && Ok; ++U)
+            {
+              const uinfo& I = Ui[size_t(U)];
+              const unit_geo& G = *I.G;
+              const tree_desc& T = *I.T;
+              const subband_desc& S = Ly.Plan.Subbands[size_t(Ly.Plan.Chunks[size_t(G.Chunk)].Sub)];
+              const int E = Exps[size_t(U0 + U)];
+              Ok = G.Full && G.SbV[0] == 16 && G.SbV[1] == SB1 && G.SbV[2] == SB2 && E <= 31 &&
+                   (E == 0 || (T.Height >= 1 && T.D[0] == 16 && T.D[1] == SB1 && T.D[2] == SB2));
+              const int Sb = (S.From[0] & Tx) | ((S.From[1] & Ty) << 1) | ((S.From[2] & Tz) << 2);
+              USb[Sb] = U;
+              PrU[Sb] = P;
+              if (Ok && E)
+                P += LeafTailBits(LeafB.data() + I.LeafOff, 16 * SB1 * SB2);
+            }
+            if (Ok)
+            {
+              float* DBaseP = Cols ? CB : (float*)LA + int64_t(Gb.O[1]) * RowY + Gb.O[0];
+              const int64_t PRowY = Cols ? CRow : RowY, PRowZ = Cols ? CPl : RowZ;
+              const __m256 Zv = _mm256_setzero_ps();
+              for (int Sp = 0; Sp < 8; Sp += 2) // (Sp: the y, z parity bits of the pair, x bit 0)
+              {
+                const int UA = USb[Sp], UB = USb[Sp | 1];
+                if (UA < 0 && UB < 0)
+                  continue;
+                const int Sy = (Sp >> 1) & 1, Sz = (Sp >> 2) & 1;
+                struct side
+                {
+                  bool On = false;
+                  const uint8_t* L = nullptr;
+                  const Real *RWy = nullptr, *RWz = nullptr;
+                  int Py0 = 0, Pz0 = 0, Sy = 1, Sz = 1;
+                  __m256 W0, W1;
+                  uint64_t Pr = 0;
+                } A, Bq;
+                auto Init = [&](side& X, int U, int SbX) {
+                  if (U < 0 || !Exps[size_t(U0 + U)])
+                    return;
+                  const uinfo& I = Ui[size_t(U)];
+                  const unit_geo& G = *I.G;
+                  const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
+                  const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
+                  const Real* RWx = RW.data() + Cd.WBase[0];
+                  alignas(32) float Wx[16];
+                  for (int Xx = 0; Xx < 16; ++Xx)
+                    Wx[Xx] = float(RWx[G.O[0] + S.From[0] + Xx * S.Strd[0]] * ScaleC);
+                  X.On = true;
+                  X.L = LeafB.data() + I.LeafOff;
+                  X.RWy = RW.data() + Cd.WBase[1];
+                  X.RWz = RW.data() + Cd.WBase[2];
+                  X.Py0 = G.O[1] + S.From[1];
+                  X.Pz0 = G.O[2] + S.From[2];
+                  X.Sy = S.Strd[1];
+                  X.Sz = S.Strd[2];
+                  X.W0 = _mm256_load_ps(Wx);
+                  X.W1 = _mm256_load_ps(Wx + 8);
+                  X.Pr = PrU[SbX];
+                };
+                Init(A, UA, Sp);
+                Init(Bq, UB, Sp | 1);
+                for (int Zu = 0; Zu < SB2; ++Zu)
+                {
+                  const int Zb = Tz ? 2 * Zu + Sz : Zu;
+                  for (int Yu = 0; Yu < SB1; ++Yu)
+                  {
+                    const int Yb = Ty ? 2 * Yu + Sy : Yu;
+                    __m256 A0 = Zv, A1 = Zv, B0 = Zv, B1 = Zv;
+                    if (A.On)
+                    {
+                      const __m256 Fv = _mm256_set1_ps(float(A.RWy[A.Py0 + Yu * A.Sy] * A.RWz[A.Pz0 + Zu * A.Sz]));
+                      const uint8_t* Lr = A.L + (size_t(Zu) * SB1 + Yu) * 16;
+                      A0 = Vals8(Lr, _mm256_mul_ps(A.W0, Fv), A.Pr, Tp, BiasV);
+                      A1 = Vals8(Lr + 8, _mm256_mul_ps(A.W1, Fv), A.Pr, Tp, BiasV);
+                    }
+                    if (Bq.On)
+                    {
+                      const __m256 Fv = _mm256_set1_ps(float(Bq.RWy[Bq.Py0 + Yu * Bq.Sy] * Bq.RWz[Bq.Pz0 + Zu * Bq.Sz]));
+                      const uint8_t* Lr = Bq.L + (size_t(Zu) * SB1 + Yu) * 16;
+                      B0 = Vals8(Lr, _mm256_mul_ps(Bq.W0, Fv), Bq.Pr, Tp, BiasV);
+                      B1 = Vals8(Lr + 8, _mm256_mul_ps(Bq.W1, Fv), Bq.Pr, Tp, BiasV);
+                    }
+                    float* Dst = DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
+                    const __m256 L0 = _mm256_unpacklo_ps(A0, B0), H0 = _mm256_unpackhi_ps(A0, B0);
+                    const __m256 L1 = _mm256_unpacklo_ps(A1, B1), H1 = _mm256_unpackhi_ps(A1, B1);
+                    _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
+                    _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
+                    _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
+                    _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
+                  }
+                }
+                NRowVec += uint64_t(SB1) * SB2 * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
+              }
+              Pr = P;
+              PairDone = true;
+            }
+          }
+          if (!PairDone)
+          {
           for (int U = Ub; U < Ub + NSubL; ++U)
           {
             const uinfo& I = Ui[size_t(U)];
@@ -3217,6 +3379,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 Dst[X] = (X & 1) ? Od[X >> 1] : Ev[X >> 1];
             }
           }
+          } // (!PairDone)
           if (Cols && (Ub + NSubL >= NWu || Ly.CStart[size_t(U0 + Ub + NSubL)]))
           { /* the column's last brick: its separable Z, then its rows to the level array */
             Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
