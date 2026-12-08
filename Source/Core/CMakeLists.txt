@@ -83,6 +83,7 @@ set(IDX2_CORE_SOURCE_FILES
   idx2Plan.cpp
   idx2V6Codec.cpp
   idx2V7Codec.cpp
+  idx2V7Lift.cpp
   idx2Common.cpp
   idx2Decode.cpp
   idx2Encode.cpp

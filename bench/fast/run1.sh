@@ -11,5 +11,5 @@ case $F in
 esac
 E=$(python3 -I -c "print(repr(2.0**-$K))")
 read C1 C16 < <(bash $B/srcfast/bench/pick_cores.sh 2 16 2>/dev/null)
-[ $TH = 1 ] && CPUS=$C1 || CPUS=0-63
-env "$@" OMP_WAIT_POLICY=passive IDX2V7_PROF=1 taskset -c $CPUS $T c $X $E "" $TH 3 2>&1 | tail -8
+[ $TH = 1 ] && CPUS=$C1 || CPUS=$C16
+env "$@" OMP_WAIT_POLICY=passive IDX2V7_PROF=1 taskset -c $CPUS $T c $X $E "" $TH 3 2>&1 | tail -${TAILN:-8}

@@ -1,0 +1,28 @@
+#pragma once
+
+/* CDF 9/7 lifting for stream v7: the arithmetic and boundary extension of idx2BrickCoder's LiftLines / LiftRowEO,
+reorganized so that each call is one pass over memory:
+- lines are lifted by a lag-1 pipeline (stage s of the lifting runs one row behind stage s - 1; a window of 7 rows
+  stays in L1), the extrapolated neighbors of the first and last rows precomputed on copies of the 16 rows at each
+  end (so the results equal the stage-by-stage lifting);
+- the XY lifting of a plane runs the X lifting of a row as it enters (forward) or leaves (inverse) the Y pipeline;
+- the input conversion and centering (forward) and the center add (inverse) ride along. */
+
+#include <cstdint>
+
+namespace idx2v7
+{
+
+/* X and Y lifting of the planes [Z0, Z1) of an NX x NY x ... array (x fastest, rows RowStride elements apart, planes
+PlaneStride), in place. Forward: X then Y; when Src is not null, a row is first read from Src (same layout, float32 or
+float64 per SrcF64) minus Center. Inverse: Y then X; AddC (when not 0) added to the final values (in double). */
+template <typename Real>
+void Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1,
+              const void* Src, bool SrcF64, double Center, double AddC);
+
+/* Z lifting of the lanes [L0, L1) of each of the NZ planes (PlaneStride elements apart), in place, in chunks of
+lanes; AddC (when not 0, inverse) added to the final values. */
+template <typename Real>
+void Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC);
+
+} // namespace idx2v7

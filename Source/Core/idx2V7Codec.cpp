@@ -28,6 +28,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 (Pc - 1 bits; Pc = 0: none); a unit of a single coefficient: the sign and its Pc bits below the top bit. */
 
 #include "idx2V7Codec.h"
+#include "idx2V7Lift.h"
 #include "idx2Plan.h"
 #include "idx2Stream.h"
 #include "idx2BrickCoder.h"
@@ -491,7 +492,7 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
 bool
 ParseModel(bit_in& Br, model* M, std::string* Err)
 {
-  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(2, std::min(7, atoi(getenv("IDX2V7_BS")))) : 4;
+  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(0, std::min(7, atoi(getenv("IDX2V7_BS")))) : 4;
   M->BS = BsEnv;
   M->NBk = 4096 >> BsEnv;
   M->Stride = M->NBk + 64;
@@ -503,6 +504,8 @@ ParseModel(bit_in& Br, model* M, std::string* Err)
       Tb[K] = 127u | (4096u << 7);
   }
   const uint32_t NU = Br.Gamma() - 1;
+  if (getenv("IDX2V7_PROF"))
+    fprintf(stderr, "v7 model: %u contexts used\n", NU);
   int Prev = -1;
   std::vector<uint8_t> Q(128);
   std::vector<uint16_t> F(128), Cum(132);
@@ -1506,6 +1509,67 @@ struct prof
   }
 };
 
+/* the v7 lifting kernels (idx2V7Lift: one pass over memory per call) for single-pass levels lifting X and Y;
+IDX2V7_LIFT=0: idx2BrickCoder's Forward/InverseBrickLift */
+inline bool
+NewLift()
+{
+  static const bool On = !getenv("IDX2V7_LIFT") || atoi(getenv("IDX2V7_LIFT")) != 0;
+  return On;
+}
+
+inline bool
+NewLiftLevel(const plan_desc& D, int L)
+{
+  return NewLift() && D.Levels[L].Passes == 1 && (D.Axes & 3) == 3;
+}
+
+/* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end) */
+template <typename Real> void
+LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Src, bool SrcF64, double Center, double AddC)
+{
+  const int64_t PS = int64_t(LD[0]) * LD[1];
+  const bool HasZ = (Axes & 4) && LD[2] > 1;
+  constexpr int64_t Ch = 4096; // (lanes per Z task)
+  const int64_t NCh = (PS + Ch - 1) / Ch;
+  static const bool ZFirst = getenv("IDX2V7_INVZFIRST") && atoi(getenv("IDX2V7_INVZFIRST")) != 0;
+  if (!Forward && HasZ && ZFirst)
+  { // (inverse in the order of idx2BrickCoder: Z, then XY with the center)
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+    for (int64_t C = 0; C < NCh; ++C)
+      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), 0);
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+    for (int Z = 0; Z < LD[2]; ++Z)
+      Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, AddC);
+    return;
+  }
+  if (!Forward && HasZ)
+  { // (inverse: XY first, then Z with the center)
+    const uint64_t T0 = CyNow();
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+    for (int Z = 0; Z < LD[2]; ++Z)
+      Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0);
+    const uint64_t T1 = CyNow();
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+    for (int64_t C = 0; C < NCh; ++C)
+      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC);
+    static const bool Prof = getenv("IDX2V7_PROF") != nullptr;
+    if (Prof)
+      fprintf(stderr, "v7 lift inv %dx%dx%d Mcycles: xy %.1f z %.1f\n", LD[0], LD[1], LD[2], (T1 - T0) / 1e6,
+              (CyNow() - T1) / 1e6);
+    return;
+  }
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+  for (int Z = 0; Z < LD[2]; ++Z)
+    Lift97XY<Real>(Forward, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, Src, SrcF64, Center, Forward ? 0 : AddC);
+  if (HasZ)
+  {
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+    for (int64_t C = 0; C < NCh; ++C)
+      Lift97Z<Real>(true, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), 0);
+  }
+}
+
 /* ---------------- compression ---------------- */
 
 template <typename Real> bool
@@ -1525,7 +1589,10 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   Real* A = WorkS.As<Real>();
   idx2::SetLiftThreads(NT);
   const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
-  if (!D.SepAxes)
+  const bool FuseIn = !D.SepAxes && NewLiftLevel(D, 0); // (level 0's XY lifting reads the data minus the center)
+  if (FuseIn)
+    ;
+  else if (!D.SepAxes)
   { /* the data minus the center */
     const Real C = Real(Hd->Center);
     if (F64In)
@@ -1579,6 +1646,9 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   for (int L = 0; L < NLv; ++L)
   {
     const level_desc& Lv = D.Levels[L];
+    if (NewLiftLevel(D, L))
+      LiftLevel<Real>(true, Cur, Lv.D, D.Axes, NT, L == 0 && FuseIn ? In : nullptr, F64In, Hd->Center, 0);
+    else
     {
       idx2::volume Vl(idx2::buffer((const idx2::byte*)Cur, int64_t(LevelN(L) * sizeof(Real))), v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Dt);
       idx2::ForwardBrickLift(&Vl, v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Lv.Passes, D.Axes);
@@ -1893,6 +1963,8 @@ struct dframe
   int U;    // v7 unit index
   int Node; // node index at its depth
   int Ps;
+  dframe() {} // (vector resizes do not zero-fill)
+  dframe(int u, int n, int p) : U(u), Node(n), Ps(p) {}
 };
 
 template <typename Real> bool
@@ -1975,6 +2047,16 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     return false;
   }
   Pf.Mark("tables");
+  if (Pf.On)
+  {
+    std::string Pl = "v7 plan: axes " + std::to_string(D.Axes) + " sep " + std::to_string(D.SepAxes) + " seppasses " +
+                     std::to_string(D.SepPasses) + " brick " + std::to_string(D.BrickD[0]) + "x" + std::to_string(D.BrickD[1]) +
+                     "x" + std::to_string(D.BrickD[2]);
+    for (int L = 0; L < D.NLevels; ++L)
+      Pl += " | L" + std::to_string(L) + " " + std::to_string(D.Levels[L].D[0]) + "x" + std::to_string(D.Levels[L].D[1]) +
+            "x" + std::to_string(D.Levels[L].D[2]) + " p" + std::to_string(D.Levels[L].Passes);
+    fprintf(stderr, "%s\n", Pl.c_str());
+  }
   /* the arrays: level 0 is the output array (a scratch one for a double transform of float32 data; a float
   transform of float64 data uses the output's first half), the coarser levels two scratch arrays */
   const int NLv = D.NLevels;
@@ -2011,6 +2093,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   std::atomic<uint64_t> CySym(0), CyVal(0), NSlowAll(0), CyLeaf(0), CyInner(0), CyGen(0), NLeafS(0), NInnerS(0), NGenS(0);
   idx2::SetLiftThreads(NT);
   const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
+  /* the center added by level 0's last lifting pass (the output is the transform's array, no separable axes) */
+  const bool FuseCenter = ((sizeof(Real) == 8) == (Hd.F64Input != 0)) && !D.SepAxes && NewLiftLevel(D, 0);
   for (int Lev = NLv - 1; Lev >= 0 && !Bad; --Lev)
   {
   Real* LA = Lev == 0 ? Ar : (Lev % 2 == 1 ? SA.As<Real>() : SB.As<Real>());
@@ -2758,19 +2842,23 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   if (Bad)
     break;
-  if (Lev + 1 < NLv && !BrickPath)
-    InsertLow<Real>(LA, LD, Lev + 1 == 0 ? Ar : ((Lev + 1) % 2 == 1 ? SA.As<Real>() : SB.As<Real>()), D.Levels[Lev + 1].D,
-                    D.Axes, NT);
-  {
-    idx2::volume Vl(idx2::buffer((const idx2::byte*)LA, int64_t(LevelN(Lev) * sizeof(Real))), v3i(LD[0], LD[1], LD[2]), Dt);
-    idx2::InverseBrickLift(&Vl, v3i(LD[0], LD[1], LD[2]), D.Levels[Lev].Passes, D.Axes);
-  }
   if (Pf.On)
   {
     char Nm[16];
     snprintf(Nm, sizeof(Nm), "L%d", Lev);
     Pf.Mark(Nm);
   }
+  if (Lev + 1 < NLv && !BrickPath)
+    InsertLow<Real>(LA, LD, Lev + 1 == 0 ? Ar : ((Lev + 1) % 2 == 1 ? SA.As<Real>() : SB.As<Real>()), D.Levels[Lev + 1].D,
+                    D.Axes, NT);
+  if (NewLiftLevel(D, Lev))
+    LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, Lev == 0 && FuseCenter ? Hd.Center : 0);
+  else
+  {
+    idx2::volume Vl(idx2::buffer((const idx2::byte*)LA, int64_t(LevelN(Lev) * sizeof(Real))), v3i(LD[0], LD[1], LD[2]), Dt);
+    idx2::InverseBrickLift(&Vl, v3i(LD[0], LD[1], LD[2]), D.Levels[Lev].Passes, D.Axes);
+  }
+  Pf.Mark("i");
   }
   if (Bad)
   {
@@ -2824,7 +2912,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     for (int64_t I = 0; I < NV; ++I)
       ((float*)OutV)[I] = float(double(Ar[I]) + C0);
   }
-  else if (LastSep < 0)
+  else if (LastSep < 0 && !FuseCenter)
   {
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
     for (int64_t I = 0; I < NV; ++I)

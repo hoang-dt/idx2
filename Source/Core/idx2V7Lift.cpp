@@ -1,0 +1,536 @@
+#include "idx2V7Lift.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
+namespace idx2v7
+{
+
+namespace
+{
+
+constexpr double Alpha97 = -1.586134342059924;
+constexpr double Beta97 = -0.052980118572961;
+constexpr double Gamma97 = 0.882911075530934;
+constexpr double Delta97 = 0.443506852043971;
+constexpr double K97 = 1.230174104914001;
+
+/* the lifting stages of a line (LiftLines' order) */
+struct stage
+{
+  int Par;       // targets: 0 the even rows, 1 the odd rows, -1 every row (the scale)
+  double C;      // a step: X += C (left + right)
+  double SE, SO; // the scale of the even / odd rows
+};
+constexpr int NS = 5;
+const stage FwdSt[NS] = { { 1, Alpha97, 0, 0 }, { 0, Beta97, 0, 0 }, { 1, Gamma97, 0, 0 }, { 0, Delta97, 0, 0 },
+                          { -1, 0, 1.0 / K97, K97 } };
+const stage InvSt[NS] = { { -1, 0, K97, 1.0 / K97 }, { 0, -Delta97, 0, 0 }, { 1, -Gamma97, 0, 0 }, { 0, -Beta97, 0, 0 },
+                          { 1, -Alpha97, 0, 0 } };
+
+/* C + A B, rounded twice (the arithmetic of idx2BrickCoder's lifting, built without FMA) */
+inline float
+FmaS(float A, float B, float C)
+{
+  return C + A * B;
+}
+inline double
+FmaS(double A, double B, double C)
+{
+  return C + A * B;
+}
+
+#if defined(__AVX2__)
+template <typename Real> struct vt;
+template <> struct vt<float>
+{
+  using V = __m256;
+  static constexpr int W = 8;
+  static V Ld(const float* P) { return _mm256_loadu_ps(P); }
+  static void St(float* P, V X) { _mm256_storeu_ps(P, X); }
+  static V Set(float X) { return _mm256_set1_ps(X); }
+  static V Add(V A, V B) { return _mm256_add_ps(A, B); }
+  static V Sub(V A, V B) { return _mm256_sub_ps(A, B); }
+  static V Mul(V A, V B) { return _mm256_mul_ps(A, B); }
+  static V Fma(V A, V B, V C) { return _mm256_add_ps(C, _mm256_mul_ps(A, B)); }
+};
+template <> struct vt<double>
+{
+  using V = __m256d;
+  static constexpr int W = 4;
+  static V Ld(const double* P) { return _mm256_loadu_pd(P); }
+  static void St(double* P, V X) { _mm256_storeu_pd(P, X); }
+  static V Set(double X) { return _mm256_set1_pd(X); }
+  static V Add(V A, V B) { return _mm256_add_pd(A, B); }
+  static V Sub(V A, V B) { return _mm256_sub_pd(A, B); }
+  static V Mul(V A, V B) { return _mm256_mul_pd(A, B); }
+  static V Fma(V A, V B, V C) { return _mm256_add_pd(C, _mm256_mul_pd(A, B)); }
+};
+#endif
+
+/* X[a] += C (L[a] + R[a]), a < Na */
+template <typename Real> inline void
+StepRowV(Real* X, const Real* L, const Real* R, int Na, Real C)
+{
+  int A = 0;
+#if defined(__AVX2__)
+  using T = vt<Real>;
+  const typename T::V Cv = T::Set(C);
+  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  {
+    const typename T::V X0 = T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A));
+    const typename T::V X1 = T::Fma(Cv, T::Add(T::Ld(L + A + T::W), T::Ld(R + A + T::W)), T::Ld(X + A + T::W));
+    T::St(X + A, X0);
+    T::St(X + A + T::W, X1);
+  }
+  for (; A + T::W <= Na; A += T::W)
+    T::St(X + A, T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A)));
+#endif
+  for (; A < Na; ++A)
+    X[A] = FmaS(C, L[A] + R[A], X[A]);
+}
+
+template <typename Real> inline void
+ScaleRowV(Real* X, int Na, Real S)
+{
+  int A = 0;
+#if defined(__AVX2__)
+  using T = vt<Real>;
+  const typename T::V Sv = T::Set(S);
+  for (; A + T::W <= Na; A += T::W)
+    T::St(X + A, T::Mul(T::Ld(X + A), Sv));
+#endif
+  for (; A < Na; ++A)
+    X[A] *= S;
+}
+
+/* the extrapolated neighbor from the three nearest samples of the other parity (P1 nearest; ExtLeft / ExtRight) */
+template <typename Real> inline void
+ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
+{
+  int A = 0;
+  if (N >= 6)
+  {
+#if defined(__AVX2__)
+    using T = vt<Real>;
+    const typename T::V K3 = T::Set(Real(3));
+    for (; A + T::W <= Na; A += T::W)
+      T::St(Out + A, T::Add(T::Sub(T::Mul(K3, T::Ld(P1 + A)), T::Mul(K3, T::Ld(P3 + A))), T::Ld(P5 + A)));
+#endif
+    for (; A < Na; ++A)
+      Out[A] = 3 * P1[A] - 3 * P3[A] + P5[A];
+  }
+  else if (N >= 4)
+    for (; A < Na; ++A)
+      Out[A] = 2 * P1[A] - P3[A];
+  else
+    memcpy(Out, P1, size_t(Na) * sizeof(Real));
+}
+
+/* Lifting of N rows (St elements apart) of Na contiguous lanes, in place. Arrive(r) runs before row r is first read
+(forward: the X lifting of the row), Final(r) once row r is no longer read (inverse: the X lifting). N >= 32: the lag-1
+pipeline (iteration W: row W arrives, stage s lifts row W - 1 - s, row W - 6 leaves); the extrapolated neighbors of
+rows 0 and N - 1 come from copies of the first and last 16 rows lifted stage by stage beforehand. */
+template <typename Real, typename FA, typename FF> void
+Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final)
+{
+  const stage* S = Forward ? FwdSt : InvSt;
+  auto Row = [&](int R) { return P + int64_t(R) * St; };
+  if (N < 2)
+  {
+    for (int R = 0; R < N; ++R)
+      Arrive(R);
+    for (int R = 0; R < N; ++R)
+      Final(R);
+    return;
+  }
+  thread_local std::vector<Real> Buf;
+  if (N < 32)
+  { /* stage by stage */
+    for (int R = 0; R < N; ++R)
+      Arrive(R);
+    if (Buf.size() < size_t(2) * size_t(Na))
+      Buf.resize(size_t(2) * size_t(Na));
+    Real* LE = Buf.data();
+    Real* RE = LE + Na;
+    for (int Sg = 0; Sg < NS; ++Sg)
+    {
+      if (S[Sg].Par < 0)
+      {
+        for (int R = 0; R < N; ++R)
+          ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+        continue;
+      }
+      if (S[Sg].Par == 0)
+        ExtV(LE, Row(1), N >= 4 ? Row(3) : Row(1), N >= 6 ? Row(5) : Row(1), Na, N);
+      if (((N - 1) & 1) == S[Sg].Par)
+        ExtV(RE, Row(N - 2), N >= 4 ? Row(N - 4) : Row(N - 2), N >= 6 ? Row(N - 6) : Row(N - 2), Na, N);
+      for (int R = S[Sg].Par; R < N; R += 2)
+        StepRowV(Row(R), R > 0 ? Row(R - 1) : LE, R + 1 < N ? Row(R + 1) : RE, Na, Real(S[Sg].C));
+    }
+    for (int R = 0; R < N; ++R)
+      Final(R);
+    return;
+  }
+  constexpr int WA = 16, WB = 16;
+  for (int R = 0; R < WA; ++R)
+    Arrive(R);
+  for (int R = N - WB; R < N; ++R)
+    Arrive(R);
+  const size_t Need = size_t(WA + WB + 2 * NS) * size_t(Na);
+  if (Buf.size() < Need)
+    Buf.resize(Need);
+  Real* Wl = Buf.data();
+  Real* Wr = Wl + size_t(WA) * Na;
+  Real* LE = Wr + size_t(WB) * Na;
+  Real* RE = LE + size_t(NS) * Na;
+  for (int R = 0; R < WA; ++R)
+    memcpy(Wl + size_t(R) * Na, Row(R), size_t(Na) * sizeof(Real));
+  for (int R = 0; R < WB; ++R)
+    memcpy(Wr + size_t(R) * Na, Row(N - WB + R), size_t(Na) * sizeof(Real));
+  const int ParLast = (N - 1) & 1;
+  for (int Sg = 0; Sg < NS; ++Sg)
+  { /* the end windows stage by stage; a window's inner edge row gets a stand-in neighbor (wrong values, which
+    never reach the rows the extrapolations read) */
+    if (S[Sg].Par < 0)
+    {
+      for (int R = 0; R < WA; ++R)
+        ScaleRowV(Wl + size_t(R) * Na, Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+      for (int R = 0; R < WB; ++R)
+        ScaleRowV(Wr + size_t(R) * Na, Na, Real(((N - WB + R) & 1) ? S[Sg].SO : S[Sg].SE));
+      continue;
+    }
+    Real* Ls = LE + size_t(Sg) * Na;
+    Real* Rs = RE + size_t(Sg) * Na;
+    if (S[Sg].Par == 0)
+      ExtV(Ls, Wl + size_t(1) * Na, Wl + size_t(3) * Na, Wl + size_t(5) * Na, Na, N);
+    if (ParLast == S[Sg].Par)
+      ExtV(Rs, Wr + size_t(WB - 2) * Na, Wr + size_t(WB - 4) * Na, Wr + size_t(WB - 6) * Na, Na, N);
+    const Real C = Real(S[Sg].C);
+    for (int R = S[Sg].Par; R < WA; R += 2)
+      StepRowV(Wl + size_t(R) * Na, R > 0 ? Wl + size_t(R - 1) * Na : Ls,
+               R + 1 < WA ? Wl + size_t(R + 1) * Na : Wl + size_t(R - 1) * Na, Na, C);
+    for (int R = 0; R < WB; ++R)
+    {
+      const int Rg = N - WB + R;
+      if ((Rg & 1) != S[Sg].Par)
+        continue;
+      StepRowV(Wr + size_t(R) * Na, R > 0 ? Wr + size_t(R - 1) * Na : Wr + size_t(R + 1) * Na,
+               Rg + 1 < N ? Wr + size_t(R + 1) * Na : Rs, Na, C);
+    }
+  }
+  for (int W = 0; W <= N + NS; ++W)
+  {
+    if (W >= WA && W < N - WB)
+      Arrive(W);
+    for (int Sg = 0; Sg < NS; ++Sg)
+    {
+      const int R = W - 1 - Sg;
+      if (R < 0 || R >= N)
+        continue;
+      if (S[Sg].Par < 0)
+        ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+      else if ((R & 1) == S[Sg].Par)
+        StepRowV(Row(R), R > 0 ? Row(R - 1) : LE + size_t(Sg) * Na, R + 1 < N ? Row(R + 1) : RE + size_t(Sg) * Na, Na,
+                 Real(S[Sg].C));
+    }
+    const int F = W - NS - 1;
+    if (F >= 0 && F < N)
+      Final(F);
+  }
+}
+
+/* ---------------- rows along X (contiguous): even / odd halves (LiftRowEO) ---------------- */
+
+template <typename Real> inline Real
+ExtLeftH(const Real* H, int N)
+{
+  if (N >= 6)
+    return 3 * H[0] - 3 * H[1] + H[2];
+  if (N >= 4)
+    return 2 * H[0] - H[1];
+  return H[0];
+}
+
+template <typename Real> inline Real
+ExtRightH(const Real* H, int N) // (H points to the last sample of the half)
+{
+  if (N >= 6)
+    return 3 * H[0] - 3 * H[-1] + H[-2];
+  if (N >= 4)
+    return 2 * H[0] - H[-1];
+  return H[0];
+}
+
+template <typename Real> inline void
+StepEOV(Real* E, Real* O, int N, int Parity, double CoefD)
+{
+  const Real Coef = Real(CoefD);
+  const int NE = (N + 1) / 2, NO = N / 2;
+  if (Parity)
+  { // odd target 2k+1: neighbors E[k], E[k+1]
+    const int NI = std::min(NO, NE - 1);
+    StepRowV(O, E, E + 1, NI, Coef);
+    if (NO == NE)
+      O[NO - 1] = FmaS(Coef, E[NO - 1] + ExtRightH(E + NE - 1, N), O[NO - 1]);
+  }
+  else
+  { // even target 2k: neighbors O[k-1], O[k]
+    E[0] = FmaS(Coef, ExtLeftH(O, N) + O[0], E[0]);
+    if (NO > 1)
+      StepRowV(E + 1, O, O + 1, NO - 1, Coef);
+    if (NE > NO && NE > 1)
+      E[NE - 1] = FmaS(Coef, O[NE - 2] + ExtRightH(O + NO - 1, N), E[NE - 1]);
+  }
+}
+
+inline void
+Deint(const float* X, int N, float* E, float* O)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)));
+    _mm256_storeu_ps(O + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    E[K] = X[2 * K];
+    O[K] = X[2 * K + 1];
+  }
+  if (N & 1)
+    E[NO] = X[N - 1];
+}
+
+inline void
+Deint(const double* X, int N, double* E, double* O)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  for (; K + 4 <= NO; K += 4)
+  {
+    const __m256d A = _mm256_loadu_pd(X + 2 * K), B = _mm256_loadu_pd(X + 2 * K + 4);
+    _mm256_storeu_pd(E + K, _mm256_permute4x64_pd(_mm256_unpacklo_pd(A, B), 0xD8));
+    _mm256_storeu_pd(O + K, _mm256_permute4x64_pd(_mm256_unpackhi_pd(A, B), 0xD8));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    E[K] = X[2 * K];
+    O[K] = X[2 * K + 1];
+  }
+  if (N & 1)
+    E[NO] = X[N - 1];
+}
+
+inline void
+Inter(const float* E, const float* O, int N, float* X)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 Ev = _mm256_loadu_ps(E + K), Ov = _mm256_loadu_ps(O + K);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    X[2 * K] = E[K];
+    X[2 * K + 1] = O[K];
+  }
+  if (N & 1)
+    X[N - 1] = E[NO];
+}
+
+inline void
+Inter(const double* E, const double* O, int N, double* X)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  for (; K + 4 <= NO; K += 4)
+  {
+    const __m256d Ev = _mm256_loadu_pd(E + K), Ov = _mm256_loadu_pd(O + K);
+    const __m256d Lo = _mm256_unpacklo_pd(Ev, Ov), Hi = _mm256_unpackhi_pd(Ev, Ov);
+    _mm256_storeu_pd(X + 2 * K, _mm256_permute2f128_pd(Lo, Hi, 0x20));
+    _mm256_storeu_pd(X + 2 * K + 4, _mm256_permute2f128_pd(Lo, Hi, 0x31));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    X[2 * K] = E[K];
+    X[2 * K + 1] = O[K];
+  }
+  if (N & 1)
+    X[N - 1] = E[NO];
+}
+
+template <typename Real> void
+LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O)
+{
+  if (N < 2)
+    return;
+  const int NE = (N + 1) / 2, NO = N / 2;
+  Deint(X, N, E, O);
+  if (Forward)
+  {
+    StepEOV(E, O, N, 1, Alpha97);
+    StepEOV(E, O, N, 0, Beta97);
+    StepEOV(E, O, N, 1, Gamma97);
+    StepEOV(E, O, N, 0, Delta97);
+    ScaleRowV(E, NE, Real(1.0 / K97));
+    ScaleRowV(O, NO, Real(K97));
+  }
+  else
+  {
+    ScaleRowV(E, NE, Real(K97));
+    ScaleRowV(O, NO, Real(1.0 / K97));
+    StepEOV(E, O, N, 0, -Delta97);
+    StepEOV(E, O, N, 1, -Gamma97);
+    StepEOV(E, O, N, 0, -Beta97);
+    StepEOV(E, O, N, 1, -Alpha97);
+  }
+  Inter(E, O, N, X);
+}
+
+/* X[i] = Real(double(X[i]) + C); float rows: in float (IDX2V7_ADDD=1: in double), at most 1 ulp more error */
+inline void
+AddRowD(float* X, int N, double C)
+{
+  int I = 0;
+  static const bool InDouble = getenv("IDX2V7_ADDD") && atoi(getenv("IDX2V7_ADDD")) != 0;
+  if (!InDouble)
+  {
+    const float Cf = float(C);
+#if defined(__AVX2__)
+    const __m256 Cv = _mm256_set1_ps(Cf);
+    for (; I + 8 <= N; I += 8)
+      _mm256_storeu_ps(X + I, _mm256_add_ps(_mm256_loadu_ps(X + I), Cv));
+#endif
+    for (; I < N; ++I)
+      X[I] += Cf;
+    return;
+  }
+#if defined(__AVX2__)
+  const __m256d Cv = _mm256_set1_pd(C);
+  for (; I + 8 <= N; I += 8)
+  {
+    const __m256 V = _mm256_loadu_ps(X + I);
+    const __m128 Lo = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(V)), Cv));
+    const __m128 Hi = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(V, 1)), Cv));
+    _mm256_storeu_ps(X + I, _mm256_set_m128(Hi, Lo));
+  }
+#endif
+  for (; I < N; ++I)
+    X[I] = float(double(X[I]) + C);
+}
+
+inline void
+AddRowD(double* X, int N, double C)
+{
+  for (int I = 0; I < N; ++I)
+    X[I] += C;
+}
+
+/* Dst[i] = Real(Src[i]) - C */
+template <typename Real> inline void
+LoadRow(Real* Dst, const void* Src, bool F64, int64_t Off, int N, Real C)
+{
+  if (F64)
+  {
+    const double* S = (const double*)Src + Off;
+    for (int I = 0; I < N; ++I)
+      Dst[I] = Real(S[I]) - C;
+  }
+  else
+  {
+    const float* S = (const float*)Src + Off;
+    for (int I = 0; I < N; ++I)
+      Dst[I] = Real(S[I]) - C;
+  }
+}
+
+} // namespace
+
+template <typename Real> void
+Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, const void* Src,
+         bool SrcF64, double Center, double AddC)
+{
+  thread_local std::vector<Real> EO;
+  const size_t Half = size_t(NX + 1) / 2 + 16;
+  if (EO.size() < 2 * Half)
+    EO.resize(2 * Half);
+  Real* E = EO.data();
+  Real* O = E + Half;
+  const Real C = Real(Center);
+  for (int Z = Z0; Z < Z1; ++Z)
+  {
+    Real* P = A + int64_t(Z) * PlaneStride;
+    const int64_t SrcOff = int64_t(Z) * PlaneStride;
+    auto Arrive = [&](int R) {
+      if (!Forward)
+        return;
+      Real* Row = P + int64_t(R) * RowStride;
+      if (Src)
+        LoadRow(Row, Src, SrcF64, SrcOff + int64_t(R) * RowStride, NX, C);
+      LiftRowX(true, Row, NX, E, O);
+    };
+    auto Final = [&](int R) {
+      if (Forward)
+        return;
+      Real* Row = P + int64_t(R) * RowStride;
+      LiftRowX(false, Row, NX, E, O);
+      if (AddC != 0)
+        AddRowD(Row, NX, AddC);
+    };
+    Pipe(Forward, P, NY, RowStride, NX, Arrive, Final);
+  }
+}
+
+template <typename Real> void
+Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC)
+{
+  static const int Chunk = getenv("IDX2V7_ZLANES") ? std::max(8, atoi(getenv("IDX2V7_ZLANES"))) : 512;
+  for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
+  {
+    const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
+    Real* P = A + C0;
+    auto Final = [&](int R) {
+      if (AddC != 0)
+        AddRowD(P + int64_t(R) * PlaneStride, Na, AddC);
+    };
+    static const int PfD = getenv("IDX2V7_ZPF") ? atoi(getenv("IDX2V7_ZPF")) : 8;
+    auto Arrive = [&](int R) {
+      if (PfD > 0 && R + PfD < NZ)
+      {
+        const char* Q = (const char*)(P + int64_t(R + PfD) * PlaneStride);
+        for (int64_t B = 0; B < int64_t(Na) * int64_t(sizeof(Real)); B += 64)
+          _mm_prefetch(Q + B, _MM_HINT_T0);
+      }
+    };
+    Pipe(Forward, P, NZ, PlaneStride, Na, Arrive, Final);
+  }
+}
+
+template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double);
+template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double);
+template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
+template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
+
+} // namespace idx2v7
