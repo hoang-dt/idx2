@@ -882,6 +882,16 @@ K7ETab(const uint32_t* FC, int NK, uint2* ETab)
   ETab[K] = make_uint2(Mg, Cm | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 25) | (uint32_t(max(L - 1, 0)) << 26));
 }
 
+/* the first key of context (Hc, Psc, state 0) (idx2v7::Keys().Base): 24 states per (Hc, Psc), alphabets 2 M + 3 (leaves)
+or M + 2, M = PsClassMax(Psc); S(P) = the sum of M over the classes below P (checked against the table at setup) */
+__host__ __device__ __forceinline__ int
+KeyBase7(int Hc, int Psc)
+{
+  const int S = Psc <= 16 ? Psc * (Psc - 1) / 2 : 120 + 19 * (Psc - 16) + 2 * (Psc - 16) * (Psc - 17);
+  const int Blk = Hc >= 1 ? 500 + (Hc - 1) * 260 : 0;
+  return 24 * (Blk + (Hc ? S + 2 * Psc : 2 * S + 3 * Psc));
+}
+
 /* a lane's round for KRansEnc7: its existing children and their entries (contexts from the previous siblings) */
 struct re7_tab
 {
@@ -905,7 +915,9 @@ Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
   KBase[Cb] + St x alphabet + symbol */
   const int Psc = idx2v7::PsClass(Ps), Cb = idx2v7::CtxOf(Hc, Psc, 0);
   const int Mp = idx2v7::PsClassMax(Psc), Al = Leaf ? 2 * Mp + 3 : Mp + 2;
-  const int Kb = KBase[Cb];
+  const int Kb = KeyBase7(Hc, Psc);
+  (void)KBase;
+  (void)Cb;
   int Pv = 0, Cn = 0;
 #pragma unroll
   for (int C = 0; C < 8; ++C)
@@ -947,10 +959,7 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
           const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* __restrict__ Words,
           uint32_t* NWords, uint32_t* States, uint32_t* SWords)
 {
-  __shared__ int KBase[idx2v7::NCtx];
-  for (int I = threadIdx.x; I < idx2v7::NCtx; I += blockDim.x)
-    KBase[I] = KBaseG[I];
-  __syncthreads();
+  const int* KBase = KBaseG; // (one entry per round: read through the cache)
   const int Lane = threadIdx.x & 31;
   unsigned LtM;
   asm("mov.u32 %0, %%lanemask_lt;" : "=r"(LtM));
@@ -1001,17 +1010,18 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
   const uint64_t RcA = Load(Da, Ra, HasA);
   const uint64_t RcB = Load(Db, Rb, HasB);
   uint64_t RcC = Load(Dc, Rc, HasC);
-  re7_tab Ta, Tb;
-  Re7Tab(RcA, HasA, ETab, KBase, Ta);
-  Re7Tab(RcB, HasB, ETab, KBase, Tb);
-  while (Da >= 0)
-  {
+  re7_tab T0, T1, T2;
+  Re7Tab(RcA, HasA, ETab, KBase, T0);
+  Re7Tab(RcB, HasB, ETab, KBase, T1);
+  /* a round: its steps with Ta, the entries of the round two ahead into Tc (three buffers in rotation: no copies) */
+  auto Round = [&](const re7_tab& Ta, re7_tab& Tc) -> bool {
+    if (Da < 0)
+      return false;
     int Dd = Dc, Rd = Rc;
     Prev(Dd, Rd);
     bool HasD;
     const uint64_t RcD = Load(Dd, Rd, HasD); // three rounds ahead
-    re7_tab Tc;
-    Re7Tab(RcC, HasC, ETab, KBase, Tc); // two rounds ahead
+    Re7Tab(RcC, HasC, ETab, KBase, Tc);      // two rounds ahead
     const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ta.Ex);
     if (__all_sync(0xFFFFFFFFu, Ta.Ex == 0xFFu))
     { // (every lane: 8 children)
@@ -1025,13 +1035,17 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
         if ((AllEx >> C) & 1u)
           Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, WB, Wi, LtM);
     Da = Db;
-    Ta = Tb;
     Db = Dc;
-    Tb = Tc;
     Dc = Dd;
     Rc = Rd;
     HasC = HasD;
     RcC = RcD;
+    return true;
+  };
+  for (;;)
+  {
+    if (!Round(T0, T2) || !Round(T1, T0) || !Round(T2, T1))
+      break;
   }
   States[int64_t(Wp) * 32 + Lane] = X;
   const unsigned Sb = __reduce_add_sync(0xFFFFFFFFu, unsigned(31 - __clz(X)));

@@ -7340,7 +7340,11 @@ struct codec_impl
     if (!DKBase7)
     {
       const idx2v7::key_tab& Kt = idx2v7::Keys();
-      if (Kt.NKeys != NKeys7)
+      bool KbOk = Kt.NKeys == NKeys7;
+      for (int H = 0; H < 4 && KbOk; ++H)
+        for (int P = 0; P < idx2v7::NPsc && KbOk; ++P)
+          KbOk = KeyBase7(H, P) == Kt.Base[size_t(idx2v7::CtxOf(H, P, 0))];
+      if (!KbOk)
       {
         Err = "v7 key table mismatch";
         return false;
