@@ -552,6 +552,19 @@ ParseModel(bit_in& Br, model* M, std::string* Err)
 
 /* AVX2 lane tables: per 8-bit mask the lanes as int32 masks, and the permutation that gives the k-th set lane the
 k-th word */
+alignas(32) static int32_t RevLut[256][8]; // (encoder) the set lanes of a mask, descending
+static const bool RevLutInit = [] {
+  for (int M = 0; M < 256; ++M)
+  {
+    int N = 0;
+    for (int J = 7; J >= 0; --J)
+      if ((M >> J) & 1)
+        RevLut[M][N++] = J;
+    while (N < 8)
+      RevLut[M][N++] = 0;
+  }
+  return true;
+}();
 alignas(32) static int32_t MaskLut[256][8];
 alignas(32) static int32_t PermLut[256][8];
 static const bool LaneLutsInit = [] {
@@ -1702,6 +1715,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   std::vector<uint32_t> FC(Mo.F.size());
   for (size_t K = 0; K < FC.size(); ++K)
     FC[K] = uint32_t(Mo.F[K]) | (uint32_t(Mo.Cum[K]) << 16);
+  static const bool VecEnc = !getenv("IDX2V7_VECENC") || atoi(getenv("IDX2V7_VECENC")) != 0;
   /* the warps: ranges of units of about equal decoding work (symbols + coefficients / 4) */
   std::vector<uint64_t> Cost(size_t(NU) + 1, 0);
   uint64_t TotSym = 0;
@@ -1763,6 +1777,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     };
     std::vector<std::vector<wfr>> Dl(MaxDepth7);
     std::vector<uint16_t> Rev;
+    std::vector<uint32_t> SoaT;
 #pragma omp for schedule(dynamic, 1)
     for (int W = 0; W < NW; ++W)
     {
@@ -1821,6 +1836,93 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
       Rev.resize(NSy + 16);
       uint16_t* Rw = Rev.data();
       size_t NRw = 0;
+#if defined(__AVX2__)
+      if (VecEnc)
+      { /* steps (round, child) in reverse; per chunk of steps: (1) per lane its symbol's frequency | cumulative << 16
+        (no symbol: 4096, a step that changes nothing); (2) the 4 x 8 lanes in AVX2: renormalization (x >= F << 20; the
+        words of a vector in descending lane order), x + floor(x / F) (4096 - F) + cumulative (the quotient by a double
+        division: x / F < 2^20 with a fraction <= 1 - 2^-12, so its rounding never reaches the next integer) */
+        constexpr int SCh = 128;
+        if (SoaT.size() < size_t(SCh) * NLanes)
+          SoaT.resize(size_t(SCh) * NLanes);
+        uint32_t* FcB = SoaT.data();
+        __m256i Xv[4];
+        for (int V = 0; V < 4; ++V)
+          Xv[V] = _mm256_loadu_si256((const __m256i*)(X + 8 * V));
+        int NSt = 0;
+        const __m256i Sgn = _mm256_set1_epi32(int(0x80000000u)), K16 = _mm256_set1_epi32(0xFFFF),
+                      KQ = _mm256_set1_epi32(1 << RansQ), One = _mm256_set1_epi32(1);
+        const __m256d Two31 = _mm256_set1_pd(2147483648.0);
+        auto Flush = [&]() {
+          for (int St = 0; St < NSt; ++St)
+          {
+            const size_t O = size_t(St) * NLanes;
+            for (int V = 3; V >= 0; --V)
+            {
+              __m256i Xx = Xv[V];
+              const __m256i Fc = _mm256_loadu_si256((const __m256i*)(FcB + O + 8 * V));
+              const __m256i Fq = _mm256_and_si256(Fc, K16);
+              const __m256i Th = _mm256_sub_epi32(_mm256_slli_epi32(Fq, 20), One); // ((F << 20) - 1, F = 4096: all ones)
+              const __m256i Gt = _mm256_cmpgt_epi32(_mm256_xor_si256(Xx, Sgn), _mm256_xor_si256(Th, Sgn));
+              const uint32_t M = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(Gt)));
+              const __m256i Wv = _mm256_and_si256(
+                _mm256_permutevar8x32_epi32(Xx, _mm256_load_si256((const __m256i*)RevLut[M])), K16);
+              _mm_storeu_si128((__m128i*)(Rw + NRw),
+                               _mm_packus_epi32(_mm256_castsi256_si128(Wv), _mm256_extracti128_si256(Wv, 1)));
+              NRw += size_t(__builtin_popcount(M));
+              Xx = _mm256_blendv_epi8(Xx, _mm256_srli_epi32(Xx, 16), Gt);
+              const __m256i Sx = _mm256_xor_si256(Xx, Sgn);
+              const __m256d Xl = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(Sx)), Two31);
+              const __m256d Xh = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(Sx, 1)), Two31);
+              const __m128i Ql = _mm256_cvttpd_epi32(_mm256_div_pd(Xl, _mm256_cvtepi32_pd(_mm256_castsi256_si128(Fq))));
+              const __m128i Qh = _mm256_cvttpd_epi32(_mm256_div_pd(Xh, _mm256_cvtepi32_pd(_mm256_extracti128_si256(Fq, 1))));
+              const __m256i Q = _mm256_set_m128i(Qh, Ql);
+              Xx = _mm256_add_epi32(_mm256_add_epi32(Xx, _mm256_mullo_epi32(Q, _mm256_sub_epi32(KQ, Fq))),
+                                    _mm256_srli_epi32(Fc, 16));
+              Xv[V] = Xx;
+            }
+          }
+          NSt = 0;
+        };
+        for (int Dp = ND - 1; Dp >= 0; --Dp)
+        {
+          const std::vector<wfr>& Fl = Dl[size_t(Dp)];
+          for (int R = (int(Fl.size()) - 1) / NLanes; R >= 0; --R)
+          {
+            const wfr* F = Fl.data() + size_t(R) * NLanes;
+            const int NLn = std::min(NLanes, int(Fl.size()) - R * NLanes);
+            uint32_t AllEx = 0;
+            for (int L = 0; L < NLn; ++L)
+              AllEx |= F[L].Ex;
+            bool Full = NLn == NLanes;
+            for (int L = 0; L < NLn && Full; ++L)
+              Full = F[L].Ex == 0xFF;
+            const uint16_t* Kl[NLanes];
+            for (int L = 0; L < NLn; ++L)
+              Kl[L] = F[L].K;
+            for (int C = 31 - Clz32(AllEx | 1u); C >= 0; --C)
+            {
+              uint32_t* Fo = FcB + size_t(NSt) * NLanes;
+              if (Full)
+                for (int L = 0; L < NLanes; ++L)
+                  Fo[L] = FC[Kl[L][C]];
+              else
+                for (int L = 0; L < NLanes; ++L)
+                {
+                  const uint32_t Ex = L < NLn ? F[L].Ex : 0u;
+                  Fo[L] = ((Ex >> C) & 1u) ? FC[Kl[L][Popc32(Ex & ((1u << C) - 1u))]] : (1u << RansQ);
+                }
+              if (++NSt == SCh)
+                Flush();
+            }
+          }
+        }
+        Flush();
+        for (int V = 0; V < 4; ++V)
+          _mm256_storeu_si256((__m256i*)(X + 8 * V), Xv[V]);
+      }
+      else
+#endif
       for (int Dp = ND - 1; Dp >= 0; --Dp)
       {
         const std::vector<wfr>& Fl = Dl[size_t(Dp)];
@@ -2225,7 +2327,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           }
           const uint64_t CyR = CyNow();
 #if defined(__AVX2__)
-          if (Uni)
+          static const bool NoVec = getenv("IDX2V7_NOVEC") && atoi(getenv("IDX2V7_NOVEC")) != 0;
+          if (Uni && !NoVec)
           { /* every lane: a unit of the same tree (the common case): 4 x 8 lanes in AVX2 registers; a step issues the
             gathers of its 4 vectors first (their latencies overlap), then the renormalizations in lane order, then the
             effects; per lane the existing children (partial units) */
