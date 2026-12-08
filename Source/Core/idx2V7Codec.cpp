@@ -426,7 +426,7 @@ struct model
   /* (decoder) per context at E32 + context x Stride: NBk entries, one per 2^BS slots: the symbol | frequency << 7 |
   cumulative << 20 when the 32 slots belong to one symbol, else the symbol of the first slot with frequency 0 (search
   the cumulative table that follows: A + 2 uint16); a context without a table decodes symbol 127 (invalid) */
-  std::vector<uint32_t> E32;
+  uint32_t* E32 = nullptr; // (a buffer of the decoding thread, kept across calls)
   int BS = 5, NBk = 128, Stride = 192; // (decoder) slots per bucket 2^BS, buckets, uint32 per context table
 };
 
@@ -490,25 +490,31 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
 
 /* the decoder's tables */
 bool
-ParseModel(bit_in& Br, model* M, std::string* Err)
+ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
 {
   static const int BsEnv = getenv("IDX2V7_BS") ? std::max(0, std::min(7, atoi(getenv("IDX2V7_BS")))) : 4;
   M->BS = BsEnv;
   M->NBk = 4096 >> BsEnv;
   M->Stride = M->NBk + 64;
-  M->E32.resize(size_t(NCtx + 1) * size_t(M->Stride));
-  for (int C = 0; C <= NCtx; ++C)
-  {
-    uint32_t* Tb = M->E32.data() + size_t(C) * size_t(M->Stride);
-    for (int K = 0; K < M->NBk; ++K)
-      Tb[K] = 127u | (4096u << 7);
-  }
+  static thread_local std::vector<uint32_t> E32B;
+  E32B.resize(size_t(NCtx + 1) * size_t(M->Stride));
+  M->E32 = E32B.data();
+  /* the contexts' codes (sequential), then the tables (in parallel; contexts without a table decode symbol 127) */
   const uint32_t NU = Br.Gamma() - 1;
   if (getenv("IDX2V7_PROF"))
     fprintf(stderr, "v7 model: %u contexts used\n", NU);
+  if (NU > uint32_t(NCtx))
+  {
+    *Err = "v7 model: bad context count";
+    return false;
+  }
+  static thread_local std::vector<int16_t> CtxIx;   // per context: its index in the coded list, -1 none
+  static thread_local std::vector<uint8_t> CodeQ;   // per coded context: 128 codes
+  static thread_local std::vector<uint8_t> CodeA;   // per coded context: the alphabet
+  CtxIx.assign(size_t(NCtx + 1), -1);
+  CodeQ.resize(size_t(NU) * 128);
+  CodeA.resize(NU);
   int Prev = -1;
-  std::vector<uint8_t> Q(128);
-  std::vector<uint16_t> F(128), Cum(132);
   for (uint32_t I = 0; I < NU; ++I)
   {
     const int C = Prev + int(Br.Gamma());
@@ -524,28 +530,52 @@ ParseModel(bit_in& Br, model* M, std::string* Err)
       *Err = "v7 model: bad alphabet";
       return false;
     }
+    CtxIx[size_t(C)] = int16_t(I);
+    CodeA[I] = uint8_t(A);
+    uint8_t* Q = CodeQ.data() + size_t(I) * 128;
     for (int S = 0; S < A; ++S)
-      Q[size_t(S)] = Br.Get(1) ? uint8_t(Br.Get(7)) : uint8_t(0);
-    NormCodes(Q.data(), A, F.data());
+      Q[S] = Br.Get(1) ? uint8_t(Br.Get(7)) : uint8_t(0);
+  }
+  if (Br.Pos > uint64_t(Br.Size) * 8)
+  {
+    *Err = "v7 model: truncated";
+    return false;
+  }
+  const int NBk = M->NBk, BS = M->BS, Stride = M->Stride;
+  uint32_t* E32 = M->E32;
+  const int16_t* CtxIxP = CtxIx.data(); // (the thread-local buffers by pointer: the pool threads have their own)
+  const uint8_t *CodeQP = CodeQ.data(), *CodeAP = CodeA.data();
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 32) if (NT > 1)
+  for (int C = 0; C <= NCtx; ++C)
+  {
+    uint32_t* Tb = E32 + size_t(C) * size_t(Stride);
+    const int I = CtxIxP[size_t(C)];
+    if (I < 0)
+    {
+      for (int K = 0; K < NBk; ++K)
+        Tb[K] = 127u | (4096u << 7);
+      continue;
+    }
+    const int A = CodeAP[size_t(I)];
+    uint16_t F[128], Cum[132];
+    NormCodes(CodeQP + size_t(I) * 128, A, F);
     uint16_t Cm = 0;
     for (int S = 0; S < A; ++S)
     {
-      Cum[size_t(S)] = Cm;
-      Cm = uint16_t(Cm + F[size_t(S)]);
+      Cum[S] = Cm;
+      Cm = uint16_t(Cm + F[S]);
     }
-    Cum[size_t(A)] = 4096;
-    Cum[size_t(A) + 1] = 0xFFFF;
-    uint32_t* Tb = M->E32.data() + size_t(C) * size_t(M->Stride);
+    Cum[A] = 4096;
+    Cum[A + 1] = 0xFFFF;
     int S = 0;
-    for (int Bk = 0; Bk < M->NBk; ++Bk)
+    for (int Bk = 0; Bk < NBk; ++Bk)
     {
-      const uint32_t S0 = uint32_t(Bk) << M->BS, S1 = S0 + (1u << M->BS) - 1u;
-      while (Cum[size_t(S) + 1] <= S0)
+      const uint32_t S0 = uint32_t(Bk) << BS, S1 = S0 + (1u << BS) - 1u;
+      while (Cum[S + 1] <= S0)
         ++S;
-      Tb[Bk] = Cum[size_t(S) + 1] > S1 ? uint32_t(S) | (uint32_t(F[size_t(S)]) << 7) | (uint32_t(Cum[size_t(S)]) << 20)
-                                       : uint32_t(S);
+      Tb[Bk] = Cum[S + 1] > S1 ? uint32_t(S) | (uint32_t(F[S]) << 7) | (uint32_t(Cum[S]) << 20) : uint32_t(S);
     }
-    memcpy(Tb + M->NBk, Cum.data(), size_t(A + 2) * 2);
+    memcpy(Tb + NBk, Cum, size_t(A + 2) * 2);
   }
   return true;
 }
@@ -2213,6 +2243,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         Exps[size_t(U0 + I)] = uint8_t(std::min<uint32_t>(33, Ts[size_t(N - 1 + I)] - 1));
     }
   }
+  Pf.Mark("exps");
   /* the directory, the model */
   const uint8_t* Mr = In + Hd.ModelOffset;
   size_t Pos = 0;
@@ -2235,12 +2266,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     *Err = "v7 stream: bad warp directory";
     return false;
   }
+  Pf.Mark("dir");
   model Mo;
   {
     bit_in Br{ Mr + Pos, size_t(Hd.ModelBytes) - Pos, 0 };
-    if (!ParseModel(Br, &Mo, Err))
+    if (!ParseModel(Br, &Mo, Err, NT))
       return false;
   }
+  Pf.Mark("model");
   std::vector<uint64_t> SegOff(size_t(NW) + 1, 0), PayOff(size_t(NW) + 1, 0);
   std::vector<uint32_t> StateBits(static_cast<size_t>(NW), 0);
   for (int W = 0; W < NW; ++W)
@@ -2415,7 +2448,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       }
       LeafB.resize(size_t(LeafN) + 8);
       memset(LeafB.data(), 0xFF, LeafB.size());
-      const uint32_t* E32 = Mo.E32.data();
+      const uint32_t* E32 = Mo.E32;
       static const int GatherMode = getenv("IDX2V7_GATHER") ? atoi(getenv("IDX2V7_GATHER")) : 0;
       uint64_t NVecSteps = 0, NSlowVec = 0;
       const effect_tabs& Ef = Effects();
