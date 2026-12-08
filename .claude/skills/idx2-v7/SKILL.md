@@ -72,3 +72,8 @@ Stream flags: 1 (unit order of frames) or 3 (full units first, default); both de
 - Writing a column's Z output straight to the level array chunk by chunk is 5-9% slower than the bulk copy (each
   plane's rows written in several visits).
 - 16-thread per-warp profiles show ~3.1 / 6.3 ms outliers (preemption on the shared host), not cost-model errors.
+- Never add ISA flags to idx2Core's PUBLIC compile options: they reach the GPU library's host code (idx2Gpu links
+  idx2Core) and changed GPU v6 decode by up to -4%. Scope them with set_source_files_properties (v7 sources only).
+  Check GPU speed vs master after touching shared code: `fast/gpucheck.sh <tree>` (CUDA build into
+  build-gpucheck, never `src`), then `fast/gab.sh [rounds] [fields]` (idx2GpuBench, A = srcmaster, B = srcfast;
+  GPU 1; bytes must match; geomean B/A).
