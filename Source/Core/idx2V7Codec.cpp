@@ -45,6 +45,9 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <memory>
 #include <string>
 #include <vector>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -402,12 +405,15 @@ NormCodes(const uint8_t* Q, int A, uint16_t* F)
   }
 }
 
+constexpr int TabStride = 256; // (decoder) uint32 per context table
+
 struct model
 {
-  std::vector<uint16_t> F, Cum;           // per key (the encoder)
-  std::vector<int32_t> Off;               // per context: its decoder table in the arena (-1: none)
-  std::vector<uint8_t> Arena;             // per context: a 128-entry LUT (slot >> 5 -> symbol), then Cum (A + 1)
-  std::vector<uint8_t> NSym;              // per context: the symbols of its table (A)
+  std::vector<uint16_t> F, Cum; // per key (the encoder)
+  /* (decoder) per context at E32 + context x TabStride: 128 entries, one per 32 slots: the symbol | frequency << 7 |
+  cumulative << 20 when the 32 slots belong to one symbol, else the symbol of the first slot with frequency 0 (search
+  the cumulative table that follows: A + 2 uint16); a context without a table decodes symbol 127 (invalid) */
+  std::vector<uint32_t> E32;
 };
 
 /* the encoder's model from the histogram; writes it */
@@ -472,13 +478,17 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
 bool
 ParseModel(bit_in& Br, model* M, std::string* Err)
 {
-  M->Off.assign(NCtx, -1);
-  M->NSym.assign(NCtx, 0);
-  M->Arena.clear();
+  M->E32.resize(size_t(NCtx + 1) * TabStride);
+  for (int C = 0; C <= NCtx; ++C)
+  {
+    uint32_t* Tb = M->E32.data() + size_t(C) * TabStride;
+    for (int K = 0; K < 128; ++K)
+      Tb[K] = 127u | (4096u << 7);
+  }
   const uint32_t NU = Br.Gamma() - 1;
   int Prev = -1;
   std::vector<uint8_t> Q(128);
-  std::vector<uint16_t> F(128);
+  std::vector<uint16_t> F(128), Cum(132);
   for (uint32_t I = 0; I < NU; ++I)
   {
     const int C = Prev + int(Br.Gamma());
@@ -497,29 +507,125 @@ ParseModel(bit_in& Br, model* M, std::string* Err)
     for (int S = 0; S < A; ++S)
       Q[size_t(S)] = Br.Get(1) ? uint8_t(Br.Get(7)) : uint8_t(0);
     NormCodes(Q.data(), A, F.data());
-    const size_t O = M->Arena.size();
-    M->Arena.resize(O + 128 + size_t(A + 2) * 2, 0);
-    uint8_t* Lut = M->Arena.data() + O;
-    uint16_t* Cum = (uint16_t*)(Lut + 128);
     uint16_t Cm = 0;
     for (int S = 0; S < A; ++S)
     {
-      Cum[S] = Cm;
+      Cum[size_t(S)] = Cm;
       Cm = uint16_t(Cm + F[size_t(S)]);
     }
-    Cum[A] = 4096;
-    Cum[A + 1] = 0xFFFF;
+    Cum[size_t(A)] = 4096;
+    Cum[size_t(A) + 1] = 0xFFFF;
+    uint32_t* Tb = M->E32.data() + size_t(C) * TabStride;
     int S = 0;
     for (int Bk = 0; Bk < 128; ++Bk)
     {
-      while (Cum[S + 1] <= uint32_t(Bk * 32))
+      const uint32_t S0 = uint32_t(Bk) * 32, S1 = S0 + 31;
+      while (Cum[size_t(S) + 1] <= S0)
         ++S;
-      Lut[Bk] = uint8_t(S);
+      Tb[Bk] = Cum[size_t(S) + 1] > S1 ? uint32_t(S) | (uint32_t(F[size_t(S)]) << 7) | (uint32_t(Cum[size_t(S)]) << 20)
+                                       : uint32_t(S);
     }
-    M->Off[size_t(C)] = int32_t(O);
-    M->NSym[size_t(C)] = uint8_t(A);
+    memcpy(Tb + 128, Cum.data(), size_t(A + 2) * 2);
   }
   return true;
+}
+
+/* AVX2 lane tables: per 8-bit mask the lanes as int32 masks, and the permutation that gives the k-th set lane the
+k-th word */
+alignas(32) static int32_t MaskLut[256][8];
+alignas(32) static int32_t PermLut[256][8];
+static const bool LaneLutsInit = [] {
+  for (int M = 0; M < 256; ++M)
+  {
+    int K = 0;
+    for (int J = 0; J < 8; ++J)
+    {
+      MaskLut[M][J] = ((M >> J) & 1) ? -1 : 0;
+      PermLut[M][J] = ((M >> J) & 1) ? K++ : 0;
+    }
+  }
+  return true;
+}();
+
+/* the effect of a decoded symbol, by (Ps, symbol), leaves and internal children: bits 0-7 the leaf byte (plane |
+refinement flag 0x40 | bit 0x20; 0xFF insignificant) or the child's plane (int8, -1 insignificant), bits 8-10 the
+previous-sibling state of the next child, bit 11 at Ps, bit 12 invalid */
+struct effect_tabs
+{
+  uint16_t Leaf[32 * 128], Inner[32 * 128];
+};
+
+const effect_tabs&
+Effects()
+{
+  static const effect_tabs* E = [] {
+    effect_tabs* T = new effect_tabs;
+    for (int Ps = 0; Ps < 32; ++Ps)
+      for (int Sy = 0; Sy < 128; ++Sy)
+      {
+        for (int Lf = 0; Lf < 2; ++Lf)
+        {
+          const int Sv = Lf ? Sy >> 1 : Sy, Pc = Ps - Sv;
+          const bool Bad = Sv > Ps + 1;
+          uint32_t B = Lf ? (Pc < 0 ? 0xFFu : uint32_t(Pc) | (Pc >= 1 ? 0x40u | (uint32_t(Sy & 1) << 5) : 0u))
+                          : uint32_t(uint8_t(int8_t(std::max(Pc, -1))));
+          if (Bad)
+            B = Lf ? 0xFFu : 0xFFu;
+          const uint32_t V = B | (uint32_t(PrevState(Sv, Pc < 0 ? -1 : Pc)) << 8) | (uint32_t(Sv == 0) << 11) |
+                             (uint32_t(Bad) << 12);
+          (Lf ? T->Leaf : T->Inner)[Ps * 128 + Sy] = uint16_t(V);
+        }
+      }
+    return T;
+  }();
+  return *E;
+}
+
+/* per leaf byte (plane | refinement flag 0x40 | bit 0x20; 0xFF insignificant): the tail bits it takes (the sign and
+the bits below the refinement bit), its magnitude without them, the mask of those bits, all ones if significant */
+struct leaf_tab
+{
+  uint32_t Mg[256], Mk[256], Nb[256], Sg[256];
+};
+
+const leaf_tab&
+LeafTab()
+{
+  static const leaf_tab* T = [] {
+    leaf_tab* L = new leaf_tab;
+    for (uint32_t B = 0; B < 256; ++B)
+    {
+      const uint32_t Pl = B & 31u, Jr = (B >> 6) & 1u, JrB = (B >> 5) & 1u, Eb = Pl - Jr;
+      const bool Sig = B != 0xFFu && Pl >= Jr;
+      L->Mg[B] = Sig ? (1u << Pl) | ((Jr & JrB) << Eb) : 0u;
+      L->Mk[B] = Sig ? (1u << Eb) - 1u : 0u;
+      L->Nb[B] = Sig ? 1u + Eb : 0u;
+      L->Sg[B] = Sig ? 0xFFFFFFFFu : 0u;
+    }
+    return L;
+  }();
+  return *T;
+}
+
+/* V with the sign bit set when Neg & 1, zero unless Keep (all ones), without branches */
+inline float
+SignKeep(float V, uint32_t Neg, uint32_t Keep)
+{
+  uint32_t B;
+  memcpy(&B, &V, 4);
+  B = (B ^ ((Neg & 1u) << 31)) & Keep;
+  memcpy(&V, &B, 4);
+  return V;
+}
+
+inline double
+SignKeep(double V, uint32_t Neg, uint32_t Keep)
+{
+  uint64_t B;
+  memcpy(&B, &V, 8);
+  B = (B ^ (uint64_t(Neg & 1u) << 63)) & (uint64_t(int64_t(int32_t(Keep))));
+  memcpy(&V, &B, 8);
+  return V;
 }
 
 /* ---------------- layout ---------------- */
@@ -538,6 +644,7 @@ struct layout
   std::vector<unit_geo> U;                    // by plan unit
   std::vector<int> Ord;                       // v7 order -> plan unit
   std::vector<std::vector<uint32_t>> InvLeaf; // per tree: raster (x fastest over the tree dims) -> leaf
+  std::vector<std::vector<uint16_t>> LeafR;   // per tree: leaf -> raster
   int St[MaxLevels][3];                       // per level: the stride of a level coordinate in the full array
   int TotPasses = 0;
 };
@@ -590,16 +697,22 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
     return false;
   Ly->TotPasses = D.NLevels - 1 + D.Levels[D.NLevels - 1].Passes;
   Ly->InvLeaf.resize(Ly->Plan.Trees.size());
+  Ly->LeafR.resize(Ly->Plan.Trees.size());
   for (size_t T = 0; T < Ly->Plan.Trees.size(); ++T)
   {
     const tree_desc& Td = Ly->Plan.Trees[T];
+    if (Td.NLeaves > 65536)
+      return false;
     std::vector<uint32_t>& Inv = Ly->InvLeaf[T];
     Inv.assign(size_t(Td.NLeaves), 0);
+    Ly->LeafR[T].assign(size_t(Td.NLeaves), 0);
     for (int I = 0; I < Td.NLeaves; ++I)
     {
       const uint32_t P = Ly->Plan.LeafPos[size_t(Td.LeafPosBase + I)];
       const int X = P & 0x3FF, Y = (P >> 10) & 0x3FF, Z = (P >> 20) & 0x3FF;
-      Inv[size_t(X + Td.D[0] * (Y + int64_t(Td.D[1]) * Z))] = uint32_t(I);
+      const int64_t R = X + Td.D[0] * (Y + int64_t(Td.D[1]) * Z);
+      Inv[size_t(R)] = uint32_t(I);
+      Ly->LeafR[T][size_t(I)] = uint16_t(R);
     }
   }
   return true;
@@ -797,15 +910,22 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int N[3], int Cut, doub
     }
   }
   Out->NSym = uint32_t(Out->Keys.size());
-  /* the tails: per significant leaf the sign and the bits below the refinement bit */
-  for (int I = 0; I < NL; ++I)
-  {
-    const int Pl = Lp[I];
-    if (Pl < 0)
-      continue;
-    const int Nb = Pl >= 1 ? Pl - 1 : 0;
-    To.Put(uint64_t(Neg[I]) | (uint64_t(Mg[I] & ((1u << Nb) - 1u)) << 1), 1 + Nb);
-  }
+  /* the tails, in raster order over the valid extent: per significant leaf the sign and the bits below the
+  refinement bit */
+  for (int Z = 0; Z < G.SbV[2]; ++Z)
+    for (int Y = 0; Y < G.SbV[1]; ++Y)
+    {
+      const uint32_t* IRow = Inv + (int64_t(Z) * T.D[1] + Y) * T.D[0];
+      for (int X = 0; X < G.SbV[0]; ++X)
+      {
+        const uint32_t I = IRow[X];
+        const int Pl = Lp[I];
+        if (Pl < 0)
+          continue;
+        const int Nb = Pl >= 1 ? Pl - 1 : 0;
+        To.Put(uint64_t(Neg[I]) | (uint64_t(Mg[I] & ((1u << Nb) - 1u)) << 1), 1 + Nb);
+      }
+    }
   Out->TailBits = To.Pos;
 }
 
@@ -832,6 +952,16 @@ inline bool
 ValidHeader(const stream_header& Hd, size_t Bytes)
 {
   return Hd.Magic == stream_header().Magic && Hd.Version == 7 && Hd.Flags == 1 && Hd.TotalBytes <= Bytes;
+}
+
+inline uint64_t
+CyNow()
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  return __builtin_ia32_rdtsc();
+#else
+  return 0;
+#endif
 }
 
 struct prof
@@ -1260,22 +1390,33 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   else
     Ar = (Real*)OutV; // (float transform of float64 data: the first half of the output)
-  std::vector<double> RWeights(Ly.Plan.Weights.size());
-  for (size_t K = 0; K < RWeights.size(); ++K)
-    RWeights[K] = 1.0 / Ly.Plan.Weights[K];
+  /* reciprocal weights (Real), the reconstruction offset */
+  std::vector<Real> RW(Ly.Plan.Weights.size());
+  for (size_t K = 0; K < RW.size(); ++K)
+    RW[K] = Real(1.0 / Ly.Plan.Weights[K]);
   const int Cut = Hd.Cut;
-  const double Rounding = Hd.Rounding64 / 64.0, Bias = Hd.RecOffset - Rounding, ScaleC = std::ldexp(1.0, Cut);
+  const double Rounding = Hd.Rounding64 / 64.0;
+  const Real Bias = Real(Hd.RecOffset - Rounding), ScaleC = Real(std::ldexp(1.0, Cut));
+  static const uint8_t CsT[3][2] = { { 0, 1 }, { 2, 2 }, { 3, 3 } }; // (count state by min(count, 2), last child)
   std::atomic<int> Bad(0);
+  std::atomic<uint64_t> CySym(0), CyVal(0), NSlowAll(0), CyLeaf(0), CyInner(0), CyGen(0), NLeafS(0), NInnerS(0), NGenS(0);
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
+    struct uinfo
+    {
+      const unit_geo* G;
+      const tree_desc* T;
+      const uint16_t* LeafR;
+      uint32_t LeafOff;
+    };
+    std::vector<uinfo> Ui;
     std::vector<dframe> FA, FB;
     std::vector<uint8_t> LeafB, Tails;
-    std::vector<uint32_t> LeafOff;
-    std::vector<double> Vals;
+    std::vector<uint16_t> Wpad;
 #pragma omp for schedule(dynamic, 1)
     for (int W = 0; W < NW; ++W)
     {
-      const int U0 = WarpU[size_t(W)], U1 = WarpU[size_t(W) + 1];
+      const int U0 = WarpU[size_t(W)], U1 = WarpU[size_t(W) + 1], NWu = U1 - U0;
       const uint8_t* Sg = In + Hd.SymOffset + SegOff[size_t(W)];
       uint32_t X[NLanes];
       {
@@ -1289,97 +1430,323 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           SbO += uint64_t(Lb - 1);
         }
       }
-      const uint16_t* Wd = (const uint16_t*)(Sg + 16 + (StateBits[size_t(W)] + 31) / 32 * 4);
+      const uint64_t Cy0 = CyNow();
+      static const uint16_t Zero16[1] = { 0 };
       const uint32_t NWd = NWords[size_t(W)];
+      const uint16_t* Wd = NWd ? (const uint16_t*)(Sg + 16 + (StateBits[size_t(W)] + 31) / 32 * 4) : Zero16;
+      const uint32_t WLast = NWd ? NWd - 1 : 0;
       uint32_t Ptr = 0;
-      /* the leaf bytes of the warp's units */
-      LeafOff.assign(size_t(U1 - U0) + 1, 0);
-      for (int U = U0; U < U1; ++U)
-      {
-        const tree_desc& T = Ly.Plan.Trees[size_t(Ly.U[size_t(Ly.Ord[size_t(U)])].Tree)];
-        LeafOff[size_t(U - U0) + 1] = LeafOff[size_t(U - U0)] + (Exps[size_t(U)] && T.Height >= 1 ? uint32_t(T.NLeaves) : 0u);
-      }
-      LeafB.assign(LeafOff.back() + 8, 0xFF);
+      /* the warp's units; the leaf bytes of the non-empty ones in raster order (0xFF: insignificant) */
+      Ui.resize(size_t(NWu));
+      uint32_t LeafN = 0;
       FA.clear();
-      for (int U = U0; U < U1; ++U)
-        if (Exps[size_t(U)] && Ly.Plan.Trees[size_t(Ly.U[size_t(Ly.Ord[size_t(U)])].Tree)].Height >= 1)
-          FA.push_back({ U, 0, int(Exps[size_t(U)]) - 1 });
-      const uint8_t* Ar8 = Mo.Arena.data();
-      const int32_t* Off = Mo.Off.data();
-      bool WBad = false;
+      for (int U = 0; U < NWu; ++U)
+      {
+        uinfo& I = Ui[size_t(U)];
+        I.G = &Ly.U[size_t(Ly.Ord[size_t(U0 + U)])];
+        I.T = &Ly.Plan.Trees[size_t(I.G->Tree)];
+        I.LeafR = Ly.LeafR[size_t(I.G->Tree)].data();
+        I.LeafOff = LeafN;
+        if (Exps[size_t(U0 + U)] && I.T->Height >= 1)
+        {
+          LeafN += uint32_t(I.T->NLeaves);
+          FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
+        }
+      }
+      LeafB.resize(size_t(LeafN) + 8);
+      memset(LeafB.data(), 0xFF, LeafB.size());
+      const uint32_t* E32 = Mo.E32.data();
+      const effect_tabs& Ef = Effects();
+      uint32_t WBad = 0;
+      /* the words with padding (the vector loads read up to 64 past the pointer) */
+      Wpad.resize(size_t(NWd) + 64);
+      if (NWd)
+        memcpy(Wpad.data(), Wd, size_t(NWd) * 2);
+      memset(Wpad.data() + NWd, 0, 64 * 2);
+      const uint16_t* Wp = Wpad.data();
+      /* one symbol of context Ctx (no renormalization): the symbol, the next state */
+      auto DecSym = [E32](int Ctx, uint32_t Xs, uint32_t* Xn) -> uint32_t {
+        const uint32_t* Tb = E32 + size_t(Ctx) * TabStride;
+        const uint32_t Slot = Xs & ((1u << RansQ) - 1u);
+        const uint32_t E = Tb[Slot >> 5];
+        uint32_t Sy = E & 127u, Fq = (E >> 7) & 0x1FFFu, Cm0 = E >> 20;
+        if (Fq == 0)
+        { // (the 32 slots hold several symbols)
+          const uint16_t* Cm = (const uint16_t*)(Tb + 128);
+          while (Cm[Sy + 1] <= Slot)
+            ++Sy;
+          Cm0 = Cm[Sy];
+          Fq = uint32_t(Cm[Sy + 1]) - Cm0;
+        }
+        *Xn = Fq * (Xs >> RansQ) + Slot - Cm0;
+        return Sy;
+      };
       for (int Dp = 0; !FA.empty() && !WBad; ++Dp)
       {
-        FB.clear();
-        for (size_t R = 0; R < FA.size(); R += NLanes)
+        FB.resize(FA.size() * 8 + NLanes);
+        size_t NB = 0;
+        for (size_t R = 0; R < FA.size() && !WBad; R += NLanes)
         {
           const int NLn = int(std::min<size_t>(NLanes, FA.size() - R));
-          uint32_t Ex[NLanes];
-          int Last[NLanes], Ps[NLanes], Base[NLanes], Pv[NLanes], Cn[NLanes], Nc[NLanes];
-          bool Lf[NLanes];
+          const dframe* Fr = FA.data() + R;
+          const uinfo& I0 = Ui[size_t(Fr[0].U)];
+          bool Uni = true, AllFull = I0.G->Full; // (Uni: every lane's unit has the same tree)
+          for (int L = 1; L < NLn && Uni; ++L)
+          {
+            const uinfo& I = Ui[size_t(Fr[L].U)];
+            Uni = I.T == I0.T;
+            AllFull = AllFull && I.G->Full;
+          }
+          const uint64_t CyR = CyNow();
+#if defined(__AVX2__)
+          if (Uni)
+          { /* every lane: a unit of the same tree (the common case): 4 x 8 lanes in AVX2 registers; a step issues the
+            gathers of its 4 vectors first (their latencies overlap), then the renormalizations in lane order, then the
+            effects; per lane the existing children (partial units) */
+            const tree_desc& T = *I0.T;
+            const int Nc = T.NChildren[Dp];
+            const bool Leaf = Dp + 1 == T.Height;
+            const int Hc = std::min(T.Height - Dp - 1, 3);
+            alignas(32) uint32_t CbV[NLanes], PsV[NLanes], StV[NLanes], CnV[NLanes], ExV[NLanes];
+            alignas(32) int32_t PcV[8][NLanes];
+            const uint32_t FullEx = (1u << Nc) - 1u;
+            for (int L = 0; L < NLanes; ++L)
+            {
+              if (L < NLn)
+              {
+                const dframe& F = Fr[L];
+                CbV[L] = uint32_t(CtxOf(Hc, PsClass(F.Ps), 0));
+                PsV[L] = uint32_t(F.Ps);
+                const uinfo& I = Ui[size_t(F.U)];
+                ExV[L] = AllFull || I.G->Full ? FullEx : ExistMask(Ly, *I.G, T, Dp, F.Node);
+              }
+              else
+              {
+                CbV[L] = 0;
+                PsV[L] = 0;
+                ExV[L] = 0;
+              }
+              StV[L] = (ExV[L] & (ExV[L] - 1u)) == 0 ? 1u : 0u; // (the first existing child is the only one: forced)
+              CnV[L] = 0;
+            }
+            const int NV = (NLn + 7) >> 3;
+            const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K4095 = _mm256_set1_epi32(4095),
+                          K127 = _mm256_set1_epi32(127), K1FFF = _mm256_set1_epi32(0x1FFF), K2 = _mm256_set1_epi32(2),
+                          K3 = _mm256_set1_epi32(3), K5 = _mm256_set1_epi32(5), KFF = _mm256_set1_epi32(0xFF),
+                          K40 = _mm256_set1_epi32(0x40);
+            __m256i Bad8 = Zero;
+            for (int C = 0; C < Nc; ++C)
+            {
+              __m256i Ev[4], Sl[4], Xo[4], Av[4];
+              uint32_t Am[4];
+              /* (A) the lookups of the 4 vectors */
+              for (int V = 0; V < NV; ++V)
+              {
+                const int L0 = V * 8;
+                const __m256i Exv = _mm256_load_si256((const __m256i*)(ExV + L0));
+                Av[V] = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_srli_epi32(Exv, C), One), One);
+                Am[V] = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(Av[V])));
+                Xo[V] = _mm256_loadu_si256((const __m256i*)(X + L0));
+                const __m256i Ctx = _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
+                                                     _mm256_load_si256((const __m256i*)(StV + L0)));
+                Sl[V] = _mm256_and_si256(Xo[V], K4095);
+                Ev[V] = _mm256_i32gather_epi32((const int*)E32,
+                                               _mm256_add_epi32(_mm256_slli_epi32(Ctx, 8), _mm256_srli_epi32(Sl[V], 5)), 4);
+              }
+              /* (B) per vector in lane order: the next states with their renormalization, then (C) the effects */
+              for (int V = 0; V < NV; ++V)
+              {
+                const int L0 = V * 8;
+                const __m256i E = Ev[V], Slot = Sl[V], Xv = Xo[V], ActV = Av[V];
+                const uint32_t ActM = Am[V];
+                __m256i Sy = _mm256_and_si256(E, K127);
+                __m256i Fq = _mm256_and_si256(_mm256_srli_epi32(E, 7), K1FFF);
+                __m256i Cm0 = _mm256_srli_epi32(E, 20);
+                const uint32_t Slow =
+                  uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(Fq, Zero)))) & ActM;
+                if (Slow)
+                { // (lanes whose 32 slots hold several symbols)
+                  alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                  _mm256_store_si256((__m256i*)SyT, Sy);
+                  _mm256_store_si256((__m256i*)FqT, Fq);
+                  _mm256_store_si256((__m256i*)CmT, Cm0);
+                  _mm256_store_si256((__m256i*)SlT, Slot);
+                  _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
+                                                                     _mm256_load_si256((const __m256i*)(StV + L0))));
+                  for (uint32_t M = Slow; M; M &= M - 1)
+                  {
+                    const int J = __builtin_ctz(M);
+                    const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * TabStride + 128);
+                    uint32_t Sj = SyT[J];
+                    while (Cm[Sj + 1] <= SlT[J])
+                      ++Sj;
+                    SyT[J] = Sj;
+                    CmT[J] = Cm[Sj];
+                    FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                  }
+                  Sy = _mm256_load_si256((const __m256i*)SyT);
+                  Fq = _mm256_load_si256((const __m256i*)FqT);
+                  Cm0 = _mm256_load_si256((const __m256i*)CmT);
+                }
+                const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
+                                                    _mm256_sub_epi32(Slot, Cm0));
+                const uint32_t Rm =
+                  uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_srli_epi32(Xn, 16), Zero)))) &
+                  ActM;
+                const __m256i Wv = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(Wp + Ptr)));
+                const __m256i Pw = _mm256_permutevar8x32_epi32(Wv, _mm256_load_si256((const __m256i*)PermLut[Rm]));
+                const __m256i Xr = _mm256_or_si256(_mm256_slli_epi32(Xn, 16), Pw);
+                __m256i Xf = _mm256_blendv_epi8(Xn, Xr, _mm256_load_si256((const __m256i*)MaskLut[Rm]));
+                if (ActM != 0xFFu)
+                  Xf = _mm256_blendv_epi8(Xv, Xf, ActV);
+                Ptr += uint32_t(__builtin_popcount(Rm));
+                _mm256_storeu_si256((__m256i*)(X + L0), Xf);
+                /* the effects */
+                const __m256i Ps8 = _mm256_load_si256((const __m256i*)(PsV + L0));
+                const __m256i Sv = Leaf ? _mm256_srli_epi32(Sy, 1) : Sy;
+                const __m256i Pc = _mm256_sub_epi32(Ps8, Sv);
+                const __m256i Insig = _mm256_cmpgt_epi32(Zero, Pc);
+                Bad8 = _mm256_or_si256(Bad8, _mm256_and_si256(_mm256_cmpgt_epi32(Sv, _mm256_add_epi32(Ps8, One)), ActV));
+                const __m256i Pv = _mm256_blendv_epi8(_mm256_add_epi32(_mm256_min_epu32(Sv, K3), One), K5, Insig);
+                const __m256i AtPs = _mm256_cmpeq_epi32(Sv, Zero);
+                const __m256i Cn0 = _mm256_load_si256((const __m256i*)(CnV + L0));
+                const __m256i Cn = _mm256_min_epu32(_mm256_sub_epi32(Cn0, AtPs), K2);
+                /* the next existing child is the last one: Ex >> (C + 1) has one bit */
+                const __m256i Rem = _mm256_srli_epi32(_mm256_load_si256((const __m256i*)(ExV + L0)), C + 1);
+                const __m256i NlV = _mm256_and_si256(
+                  _mm256_andnot_si256(_mm256_cmpeq_epi32(Rem, Zero),
+                                      _mm256_cmpeq_epi32(_mm256_and_si256(Rem, _mm256_sub_epi32(Rem, One)), Zero)),
+                  One);
+                const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi32(Cn, One), NlV, _mm256_cmpeq_epi32(Cn, Zero));
+                const __m256i St = _mm256_add_epi32(_mm256_slli_epi32(Pv, 2), Cs);
+                if (ActM == 0xFFu)
+                {
+                  _mm256_store_si256((__m256i*)(CnV + L0), Cn);
+                  _mm256_store_si256((__m256i*)(StV + L0), St);
+                }
+                else
+                {
+                  _mm256_store_si256((__m256i*)(CnV + L0), _mm256_blendv_epi8(Cn0, Cn, ActV));
+                  _mm256_store_si256((__m256i*)(StV + L0),
+                                     _mm256_blendv_epi8(_mm256_load_si256((const __m256i*)(StV + L0)), St, ActV));
+                }
+                if (Leaf)
+                {
+                  const __m256i Add = _mm256_and_si256(
+                    _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
+                  _mm256_store_si256((__m256i*)(PcV[C] + L0),
+                                     _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFF, _mm256_or_si256(Insig, _mm256_xor_si256(ActV, _mm256_set1_epi32(-1)))));
+                }
+                else
+                  _mm256_store_si256((__m256i*)(PcV[C] + L0), _mm256_blendv_epi8(_mm256_set1_epi32(-1), Pc, ActV));
+              }
+              if (Ptr > NWd)
+              {
+                WBad = 1;
+                break;
+              }
+            }
+            WBad |= uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(Bad8)) != 0);
+            if (Leaf)
+              for (int L = 0; L < NLn; ++L)
+              { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
+                uint8_t* Lb = LeafB.data() + Ui[size_t(Fr[L].U)].LeafOff;
+                const uint16_t* Lr = Ui[size_t(Fr[L].U)].LeafR + size_t(Fr[L].Node) * size_t(Nc);
+                for (int C = 0; C < Nc; ++C)
+                  Lb[Lr[C]] = uint8_t(PcV[C][L]);
+              }
+            else
+              for (int L = 0; L < NLn; ++L)
+                for (int C = 0; C < Nc; ++C)
+                {
+                  const int32_t Pc = PcV[C][L];
+                  FB[NB] = { Fr[L].U, Fr[L].Node * Nc + C, Pc };
+                  NB += Pc >= 0;
+                }
+            (Leaf ? CyLeaf : CyInner) += CyNow() - CyR;
+            (Leaf ? NLeafS : NInnerS) += uint64_t(NLn) * uint64_t(Nc);
+            continue;
+          }
+#endif
+          /* the general case: per lane its tree, its existing children */
+          uint32_t SyA[NLanes], XnA[NLanes];
+          uint8_t St[NLanes], Cn[NLanes];
           int8_t Pk[NLanes][8];
+          uint32_t Ex[NLanes];
+          int Nc[NLanes], Cb[NLanes];
+          const uint16_t* EfL[NLanes];
+          bool Lf[NLanes];
           uint8_t* LfB[NLanes];
-          uint32_t AllEx = 0;
+          const uint16_t* LfR[NLanes];
+          uint32_t AllEx = 0, AnyInner = 0;
           for (int L = 0; L < NLn; ++L)
           {
-            const dframe& F = FA[R + size_t(L)];
-            const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(F.U)])];
-            const tree_desc& T = Ly.Plan.Trees[size_t(G.Tree)];
-            Nc[L] = T.NChildren[Dp];
-            Ex[L] = ExistMask(Ly, G, T, Dp, F.Node);
+            const dframe& F = Fr[L];
+            const uinfo& I = Ui[size_t(F.U)];
+            const tree_desc& T = *I.T;
+            const int N = T.NChildren[Dp];
+            Nc[L] = N;
+            Ex[L] = I.G->Full ? (1u << N) - 1u : ExistMask(Ly, *I.G, T, Dp, F.Node);
             AllEx |= Ex[L];
-            Last[L] = 31 - Clz32(Ex[L]);
-            Ps[L] = F.Ps;
             Lf[L] = Dp + 1 == T.Height;
-            Base[L] = CtxOf(std::min(T.Height - Dp - 1, 3), PsClass(F.Ps), 0);
-            Pv[L] = 0;
+            AnyInner |= !Lf[L];
+            Cb[L] = CtxOf(std::min(T.Height - Dp - 1, 3), PsClass(F.Ps), 0);
+            EfL[L] = (Lf[L] ? Ef.Leaf : Ef.Inner) + F.Ps * 128;
+            LfB[L] = LeafB.data() + I.LeafOff;
+            LfR[L] = I.LeafR + size_t(F.Node) * size_t(N);
+            St[L] = CsT[0][(Ex[L] & (Ex[L] - 1u)) == 0]; // (the first existing child may be the only one)
             Cn[L] = 0;
-            LfB[L] = LeafB.data() + LeafOff[size_t(F.U - U0)] + size_t(F.Node) * size_t(Nc[L]);
             memset(Pk[L], -1, 8);
           }
-          for (int C = 0; AllEx >> C; ++C)
+          for (int C = 0; (AllEx >> C) && !WBad; ++C)
+          {
+            uint32_t Act = 0;
+            for (int L = 0; L < NLn; ++L)
+              Act |= ((Ex[L] >> C) & 1u) << L;
+            for (uint32_t M = Act; M; M &= M - 1)
+            {
+              const int L = __builtin_ctz(M);
+              SyA[L] = DecSym(Cb[L] + St[L], X[L], &XnA[L]);
+            }
+            for (uint32_t M = Act; M; M &= M - 1)
+            {
+              const int L = __builtin_ctz(M);
+              const uint32_t Xn = XnA[L], Rn = Xn < RansL;
+              X[L] = (Xn << (16 * Rn)) | (uint32_t(Wp[Ptr < NWd ? Ptr : NWd]) & (0u - Rn));
+              Ptr += Rn;
+            }
+            uint32_t Bt = 0;
+            for (uint32_t M = Act; M; M &= M - 1)
+            {
+              const int L = __builtin_ctz(M);
+              const uint32_t Tf = EfL[L][SyA[L]];
+              if (Lf[L])
+                LfB[L][LfR[L][C]] = uint8_t(Tf);
+              else
+                Pk[L][C] = int8_t(uint8_t(Tf));
+              Bt |= Tf;
+              const uint32_t Cq = Cn[L] + ((Tf >> 11) & 1u);
+              Cn[L] = uint8_t(Cq > 2 ? 2 : Cq);
+              const uint32_t Rem = Ex[L] >> (C + 1); // (the next existing child is the last one: Rem has one bit)
+              St[L] = uint8_t(((Tf >> 8) & 7u) * 4 + CsT[Cn[L]][Rem && !(Rem & (Rem - 1u))]);
+            }
+            WBad |= ((Bt >> 12) & 1u) | uint32_t(Ptr > NWd);
+          }
+          if (AnyInner)
             for (int L = 0; L < NLn; ++L)
             {
-              if (!((Ex[L] >> C) & 1u))
-                continue;
-              const int32_t O = Off[Base[L] + Pv[L] * 4 + CountState(Cn[L], C == Last[L])];
-              if (O < 0)
-              {
-                WBad = true;
-                break;
-              }
-              const uint8_t* Tb = Ar8 + O;
-              const uint16_t* Cm = (const uint16_t*)(Tb + 128);
-              const uint32_t Xs = X[L], Slot = Xs & ((1u << RansQ) - 1u);
-              uint32_t Sy = Tb[Slot >> 5];
-              while (Cm[Sy + 1] <= Slot)
-                ++Sy;
-              const uint32_t C0 = Cm[Sy];
-              uint32_t Xn = (uint32_t(Cm[Sy + 1]) - C0) * (Xs >> RansQ) + Slot - C0;
-              if (Xn < RansL)
-              {
-                Xn = (Xn << 16) | (Ptr < NWd ? Wd[Ptr] : 0u);
-                ++Ptr;
-              }
-              X[L] = Xn;
-              const int Sv = Lf[L] ? int(Sy >> 1) : int(Sy);
-              if (Sv > Ps[L] + 1)
-              {
-                WBad = true;
-                break;
-              }
-              const int Pc = Ps[L] - Sv;
-              Pk[L][C] = int8_t(Pc);
               if (Lf[L])
-                LfB[L][C] = Pc < 0 ? uint8_t(0xFF) : uint8_t(Pc | (Pc >= 1 ? 0x40 | ((Sy & 1u) << 5) : 0));
-              Pv[L] = PrevState(Sv, Pc);
-              Cn[L] += Sv == 0;
-            }
-          for (int L = 0; L < NLn; ++L)
-            if (!Lf[L])
+                continue;
               for (int C = 0; C < Nc[L]; ++C)
-                if (Pk[L][C] >= 0)
-                  FB.push_back({ FA[R + size_t(L)].U, FA[R + size_t(L)].Node * Nc[L] + C, Pk[L][C] });
+              {
+                FB[NB] = { Fr[L].U, Fr[L].Node * Nc[L] + C, Pk[L][C] };
+                NB += Pk[L][C] >= 0;
+              }
+            }
+          CyGen += CyNow() - CyR;
+          NGenS += uint64_t(NLn) * 8;
         }
+        FB.resize(NB);
         std::swap(FA, FB);
       }
       if (WBad || Ptr > NWd)
@@ -1387,79 +1754,86 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         Bad = 1;
         continue;
       }
+      const uint64_t Cy1 = CyNow();
+      CySym += Cy1 - Cy0;
       /* the tails: the carried bytes from the final states, then the stored ones */
       const uint32_t TB = TailB[size_t(W)], Cb = std::min<uint32_t>(TB, CarryBytes);
-      Tails.assign(size_t(std::max<uint32_t>(TB, CarryBytes)) + 16, 0);
+      Tails.resize(size_t(std::max<uint32_t>(TB, CarryBytes)) + 16);
+      memset(Tails.data(), 0, Tails.size());
       for (int L = 0; L < NLanes; ++L)
         PutRun(Tails.data(), uint64_t(L) * 31, X[L] & 0x7FFFFFFFu, 31);
       if (TB > Cb)
         memcpy(Tails.data() + Cb, In + Hd.PayloadOffset + PayOff[size_t(W)], TB - Cb);
       memset(Tails.data() + TB, 0, Tails.size() - TB);
-      /* the units: values in leaf order, then to their places */
+      /* the units, in raster order: values to their places */
+      const uint8_t* Tp = Tails.data();
+      const leaf_tab& Lt = LeafTab();
+      Real Wr[1024];
+      static const int Exp = getenv("IDX2V7_EXP") ? atoi(getenv("IDX2V7_EXP")) : 0;
+      Real Dummy[2048];
       uint64_t Pr = 0;
-      for (int U = U0; U < U1; ++U)
+      for (int U = 0; U < NWu && Pr <= uint64_t(TB) * 8; ++U)
       {
-        const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
-        const tree_desc& T = Ly.Plan.Trees[size_t(G.Tree)];
+        const uinfo& I = Ui[size_t(U)];
+        const unit_geo& G = *I.G;
+        const tree_desc& T = *I.T;
         const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
         const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
-        const int* St = Ly.St[G.Level];
-        const int E = Exps[size_t(U)], NL = T.NLeaves;
-        Vals.resize(size_t(NL));
-        double* Va = Vals.data();
-        if (!E)
-          memset(Va, 0, size_t(NL) * sizeof(double));
-        else if (T.Height == 0)
-        {
-          const int Pl = E - 1;
-          const uint32_t Rr = GetRun(Tails.data(), Pr, 1 + Pl);
-          Pr += uint64_t(1 + Pl);
-          const uint32_t Mg = (1u << Pl) | ((Rr >> 1) & ((1u << Pl) - 1u));
-          const double Vv = (double(Mg) + Bias) * ScaleC;
-          Va[0] = (Rr & 1u) ? -Vv : Vv;
-          for (int I = 1; I < NL; ++I)
-            Va[I] = 0;
-        }
-        else
-        {
-          const uint8_t* Lp = LeafB.data() + LeafOff[size_t(U - U0)];
-          for (int I = 0; I < NL; ++I)
-          {
-            const uint32_t B = Lp[I];
-            const uint32_t Sg1 = B != 0xFFu;
-            const uint32_t Pl = B & 31u, Jr = (B >> 6) & 1u, JrB = (B >> 5) & 1u;
-            const uint32_t Eb = Pl - Jr;
-            const uint32_t Nb = Sg1 ? 1u + Eb : 0u;
-            const uint32_t Rr = Nb ? GetRun(Tails.data(), Pr, 32) : 0u;
-            Pr += Nb;
-            const uint32_t Mg = (1u << Pl) | ((Jr & JrB) << Eb) | ((Rr >> 1) & ((1u << Eb) - 1u));
-            const double Vv = (double(Mg) + Bias) * ScaleC;
-            Va[I] = Sg1 ? ((Rr & 1u) ? -Vv : Vv) : 0.0;
-          }
-        }
-        const double* RWx = RWeights.data() + Cd.WBase[0];
-        const double* RWy = RWeights.data() + Cd.WBase[1];
-        const double* RWz = RWeights.data() + Cd.WBase[2];
-        const uint32_t* Inv = Ly.InvLeaf[size_t(G.Tree)].data();
+        const int* Sl = Ly.St[G.Level];
+        const int E = Exps[size_t(U0 + U)];
+        const Real* RWx = RW.data() + Cd.WBase[0];
+        const Real* RWy = RW.data() + Cd.WBase[1];
+        const Real* RWz = RW.data() + Cd.WBase[2];
+        const int64_t Sx = int64_t(S.Strd[0]) * Sl[0];
         for (int Z = 0; Z < G.SbV[2]; ++Z)
         {
           const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
           for (int Y = 0; Y < G.SbV[1]; ++Y)
           {
             const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
-            const uint32_t* IRow = Inv + (int64_t(Z) * T.D[1] + Y) * T.D[0];
-            Real* Row = Ar + (int64_t(Pz) * St[2] * N3[1] + int64_t(Py) * St[1]) * N3[0];
-            const double Ryz = RWy[Py] * RWz[Pz];
-            for (int Xx = 0; Xx < G.SbV[0]; ++Xx)
+            const int Px0 = G.O[0] + S.From[0];
+            Real* Row = Ar + (int64_t(Pz) * Sl[2] * N3[1] + int64_t(Py) * Sl[1]) * N3[0] + int64_t(Px0) * Sl[0];
+            if (Exp == 1)
+              Row = Dummy;
+            const int Nx = G.SbV[0];
+            if (!E)
             {
-              const int Px = G.O[0] + S.From[0] + Xx * S.Strd[0];
-              Row[int64_t(Px) * St[0]] = Real(Va[IRow[Xx]] * (RWx[Px] * Ryz));
+              for (int Xx = 0; Xx < Nx; ++Xx)
+                Row[Xx * Sx] = 0;
+              continue;
+            }
+            const Real Fyz = RWy[Py] * RWz[Pz] * ScaleC;
+            const Real* Rx = RWx + Px0;
+            const int Sxw = S.Strd[0];
+            if (T.Height == 0)
+            { // a single coefficient (and nothing else in the unit)
+              const int Pl = E - 1;
+              const uint32_t Rr = GetRun(Tp, Pr, 1 + Pl);
+              Pr += uint64_t(1 + Pl);
+              const uint32_t Mg = (1u << Pl) | ((Rr >> 1) & ((1u << Pl) - 1u));
+              const Real Vv = (Real(Mg) + Bias) * (Rx[0] * Fyz);
+              Row[0] = (Rr & 1u) ? -Vv : Vv;
+              continue;
+            }
+            const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
+            for (int Xx = 0; Xx < Nx; ++Xx)
+              Wr[Xx] = Rx[Xx * Sxw] * Fyz;
+            for (int Xx = 0; Xx < Nx; ++Xx)
+            {
+              const uint32_t B = Lb[Xx];
+              uint64_t Wv;
+              memcpy(&Wv, Tp + (Pr >> 3), 8);
+              const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
+              Pr += Lt.Nb[B];
+              const uint32_t Mg = Lt.Mg[B] | ((Rr >> 1) & Lt.Mk[B]);
+              Row[Xx * Sx] = SignKeep((Real(int64_t(Mg)) + Bias) * Wr[Xx], Rr, Lt.Sg[B]);
             }
           }
         }
       }
       if (Pr > uint64_t(TB) * 8)
         Bad = 1;
+      CyVal += CyNow() - Cy1;
     }
   }
   if (Bad)
@@ -1467,6 +1841,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     *Err = "v7 stream: corrupt symbols or tails";
     return false;
   }
+  if (Pf.On)
+    fprintf(stderr, "v7 dec units Mcycles (all threads): symbols %.1f values %.1f; rounds: leaf %.1f (%.1f M sym) inner "
+                    "%.1f (%.1f M) general %.1f (%.1f M lane-steps)\n",
+            double(CySym) / 1e6, double(CyVal) / 1e6, double(CyLeaf) / 1e6, double(NLeafS) / 1e6,
+            double(CyInner) / 1e6, double(NInnerS) / 1e6, double(CyGen) / 1e6, double(NGenS) / 1e6);
   Pf.Mark("units");
   /* the inverse transform in place */
   idx2::SetLiftThreads(NT);
