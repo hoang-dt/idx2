@@ -7389,6 +7389,9 @@ struct codec_impl
   uint64_t* DOffC7 = nullptr;
   static constexpr int MCapW7 = 40960; // (model words: <= 1920 contexts x ~560 bits)
   int *DWarpU7 = nullptr, *DEncPos7 = nullptr, *DCand7 = nullptr, *DNC7 = nullptr;
+  int* DBigCnt7 = nullptr;      // (KRecord7's work items: [0] the count)
+  uint64_t* DRecIt7 = nullptr;  // (KRecord7's work items: units, chunks of big units)
+  size_t RecIt7Cap = 0;
   uint64_t* DCandT7 = nullptr;
   uint2* DFTab7 = nullptr;           // (the entries per frequency)
   cudaEvent_t EvCarry7 = nullptr;    // (the side stream's carried words: KRansEnc7 waits)
@@ -7410,6 +7413,7 @@ struct codec_impl
     cudaFree(DFC7); cudaFree(DNWords7); cudaFree(DStates7); cudaFree(DSWords7); cudaFree(DTailPre7); cudaFree(DCostPre7);
     cudaFree(DPayOff7); cudaFree(DRec7); cudaFree(DSegOff7); cudaFree(DWarpU7); cudaFree(DEncPos7); cudaFree(DCand7); DCand7 = nullptr; cudaFree(DLay7);
     cudaFree(DNC7); DNC7 = nullptr; cudaFree(DCandT7); DCandT7 = nullptr; cudaFree(DFTab7); DFTab7 = nullptr;
+    cudaFree(DBigCnt7); DBigCnt7 = nullptr; cudaFree(DRecIt7); DRecIt7 = nullptr; RecIt7Cap = 0;
     if (EvCarry7)
       cudaEventDestroy(EvCarry7);
     EvCarry7 = nullptr;
@@ -7446,6 +7450,7 @@ struct codec_impl
     CK(cudaMalloc(&DCand7, size_t(NWm) * 4));
     CK(cudaMalloc(&DCandT7, size_t(NWm) * 8));
     CK(cudaMalloc(&DNC7, 4));
+    CK(cudaMalloc(&DBigCnt7, 16));
     CK(cudaMalloc(&DFTab7, size_t((1 << RansQ) + 1) * 8));
     K7FTab<<<unsigned(((1 << RansQ) + 1 + 255) / 256), 256>>>(DFTab7);
     CK(cudaGetLastError());
@@ -7544,7 +7549,8 @@ struct codec_impl
     /* the warps (the payload at 224, then the exponent table, the model, the symbols) */
     K7Cand<<<unsigned((NWm + 7) / 8), 256, 0, S>>>(DCostPre7, DLvStart7, DLvCut7, NLv7, DCuts7, NCuts7, NU, MaxW7,
                                                    uint64_t(std::max(MinCostEnv, 1)), NWm, DCand7, DHist7, DRecCtr,
-                                                   DTSegLen7 + NSeg, DTailPre7, DCandT7, DNC7, (uint32_t*)DRaw, NWm * 31 + 16);
+                                                   DTSegLen7 + NSeg, DTailPre7, DCandT7, DNC7, (uint32_t*)DRaw, NWm * 31 + 16,
+                                                   DBigCnt7);
     const uint64_t PayOff0 = (sizeof(stream_header) + 15) / 16 * 16;
     K7Warps<<<1, 1024, size_t(NWm + 1) * 8, S>>>(DTailPre7, DCand7, DCandT7, DNC7, NWm, NU, DWarpU7, DTBw7, DPayOff7, DLay7,
                                                  PayOff0);
@@ -7571,23 +7577,51 @@ struct codec_impl
                                                              DLay7, (uint32_t*)DRaw, DOut, NU, 1);
     if (Side)
       CK(cudaEventRecord(EvCarry7, SMove));
-    /* S: the full-first order, the record offsets (issued before the side stream's table) */
+    /* S: the full-first order, the record offsets (issued before the side stream's table); on sparse data (a record
+    warp's fair share below 2048 lane steps) the units above IDX2GPU_V7BIG (2, 0: off) x the fair share split into
+    64-node chunks for KRecord7 (at 1e-2 one unit of ~500 frames was the kernel's time: 27 -> 21 us at Miranda) */
+    static const int BigF7 = getenv("IDX2GPU_V7BIG") ? atoi(getenv("IDX2GPU_V7BIG")) : 2;
+    if (!DRecIt7 || RecIt7Cap < size_t(NU) * 64)
+    { /* (the chunks: at most 64 per unit) */
+      cudaFree(DRecIt7);
+      RecIt7Cap = size_t(NU) * 64;
+      CK(cudaMalloc(&DRecIt7, RecIt7Cap * 8));
+    }
     K7Order<<<unsigned((NU + 255) / 256), 256, 0, S>>>(DWarpU7, DLay7, DOrd7, DFullPre7, DFull7, NU, ND, DNFu, 1, DEncPos7,
-                                                        DNFuE7);
+                                                        DNFuE7, DCnt + NU, DCostPre7, NSMr * 32, BigF7, DUI, DTrees,
+                                                        DRecIt7, DBigCnt7);
     Tb = Cub7Bytes;
     CK(cub::DeviceScan::InclusiveSum(DCub7, Tb, DNFuE7, DGS7 + 1, NU * ND, S)); // (GS7[0] = 0 from the start)
     /* the frame records and the histogram */
     {
       const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
       const size_t SmR = size_t(Hist7Words) * 4 + V6Pad16(size_t(idx2v7::NCtx) * 4) + TS;
-      CK(cudaFuncSetAttribute(KRecord7, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmR)));
+      CK(cudaFuncSetAttribute(KRecord7<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmR)));
+      CK(cudaFuncSetAttribute(KRecord7<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmR)));
       /* 16-byte records of keys (KRansEnc7 skips the contexts) up to 4M frames (IDX2GPU_V7KEYREC: the most; beyond, the
       records' traffic costs KRecord7 more than KRansEnc7 saves: Scale 1e-4, 9.4M frames: +61 us) */
       static const long long KeyRecEnv = getenv("IDX2GPU_V7KEYREC") ? atoll(getenv("IDX2GPU_V7KEYREC")) : 4000000LL;
-      KRecord7<<<unsigned(NSMr), 1024, SmR, S>>>(BfsArgs(), DEncPos7, DGS7, DKBase7, DHist7, DRec7, DRecCtr, ND,
+      static unsigned long long* DRStat7 = nullptr;
+      if (getenv("IDX2GPU_V7RSTAT") && !DRStat7)
+        CK(cudaMalloc(&DRStat7, size_t(NSMr) * 32 * 64));
+      (DRStat7 ? KRecord7<true> : KRecord7<false>)<<<unsigned(NSMr), 1024, SmR, S>>>(BfsArgs(), DEncPos7, DGS7, DKBase7, DHist7, DRec7, DRecCtr, ND,
                                                   std::min<uint64_t>(FramesMax7 / 2, uint64_t(std::max(0LL, KeyRecEnv))),
-                                                  DLay7);
+                                                  DLay7, DRecIt7, DBigCnt7, DBigCnt7 + 1, DRStat7);
       CK(cudaGetLastError());
+      if (DRStat7)
+      { /* debug (IDX2GPU_V7RSTAT=<csv>): per record warp */
+        std::vector<unsigned long long> H(size_t(NSMr) * 32 * 8);
+        CK(cudaMemcpyAsync(H.data(), DRStat7, H.size() * 8, cudaMemcpyDeviceToHost, S));
+        CK(cudaStreamSynchronize(S));
+        if (FILE* Fo = fopen(getenv("IDX2GPU_V7RSTAT"), "w"))
+        {
+          fprintf(Fo, "warp,setup,loop,units,frames,maxclk,maxframes,flush\n");
+          for (int W = 0; W < NSMr * 32; ++W)
+            fprintf(Fo, "%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", W, H[W * 8], H[W * 8 + 1], H[W * 8 + 2], H[W * 8 + 3],
+                    H[W * 8 + 4], H[W * 8 + 5], H[W * 8 + 6]);
+          fclose(Fo);
+        }
+      }
     }
     KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, SS>>>(DOrd7, DExps, NU, NSeg, nullptr, DLay7, nullptr, nullptr, DTSegLen7);
     Tb = Cub7bBytes;
@@ -7669,6 +7703,14 @@ struct codec_impl
     if (HostT)
       fprintf(stderr, "v7 enc host: launch %.1f us, wait %.1f us, model %.1f us, rest + wait %.1f us (%d warps)\n",
               (T1 - T0) * 1e6, 0.0, (T2 - T1) * 1e6, (NowS() - T2) * 1e6, NChains);
+    if (HostT)
+    { /* (debug) the units: all, with frames (KRecord7's list), big; the frames */
+      int Bc[3] = { 0, 0, 0 };
+      uint32_t Fr = 0;
+      CK(cudaMemcpy(Bc, DBigCnt7, 12, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(&Fr, DGS7 + int64_t(ND) * NU, 4, cudaMemcpyDeviceToHost));
+      fprintf(stderr, "v7 enc units %d, with frames %d, big %d; frames %u\n", NU, Bc[2] + Bc[0], Bc[0], Fr);
+    }
     *DOutP = DOut;
     return size_t(Hd.TotalBytes);
   }

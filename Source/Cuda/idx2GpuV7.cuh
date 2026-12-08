@@ -532,8 +532,8 @@ none: the level's last cut, a duplicate); k >= the count: none (INT_MAX) */
 __global__ void __launch_bounds__(256)
 K7Cand(const uint64_t* CostPre, const int* LvStart, const int* LvCut, int NLv, const int* Cuts, int NCuts, int NU, int MaxW,
        uint64_t MinCost, int NKm, int* Cand, unsigned* Hist, int* RecCtr, uint32_t* SegLenEnd, const uint64_t* TailPre,
-       uint64_t* CandT, int* NCOut, uint32_t* Carry, int NCarryW)
-{ // (also: the key histogram, KRecord7's counter, the sentinel after the segment lengths, the carried words zeroed;
+       uint64_t* CandT, int* NCOut, uint32_t* Carry, int NCarryW, int* BigCnts)
+{ // (BigCnts[0 .. 1]: K7Order's chunk count, KRecord7's chunk counter: zeroed) // (also: the key histogram, KRecord7's counter, the sentinel after the segment lengths, the carried words zeroed;
   // CandT: the tail prefix at each candidate; NCOut: the count)
   {
     const int G = blockIdx.x * blockDim.x + threadIdx.x, NT = gridDim.x * blockDim.x;
@@ -545,6 +545,8 @@ K7Cand(const uint64_t* CostPre, const int* LvStart, const int* LvCut, int NLv, c
     {
       *RecCtr = 0;
       *SegLenEnd = 0u;
+      BigCnts[0] = 0;
+      BigCnts[1] = 0;
     }
   }
   const int Lane = threadIdx.x & 31;
@@ -694,11 +696,14 @@ units before each v7 position) to EncPos (by plan unit), its frame counts per de
 the scan GS7) */
 __global__ void
 K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const int* FullPre, const uint8_t* Full7, int NU, int ND,
-        const uint32_t* NFu, int FullFirst, int* EncPos, uint32_t* NFuE)
-{
-  const int I = blockIdx.x * blockDim.x + threadIdx.x;
-  if (I >= NU)
-    return;
+        const uint32_t* NFu, int FullFirst, int* EncPos, uint32_t* NFuE, const uint32_t* CntW, const uint64_t* CostPre,
+        int NRecW, int BigF, const uinfo* UI, const tree_desc* Trees, uint64_t* Items, int* NItems)
+{ // (the big units (BigF > 0, a record warp's fair share CostPre[NU] / NRecW below 2048 lane steps, lane steps > max(1024,
+  // BigF x the fair share); at most 64 chunks) flagged in EncPos' sign bit, their chunks listed for KRecord7 (*NItems: P | D << 32 | chunk << 40,
+  // the 64 nodes from 64 x chunk of depth D))
+  const int I0 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int Lane = threadIdx.x & 31;
+  const int I = min(I0, NU - 1);
   int Pj = I;
   if (FullFirst)
   {
@@ -716,9 +721,43 @@ K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const int* FullPre, c
     Pj = Full7[I] ? U0 + (Fi - F0) : U0 + (FullPre[U1] - F0) + (I - U0) - (Fi - F0);
   }
   const int P = Ord[I];
-  EncPos[P] = Pj;
+  const bool In = I0 < NU;
+  uint32_t Fr = 0;
   for (int D = 0; D < ND; ++D)
-    NFuE[int64_t(D) * NU + Pj] = NFu[int64_t(D) * NU + P];
+  {
+    const uint32_t F = NFu[int64_t(D) * NU + P];
+    Fr += F;
+    if (In)
+      NFuE[int64_t(D) * NU + Pj] = F;
+  }
+  const uint64_t Fair = CostPre[NU] / uint64_t(max(NRecW, 1)), BigT = max(uint64_t(1024), uint64_t(BigF) * Fair);
+  bool Big = In && BigF > 0 && Fair < 2048 && Fr > 0 && uint64_t(CntW[P]) > BigT; // (sparse data only: at 1e-4, -2%)
+  int Cnt = 0;
+  const tree_desc* T = nullptr;
+  if (Big)
+  { /* (at most 64 items per unit: the buffer holds 64 per unit) */
+    T = &Trees[UI[P].Tree];
+    int Nc = 0;
+    for (int D = 0; D < T->Height; ++D)
+      if (NFu[int64_t(D) * NU + P])
+        Nc += (T->NLeaves / T->NodeLeaves[D] + 63) / 64;
+    Big = Nc <= 64;
+    if (Big)
+      Cnt = Nc;
+  }
+  int Tot;
+  int O = WarpExcl(Cnt, &Tot);
+  int Bs = 0;
+  if (Lane == 0 && Tot)
+    Bs = atomicAdd(NItems, Tot);
+  O += __shfl_sync(0xFFFFFFFFu, Bs, 0);
+  if (In)
+    EncPos[P] = Big ? int(uint32_t(Pj) | 0x80000000u) : Pj;
+  if (Big)
+    for (int D = 0; D < T->Height; ++D)
+      if (NFu[int64_t(D) * NU + P])
+        for (int C = 0; C * 64 < T->NLeaves / T->NodeLeaves[D]; ++C)
+          Items[O++] = uint64_t(uint32_t(P)) | (uint64_t(D) << 32) | (uint64_t(C) << 40);
 }
 
 /* the record of a frame (Hc, Ps << 2, per child c its symbol in bits 7 + 7c, 127: absent) and its keys to the
@@ -763,10 +802,15 @@ Rec7Frame(uint64_t Kd, uint32_t Ex, int Ps, int Hc, int Nc, const int* KBase, co
 
 /* the frame records (a warp per unit, the significant nodes of a depth queued 32 at a time, the record of the f-th
 frame of depth D of the unit at GS7[D NU + its place] + f) and the key histogram (16-bit counters in shared memory) */
-__global__ void __launch_bounds__(1024)
+template <bool St> __global__ void __launch_bounds__(1024)
 KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, unsigned* Hist, uint64_t* Rec, int* Ctr,
-         int NDepth, uint64_t KeyMax, lay7* Lay)
-{ // (KeyMax: the most frames of 16-byte key records the buffer holds; more: 8-byte symbol records)
+         int NDepth, uint64_t KeyMax, lay7* Lay, const uint64_t* Items, const int* NItems, int* CtrA,
+         unsigned long long* Dbg)
+{ // first the big units' chunks (K7Order's items: a warp's first by its index, then by the counter CtrA), then the other
+  // units in plan order (counter Ctr). KeyMax: the most frames of 16-byte key records the buffer holds (more: 8-byte
+  // symbol records). St: per warp statistics to Dbg (IDX2GPU_V7RSTAT, 8 words: setup clocks, loop clocks, units, frames,
+  // slowest unit clocks, its frames, flush clocks)
+  const long long Ck0 = St ? clock64() : 0;
   const bool KeyRec = uint64_t(GS7[int64_t(NDepth) * B.NU]) <= KeyMax;
   if (blockIdx.x == 0 && threadIdx.x == 0)
     Lay->KeyRec = KeyRec ? 1 : 0;
@@ -782,9 +826,89 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
   for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
     ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
   __syncthreads();
+  const long long Ck1 = St ? clock64() : 0;
+  unsigned long long DU = 0, DF = 0, DMx = 0, DMf = 0;
   const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
   const unsigned LtM = (1u << Lane) - 1u;
   auto Add = [&](int K) { VDHistAdd(Hw, Hist, K); };
+  /* the frames of nodes [N0s, N0e) of depth D of unit U (the first one's record at GS7 + Run0) */
+  auto Nodes = [&](int U, int E, const uinfo& Ui, const tree_desc& T, int J, int D, int N0s, int N0e, int Run0) {
+    const int H = T.Height;
+    const uint64_t Base = GS7[int64_t(D) * B.NU + J];
+    const int Nc = T.NChildren[D];
+    const int8_t* Vd = B.V + Ui.NodeOff + T.VBase[D];
+    const int Hc = min(H - D - 1, 3);
+    int Run = Run0;
+    int* Qw = WQ[Wi];
+    int Qn = 0;
+    auto Frame = [&](int Cnt) {
+      if (Lane < Cnt)
+      {
+        const int Pk = Qw[Lane];
+        uint32_t Ex;
+        const uint64_t Kd = VDKids(B, T, Ui, D, Pk >> 8, &Ex);
+        uint4 Kq;
+        const uint64_t Rs = Rec7Frame(Kd, Ex, Pk & 0xFF, Hc, Nc, KBase, Add, &Kq);
+        if (KeyRec)
+          ((uint4*)Rec)[Base + Run + Lane] = Kq;
+        else
+          Rec[Base + Run + Lane] = Rs;
+      }
+      Run += Cnt;
+    };
+    for (int N0 = N0s; N0 < N0e; N0 += 32)
+    {
+      const int N = N0 + Lane;
+      const int Ep = N < N0e ? (D == 0 ? E - 1 : int(Vd[N])) : -1;
+      const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Ep >= 0);
+      if (Ep >= 0)
+        Qw[Qn + __popc(Bm & LtM)] = (N << 8) | Ep;
+      Qn += __popc(Bm);
+      __syncwarp();
+      if (Qn >= 32)
+      {
+        Frame(32);
+        const int Rest = Lane < Qn - 32 ? Qw[32 + Lane] : 0;
+        __syncwarp();
+        if (Lane < Qn - 32)
+          Qw[Lane] = Rest;
+        Qn -= 32;
+        __syncwarp();
+      }
+    }
+    if (Qn)
+      Frame(Qn);
+    __syncwarp();
+  };
+  /* the big units' chunks: 64 nodes of a depth (the first record after the significant nodes before it: one ballot
+  per 32 nodes) */
+  const int NIt = *NItems, NWg = gridDim.x * (blockDim.x >> 5);
+  for (int K = blockIdx.x * (blockDim.x >> 5) + Wi; K < NIt;)
+  {
+    const uint64_t It = Items[K];
+    {
+      int Kn = 0;
+      if (Lane == 0)
+        Kn = NWg + atomicAdd(CtrA, 1);
+      K = __shfl_sync(0xFFFFFFFFu, Kn, 0); // (the next, ahead of the work)
+    }
+    const int U = int(uint32_t(It));
+    const int E = B.Exps[U];
+    const int J = int(uint32_t(EncPos[U]) & 0x7FFFFFFFu);
+    const uinfo Ui = B.UI[U];
+    const tree_desc& T = Trees[Ui.Tree];
+    const int D = int((It >> 32) & 0xFFu), C0 = int((It >> 40) & 0xFFFFu) * 64;
+    const int ND = T.NLeaves / T.NodeLeaves[D];
+    const int8_t* Vd = B.V + Ui.NodeOff + T.VBase[D];
+    int Pre = 0;
+    for (int N0 = 0; N0 < C0; N0 += 32)
+    {
+      const int Ep = D == 0 ? E - 1 : int(Vd[N0 + Lane]);
+      Pre += __popc(__ballot_sync(0xFFFFFFFFu, Ep >= 0));
+    }
+    Nodes(U, E, Ui, T, J, D, C0, min(ND, C0 + 64), Pre);
+  }
+  /* the other units in plan order: a warp each */
   for (;;)
   {
     int Ub = 0;
@@ -796,12 +920,15 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
     const int E = B.Exps[U];
     if (!E)
       continue;
+    const int J = EncPos[U];
+    if (J < 0) // (a big unit: its chunks above)
+      continue;
     const uinfo Ui = B.UI[U];
     const tree_desc& T = Trees[Ui.Tree];
     const int H = T.Height;
-    const int J = EncPos[U];
+    const long long Cu = St ? clock64() : 0;
     for (int D = 0; D < H; ++D)
-    {
+    { /* (as Nodes for the whole depth, written out: the chunks' lambda shared here cost 2-3% at 1e-4) */
       const uint64_t Base = GS7[int64_t(D) * B.NU + J];
       const int ND = T.NLeaves / T.NodeLeaves[D], Nc = T.NChildren[D];
       const int8_t* Vd = B.V + Ui.NodeOff + T.VBase[D];
@@ -848,7 +975,22 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
         Frame(Qn);
       __syncwarp();
     }
+    if constexpr (St)
+    {
+      unsigned long long Fu = 0;
+      for (int D = 0; D < H; ++D)
+        Fu += GS7[int64_t(D) * B.NU + J + 1] - GS7[int64_t(D) * B.NU + J];
+      const unsigned long long Cc = (unsigned long long)(clock64() - Cu);
+      ++DU;
+      DF += Fu;
+      if (Cc > DMx)
+      {
+        DMx = Cc;
+        DMf = Fu;
+      }
+    }
   }
+  const long long Ck2 = St ? clock64() : 0;
   __syncthreads();
   for (int I = threadIdx.x; I < Hist7Words; I += blockDim.x)
   {
@@ -857,6 +999,17 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
       atomicAdd(&Hist[2 * I], W & 0xFFFFu);
     if (W >> 16)
       atomicAdd(&Hist[2 * I + 1], W >> 16);
+  }
+  if (St && Lane == 0)
+  {
+    unsigned long long* O = Dbg + (int64_t(blockIdx.x) * (blockDim.x >> 5) + Wi) * 8;
+    O[0] = (unsigned long long)(Ck1 - Ck0);
+    O[1] = (unsigned long long)(Ck2 - Ck1);
+    O[2] = DU;
+    O[3] = DF;
+    O[4] = DMx;
+    O[5] = DMf;
+    O[6] = (unsigned long long)(clock64() - Ck2);
   }
 }
 
