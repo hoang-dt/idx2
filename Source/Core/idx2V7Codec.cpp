@@ -121,6 +121,7 @@ struct key_tab
 {
   std::vector<int> Base; // per context: its first key
   int NKeys = 0;
+  uint32_t HP[4][32];    // per child height class and plane: the first key of state 0 | the alphabet << 16
 };
 
 const key_tab&
@@ -136,6 +137,12 @@ Keys()
       B += Alphabet(C);
     }
     T->NKeys = B;
+    for (int H = 0; H < 4; ++H)
+      for (int P = 0; P < 32; ++P)
+      {
+        const int C = CtxOf(H, PsClass(P), 0);
+        T->HP[H][P] = uint32_t(T->Base[size_t(C)]) | (uint32_t(Alphabet(C)) << 16);
+      }
     return T;
   }();
   return *K;
@@ -1155,7 +1162,8 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
       const int X = FaP[F] & 15, Y = (FaP[F] >> 4) & 15, Z = FaP[F] >> 8, Ps = FaS[F];
       const int R0 = 2 * X + Gc * (2 * Y + Gc * 2 * Z);
       const uint64_t Pw = Pairs4(Pc, Gc, R0);
-      const int Psc = PsClass(Ps), Cx = CtxOf(Hc, Psc, 0), Al = Alphabet(Cx);
+      const uint32_t Hp = Kt.HP[Hc][Ps];
+      const int Al = int(Hp >> 16);
       const __m128i PcV = _mm_cvtepi8_epi16(_mm_cvtsi64_si128(int64_t(Pw)));
       const __m128i Sv = _mm_sub_epi16(_mm_set1_epi16(int16_t(Ps)), PcV);
       __m128i Sy = Sv;
@@ -1174,7 +1182,7 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
       Cn = _mm_min_epi16(_mm_slli_si128(Cn, 2), Two16); // (exclusive: at Ps before the child, capped)
       const __m128i Cs = _mm_blendv_epi8(_mm_add_epi16(Cn, One16), IsLast, _mm_cmpeq_epi16(Cn, Zero16));
       const __m128i Key = _mm_add_epi16(
-        _mm_add_epi16(_mm_set1_epi16(int16_t(Kt.Base[size_t(Cx)])),
+        _mm_add_epi16(_mm_set1_epi16(int16_t(Hp & 0xFFFFu)),
                       _mm_mullo_epi16(_mm_add_epi16(_mm_slli_epi16(Pv, 2), Cs), _mm_set1_epi16(int16_t(Al)))),
         Sy);
       _mm_storeu_si128((__m128i*)Kp, Key);
@@ -1652,6 +1660,18 @@ NewLiftLevel(const plan_desc& D, int L)
   return NewLift() && D.Levels[L].Passes == 1 && (D.Axes & 3) == 3;
 }
 
+/* the separable multi-level lifting along Z of a whole array (in parallel over chunks of lanes) */
+template <typename Real> void
+SepLiftZ(bool Forward, Real* A, const int* N3, int NPasses, int NT, const void* Src, bool SrcF64, double Center, double AddC)
+{
+  const int64_t PS = int64_t(N3[0]) * N3[1];
+  constexpr int64_t Ch = 2048;
+  const int64_t NCh = (PS + Ch - 1) / Ch;
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+  for (int64_t C = 0; C < NCh; ++C)
+    Lift97ZSep<Real>(Forward, A, N3[2], PS, NPasses, C * Ch, std::min(PS, (C + 1) * Ch), Src, SrcF64, Center, AddC);
+}
+
 /* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end) */
 template <typename Real> void
 LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Src, bool SrcF64, double Center, double AddC,
@@ -1750,7 +1770,10 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     for (int Ax = 0; Ax < 3; ++Ax)
       if (D.SepAxes & (1 << Ax))
       {
-        idx2::SeparableLiftSweep(true, &Vol, Ax, D.SepPasses, First ? In : nullptr, F64In, Hd->Center);
+        if (Ax == 2 && NewLift())
+          SepLiftZ<Real>(true, A, Dims, D.SepPasses, NT, First ? In : nullptr, F64In, Hd->Center, 0);
+        else
+          idx2::SeparableLiftSweep(true, &Vol, Ax, D.SepPasses, First ? In : nullptr, F64In, Hd->Center);
         First = false;
       }
   }
@@ -2496,6 +2519,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const uint64_t CyR = CyP();
 #if defined(__AVX2__)
           static const bool NoVec = getenv("IDX2V7_NOVEC") && atoi(getenv("IDX2V7_NOVEC")) != 0;
+          static const bool LeanOff = getenv("IDX2V7_LEAN") && atoi(getenv("IDX2V7_LEAN")) == 0;
           if (Uni && !NoVec)
           { /* every lane: a unit of the same tree (the common case): 4 x 8 lanes in AVX2 registers; a step issues the
             gathers of its 4 vectors first (their latencies overlap), then the renormalizations in lane order, then the
@@ -2533,6 +2557,97 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                           K3 = _mm256_set1_epi32(3), K5 = _mm256_set1_epi32(5), KFF = _mm256_set1_epi32(0xFF),
                           K40 = _mm256_set1_epi32(0x40);
             __m256i Bad8 = Zero;
+            bool Lean = Leaf && Nc == 8 && NLn == NLanes && !LeanOff; // (every lane: a full frame of 8 leaves)
+            for (int L = 0; L < NLanes && Lean; ++L)
+              Lean = ExV[L] == 0xFFu;
+            if (Lean)
+            { /* full leaf frames: no inactive lanes, the last child known by the step */
+              alignas(32) uint32_t Ps1V[NLanes];
+              for (int L = 0; L < NLanes; ++L)
+                Ps1V[L] = PsV[L] + 1u;
+              const __m256i KTbS = _mm256_set1_epi32(TbS);
+              const __m128i KBs = _mm_cvtsi32_si128(TbB);
+              for (int C = 0; C < 8; ++C)
+              {
+                __m256i Ev[4];
+                for (int V = 0; V < 4; ++V)
+                {
+                  const __m256i Ctx = _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + 8 * V)),
+                                                       _mm256_load_si256((const __m256i*)(StV + 8 * V)));
+                  const __m256i Ix = _mm256_add_epi32(
+                    _mm256_mullo_epi32(Ctx, KTbS),
+                    _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + 8 * V)), K4095), KBs));
+                  Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                }
+                const __m256i NlC = C == 6 ? One : Zero; // (child 7 is the last: forced when none at Ps so far)
+                for (int V = 0; V < 4; ++V)
+                {
+                  const int L0 = 8 * V;
+                  const __m256i E = Ev[V], Xv = _mm256_loadu_si256((const __m256i*)(X + L0)), Slot = _mm256_and_si256(Xv, K4095);
+                  __m256i Sy = _mm256_and_si256(E, K127);
+                  __m256i Fq = _mm256_and_si256(_mm256_srli_epi32(E, 7), K1FFF);
+                  __m256i Cm0 = _mm256_srli_epi32(E, 20);
+                  const uint32_t Slow = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(Fq, Zero))));
+                  ++NVecSteps;
+                  if (Slow)
+                  {
+                    ++NSlowVec;
+                    alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                    _mm256_store_si256((__m256i*)SyT, Sy);
+                    _mm256_store_si256((__m256i*)FqT, Fq);
+                    _mm256_store_si256((__m256i*)CmT, Cm0);
+                    _mm256_store_si256((__m256i*)SlT, Slot);
+                    _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
+                                                                       _mm256_load_si256((const __m256i*)(StV + L0))));
+                    for (uint32_t M = Slow; M; M &= M - 1)
+                    {
+                      const int J = __builtin_ctz(M);
+                      const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * size_t(TbS) + TbN);
+                      uint32_t Sj = SyT[J];
+                      while (Cm[Sj + 1] <= SlT[J])
+                        ++Sj;
+                      SyT[J] = Sj;
+                      CmT[J] = Cm[Sj];
+                      FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                    }
+                    Sy = _mm256_load_si256((const __m256i*)SyT);
+                    Fq = _mm256_load_si256((const __m256i*)FqT);
+                    Cm0 = _mm256_load_si256((const __m256i*)CmT);
+                  }
+                  const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
+                                                      _mm256_sub_epi32(Slot, Cm0));
+                  const uint32_t Rm =
+                    uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_srli_epi32(Xn, 16), Zero))));
+                  const __m256i Wv = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(Wp + Ptr)));
+                  const __m256i Pw = _mm256_permutevar8x32_epi32(Wv, _mm256_load_si256((const __m256i*)PermLut[Rm]));
+                  _mm256_storeu_si256((__m256i*)(X + L0),
+                                      _mm256_blendv_epi8(Xn, _mm256_or_si256(_mm256_slli_epi32(Xn, 16), Pw),
+                                                         _mm256_load_si256((const __m256i*)MaskLut[Rm])));
+                  Ptr += uint32_t(__builtin_popcount(Rm));
+                  /* the effects (leaves) */
+                  const __m256i Ps8 = _mm256_load_si256((const __m256i*)(PsV + L0));
+                  const __m256i Sv = _mm256_srli_epi32(Sy, 1);
+                  const __m256i Pc = _mm256_sub_epi32(Ps8, Sv);
+                  const __m256i Insig = _mm256_cmpgt_epi32(Zero, Pc);
+                  Bad8 = _mm256_or_si256(Bad8, _mm256_cmpgt_epi32(Sv, _mm256_load_si256((const __m256i*)(Ps1V + L0))));
+                  const __m256i Pv = _mm256_blendv_epi8(_mm256_add_epi32(_mm256_min_epu32(Sv, K3), One), K5, Insig);
+                  const __m256i Cn = _mm256_min_epu32(
+                    _mm256_sub_epi32(_mm256_load_si256((const __m256i*)(CnV + L0)), _mm256_cmpeq_epi32(Sv, Zero)), K2);
+                  _mm256_store_si256((__m256i*)(CnV + L0), Cn);
+                  const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi32(Cn, One), NlC, _mm256_cmpeq_epi32(Cn, Zero));
+                  _mm256_store_si256((__m256i*)(StV + L0), _mm256_add_epi32(_mm256_slli_epi32(Pv, 2), Cs));
+                  const __m256i Add = _mm256_and_si256(
+                    _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
+                  _mm256_store_si256((__m256i*)(PcV[C] + L0), _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFF, Insig));
+                }
+                if (Ptr > NWd)
+                {
+                  WBad = 1;
+                  break;
+                }
+              }
+            }
+            else
             for (int C = 0; C < Nc; ++C)
             {
               __m256i Ev[4];
@@ -3197,7 +3312,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       LastSep = Ax;
   for (int Ax = 2; Ax >= 0; --Ax)
     if (D.SepAxes & (1 << Ax)) // (the last sweep adds the center when the output is the transform's array)
-      idx2::SeparableLiftSweep(false, &Vol, Ax, D.SepPasses, nullptr, false, 0, Direct && Ax == LastSep ? Hd.Center : 0);
+    {
+      if (Ax == 2 && NewLift())
+        SepLiftZ<Real>(false, Ar, N3, D.SepPasses, NT, nullptr, false, 0, Direct && Ax == LastSep ? Hd.Center : 0);
+      else
+        idx2::SeparableLiftSweep(false, &Vol, Ax, D.SepPasses, nullptr, false, 0, Direct && Ax == LastSep ? Hd.Center : 0);
+    }
   Pf.Mark("lift");
   const double C0 = Hd.Center;
   if (sizeof(Real) == 4 && Hd.F64Input)

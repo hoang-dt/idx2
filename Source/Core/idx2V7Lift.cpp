@@ -138,7 +138,7 @@ ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
 pipeline (iteration W: row W arrives, stage s lifts row W - 1 - s, row W - 6 leaves); the extrapolated neighbors of
 rows 0 and N - 1 come from copies of the first and last 16 rows lifted stage by stage beforehand. */
 template <typename Real, typename FA, typename FF> void
-Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final)
+Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, int MinPipe = 32)
 {
   const stage* S = Forward ? FwdSt : InvSt;
   auto Row = [&](int R) { return P + int64_t(R) * St; };
@@ -151,8 +151,8 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final)
     return;
   }
   thread_local std::vector<Real> Buf;
-  if (N < 32)
-  { /* stage by stage */
+  if (N < MinPipe)
+  { /* stage by stage (short lines, or rows in a small buffer: no boundary pre-pass) */
     for (int R = 0; R < N; ++R)
       Arrive(R);
     if (Buf.size() < size_t(2) * size_t(Na))
@@ -449,20 +449,60 @@ AddRowD(double* X, int N, double C)
 }
 
 /* Dst[i] = Real(Src[i]) - C */
-template <typename Real> inline void
-LoadRow(Real* Dst, const void* Src, bool F64, int64_t Off, int N, Real C)
+inline void
+LoadRow(float* Dst, const void* Src, bool F64, int64_t Off, int N, float C)
 {
+  int I = 0;
   if (F64)
   {
     const double* S = (const double*)Src + Off;
-    for (int I = 0; I < N; ++I)
-      Dst[I] = Real(S[I]) - C;
+#if defined(__AVX2__)
+    const __m256 Cv = _mm256_set1_ps(C);
+    for (; I + 8 <= N; I += 8)
+      _mm256_storeu_ps(Dst + I, _mm256_sub_ps(_mm256_set_m128(_mm256_cvtpd_ps(_mm256_loadu_pd(S + I + 4)),
+                                                               _mm256_cvtpd_ps(_mm256_loadu_pd(S + I))), Cv));
+#endif
+    for (; I < N; ++I)
+      Dst[I] = float(S[I]) - C;
   }
   else
   {
     const float* S = (const float*)Src + Off;
-    for (int I = 0; I < N; ++I)
-      Dst[I] = Real(S[I]) - C;
+#if defined(__AVX2__)
+    const __m256 Cv = _mm256_set1_ps(C);
+    for (; I + 8 <= N; I += 8)
+      _mm256_storeu_ps(Dst + I, _mm256_sub_ps(_mm256_loadu_ps(S + I), Cv));
+#endif
+    for (; I < N; ++I)
+      Dst[I] = S[I] - C;
+  }
+}
+
+inline void
+LoadRow(double* Dst, const void* Src, bool F64, int64_t Off, int N, double C)
+{
+  int I = 0;
+  if (F64)
+  {
+    const double* S = (const double*)Src + Off;
+#if defined(__AVX2__)
+    const __m256d Cv = _mm256_set1_pd(C);
+    for (; I + 4 <= N; I += 4)
+      _mm256_storeu_pd(Dst + I, _mm256_sub_pd(_mm256_loadu_pd(S + I), Cv));
+#endif
+    for (; I < N; ++I)
+      Dst[I] = S[I] - C;
+  }
+  else
+  {
+    const float* S = (const float*)Src + Off;
+#if defined(__AVX2__)
+    const __m256d Cv = _mm256_set1_pd(C);
+    for (; I + 4 <= N; I += 4)
+      _mm256_storeu_pd(Dst + I, _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(S + I)), Cv));
+#endif
+    for (; I < N; ++I)
+      Dst[I] = double(S[I]) - C;
   }
 }
 
@@ -547,7 +587,7 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
       if (AddC != 0)
         AddRowD(P + int64_t(R) * PlaneStride, Na, AddC);
     };
-    static const int PfD = getenv("IDX2V7_ZPF") ? atoi(getenv("IDX2V7_ZPF")) : 8;
+    static const int PfD = getenv("IDX2V7_ZPF") ? atoi(getenv("IDX2V7_ZPF")) : 0;
     auto Arrive = [&](int R) {
       if (PfD > 0 && R + PfD < NZ)
       {
@@ -560,11 +600,107 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
   }
 }
 
+template <typename Real> void
+Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, const void* Src,
+           bool SrcF64, double Center, double AddC)
+{
+  static const int Chunk = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 256;
+  static const int SepMinPipe = getenv("IDX2V7_SEPPIPE") ? atoi(getenv("IDX2V7_SEPPIPE")) : 1 << 30; // (the chunk is in L2)
+  int Nk[32], NP = 0;
+  for (int K = 0, N = NZ; K < NPasses && N >= 2 && NP < 32; ++K, N = (N + 1) / 2)
+    Nk[NP++] = N;
+  thread_local std::vector<Real> Buf;
+  if (Buf.size() < size_t(2) * size_t(NZ) * size_t(Chunk))
+    Buf.resize(size_t(2) * size_t(NZ) * size_t(Chunk));
+  const Real C = Real(Center);
+  for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
+  {
+    const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
+    const size_t RB = size_t(Na) * sizeof(Real);
+    Real* P = A + C0;
+    Real* T = Buf.data();                     // (rows Na apart)
+    Real* B = Buf.data() + size_t(NZ) * Na;   // (the low band of the next pass)
+    auto ARow = [&](int Z) { return P + int64_t(Z) * PlaneStride; };
+    if (NP == 0)
+    { // (a single plane, or no pass: the data minus the center / plus AddC)
+      for (int Z = 0; Z < NZ; ++Z)
+      {
+        if (Forward && Src)
+          LoadRow(ARow(Z), Src, SrcF64, C0 + int64_t(Z) * PlaneStride, Na, C);
+        else if (!Forward && AddC != 0)
+          AddRowD(ARow(Z), Na, AddC);
+      }
+      continue;
+    }
+    if (Forward)
+    { /* the chunk into T; pass k lifts its N_k rows in place (T, then B), the even rows compacted into B[r / 2]
+      (low band), the odd rows to their high-band planes of the array */
+      for (int Z = 0; Z < NZ; ++Z)
+      {
+        if (Src)
+          LoadRow(T + size_t(Z) * Na, Src, SrcF64, C0 + int64_t(Z) * PlaneStride, Na, C);
+        else
+          memcpy(T + size_t(Z) * Na, ARow(Z), RB);
+      }
+      for (int K = 0; K < NP; ++K)
+      {
+        const int N = Nk[K], NE = (N + 1) / 2;
+        Real* In = K == 0 ? T : B;
+        auto Final = [&](int R) {
+          const Real* Rw = In + size_t(R) * Na;
+          if (R & 1)
+            memcpy(ARow(NE + R / 2), Rw, RB);
+          else if (R / 2 != R || In != B)
+            memcpy(B + size_t(R / 2) * Na, Rw, RB);
+        };
+        Pipe(true, In, N, int64_t(Na), Na, [](int) {}, Final, SepMinPipe);
+      }
+      const int NL = (Nk[NP - 1] + 1) / 2; // (the coarsest low band)
+      for (int Z = 0; Z < NL; ++Z)
+        memcpy(ARow(Z), B + size_t(Z) * Na, RB);
+      continue;
+    }
+    /* inverse, coarsest pass first: pass k gathers its rows as they arrive into its working buffer (T and B in turn;
+    even r: the low band = the previous pass's working buffer row r / 2, the array's first planes for the coarsest
+    pass; odd r: the array's high-band plane NE + r / 2), lifts them in place (its output stays there), the last
+    pass's final rows to the array (+ AddC) */
+    for (int K = NP - 1; K >= 0; --K)
+    {
+      const int N = Nk[K], NE = (N + 1) / 2;
+      const bool Coarsest = K == NP - 1, Last = K == 0;
+      Real* Wk = ((NP - 1 - K) & 1) ? B : T;
+      Real* Lo = ((NP - 1 - K) & 1) ? T : B;
+      const bool LoArray = Coarsest && !Last; // (a single pass writes the array: its low band copied first)
+      if (Coarsest && Last)
+        for (int Z = 0; Z < NE; ++Z)
+          memcpy(Lo + size_t(Z) * Na, ARow(Z), RB);
+      auto Arrive = [&](int R) {
+        Real* Dst = Wk + size_t(R) * Na;
+        if (R & 1)
+          memcpy(Dst, ARow(NE + R / 2), RB);
+        else
+          memcpy(Dst, LoArray ? ARow(R / 2) : Lo + size_t(R / 2) * Na, RB);
+      };
+      auto Final = [&](int R) {
+        if (!Last)
+          return;
+        Real* Dst = ARow(R);
+        memcpy(Dst, Wk + size_t(R) * Na, RB);
+        if (AddC != 0)
+          AddRowD(Dst, Na, AddC);
+      };
+      Pipe(false, Wk, N, int64_t(Na), Na, Arrive, Final, SepMinPipe);
+    }
+  }
+}
+
 template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
                               const low_pass<float>*);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
                                const low_pass<double>*);
 template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
 template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
+template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double);
+template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double);
 
 } // namespace idx2v7
