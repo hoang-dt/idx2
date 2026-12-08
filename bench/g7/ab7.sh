@@ -6,7 +6,7 @@ S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
 BA=${A:-$S/srcmaster/build-gpucheck/Source/Cuda/idx2GpuBench}
 BB=${B:-$S/srcg7/build-gpucheck/Source/Cuda/idx2GpuBench}
-R=${1:-3}; FL=${2:-"nyx hurricane scale miranda"}; EB=$(echo ${3:-1e-2:1e-4:1e-6} | tr : " ")
+R=${1:-3}; FL=$(echo ${2:-nyx,hurricane,scale,miranda} | tr , " "); EB=$(echo ${3:-1e-2:1e-4:1e-6} | tr : " ")
 BE="IDX2GPU_V7=1 $(echo ${BENV:-} | tr , ' ')"
 O=/tmp/idx2bench/ab7; mkdir -p $O; rm -f $O/r.jsonl
 for F in $FL; do

@@ -26,6 +26,8 @@ struct bfs7_args
   uint32_t* Carry;        // per warp 31 words: its final states (lane l: bits [31 l, 31 l + 31)), zeroed
   uint32_t* UBits;        // by plan unit: its tail bits
   uint64_t* UnitOff;      // by plan unit: warp << 32 | its first bit in the warp's tails
+  const int* NEList;      // the v7 positions of the non-empty units, in order
+  const uint32_t* NEPre;  // [NU + 1] the non-empty units before each v7 position
   int* Error;
   unsigned long long* Dbg; // (IDX2GPU_V7STAT) per warp: rounds, steps, active lane steps, searches, clocks, units, frames
 };
@@ -123,14 +125,15 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   int Ptr = 0, Chunk = 0;
   /* the roots (full units first when FullFirst); the unit tail bits start at 0 (a single coefficient: its E bits) */
   int NF = 0;
+  const int J0 = int(B.NEPre[U0]), J1 = int(B.NEPre[U1]); // (the warp's non-empty units: NEList[J0 .. J1))
   for (int Pass = 0; Pass < (B.FullFirst ? 2 : 1); ++Pass)
-    for (int R = U0; R < U1; R += 32)
+    for (int R = J0; R < J1; R += 32)
     {
-      const int U = R + Lane;
+      const int J = R + Lane;
       int E = 0, P = 0;
-      if (U < U1)
+      if (J < J1)
       {
-        P = B.Ord[U];
+        P = B.Ord[B.NEList[J]];
         E = B.Exps[P];
         const uinfo Ui = B.UI[P];
         const int H = Trees[Ui.Tree].Height;
@@ -319,19 +322,19 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   __threadfence();
   __syncwarp();
   uint32_t Run = 0;
-  for (int R = U0; R < U1; R += 32)
+  for (int R = J0; R < J1; R += 32) // (the empty units take no tail bits and are never read)
   {
-    const int U = R + Lane;
+    const int J = R + Lane;
     int P = 0;
     uint32_t Bits = 0;
-    if (U < U1)
+    if (J < J1)
     {
-      P = B.Ord[U];
+      P = B.Ord[B.NEList[J]];
       Bits = __ldcg(&B.UBits[P]);
     }
     int Tot;
     const int Ex = WarpExcl(int(Bits), &Tot);
-    if (U < U1)
+    if (J < J1)
       B.UnitOff[P] = (uint64_t(uint32_t(Wp)) << 32) | uint64_t(Run + uint32_t(Ex));
     Run += uint32_t(Tot);
   }
@@ -358,8 +361,8 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
 /* the exponents of a segment of 64 v7 units (the v6 table without the tail totals), to plan order */
 __global__ void
 KSegTablesDec7(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegOff, int NU, int NSeg, const int* Ord,
-               uint8_t* Exps)
-{
+               uint8_t* Exps, uint32_t* NEFlag)
+{ // NEFlag: per v7 position 1 if the unit is not empty (NEFlag[NU] = 0, for the scan's total)
   const int Sg = blockIdx.x * blockDim.x + threadIdx.x;
   if (Sg >= NSeg)
     return;
@@ -368,7 +371,22 @@ KSegTablesDec7(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegO
   bit_src S{ In, *TopBits + SegOff[Sg] };
   BicGet(S, T, N);
   for (int I = 0; I < N; ++I)
-    Exps[Ord[U0 + I]] = uint8_t(min(33u, T[N - 1 + I] - 1u));
+  {
+    const uint32_t E = min(33u, T[N - 1 + I] - 1u);
+    Exps[Ord[U0 + I]] = uint8_t(E);
+    NEFlag[U0 + I] = E ? 1u : 0u;
+  }
+  if (Sg == NSeg - 1)
+    NEFlag[NU] = 0u;
+}
+
+/* the non-empty units' v7 positions, in order */
+__global__ void
+KNEList7(const uint32_t* NEFlag, const uint32_t* NEPre, int NU, int* NEList)
+{
+  const int I = blockIdx.x * blockDim.x + threadIdx.x;
+  if (I < NU && NEFlag[I])
+    NEList[NEPre[I]] = I;
 }
 
 /* ================================ encoder ================================

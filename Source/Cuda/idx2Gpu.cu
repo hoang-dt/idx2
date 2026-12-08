@@ -7268,6 +7268,10 @@ struct codec_impl
 
   /* ---------------- stream v7 (decoder) ---------------- */
   int* DOrd7 = nullptr;           // v7 unit -> plan unit (per plan)
+  uint32_t *DNEFlag7 = nullptr, *DNEPre7 = nullptr; // decoder: the non-empty units (flags, prefix, list)
+  int* DNEList7 = nullptr;
+  void* DCubD7 = nullptr;
+  size_t CubD7Bytes = 0;
   uint8_t* HPin7 = nullptr;       // staging: the decoding tables and the warp directory (one upload)
   size_t HPin7Cap = 0;
   uint8_t* DTabs7 = nullptr;
@@ -7285,6 +7289,8 @@ struct codec_impl
   void FreeV7Plan()
   {
     cudaFree(DOrd7); cudaFree(DFull7); cudaFree(DCuts7); cudaFree(DLvStart7); cudaFree(DLvCut7); cudaFree(DFullPre7);
+    cudaFree(DNEFlag7); cudaFree(DNEPre7); cudaFree(DNEList7); cudaFree(DCubD7);
+    DNEFlag7 = nullptr; DNEPre7 = nullptr; DNEList7 = nullptr; DCubD7 = nullptr; CubD7Bytes = 0;
     DOrd7 = nullptr; DFull7 = nullptr; DCuts7 = nullptr; DLvStart7 = nullptr; DLvCut7 = nullptr; DFullPre7 = nullptr;
     FreeEnc7();
   }
@@ -7475,7 +7481,7 @@ struct codec_impl
     if (!SetupV7Plan(Hd) || !SetupEnc7())
       return 0;
     const int NWm = MaxW7 + NLv7;
-    static const int MinCostEnv = getenv("IDX2GPU_V7WCOST") ? atoi(getenv("IDX2GPU_V7WCOST")) : 3600;
+    static const int MinCostEnv = getenv("IDX2GPU_V7WCOST") ? atoi(getenv("IDX2GPU_V7WCOST")) : 7200;
     /* v7 order, scans */
     K7Prep<<<unsigned((NU + 256) / 256), 256, 0, S>>>(DOrd7, DExps, DSizes, DCnt + NU, NU, DE7, DTot7, DCost7);
     size_t Tb = Cub7Bytes;
@@ -7612,7 +7618,20 @@ struct codec_impl
     }
     size_t TmpBytes = CubTmpBytes;
     cub::DeviceScan::ExclusiveScan(DCubTmp, TmpBytes, DSegLen, DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
-    KSegTablesDec7<<<(NSeg + 127) / 128, 128, 0, S>>>(Tab, DTopBits, DSegOff, NU, NSeg, DOrd7, DExps);
+    if (!DNEFlag7)
+    {
+      CK(cudaMalloc(&DNEFlag7, (size_t(NU) + 1) * 4));
+      CK(cudaMalloc(&DNEPre7, (size_t(NU) + 1) * 4));
+      CK(cudaMalloc(&DNEList7, size_t(std::max(NU, 1)) * 4));
+      cub::DeviceScan::ExclusiveSum(nullptr, CubD7Bytes, DNEFlag7, DNEPre7, NU + 1);
+      CK(cudaMalloc(&DCubD7, std::max<size_t>(CubD7Bytes, 16)));
+    }
+    KSegTablesDec7<<<(NSeg + 127) / 128, 128, 0, S>>>(Tab, DTopBits, DSegOff, NU, NSeg, DOrd7, DExps, DNEFlag7);
+    {
+      size_t Tn = CubD7Bytes;
+      CK(cub::DeviceScan::ExclusiveSum(DCubD7, Tn, DNEFlag7, DNEPre7, NU + 1, S));
+      KNEList7<<<unsigned((NU + 255) / 256), 256, 0, S>>>(DNEFlag7, DNEPre7, NU, DNEList7);
+    }
     if (cudaEventSynchronize(EvM6) != cudaSuccess)
     {
       Err = "model copy failed";
@@ -7631,10 +7650,12 @@ struct codec_impl
     }
     constexpr int NC = idx2v7::NCtx;
     const size_t CumMax = size_t(NC) * 132 + 64, LutMax = size_t(NC) * 256 + 64;
-    const size_t OOff = 0, OCum = V6Pad16(size_t(NC) * 4), OLut = OCum + V6Pad16(CumMax * 2);
-    const size_t OWu = OLut + V6Pad16(LutMax), OSeg = OWu + V6Pad16(size_t(NW + 1) * 4);
+    /* staging: [Off][WarpU][SegOff][PayBit][TailB][Cum][Lut] (the LUTs right after the used cumulative entries: one
+    upload of the used bytes) */
+    const size_t OOff = 0, OWu = V6Pad16(size_t(NC) * 4), OSeg = OWu + V6Pad16(size_t(NW + 1) * 4);
     const size_t OPay = OSeg + V6Pad16(size_t(NW + 1) * 8), OTb = OPay + V6Pad16(size_t(NW) * 8);
-    const size_t Need = OTb + size_t(NW) * 4 + 16;
+    const size_t OCum = OTb + V6Pad16(size_t(NW) * 4);
+    const size_t Need = OCum + V6Pad16(CumMax * 2) + V6Pad16(LutMax) + 16;
     if (EvPin7)
       CK(cudaEventSynchronize(EvPin7)); // (the previous upload from the staging area)
     if (Need > HPin7Cap)
@@ -7658,7 +7679,6 @@ struct codec_impl
     }
     uint32_t* HOff = (uint32_t*)(HPin7 + OOff);
     uint16_t* Cum = (uint16_t*)(HPin7 + OCum);
-    uint8_t* Lut = HPin7 + OLut;
     int* Wu = (int*)(HPin7 + OWu);
     uint64_t* SegO = (uint64_t*)(HPin7 + OSeg);
     uint64_t* PayB = (uint64_t*)(HPin7 + OPay);
@@ -7720,6 +7740,8 @@ struct codec_impl
       Err = "v7 model: tables too large";
       return false;
     }
+    const size_t OLut = OCum + V6Pad16((NCumE + 8) * 2);
+    uint8_t* Lut = HPin7 + OLut;
     const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
     static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
     size_t NLutE = 0;
@@ -7761,7 +7783,7 @@ struct codec_impl
         NLutE += size_t(std::max(8, 1 << Lb2));
       }
     }
-    CK(cudaMemcpyAsync(DTabs7, HPin7, Need, cudaMemcpyHostToDevice, S));
+    CK(cudaMemcpyAsync(DTabs7, HPin7, OLut + V6Pad16(NLutE) + 16, cudaMemcpyHostToDevice, S));
     if (!EvPin7)
       CK(cudaEventCreateWithFlags(&EvPin7, cudaEventDisableTiming));
     CK(cudaEventRecord(EvPin7, S));
@@ -7824,6 +7846,8 @@ struct codec_impl
     B7.Carry = (uint32_t*)DRaw;
     B7.UBits = DTot;
     B7.UnitOff = DUnitOff;
+    B7.NEList = DNEList7;
+    B7.NEPre = DNEPre7;
     B7.Error = DError;
     static const char* StatF = getenv("IDX2GPU_V7STAT");
     unsigned long long* DStat = nullptr;
