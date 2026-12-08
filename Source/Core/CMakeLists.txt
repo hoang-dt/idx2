@@ -125,6 +125,14 @@ endif()
 find_package(OpenMP)
 if (OpenMP_CXX_FOUND)
   target_link_libraries(idx2Core PUBLIC OpenMP::OpenMP_CXX)
+  # OMP_WAIT_POLICY=passive (unless set) for executables that link idx2: see idx2WaitPolicy.cpp. Its .preinit_array
+  # entry is allowed only in executables: static ELF builds only, pulled in by executables only.
+  get_target_property(IDX2_CORE_TYPE idx2Core TYPE)
+  if (UNIX AND NOT APPLE AND IDX2_CORE_TYPE STREQUAL "STATIC_LIBRARY" AND NOT CMAKE_VERSION VERSION_LESS 3.13)
+    target_sources(idx2Core PRIVATE idx2WaitPolicy.cpp)
+    target_link_options(idx2Core INTERFACE
+      "$<$<STREQUAL:$<TARGET_PROPERTY:TYPE>,EXECUTABLE>:LINKER:--undefined=idx2_WaitPolicyHook>")
+  endif()
 endif()
 
 if (MSVC)

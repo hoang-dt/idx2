@@ -128,9 +128,10 @@ a decompress + error statistics inside "mgard-x -z": do not mix the two kinds in
   runs pinned to an idle core; at 1 thread the coder (blocks/tree) is the largest stage after E8.
 - Bit-identity check of a speed change: run `bench.py --set full --codecs idx2 --kmin 10 --kmax 18 --kstep 8` with the
   old and new binary (different tags/outputs, any cores) and compare bytes/psnr/maxerr per (field, value).
-- 16 threads: idx2App re-execs itself with `OMP_WAIT_POLICY=passive` when `--threads > 1` and no policy is set
-  (`IDX2_NO_REEXEC=1` skips it). The default spinning policy made 16-thread runs 1.2-3x slower on shared marie.
-  When timing other OpenMP programs, try both policies before blaming the code.
+- 16 threads: every executable that links idx2 runs with `OMP_WAIT_POLICY=passive` unless the variable is set (the
+  library's hook, skill idx2-omp-wait-policy); idx2App re-execs itself as a fallback. The default spinning policy
+  made 16-thread runs up to 1.7x slower on shared marie. When timing other OpenMP programs, try both policies before
+  blaming the code.
 - `prof:` also prints `choose` (separable layout trial, before the transform).
 - Speed ratios that moved between two sessions: `bench/figures/session_change.py <old speed.csv> <new speed.csv>`
   gives each codec's own change at equal PSNR, so a ratio change can be blamed on idx2 or on the other codec. PR #2
