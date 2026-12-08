@@ -6,15 +6,26 @@ separate process pinned to one core; input/output live on tmpfs so wall time is 
 compute. Each result line (JSONL) holds size, bits/value, PSNR, RMSE, max error and
 encode/decode wall time.
 
+idx2 sizes: by default only the data files (bench/export_csv.py adds the metadata file from idx2_meta_bytes.json);
+with env IDX2_BENCH_META=1 every file incl. the .idx2 file without its statistics text (needed for --progressive 0,
+whose whole stream is the .idx2 file); such rows carry "incl_meta": true.
+
 Example:
   python3 -I bench.py --set dev --codecs idx2 --idx2 /path/idx2App --tag base --out r.jsonl
 """
 import argparse, json, math, os, shutil, subprocess, sys, time
 import numpy as np
 
-DATA = "/home/scratch.duongh_ent/idx2bench/data"
-EXT = "/home/scratch.duongh_ent/idx2bench/ext"
-SHM = "/tmp/idx2bench"  # not /dev/shm: systemd RemoveIPC wipes it when the last ssh session ends
+# paths (bench/env.sh): IDX2BENCH root, IDX2BENCH_HOST = suffix of the codecs' build-<host> / install-<host> dirs
+ROOT = os.environ.get("IDX2BENCH", "/home/scratch.duongh_ent/idx2bench")
+HOST = os.environ.get("IDX2BENCH_HOST", "marie")
+DATA = os.environ.get("IDX2BENCH_DATA", f"{ROOT}/data")
+EXT = f"{ROOT}/ext"
+SHM = os.environ.get("IDX2BENCH_TMP", "/tmp/idx2bench")  # not /dev/shm: systemd RemoveIPC wipes it at ssh logout
+# each codec's tool (bench/ext/get_codecs.sh builds them)
+TOOLS = {"tthresh": f"{EXT}/tthresh/build-{HOST}/tthresh", "szx": f"{EXT}/SZx/install-{HOST}/bin/szx",
+         "sz3": f"{EXT}/SZ3/install-{HOST}/bin/sz3", "sperr": f"{EXT}/SPERR/build-{HOST}/bin/sperr3d",
+         "mgard": f"{EXT}/MGARD/install-{HOST}/bin/mgard-x"}
 
 # (dataset, field, path relative to DATA, dims X Y Z (X fastest), dtype)
 M = "SDRBENCH-Miranda-256x384x384"
@@ -129,6 +140,29 @@ def dir_bytes(d, exclude_ext=(".idx2",)):
   return tot
 
 
+STATS_MARK = b"---------------- Statistics"
+
+
+def idx2_bytes(d):
+  """bytes idx2 stores: every file written; a metadata file (.idx2) without the statistics text the encoder appends
+  (as idx2Bench's StoreBytes). Progressive off writes the whole stream as the .idx2 file."""
+  tot = 0
+  for root, _, files in os.walk(d):
+    for f in files:
+      p = os.path.join(root, f)
+      n = os.path.getsize(p)
+      if f.endswith(".idx2"):
+        with open(p, "rb") as fh:
+          b = fh.read()
+        i = b.find(STATS_MARK)
+        if i >= 0:
+          while i > 0 and b[i - 1:i] in (b"\n", b"\r"):
+            i -= 1
+          n = i + 1  # (up to and with the last newline of the metadata)
+      tot += n
+  return tot
+
+
 def best_of(fn, reps):
   best = None
   for _ in range(reps):
@@ -145,7 +179,7 @@ def codec_idx2(exe, path, dims, dtype, tol, work, core, reps, extra):
   shutil.rmtree(out, ignore_errors=True); os.makedirs(out)
   enc_cmd = [exe, "--encode", path, "--tolerance", repr(tol), "--out_dir", out] + extra
   enc_s = best_of(lambda: run(enc_cmd, core)[0], reps)
-  nbytes = dir_bytes(f"{out}/{name}")
+  nbytes = idx2_bytes(f"{out}/{name}") if os.environ.get("IDX2_BENCH_META") == "1" else dir_bytes(f"{out}/{name}")
   dec = f"{work}/dec.raw"
   dec_cmd = [exe, "--decode", f"{out}/{name}/{field}.idx2", "--in_dir", out, "--out_dir", work,
              "--out_file", "dec.raw", "--tolerance", repr(tol)]
@@ -167,7 +201,7 @@ def codec_tthresh(exe, path, dims, dtype, psnr, work, core, reps, extra, threads
 
 
 def codec_szx(exe, path, dims, dtype, eb, work, core, reps, extra):
-  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/SZx/install-marie/lib")
+  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/SZx/install-{HOST}/lib")
   if len(extra) > 1:
     env["OMP_NUM_THREADS"] = extra[1]
   comp = f"{work}/c.szx"; dec = f"{work}/dec.raw"
@@ -181,7 +215,7 @@ def codec_szx(exe, path, dims, dtype, eb, work, core, reps, extra):
 
 
 def codec_sz3(exe, path, dims, dtype, eb, work, core, reps, extra):
-  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/SZ3/install-marie/lib:{EXT}/SZ3/install-marie/lib64")
+  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/SZ3/install-{HOST}/lib:{EXT}/SZ3/install-{HOST}/lib64")
   comp = f"{work}/c.sz3"; dec = f"{work}/dec.raw"
   t = "-f" if dtype == "float32" else "-d"
   enc_cmd = [exe, t, "-i", path, "-z", comp, "-3", *map(str, dims), "-M", "ABS", repr(eb)]
@@ -203,7 +237,7 @@ def codec_sperr(exe, path, dims, dtype, val, work, core, reps, extra, mode="psnr
 
 
 def codec_mgard(exe, path, dims, dtype, tol, work, core, reps, extra, threads=1):
-  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/MGARD/install-marie/lib:{EXT}/MGARD/install-marie/lib64:"
+  env = dict(os.environ, LD_LIBRARY_PATH=f"{EXT}/MGARD/install-{HOST}/lib:{EXT}/MGARD/install-{HOST}/lib64:"
              f"{EXT}/mgard-deps/install/lib:{EXT}/mgard-deps/install/lib64", OMP_NUM_THREADS=str(threads))
   comp = f"{work}/c.mgard"; dec = f"{work}/dec.raw"
   t = "s" if dtype == "float32" else "d"
@@ -248,20 +282,22 @@ def main():
   ap.add_argument("--set", default="dev")
   ap.add_argument("--fields", default="")
   ap.add_argument("--codecs", default="idx2")
-  ap.add_argument("--idx2", default="/home/scratch.duongh_ent/idx2bench/src/build-marie/Source/Applications/idx2App")
+  ap.add_argument("--idx2", default=f"{ROOT}/bin/idx2App-cpu")
   ap.add_argument("--idx2-extra", default="", help="extra encode args for idx2, space separated")
-  ap.add_argument("--tthresh", default=f"{EXT}/tthresh/build-marie/tthresh")
-  ap.add_argument("--szx", default=f"{EXT}/SZx/install-marie/bin/szx")
+  ap.add_argument("--tthresh", default=TOOLS["tthresh"])
+  ap.add_argument("--szx", default=TOOLS["szx"])
   ap.add_argument("--szx-mode", default="2")
-  ap.add_argument("--sz3", default=f"{EXT}/SZ3/install-marie/bin/sz3")
-  ap.add_argument("--sperr", default=f"{EXT}/SPERR/build-marie/bin/sperr3d")
-  ap.add_argument("--mgard", default=f"{EXT}/MGARD/install-marie/bin/mgard-x")
+  ap.add_argument("--sz3", default=TOOLS["sz3"])
+  ap.add_argument("--sperr", default=TOOLS["sperr"])
+  ap.add_argument("--mgard", default=TOOLS["mgard"])
   ap.add_argument("--mgard-extra", default="")
   ap.add_argument("--sperr-extra", default="")
   ap.add_argument("--speed-sweep", action="store_true", help="use the short sweeps of SPEED_SWEEPS")
   ap.add_argument("--threads", type=int, default=1, help="threads for idx2 (--threads), sperr (--omp), mgard (OMP)")
   ap.add_argument("--tag", default="")
-  ap.add_argument("--out", required=True)
+  ap.add_argument("--out", default="")
+  ap.add_argument("--stage", action="store_true", help="only copy the fields to IDX2BENCH_TMP/data (the timing "
+                  "sessions read them there) and print their paths")
   ap.add_argument("--core", default="20", help="core or core list for taskset (e.g. 26-31)")
   ap.add_argument("--reps", type=int, default=1)
   ap.add_argument("--kmin", type=int, default=None, help="idx2: min k in tol = range*2^-k")
@@ -270,6 +306,12 @@ def main():
   args = ap.parse_args()
 
   keys = args.fields.split(",") if args.fields else SETS[args.set]
+  if args.stage:
+    for key in keys:
+      print(stage(key)[0])
+    return
+  if not args.out:
+    ap.error("--out is required")
   codecs = args.codecs.split(",")
   work = f"{SHM}/work-{os.getpid()}"
   os.makedirs(work, exist_ok=True)
@@ -313,6 +355,8 @@ def main():
             rec = dict(tag=args.tag or codec, codec=codec, field=key, dtype=dtype, dims=dims, param=pname,
                        value=pval, bytes=nb, bpv=8.0 * nb / nvals, ratio=nvals * a.itemsize / max(nb, 1),
                        raw_bytes=nvals * (4 if dtype == "float32" else 8), enc_s=es, dec_s=ds, **m)
+            if codec.startswith("idx2") and os.environ.get("IDX2_BENCH_META") == "1":
+              rec["incl_meta"] = True  # bytes include the .idx2 file (export_csv.py adds nothing)
             rec["ratio"] = rec["raw_bytes"] / max(nb, 1)
             rec["enc_mbs"] = rec["raw_bytes"] / es / 1e6
             rec["dec_mbs"] = rec["raw_bytes"] / ds / 1e6

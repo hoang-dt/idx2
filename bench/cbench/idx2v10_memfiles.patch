@@ -1,0 +1,522 @@
+diff -ruN a/Source/Applications/CMakeLists.txt b/Source/Applications/CMakeLists.txt
+--- a/Source/Applications/CMakeLists.txt	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Applications/CMakeLists.txt	2026-12-06 21:52:05.306399900 -0800
+@@ -10,6 +10,9 @@
+ add_executable(idx2App_v2 idx2App_v2.cpp)
+ target_link_libraries(idx2App_v2 idx2 Threads::Threads)
+ 
++add_executable(idx2BenchV10 idx2BenchV10.cpp)
++target_link_libraries(idx2BenchV10 idx2 Threads::Threads)
++
+ add_executable(idx2Samples idx2Samples.cpp)
+ target_link_libraries(idx2Samples idx2 Threads::Threads)
+ 
+diff -ruN a/Source/Applications/idx2BenchV10.cpp b/Source/Applications/idx2BenchV10.cpp
+--- a/Source/Applications/idx2BenchV10.cpp	1969-12-31 16:00:00.000000000 -0800
++++ b/Source/Applications/idx2BenchV10.cpp	2026-12-06 21:51:44.621506300 -0800
+@@ -0,0 +1,129 @@
++/* The original idx2 (v1.0, 0ce4423) timed in memory, as cb_common.h (bench/cbench) and idx2Bench: the encoder writes
++its v1.0 files into an in-memory file store (FOpen, Core/InputOutput.h), the decoder reads them from it and writes the
++samples into a caller array. encode = SetParams (Finalize) + Encode; decode = Init (reads the metadata) + Decode,
++as idx2App --encode / --decode do. Sizes: every stored file, the metadata file without its statistics text.
++
++  idx2BenchV10 <raw file> nx ny nz f32|f64 --field <name>/<field> --param tol --values ... [--rel 1] [--reps R] */
++
++#include "../idx2.h"
++#include "../Core/MemFiles.h"
++
++#include "cb_common.h"
++
++using namespace idx2;
++
++
++static error<idx2_err_code>
++SetParams(idx2_file* Idx2, params* P)
++{
++  SetName(Idx2, P->Meta.Name);
++  SetField(Idx2, P->Meta.Field);
++  SetVersion(Idx2, P->Version);
++  SetDimensions(Idx2, P->Meta.Dims3);
++  SetDataType(Idx2, P->Meta.DType);
++  SetBrickSize(Idx2, P->BrickDims3);
++  SetBricksPerChunk(Idx2, P->BricksPerChunk);
++  SetChunksPerFile(Idx2, P->ChunksPerFile);
++  SetBitPlanesPerChunk(Idx2, P->BitPlanesPerChunk);
++  SetNumLevels(Idx2, (i8)P->NLevels);
++  SetTolerance(Idx2, P->Tolerance);
++  SetFilesPerDirectory(Idx2, P->FilesPerDir);
++  SetDir(Idx2, P->OutDir);
++  return Finalize(Idx2, P);
++}
++
++
++static size_t
++StoreBytes(mem_files* M)
++{
++  std::lock_guard<std::mutex> Lock(M->Mutex);
++  size_t N = 0;
++  for (const auto& Fl : M->Files)
++  {
++    size_t B = Fl.second.size();
++    if (Fl.first.size() > 5 && Fl.first.compare(Fl.first.size() - 5, 5, ".idx2") == 0)
++    {
++      static const char Mark[] = "---------------- Statistics";
++      const std::string S(Fl.second.begin(), Fl.second.end());
++      const size_t P = S.find(Mark);
++      if (P != std::string::npos)
++      {
++        size_t E = P;
++        while (E > 0 && (S[E - 1] == '\n' || S[E - 1] == '\r'))
++          --E;
++        B = E + 1;
++      }
++    }
++    N += B;
++  }
++  return N;
++}
++
++
++static const char* const StoreDir = "mem";
++
++
++static cb::result
++Point(const cb::input& In, const std::string& Name, const std::string& Field, double Tol, int Reps, mem_files* Store)
++{
++  cb::result R;
++  const dtype Type = In.F64 ? dtype::float64 : dtype::float32;
++  const v3i Dims3(In.Dims[0], In.Dims[1], In.Dims[2]);
++  volume Vol(buffer((const byte*)In.Raw.data(), i64(In.Bytes())), Dims3, Type);
++  const std::string MetaFile = std::string(StoreDir) + "/" + Name + "/" + Field + ".idx2";
++  std::vector<unsigned char> Out(In.Bytes(), 0);
++  cb::Time(
++    Reps, &R,
++    [&] {
++      Store->Clear();
++      params P;
++      P.Action = action::Encode;
++      snprintf(P.Meta.Name, sizeof(P.Meta.Name), "%s", Name.c_str());
++      snprintf(P.Meta.Field, sizeof(P.Meta.Field), "%s", Field.c_str());
++      P.Meta.Dims3 = Dims3;
++      P.Meta.DType = Type;
++      P.Tolerance = Tol;
++      P.OutDir = StoreDir;
++      idx2_file Idx2;
++      brick_copier Copier(&Vol);
++      const bool Ok = !ErrorExists(SetParams(&Idx2, &P)) && !ErrorExists(Encode(&Idx2, P, Copier));
++      Dealloc(&Idx2);
++      return Ok ? StoreBytes(Store) : size_t(0);
++    },
++    [](bool) {},
++    [&] {
++      params P;
++      P.Action = action::Decode;
++      P.InputFile = MetaFile.c_str();
++      P.InDir = StoreDir;
++      P.OutMode = params::out_mode::RegularGridMem;
++      P.DecodeTolerance = Tol;
++      idx2_file Idx2;
++      buffer OutBuf((const byte*)Out.data(), i64(Out.size()));
++      const bool Ok = !ErrorExists(Init(&Idx2, P)) && !ErrorExists(Decode(Idx2, P, &OutBuf));
++      Dealloc(&Idx2);
++      return Ok;
++    },
++    [](bool) {});
++  if (R.Err.empty())
++    cb::Measure(In, Out.data(), &R);
++  return R;
++}
++
++
++int
++main(int Argc, char** Argv)
++{
++  const cb::args A = cb::Parse(Argc, Argv, "idx2v10");
++  const size_t Slash = A.In.Name.find('/');
++  if (Slash == std::string::npos)
++  {
++    fprintf(stderr, "--field must be <name>/<field>\n");
++    return 1;
++  }
++  const std::string Name = A.In.Name.substr(0, Slash), Field = A.In.Name.substr(Slash + 1);
++  static mem_files Store;
++  SetMemFiles(&Store);
++  /* idx2's own prints go to stdout: the result lines start with "@@ " */
++  return cb::Main(A, [&](double Tol) { return Point(A.In, Name, Field, Tol, A.Reps, &Store); });
++}
+diff -ruN a/Source/Core/InputOutput.cpp b/Source/Core/InputOutput.cpp
+--- a/Source/Core/InputOutput.cpp	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Core/InputOutput.cpp	2026-12-06 21:52:05.300344400 -0800
+@@ -2,18 +2,200 @@
+ #include "Assert.h"
+ #include "Memory.h"
+ #include "ScopeGuard.h"
++#include "MemFiles.h"
++
++#include <algorithm>
++#include <atomic>
++#include <errno.h>
++#include <string.h>
++#if defined(__linux__)
++#include <sys/types.h>
++#endif
+ 
+ 
+ namespace idx2
+ {
+ 
+ 
++/* ---------------- in-memory files ---------------- */
++
++static std::atomic<mem_files*> MemFiles_{ nullptr };
++
++
++std::string
++mem_files::Normalize(const char* Name)
++{
++  std::string Out;
++  const bool Abs = Name[0] == '/';
++  std::vector<std::string> Parts;
++  for (const char* C = Name; *C;)
++  {
++    const char* E = C;
++    while (*E && *E != '/' && *E != '\\')
++      ++E;
++    const std::string Part(C, E);
++    if (Part == ".." && !Parts.empty() && Parts.back() != "..")
++      Parts.pop_back();
++    else if (!Part.empty() && Part != ".")
++      Parts.push_back(Part);
++    C = *E ? E + 1 : E;
++  }
++  if (Abs)
++    Out = "/";
++  for (size_t I = 0; I < Parts.size(); ++I)
++    Out += (I ? "/" : "") + Parts[I];
++  return Out;
++}
++
++
++size_t
++mem_files::Bytes()
++{
++  std::lock_guard<std::mutex> Lock(Mutex);
++  size_t N = 0;
++  for (const auto& F : Files)
++    N += F.second.size();
++  return N;
++}
++
++
++void
++mem_files::Clear()
++{
++  std::lock_guard<std::mutex> Lock(Mutex);
++  Files.clear();
++}
++
++
++mem_files*
++GetMemFiles()
++{
++  return MemFiles_.load();
++}
++
++
++#if defined(__linux__)
++namespace
++{
++struct mem_cookie
++{
++  std::vector<unsigned char>* V;
++  size_t Pos;
++  bool Append;
++};
++
++ssize_t
++MemRead(void* C, char* Buf, size_t N)
++{
++  mem_cookie* K = (mem_cookie*)C;
++  const size_t Size = K->V->size();
++  const size_t M = K->Pos < Size ? std::min(N, Size - K->Pos) : 0;
++  if (M)
++    memcpy(Buf, K->V->data() + K->Pos, M);
++  K->Pos += M;
++  return ssize_t(M);
++}
++
++ssize_t
++MemWrite(void* C, const char* Buf, size_t N)
++{
++  mem_cookie* K = (mem_cookie*)C;
++  if (K->Append)
++    K->Pos = K->V->size();
++  if (K->Pos + N > K->V->size())
++    K->V->resize(K->Pos + N);
++  memcpy(K->V->data() + K->Pos, Buf, N);
++  K->Pos += N;
++  return ssize_t(N);
++}
++
++int
++MemSeek(void* C, off64_t* Off, int Whence)
++{
++  mem_cookie* K = (mem_cookie*)C;
++  const i64 Base = Whence == SEEK_SET ? 0 : Whence == SEEK_CUR ? i64(K->Pos) : i64(K->V->size());
++  const i64 P = Base + i64(*Off);
++  if (P < 0)
++    return -1;
++  K->Pos = size_t(P);
++  *Off = off64_t(P);
++  return 0;
++}
++
++int
++MemClose(void* C)
++{
++  delete (mem_cookie*)C;
++  return 0;
++}
++} // namespace
++#endif
++
++
++bool
++SetMemFiles(mem_files* Files)
++{
++#if defined(__linux__)
++  MemFiles_.store(Files);
++  return true;
++#else
++  return Files == nullptr;
++#endif
++}
++
++
++FILE*
++FOpen(cstr FileName, cstr Mode)
++{
++#if defined(__linux__)
++  mem_files* M = MemFiles_.load();
++  if (!M)
++    return fopen(FileName, Mode);
++  const std::string Key = mem_files::Normalize(FileName);
++  std::vector<unsigned char>* V = nullptr;
++  {
++    std::lock_guard<std::mutex> Lock(M->Mutex);
++    if (Mode[0] == 'r')
++    {
++      auto It = M->Files.find(Key);
++      if (It == M->Files.end())
++      {
++        errno = ENOENT;
++        return nullptr;
++      }
++      V = &It->second;
++    }
++    else
++    {
++      V = &M->Files[Key];
++      if (Mode[0] == 'w')
++        V->clear();
++    }
++  }
++  mem_cookie* K = new mem_cookie{ V, 0, Mode[0] == 'a' };
++  cookie_io_functions_t Io = { MemRead, MemWrite, MemSeek, MemClose };
++  FILE* Fp = fopencookie(K, Mode, Io);
++  if (!Fp)
++  {
++    delete K;
++    return nullptr;
++  }
++  /* buffered: glibc reads cookie streams through the stdio buffer (an unbuffered stream reads a byte per call) */
++  setvbuf(Fp, nullptr, _IOFBF, 1 << 15);
++  return Fp;
++#else
++  return fopen(FileName, Mode);
++#endif
++}
++
++
++
+ error<>
+ ReadFile(cstr FileName, buffer* Buf)
+ {
+   idx2_Assert((Buf->Data && Buf->Bytes) || (!Buf->Data && !Buf->Bytes));
+ 
+-  FILE* Fp = fopen(FileName, "rb");
++  FILE* Fp = FOpen(FileName, "rb");
+   idx2_CleanUp(if (Fp) fclose(Fp));
+   if (!Fp)
+     return idx2_Error(err_code::FileOpenFailed, "%s", FileName);
+@@ -44,7 +226,7 @@
+ {
+   idx2_Assert(Buf.Data && Buf.Bytes);
+ 
+-  FILE* Fp = fopen(FileName, "wb");
++  FILE* Fp = FOpen(FileName, "wb");
+   idx2_CleanUp(if (Fp) fclose(Fp));
+   if (!Fp)
+     return idx2_Error(err_code::FileCreateFailed, "%s", FileName);
+diff -ruN a/Source/Core/InputOutput.h b/Source/Core/InputOutput.h
+--- a/Source/Core/InputOutput.h	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Core/InputOutput.h	2026-12-06 21:52:05.194788900 -0800
+@@ -54,14 +54,22 @@
+ {
+ 
+ 
+-#define idx2_OpenExistingFile(Fp, FileName, Mode) FILE* Fp = fopen(FileName, Mode)
++/* In-memory files (benchmarks: encoders and decoders timed without file system calls). While a store is set
++(SetMemFiles, MemFiles.h), FOpen opens the store's files instead of the file system's (ported from master). */
++struct mem_files;
++bool SetMemFiles(mem_files* Files);
++mem_files* GetMemFiles();
++FILE* FOpen(cstr FileName, cstr Mode);
++
++
++#define idx2_OpenExistingFile(Fp, FileName, Mode) FILE* Fp = idx2::FOpen(FileName, Mode)
+ 
+ #define idx2_OpenMaybeExistingFile(Fp, FileName, Mode)                                             \
+-  idx2_RAII(FILE*, Fp = fopen(FileName, Mode), , if (Fp) fclose(Fp));                              \
++  idx2_RAII(FILE*, Fp = idx2::FOpen(FileName, Mode), , if (Fp) fclose(Fp));                              \
+   if (!Fp)                                                                                         \
+   {                                                                                                \
+     CreateFullDir(GetParentPath(FileName));                                                           \
+-    Fp = fopen(FileName, Mode);                                                                    \
++    Fp = idx2::FOpen(FileName, Mode);                                                              \
+     idx2_Assert(Fp);                                                                               \
+   }
+ 
+diff -ruN a/Source/Core/MemFiles.h b/Source/Core/MemFiles.h
+--- a/Source/Core/MemFiles.h	1969-12-31 16:00:00.000000000 -0800
++++ b/Source/Core/MemFiles.h	2026-12-06 21:52:05.137971600 -0800
+@@ -0,0 +1,27 @@
++#pragma once
++
++/* In-memory files (see FOpen in InputOutput.h): a benchmark sets a store with SetMemFiles, then the encoders
++write their files into it and the decoders read them from it. */
++
++#include <map>
++#include <mutex>
++#include <string>
++#include <vector>
++
++
++namespace idx2
++{
++
++
++struct mem_files
++{
++  std::mutex Mutex;
++  std::map<std::string, std::vector<unsigned char>> Files; // (node-based: a file stays put while others are added)
++
++  static std::string Normalize(const char* Name);
++  size_t Bytes(); // the total size of the files
++  void Clear();
++};
++
++
++} // namespace idx2
+diff -ruN a/Source/Core/idx2Common.cpp b/Source/Core/idx2Common.cpp
+--- a/Source/Core/idx2Common.cpp	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Core/idx2Common.cpp	2026-12-06 21:52:05.301858900 -0800
+@@ -149,7 +149,7 @@
+ void
+ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
+ {
+-  FILE* Fp = fopen(FileName, "w");
++  FILE* Fp = FOpen(FileName, "w");
+   fprintf(Fp, "(\n"); // begin (
+   fprintf(Fp, "  (common\n");
+   fprintf(Fp, "    (type \"Simulation\")\n"); // TODO: add this config to Idx2
+diff -ruN a/Source/Core/idx2ParallelRead.cpp b/Source/Core/idx2ParallelRead.cpp
+--- a/Source/Core/idx2ParallelRead.cpp	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Core/idx2ParallelRead.cpp	2026-12-06 21:52:05.305399000 -0800
+@@ -50,7 +50,7 @@
+   if (*FileCacheIt && FileCacheIt->Val->DataCached)
+     return idx2_Error(idx2_err_code::NoError);
+ 
+-  idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++  idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+   idx2_ReturnErrorIf(!Fp, idx2::idx2_err_code::FileNotFound, "File: %s", FileId.Name.ConstPtr);
+   idx2_FSeek(Fp, 0, SEEK_END);
+   i64 FileSize = idx2_FTell(Fp);
+@@ -160,7 +160,7 @@
+   {
+     timer IOTimer;
+     StartTimer(&IOTimer);
+-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++    idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+     if (!Fp)
+       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
+     i32 ChunkPos = ChunkCache->ChunkPos;
+@@ -224,7 +224,7 @@
+   if (*FileCacheIt && FileCacheIt->Val->ExpCached)
+     return idx2_Error(idx2_err_code::NoError);
+ 
+-  idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++  idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+   idx2_ReturnErrorIf(!Fp, idx2::idx2_err_code::FileNotFound, "File: %s", FileId.Name.ConstPtr);
+   idx2_FSeek(Fp, 0, SEEK_END);
+   i64 FileSize = idx2_FTell(Fp);
+@@ -353,7 +353,7 @@
+   {
+     timer IOTimer;
+     StartTimer(&IOTimer);
+-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++    idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+     if (!Fp)
+       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
+     i32 ChunkPos = ChunkExpCache->ChunkPos;
+diff -ruN a/Source/Core/idx2Read.cpp b/Source/Core/idx2Read.cpp
+--- a/Source/Core/idx2Read.cpp	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Core/idx2Read.cpp	2026-12-06 21:52:05.304390200 -0800
+@@ -95,7 +95,7 @@
+   if (*FileCacheIt && FileCacheIt->Val->DataCached)
+     return idx2_Error(idx2_err_code::NoError);
+ 
+-  idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++  idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+   idx2_ReturnErrorIf(!Fp, idx2::idx2_err_code::FileNotFound, "File: %s", FileId.Name.ConstPtr);
+   idx2_FSeek(Fp, 0, SEEK_END);
+   i64 FileSize = idx2_FTell(Fp);
+@@ -202,7 +202,7 @@
+   {
+     timer IOTimer;
+     StartTimer(&IOTimer);
+-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++    idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+     if (!Fp)
+       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
+     i32 ChunkPos = ChunkCache->ChunkPos;
+@@ -266,7 +266,7 @@
+   if (*FileCacheIt && FileCacheIt->Val->ExpCached)
+     return idx2_Error(idx2_err_code::NoError);
+ 
+-  idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++  idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+   idx2_ReturnErrorIf(!Fp, idx2::idx2_err_code::FileNotFound, "File: %s", FileId.Name.ConstPtr);
+   idx2_FSeek(Fp, 0, SEEK_END);
+   i64 FileSize = idx2_FTell(Fp);
+@@ -392,7 +392,7 @@
+   {
+     timer IOTimer;
+     StartTimer(&IOTimer);
+-    idx2_RAII(FILE*, Fp = fopen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
++    idx2_RAII(FILE*, Fp = FOpen(FileId.Name.ConstPtr, "rb"), , if (Fp) fclose(Fp));
+     if (!Fp)
+       return idx2_Error(idx2_err_code::FileNotFound, "File: %s\n", FileId.Name.ConstPtr);
+     i32 ChunkPos = ChunkExpCache->ChunkPos;
+diff -ruN a/Source/Core/idx2Write.cpp b/Source/Core/idx2Write.cpp
+--- a/Source/Core/idx2Write.cpp	2023-03-21 10:25:22.000000000 -0700
++++ b/Source/Core/idx2Write.cpp	2026-12-06 21:52:05.302874800 -0800
+@@ -388,7 +388,7 @@
+ void
+ PrintStats(cstr MetaFileName)
+ {
+-  FILE* Fp = fopen(MetaFileName, "a");
++  FILE* Fp = FOpen(MetaFileName, "a");
+   fprintf(Fp, "\n\n---------------- Statistics ----------------\n\n");
+   fprintf(Fp, "num chunks = %" PRIi64 " (bit plane) and %" PRIi64 " (exponent) \n", BitPlaneChunksStat.Count(), CompressedExpChunksStat.Count());
+   fprintf(Fp, "bit plane chunk: total = %d avg = %d stddev = %d bytes\n",
