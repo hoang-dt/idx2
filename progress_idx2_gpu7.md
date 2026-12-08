@@ -33,10 +33,14 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
   - [x] G4a. KBfs7 straight-line steps, word ring (cp.async): 905 -> 681 clk/step (1 warp/scheduler).
   - [x] G4b. Warps: at bricks, then at any unit (balance: a dense coarse brick ~1000 steps).
   - [x] G4c. Encoder: device model (no host sync), pipelined KRansEnc7, KGather7 per block, K7Order per unit.
-  - [ ] G4d. Low rates: fixed costs (K7Warps 13-25 us single block, scans, ~20 small kernels); decoder host parse.
-  - [ ] G4e. KBfs7 per-step cost (690-890 clk/step: ~110 instructions, dependent chain).
+  - [x] G4d. Low rates: K7Order per unit, KNEList7 (warps of empty units), K7Cand (32-ary searches), side-stream
+        table, device decoding tables (host 184 -> 78 us; v6's host parse 145 us).
+  - [~] G4e. KBfs7: deeper frame prefetch, one-wave launch (up to 32 warps per block): Scale 1e-4 810 -> 622 us.
+  - [~] G4g. KRansEnc7: entries two rounds ahead, 32-bit word index, branch-free entries, full-round path, closed
+        form key base: Nyx 1e-6 909 -> ~650 us (v6 KRansEncD ~600).
+  - [x] G4h. K7Ends instead of zeroing the payload (77 us at Scale 1e-6).
   - [ ] G4f. KRecon / transforms: shared with v6 (no gap).
-- [ ] G5. Sizes: warps vs size (more warps: +32..100 B each net of bits-back): 1e-2 +2.4..6.4% vs v6.
+- [x] G5. Sizes: 7200 lane steps per warp: 1e-2 +1.0..1.8% vs v6 (3600: up to +6.4%).
 
 ## Log
 - Decoder first version: all 12 cases correct on CPU streams; KBfs7 1.75 ms on Hurricane 1e-4 (CPU warps: 311,
@@ -50,8 +54,14 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
 - Unit cuts: Miranda 1e-4 466 -> 1510 warps, max warp 0.35 -> 0.11 ms; A/B enc 0.960, dec 0.963 (min 0.883 / 0.871,
   1e-2 and Miranda); sizes +0.2..+1.8% at 1e-4/1e-6, +2.4..6.4% at 1e-2.
 - K7Order per unit: Nyx 1e-2 enc 207 -> 228.
+- 7200 lane steps per warp (sizes), KNEList7, staging of the used bytes only: dec Nyx 1e-2 193 -> 217.
+- Device decoding tables (K7DTabs): A/B enc 0.988, dec 1.023.
+- K7Warps split (K7Cand), payload-first layout with the table on the side stream, KRansEnc7 micro-optimizations:
+  A/B enc 0.998, dec 1.028.
+- KBfs7 one-wave launch: A/B enc 1.003, dec 1.031 (Scale 1e-6 dec swings 0.96-1.11 between runs: noise; the
+  shared kernels differ up to 8% between runs).
 
 ## Summary (kept up to date)
 GPU v7 encoder and decoder work (all 12 cases, CPU <-> GPU cross-decoding, PSNR equal to the CPU codec's). Speed
-vs GPU v6: ~0.96 geomean both ways, best at high rates (decode up to 1.08), worst at 1e-2 and on Miranda. Sizes vs
-GPU v6: +0.2..1.8% (1e-4, 1e-6), up to +6.4% at 1e-2 (per-warp state overhead with many warps).
+vs GPU v6 (3 rounds): encode geomean 1.003 (min ~0.98: Nyx / Scale 1e-6), decode 1.031. Sizes vs GPU v6:
++0.2..1.8%. Remaining: KRansEnc7 at high rates (~650 vs 600 us at Nyx 1e-6), the encoder's prep chain at low rates.
