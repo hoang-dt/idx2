@@ -2633,6 +2633,20 @@ Gathered:
   if (V7)
   {
     const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
+    uint32_t Ir[LPT / 2]; // (the thread's 16 raster -> leaf entries: two 16-byte loads when whole)
+    if (Tid * LPT + 16 <= NLeaves)
+    {
+      const uint4 A0 = __ldg((const uint4*)(Inv + Tid * LPT)), A1 = __ldg((const uint4*)(Inv + Tid * LPT + 8));
+      Ir[0] = A0.x; Ir[1] = A0.y; Ir[2] = A0.z; Ir[3] = A0.w;
+      Ir[4] = A1.x; Ir[5] = A1.y; Ir[6] = A1.z; Ir[7] = A1.w;
+    }
+    else
+#pragma unroll
+      for (int K = 0; K < LPT / 2; ++K)
+      {
+        const int R = Tid * LPT + 2 * K;
+        Ir[K] = (R < NLeaves ? uint32_t(__ldg(&Inv[R])) : 0u) | (R + 1 < NLeaves ? uint32_t(__ldg(&Inv[R + 1])) << 16 : 0u);
+      }
 #pragma unroll
     for (int K = 0; K < LPT; ++K)
     {
@@ -2642,7 +2656,7 @@ Gathered:
         uint32_t Bv = uint32_t(uint8_t(int8_t(Lv[K])));
         if (Lv[K] >= 1)
           Bv |= 0x40u | (((M[K] >> (Lv[K] - 1)) & 1u) << 5);
-        LB[__ldg(&Inv[R])] = uint8_t(Bv);
+        LB[(Ir[K >> 1] >> (16 * (K & 1))) & 0xFFFFu] = uint8_t(Bv);
       }
     }
     __syncthreads();
