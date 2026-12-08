@@ -137,4 +137,5 @@ a decompress + error statistics inside "mgard-x -z": do not mix the two kinds in
   (cpu-v12-figures) timed whole commands and ran SZx at 16 threads in its serial mode 3: against it, the in-memory
   session made SZx / SZ3 decompression 4.5x / 2.8x faster (1t) but idx2 only 1.4x. To A/B idx2 code across commits,
   time both idx2App builds the same way (alternating runs, cores picked before each 16-thread run: picking once per
-  point gave 1.2x false slowdowns).
+  point gave 1.2x false slowdowns). `bench/figures/speed_ratios.py <speed.csv> ["idx2 v1.2"]` prints the markdown
+  table idx2 / each codec at equal PSNR (cpu_speed's rule) for any session's speed.csv, e.g. PR #2's.
