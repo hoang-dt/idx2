@@ -7,12 +7,14 @@ data); the coding of the units is new, built for fast CPU encoding and decoding:
 - symbol set T: every existing child of a significant node gets one symbol, so a node (frame) always takes one step
   per child; contexts depend on the frame and on the previous siblings only.
 
-Stream (idx2Stream.h header, Version 7, Flags 1 or 3; bit 1: a warp's frames with its full units first):
+Stream (idx2Stream.h header, Version 7, Flags 1 + optional bits; bit 1: a warp's frames with its full units first,
+bit 2: the directory gives each warp's state words):
 - TableOffset (TableBits): the unit exponents E (bits of the largest quantized magnitude, 0 = an empty unit) in v7
   order: a binary interpolative code (BIC) of the bit lengths of the segments of 64 units, then per segment the BIC
   of E + 1.
-- ModelOffset (ModelBytes): varint NW (warps), per warp varint units, varint 16-bit words, varint tail bytes; then
-  the model (bit stream, see WriteModel).
+- ModelOffset (ModelBytes): varint NW (warps), per warp varint units, varint 16-bit words, varint tail bytes (flag 4:
+  then varint 32-bit words of its packed states, which a decoder needs to find the segments without reading them in
+  sequence); then the model (bit stream, see WriteModel).
 - SymOffset (SymBytes): per warp 16 bytes of nibbles (state bits - 17), the 32 states without their top bit (packed,
   32-bit padded), the words (16-bit, 32-bit padded).
 - PayloadOffset: per warp its tails without the first min(124, tail bytes) bytes (carried by its rANS states: lane l
@@ -29,6 +31,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 
 #include "idx2V7Codec.h"
 #include "idx2V7Lift.h"
+#include "idx2V7Format.h"
 #include "idx2Plan.h"
 #include "idx2Stream.h"
 #include "idx2BrickCoder.h"
@@ -65,68 +68,7 @@ namespace idx2v7
 using namespace idx2gpu;
 using idx2::v3i;
 
-namespace
-{
-
-constexpr int SegUnits = 64;
-constexpr int RansQ = 12;
-constexpr uint32_t RansL = 1u << 16;
-constexpr int NLanes = 32;
-constexpr int CarryBytes = 124; // 32 lanes x 31 bits
-constexpr int MaxDepth7 = 16;
-
-/* ---------------- contexts and keys ---------------- */
-
-constexpr int NPsc = 20; // planes 0..15, then 16-19, 20-23, 24-27, 28-31
-constexpr int NCs = 24;  // child states: previous sibling (6) x siblings at Ps so far (4)
-constexpr int NCtx = 4 * NPsc * NCs;
-
-inline int
-PsClass(int Ps)
-{
-  return Ps <= 15 ? Ps : 16 + ((Ps - 16) >> 2);
-}
-
-inline int
-PsClassMax(int C)
-{
-  return C <= 15 ? C : 19 + 4 * (C - 16);
-}
-
-inline int
-CtxOf(int Hc, int Psc, int Cs)
-{
-  return (Hc * NPsc + Psc) * NCs + Cs;
-}
-
-/* symbols of a context: internal children s = 0 .. Ps + 1, leaves 2 s + r */
-inline int
-Alphabet(int Ctx)
-{
-  const int Hc = Ctx / (NPsc * NCs), M = PsClassMax((Ctx / NCs) % NPsc);
-  return Hc ? M + 2 : 2 * M + 3;
-}
-
-/* the count part of a child state: 0 none at Ps so far, 1 none and the last existing child, 2 one, 3 more */
-inline int
-CountState(int Cnt, bool Last)
-{
-  return Cnt == 0 ? (Last ? 1 : 0) : Cnt == 1 ? 2 : 3;
-}
-
-/* the previous-sibling part: 0 none, 1 + min(s, 3), 5 insignificant */
-inline int
-PrevState(int S, int Pc)
-{
-  return Pc < 0 ? 5 : 1 + std::min(S, 3);
-}
-
-struct key_tab
-{
-  std::vector<int> Base; // per context: its first key
-  int NKeys = 0;
-  uint32_t HP[4][32];    // per child height class and plane: the first key of state 0 | the alphabet << 16
-};
+/* ---------------- the format pieces shared with the GPU codec (idx2V7Format.h) ---------------- */
 
 const key_tab&
 Keys()
@@ -152,126 +94,13 @@ Keys()
   return *K;
 }
 
-/* ---------------- bits ---------------- */
-
-inline uint64_t
-CyNow()
-{
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  return __builtin_ia32_rdtsc();
-#else
-  return 0;
-#endif
-}
-
-
-inline int
-Clz32(uint32_t V)
-{
-#if defined(__GNUC__) || defined(__clang__)
-  return V ? __builtin_clz(V) : 32;
-#else
-  int N = 0;
-  while (N < 32 && !(V & 0x80000000u))
-    V <<= 1, ++N;
-  return N;
-#endif
-}
-
-inline int
-Popc32(uint32_t V)
-{
-#if defined(__GNUC__) || defined(__clang__)
-  return __builtin_popcount(V);
-#else
-  int N = 0;
-  for (; V; V &= V - 1)
-    ++N;
-  return N;
-#endif
-}
-
-inline uint64_t
-MulHi45(uint32_t X, uint64_t R)
-{
-#if defined(__SIZEOF_INT128__)
-  return uint64_t(((unsigned __int128)X * R) >> 45);
-#else
-  const uint64_t Lo = uint64_t(X) * (R & 0xFFFFFFFFu), Hi = uint64_t(X) * (R >> 32);
-  return (Hi + (Lo >> 32)) >> 13;
-#endif
-}
-
-struct bit_out
-{
-  std::vector<uint64_t> W;
-  uint64_t Pos = 0;
-  void Put(uint64_t V, int N) // N <= 57
-  {
-    if (N <= 0)
-      return;
-    V &= (uint64_t(1) << N) - 1;
-    const size_t I = size_t(Pos >> 6);
-    const int O = int(Pos & 63);
-    if (I + 2 > W.size())
-      W.resize(std::max<size_t>(64, (I + 2) * 2), 0);
-    W[I] |= V << O;
-    if (O + N > 64)
-      W[I + 1] |= V >> (64 - O);
-    Pos += uint64_t(N);
-  }
-  void Gamma(uint32_t V) // V >= 1
-  {
-    const int N = 31 - Clz32(V);
-    Put(uint64_t(1) << N, N + 1);
-    Put(V & ((1u << N) - 1u), N);
-  }
-  size_t Bytes() const { return size_t((Pos + 7) / 8); }
-  const uint8_t* Data() const { return (const uint8_t*)W.data(); }
-};
-
-struct bit_in
-{
-  const uint8_t* B = nullptr;
-  size_t Size = 0;
-  uint64_t Pos = 0;
-  uint64_t Peek64() const
-  {
-    const size_t By = size_t(Pos >> 3);
-    uint64_t V = 0;
-    if (By + 8 <= Size)
-      memcpy(&V, B + By, 8);
-    else
-      for (size_t K = By; K < Size; ++K)
-        V |= uint64_t(B[K]) << (8 * (K - By));
-    return V >> (Pos & 7);
-  }
-  uint32_t Get(int N)
-  {
-    if (N <= 0)
-      return 0;
-    const uint32_t V = uint32_t(Peek64()) & (N >= 32 ? 0xFFFFFFFFu : ((1u << N) - 1u));
-    Pos += uint64_t(N);
-    return V;
-  }
-  uint32_t Gamma()
-  {
-    const uint64_t P = Peek64();
-    int N = 0;
-    while (N < 32 && !((P >> N) & 1))
-      ++N;
-    Pos += uint64_t(N + 1);
-    return (N >= 32 ? 0u : (1u << N)) | Get(N);
-  }
-};
-
 /* binary interpolative coding (as v6) */
-inline void
+static inline void
 BsbinPut(bit_out& S, uint32_t V, uint32_t R)
 {
   if (R <= 1)
     return;
-  const int K = 32 - Clz32(R - 1);
+  const int K = 32 - Clz32H(R - 1);
   const uint32_t Short = uint32_t((uint64_t(1) << K) - R);
   if (V <= Short)
     S.Put(V - 1, K - 1);
@@ -282,12 +111,12 @@ BsbinPut(bit_out& S, uint32_t V, uint32_t R)
   }
 }
 
-inline uint32_t
+static inline uint32_t
 BsbinGet(bit_in& S, uint32_t R)
 {
   if (R <= 1)
     return 1;
-  const int K = 32 - Clz32(R - 1);
+  const int K = 32 - Clz32H(R - 1);
   const uint32_t Short = uint32_t((uint64_t(1) << K) - R);
   const uint32_t X = K > 1 ? S.Get(K - 1) : 0u;
   if (X < Short)
@@ -351,29 +180,6 @@ GetVar(const uint8_t* B, size_t N, size_t& Pos)
   return V;
 }
 
-/* bits [Off, Off + Len) (Len <= 32) of a byte array with >= 8 bytes of slack */
-inline uint32_t
-GetRun(const uint8_t* B, uint64_t Off, int Len)
-{
-  uint64_t V;
-  memcpy(&V, B + (Off >> 3), 8);
-  V >>= (Off & 7);
-  return uint32_t(V) & (Len >= 32 ? 0xFFFFFFFFu : ((1u << Len) - 1u));
-}
-
-inline void
-PutRun(uint8_t* B, uint64_t Off, uint32_t Bits, int Len) // B zeroed, >= 8 bytes of slack
-{
-  if (Len <= 0)
-    return;
-  uint64_t V = uint64_t(Bits & (Len >= 32 ? 0xFFFFFFFFu : ((1u << Len) - 1u))) << (Off & 7);
-  uint8_t* P = B + (Off >> 3);
-  for (int K = 0; K < 5 && V; ++K, V >>= 8)
-    P[K] |= uint8_t(V);
-}
-
-/* ---------------- the model: per used context 7-bit log-scale frequency codes ---------------- */
-
 /* weight of a code q >= 1: 16 x 2^((q - 1) / 8) */
 const uint64_t*
 CodeWeights()
@@ -430,24 +236,13 @@ NormCodes(const uint8_t* Q, int A, uint16_t* F)
   }
 }
 
-
-struct model
-{
-  std::vector<uint16_t> F, Cum; // per key (the encoder)
-  /* (decoder) per context at E32 + context x Stride: NBk entries, one per 2^BS slots: the symbol | frequency << 7 |
-  cumulative << 20 when the 32 slots belong to one symbol, else the symbol of the first slot with frequency 0 (search
-  the cumulative table that follows: A + 2 uint16); a context without a table decodes symbol 127 (invalid) */
-  uint32_t* E32 = nullptr; // (a buffer of the decoding thread, kept across calls)
-  int BS = 5, NBk = 128, Stride = 192; // (decoder) slots per bucket 2^BS, buckets, uint32 per context table
-};
-
-/* the encoder's model from the histogram; writes it */
+/* the encoder's model from the histogram: per key its frequency and cumulative; writes the model */
 void
-BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
+BuildModel(const std::vector<uint32_t>& Hist, std::vector<uint16_t>* Fo, std::vector<uint16_t>* Co, bit_out* Out)
 {
   const key_tab& Kt = Keys();
-  M->F.assign(size_t(Kt.NKeys), 0);
-  M->Cum.assign(size_t(Kt.NKeys), 0);
+  Fo->assign(size_t(Kt.NKeys), 0);
+  Co->assign(size_t(Kt.NKeys), 0);
   std::vector<int> Used;
   std::vector<int> Au(NCtx, 0);
   for (int C = 0; C < NCtx; ++C)
@@ -483,8 +278,8 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
     uint16_t Cm = 0;
     for (int S = 0; S < A; ++S)
     {
-      M->F[size_t(B + S)] = F[size_t(S)];
-      M->Cum[size_t(B + S)] = Cm;
+      (*Fo)[size_t(B + S)] = F[size_t(S)];
+      (*Co)[size_t(B + S)] = Cm;
       Cm = uint16_t(Cm + F[size_t(S)]);
     }
     Out->Gamma(uint32_t(C - Prev));
@@ -499,32 +294,20 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
   }
 }
 
-/* the decoder's tables */
+/* the model's codes */
 bool
-ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
+ParseModelCodes(bit_in& Br, model_codes* M, std::string* Err)
 {
-  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(0, std::min(7, atoi(getenv("IDX2V7_BS")))) : 3;
-  M->BS = BsEnv;
-  M->NBk = 4096 >> BsEnv;
-  M->Stride = M->NBk + 64;
-  static thread_local std::vector<uint32_t> E32B;
-  E32B.resize(size_t(NCtx + 1) * size_t(M->Stride));
-  M->E32 = E32B.data();
-  /* the contexts' codes (sequential), then the tables (in parallel; contexts without a table decode symbol 127) */
   const uint32_t NU = Br.Gamma() - 1;
-  if (getenv("IDX2V7_PROF"))
-    fprintf(stderr, "v7 model: %u contexts used\n", NU);
   if (NU > uint32_t(NCtx))
   {
     *Err = "v7 model: bad context count";
     return false;
   }
-  static thread_local std::vector<int16_t> CtxIx;   // per context: its index in the coded list, -1 none
-  static thread_local std::vector<uint8_t> CodeQ;   // per coded context: 128 codes
-  static thread_local std::vector<uint8_t> CodeA;   // per coded context: the alphabet
-  CtxIx.assign(size_t(NCtx + 1), -1);
-  CodeQ.resize(size_t(NU) * 128);
-  CodeA.resize(NU);
+  M->NUsed = NU;
+  M->CtxIx.assign(size_t(NCtx + 1), -1);
+  M->CodeQ.resize(size_t(NU) * 128);
+  M->CodeA.resize(NU);
   int Prev = -1;
   for (uint32_t I = 0; I < NU; ++I)
   {
@@ -541,9 +324,9 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
       *Err = "v7 model: bad alphabet";
       return false;
     }
-    CtxIx[size_t(C)] = int16_t(I);
-    CodeA[I] = uint8_t(A);
-    uint8_t* Q = CodeQ.data() + size_t(I) * 128;
+    M->CtxIx[size_t(C)] = int16_t(I);
+    M->CodeA[I] = uint8_t(A);
+    uint8_t* Q = M->CodeQ.data() + size_t(I) * 128;
     for (int S = 0; S < A; ++S)
       Q[S] = Br.Get(1) ? uint8_t(Br.Get(7)) : uint8_t(0);
   }
@@ -552,10 +335,223 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
     *Err = "v7 model: truncated";
     return false;
   }
+  return true;
+}
+
+bool
+BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick, layout* Ly)
+{
+  if (!BuildPlan(Dims, F64, SepAxes, NLevels, &Ly->Plan, SepBrick))
+    return false;
+  const plan_desc& D = Ly->Plan.Desc;
+  Ly->U.assign(size_t(D.NUnits), unit_geo());
+  for (const chunk_desc& Cd : Ly->Plan.Chunks)
+  {
+    const level_desc& Lv = D.Levels[Cd.Level];
+    const subband_desc& S = Ly->Plan.Subbands[size_t(Cd.Sub)];
+    for (int Bk = 0; Bk < Cd.NUnits; ++Bk)
+    {
+      unit_geo& G = Ly->U[size_t(Cd.UnitBase + Bk)];
+      const int B3[3] = { Bk % Lv.NB[0], (Bk / Lv.NB[0]) % Lv.NB[1], Bk / (Lv.NB[0] * Lv.NB[1]) };
+      G.Chunk = int(&Cd - Ly->Plan.Chunks.data());
+      G.Level = Cd.Level;
+      G.Tree = S.Tree;
+      G.Full = true;
+      for (int A = 0; A < 3; ++A)
+      {
+        G.O[A] = B3[A] * D.BrickD[A];
+        const int Valid = std::min(D.BrickD[A], Lv.D[A] - G.O[A]);
+        G.SbV[A] = Valid <= S.From[A] ? 0 : std::min(S.Dims[A], (Valid - S.From[A] + S.Strd[A] - 1) / S.Strd[A]);
+        G.Full = G.Full && G.SbV[A] == S.Dims[A];
+      }
+    }
+  }
+  /* v7 order: levels finest first, bricks x fastest (a separable Z with XY levels: columns of bricks along z, x fastest,
+  then the bricks of a column), the subbands of a brick together */
+  static const bool ColEnv = !getenv("IDX2V7_COLS") || atoi(getenv("IDX2V7_COLS")) != 0;
+  static const bool Col3Env = getenv("IDX2V7_COLS3D") && atoi(getenv("IDX2V7_COLS3D")) != 0; // (3D: off: -11% decode at 1 thread, writes lose locality)
+  Ly->ColOrder = ColEnv && ((D.SepAxes == 4 && !(D.Axes & 4)) || (Col3Env && !D.SepAxes && D.Axes == 7));
+  Ly->Ord.clear();
+  Ly->BStart.clear();
+  Ly->CStart.clear();
+  for (int L = 0; L < D.NLevels; ++L)
+  {
+    std::vector<const chunk_desc*> Cs;
+    for (const chunk_desc& Cd : Ly->Plan.Chunks)
+      if (Cd.Level == L)
+        Cs.push_back(&Cd);
+    const level_desc& Lv = D.Levels[L];
+    const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2];
+    for (int J = 0; J < NB; ++J)
+    {
+      int Bk = J, Bz = 0;
+      if (Ly->ColOrder)
+      {
+        const int NC = Lv.NB[0] * Lv.NB[1], Col = J / Lv.NB[2];
+        Bz = J % Lv.NB[2];
+        Bk = Col + NC * Bz;
+      }
+      for (size_t I = 0; I < Cs.size(); ++I)
+      {
+        Ly->Ord.push_back(Cs[I]->UnitBase + Bk);
+        Ly->BStart.push_back(I == 0);
+        Ly->CStart.push_back(I == 0 && (!Ly->ColOrder || Bz == 0));
+      }
+    }
+    for (int A = 0; A < 3; ++A)
+      Ly->St[L][A] = (D.Axes & (1 << A)) ? (1 << L) : 1;
+  }
+  if (int(Ly->Ord.size()) != D.NUnits)
+    return false;
+  /* the encoder visits bricks x fastest (neighbors share the level array's rows), whatever the stream order */
+  Ly->EncOrd.resize(Ly->Ord.size());
+  {
+    int U = 0;
+    for (int L = 0; L < D.NLevels; ++L)
+    {
+      int NSub = 0;
+      for (const chunk_desc& Cd : Ly->Plan.Chunks)
+        NSub += Cd.Level == L;
+      const level_desc& Lv = D.Levels[L];
+      const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2], NC = Lv.NB[0] * Lv.NB[1];
+      for (int Bk = 0; Bk < NB; ++Bk) // (x fastest)
+      {
+        const int J = Ly->ColOrder ? (Bk % NC) * Lv.NB[2] + Bk / NC : Bk; // (its place in the stream order)
+        for (int S = 0; S < NSub; ++S)
+          Ly->EncOrd[size_t(U + Bk * NSub + S)] = U + J * NSub + S;
+      }
+      U += NB * NSub;
+    }
+  }
+  Ly->TotPasses = D.NLevels - 1 + D.Levels[D.NLevels - 1].Passes;
+  Ly->InvLeaf.resize(Ly->Plan.Trees.size());
+  Ly->LeafR.resize(Ly->Plan.Trees.size());
+  for (size_t T = 0; T < Ly->Plan.Trees.size(); ++T)
+  {
+    const tree_desc& Td = Ly->Plan.Trees[T];
+    if (Td.NLeaves > 65536)
+      return false;
+    std::vector<uint32_t>& Inv = Ly->InvLeaf[T];
+    Inv.assign(size_t(Td.NLeaves), 0);
+    Ly->LeafR[T].assign(size_t(Td.NLeaves), 0);
+    for (int I = 0; I < Td.NLeaves; ++I)
+    {
+      const uint32_t P = Ly->Plan.LeafPos[size_t(Td.LeafPosBase + I)];
+      const int X = P & 0x3FF, Y = (P >> 10) & 0x3FF, Z = (P >> 20) & 0x3FF;
+      const int64_t R = X + Td.D[0] * (Y + int64_t(Td.D[1]) * Z);
+      Inv[size_t(R)] = uint32_t(I);
+      Ly->LeafR[T][size_t(I)] = uint16_t(R);
+    }
+  }
+  return true;
+}
+
+
+std::vector<int>
+LevelStarts(const layout& Ly)
+{
+  const int NL = Ly.Plan.Desc.NLevels, NU = Ly.Plan.Desc.NUnits;
+  std::vector<int> S(size_t(NL) + 1, NU);
+  for (int I = NU - 1; I >= 0; --I)
+    S[size_t(Ly.U[size_t(Ly.Ord[size_t(I)])].Level)] = I;
+  for (int L = NL - 1; L >= 0; --L)
+    S[size_t(L)] = std::min(S[size_t(L)], S[size_t(L) + 1]);
+  return S;
+}
+
+
+namespace
+{
+
+/* ---------------- bits ---------------- */
+
+inline uint64_t
+CyNow()
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  return __builtin_ia32_rdtsc();
+#else
+  return 0;
+#endif
+}
+
+
+inline int
+Clz32(uint32_t V)
+{
+#if defined(__GNUC__) || defined(__clang__)
+  return V ? __builtin_clz(V) : 32;
+#else
+  int N = 0;
+  while (N < 32 && !(V & 0x80000000u))
+    V <<= 1, ++N;
+  return N;
+#endif
+}
+
+inline int
+Popc32(uint32_t V)
+{
+#if defined(__GNUC__) || defined(__clang__)
+  return __builtin_popcount(V);
+#else
+  int N = 0;
+  for (; V; V &= V - 1)
+    ++N;
+  return N;
+#endif
+}
+
+inline uint64_t
+MulHi45(uint32_t X, uint64_t R)
+{
+#if defined(__SIZEOF_INT128__)
+  return uint64_t(((unsigned __int128)X * R) >> 45);
+#else
+  const uint64_t Lo = uint64_t(X) * (R & 0xFFFFFFFFu), Hi = uint64_t(X) * (R >> 32);
+  return (Hi + (Lo >> 32)) >> 13;
+#endif
+}
+
+
+struct model
+{
+  std::vector<uint16_t> F, Cum; // per key (the encoder)
+  /* (decoder) per context at E32 + context x Stride: NBk entries, one per 2^BS slots: the symbol | frequency << 7 |
+  cumulative << 20 when the 32 slots belong to one symbol, else the symbol of the first slot with frequency 0 (search
+  the cumulative table that follows: A + 2 uint16); a context without a table decodes symbol 127 (invalid) */
+  uint32_t* E32 = nullptr; // (a buffer of the decoding thread, kept across calls)
+  int BS = 5, NBk = 128, Stride = 192; // (decoder) slots per bucket 2^BS, buckets, uint32 per context table
+};
+
+/* the encoder's model from the histogram; writes it */
+void
+BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
+{
+  idx2v7::BuildModel(Hist, &M->F, &M->Cum, Out);
+}
+
+/* the decoder's tables */
+bool
+ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
+{
+  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(0, std::min(7, atoi(getenv("IDX2V7_BS")))) : 3;
+  M->BS = BsEnv;
+  M->NBk = 4096 >> BsEnv;
+  M->Stride = M->NBk + 64;
+  static thread_local std::vector<uint32_t> E32B;
+  E32B.resize(size_t(NCtx + 1) * size_t(M->Stride));
+  M->E32 = E32B.data();
+  /* the contexts' codes (sequential), then the tables (in parallel; contexts without a table decode symbol 127) */
+  static thread_local model_codes Mc;
+  if (!ParseModelCodes(Br, &Mc, Err))
+    return false;
+  if (getenv("IDX2V7_PROF"))
+    fprintf(stderr, "v7 model: %u contexts used\n", Mc.NUsed);
   const int NBk = M->NBk, BS = M->BS, Stride = M->Stride;
   uint32_t* E32 = M->E32;
-  const int16_t* CtxIxP = CtxIx.data(); // (the thread-local buffers by pointer: the pool threads have their own)
-  const uint8_t *CodeQP = CodeQ.data(), *CodeAP = CodeA.data();
+  const int16_t* CtxIxP = Mc.CtxIx.data(); // (the thread-local buffers by pointer: the pool threads have their own)
+  const uint8_t *CodeQP = Mc.CodeQ.data(), *CodeAP = Mc.CodeA.data();
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 32) if (NT > 1)
   for (int C = 0; C <= NCtx; ++C)
   {
@@ -719,156 +715,6 @@ SignKeep(double V, uint32_t Neg, uint32_t Keep)
 
 /* ---------------- layout ---------------- */
 
-struct unit_geo
-{
-  int Chunk, Level, Tree;
-  int O[3];   // origin of the brick in the level array
-  int SbV[3]; // valid extent of the subband grid
-  bool Full;
-};
-
-struct layout
-{
-  host_plan Plan;
-  std::vector<unit_geo> U;                    // by plan unit
-  std::vector<int> Ord;                       // v7 order -> plan unit
-  std::vector<uint8_t> BStart;                // per v7 unit: it starts a brick (its level's first subband)
-  std::vector<uint8_t> CStart;                // per v7 unit: it starts a column of bricks (ColOrder), else = BStart
-  std::vector<int> EncOrd;                    // the encoder's visiting order of the v7 units (bricks x fastest)
-  bool ColOrder = false;                      // separable Z, XY levels: the bricks of a level column by column
-                                              // (the decoder lifts a column's Z in cache)
-  std::vector<std::vector<uint32_t>> InvLeaf; // per tree: raster (x fastest over the tree dims) -> leaf
-  std::vector<std::vector<uint16_t>> LeafR;   // per tree: leaf -> raster
-  int St[MaxLevels][3];                       // per level: the stride of a level coordinate in the full array
-  int TotPasses = 0;
-};
-
-bool
-BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick, layout* Ly)
-{
-  if (!BuildPlan(Dims, F64, SepAxes, NLevels, &Ly->Plan, SepBrick))
-    return false;
-  const plan_desc& D = Ly->Plan.Desc;
-  Ly->U.assign(size_t(D.NUnits), unit_geo());
-  for (const chunk_desc& Cd : Ly->Plan.Chunks)
-  {
-    const level_desc& Lv = D.Levels[Cd.Level];
-    const subband_desc& S = Ly->Plan.Subbands[size_t(Cd.Sub)];
-    for (int Bk = 0; Bk < Cd.NUnits; ++Bk)
-    {
-      unit_geo& G = Ly->U[size_t(Cd.UnitBase + Bk)];
-      const int B3[3] = { Bk % Lv.NB[0], (Bk / Lv.NB[0]) % Lv.NB[1], Bk / (Lv.NB[0] * Lv.NB[1]) };
-      G.Chunk = int(&Cd - Ly->Plan.Chunks.data());
-      G.Level = Cd.Level;
-      G.Tree = S.Tree;
-      G.Full = true;
-      for (int A = 0; A < 3; ++A)
-      {
-        G.O[A] = B3[A] * D.BrickD[A];
-        const int Valid = std::min(D.BrickD[A], Lv.D[A] - G.O[A]);
-        G.SbV[A] = Valid <= S.From[A] ? 0 : std::min(S.Dims[A], (Valid - S.From[A] + S.Strd[A] - 1) / S.Strd[A]);
-        G.Full = G.Full && G.SbV[A] == S.Dims[A];
-      }
-    }
-  }
-  /* v7 order: levels finest first, bricks x fastest (a separable Z with XY levels: columns of bricks along z, x fastest,
-  then the bricks of a column), the subbands of a brick together */
-  static const bool ColEnv = !getenv("IDX2V7_COLS") || atoi(getenv("IDX2V7_COLS")) != 0;
-  static const bool Col3Env = getenv("IDX2V7_COLS3D") && atoi(getenv("IDX2V7_COLS3D")) != 0; // (3D: off: -11% decode at 1 thread, writes lose locality)
-  Ly->ColOrder = ColEnv && ((D.SepAxes == 4 && !(D.Axes & 4)) || (Col3Env && !D.SepAxes && D.Axes == 7));
-  Ly->Ord.clear();
-  Ly->BStart.clear();
-  Ly->CStart.clear();
-  for (int L = 0; L < D.NLevels; ++L)
-  {
-    std::vector<const chunk_desc*> Cs;
-    for (const chunk_desc& Cd : Ly->Plan.Chunks)
-      if (Cd.Level == L)
-        Cs.push_back(&Cd);
-    const level_desc& Lv = D.Levels[L];
-    const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2];
-    for (int J = 0; J < NB; ++J)
-    {
-      int Bk = J, Bz = 0;
-      if (Ly->ColOrder)
-      {
-        const int NC = Lv.NB[0] * Lv.NB[1], Col = J / Lv.NB[2];
-        Bz = J % Lv.NB[2];
-        Bk = Col + NC * Bz;
-      }
-      for (size_t I = 0; I < Cs.size(); ++I)
-      {
-        Ly->Ord.push_back(Cs[I]->UnitBase + Bk);
-        Ly->BStart.push_back(I == 0);
-        Ly->CStart.push_back(I == 0 && (!Ly->ColOrder || Bz == 0));
-      }
-    }
-    for (int A = 0; A < 3; ++A)
-      Ly->St[L][A] = (D.Axes & (1 << A)) ? (1 << L) : 1;
-  }
-  if (int(Ly->Ord.size()) != D.NUnits)
-    return false;
-  /* the encoder visits bricks x fastest (neighbors share the level array's rows), whatever the stream order */
-  Ly->EncOrd.resize(Ly->Ord.size());
-  {
-    int U = 0;
-    for (int L = 0; L < D.NLevels; ++L)
-    {
-      int NSub = 0;
-      for (const chunk_desc& Cd : Ly->Plan.Chunks)
-        NSub += Cd.Level == L;
-      const level_desc& Lv = D.Levels[L];
-      const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2], NC = Lv.NB[0] * Lv.NB[1];
-      for (int Bk = 0; Bk < NB; ++Bk) // (x fastest)
-      {
-        const int J = Ly->ColOrder ? (Bk % NC) * Lv.NB[2] + Bk / NC : Bk; // (its place in the stream order)
-        for (int S = 0; S < NSub; ++S)
-          Ly->EncOrd[size_t(U + Bk * NSub + S)] = U + J * NSub + S;
-      }
-      U += NB * NSub;
-    }
-  }
-  Ly->TotPasses = D.NLevels - 1 + D.Levels[D.NLevels - 1].Passes;
-  Ly->InvLeaf.resize(Ly->Plan.Trees.size());
-  Ly->LeafR.resize(Ly->Plan.Trees.size());
-  for (size_t T = 0; T < Ly->Plan.Trees.size(); ++T)
-  {
-    const tree_desc& Td = Ly->Plan.Trees[T];
-    if (Td.NLeaves > 65536)
-      return false;
-    std::vector<uint32_t>& Inv = Ly->InvLeaf[T];
-    Inv.assign(size_t(Td.NLeaves), 0);
-    Ly->LeafR[T].assign(size_t(Td.NLeaves), 0);
-    for (int I = 0; I < Td.NLeaves; ++I)
-    {
-      const uint32_t P = Ly->Plan.LeafPos[size_t(Td.LeafPosBase + I)];
-      const int X = P & 0x3FF, Y = (P >> 10) & 0x3FF, Z = (P >> 20) & 0x3FF;
-      const int64_t R = X + Td.D[0] * (Y + int64_t(Td.D[1]) * Z);
-      Inv[size_t(R)] = uint32_t(I);
-      Ly->LeafR[T][size_t(I)] = uint16_t(R);
-    }
-  }
-  return true;
-}
-
-/* existing children of node Node (depth D): their first leaf lies in the valid extent */
-inline uint32_t
-ExistMask(const layout& Ly, const unit_geo& G, const tree_desc& T, int D, int Node)
-{
-  const int Nc = T.NChildren[D];
-  if (G.Full)
-    return (1u << Nc) - 1u;
-  const int Nl = D + 1 >= T.Height ? 1 : T.NodeLeaves[D + 1];
-  uint32_t E = 0;
-  for (int C = 0; C < Nc; ++C)
-  {
-    const uint32_t Pos = Ly.Plan.LeafPos[size_t(T.LeafPosBase + int64_t(Node * Nc + C) * Nl)];
-    if (int(Pos & 0x3FF) < G.SbV[0] && int((Pos >> 10) & 0x3FF) < G.SbV[1] && int((Pos >> 20) & 0x3FF) < G.SbV[2])
-      E |= 1u << C;
-  }
-  return E;
-}
-
 /* ---------------- scratch memory ---------------- */
 
 /* Large buffers (the encoder's working copy, the coarse level arrays) are kept across calls: a fresh allocation of
@@ -998,19 +844,6 @@ InsertLow(Real* A, const int D[3], const Real* B, const int Dn[3], int Axes, int
       for (int X = 0; X < Dn[0]; ++X)
         Dst[X * S0] = Src[X];
     }
-}
-
-/* the first v7 unit of each level (units are level-major), and the level of a v7 unit */
-inline std::vector<int>
-LevelStarts(const layout& Ly)
-{
-  const int NL = Ly.Plan.Desc.NLevels, NU = Ly.Plan.Desc.NUnits;
-  std::vector<int> S(size_t(NL) + 1, NU);
-  for (int I = NU - 1; I >= 0; --I)
-    S[size_t(Ly.U[size_t(Ly.Ord[size_t(I)])].Level)] = I;
-  for (int L = NL - 1; L >= 0; --L)
-    S[size_t(L)] = std::min(S[size_t(L)], S[size_t(L) + 1]);
-  return S;
 }
 
 /* ---------------- the encoder's units ---------------- */
@@ -1745,7 +1578,7 @@ PassGeometry(const plan_desc& D, int K, v3i* Count3, v3i* Stride3, int* DoMask)
 inline bool
 ValidHeader(const stream_header& Hd, size_t Bytes)
 {
-  return Hd.Magic == stream_header().Magic && Hd.Version == 7 && (Hd.Flags == 1 || Hd.Flags == 3) && Hd.TotalBytes <= Bytes;
+  return Hd.Magic == stream_header().Magic && Hd.Version == 7 && (Hd.Flags & 1) && !(Hd.Flags & ~7) && Hd.TotalBytes <= Bytes;
 }
 
 struct prof
@@ -2296,16 +2129,6 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
       }
     }
   }
-  /* the directory and the model */
-  std::vector<uint8_t> Model;
-  PutVar(Model, uint64_t(NW));
-  for (int W = 0; W < NW; ++W)
-  {
-    PutVar(Model, uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]));
-    PutVar(Model, Wo[size_t(W)].Words.size());
-    PutVar(Model, Wo[size_t(W)].TailBytes);
-  }
-  Model.insert(Model.end(), MBits.Data(), MBits.Data() + MBits.Bytes());
   /* the symbol segments and the payload */
   std::vector<uint64_t> SegOff(size_t(NW) + 1, 0), PayOff(size_t(NW) + 1, 0);
   std::vector<uint32_t> StateBits(static_cast<size_t>(NW), 0);
@@ -2319,6 +2142,18 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t((Sb + 31) / 32) * 4 + uint64_t((Ww.Words.size() + 1) / 2) * 4;
     PayOff[size_t(W) + 1] = PayOff[size_t(W)] + (Ww.TailBytes - std::min<uint32_t>(Ww.TailBytes, CarryBytes));
   }
+  /* the directory and the model */
+  std::vector<uint8_t> Model;
+  PutVar(Model, uint64_t(NW));
+  for (int W = 0; W < NW; ++W)
+  {
+    PutVar(Model, uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]));
+    PutVar(Model, Wo[size_t(W)].Words.size());
+    PutVar(Model, Wo[size_t(W)].TailBytes);
+    if (Hd->Flags & 4)
+      PutVar(Model, (StateBits[size_t(W)] + 31) / 32);
+  }
+  Model.insert(Model.end(), MBits.Data(), MBits.Data() + MBits.Bytes());
   Hd->TableBits = Tables.Pos;
   Hd->TableOffset = (sizeof(stream_header) + 15) / 16 * 16;
   Hd->ModelOffset = (Hd->TableOffset + (Hd->TableBits + 7) / 8 + 15) / 16 * 16;
@@ -2571,12 +2406,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     return false;
   }
   std::vector<int> WarpU(size_t(NW) + 1, 0);
-  std::vector<uint32_t> NWords(static_cast<size_t>(NW)), TailB(static_cast<size_t>(NW));
+  std::vector<uint32_t> NWords(static_cast<size_t>(NW)), TailB(static_cast<size_t>(NW)), SWords(static_cast<size_t>(NW), 0);
   for (int W = 0; W < NW; ++W)
   {
     WarpU[size_t(W) + 1] = WarpU[size_t(W)] + int(GetVar(Mr, Hd.ModelBytes, Pos));
     NWords[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
     TailB[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
+    if (Hd.Flags & 4)
+      SWords[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
   }
   if (WarpU[size_t(NW)] != NU)
   {
@@ -2605,6 +2442,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     for (int L = 0; L < NLanes; ++L)
       Sb += uint32_t(16 + ((Sg[L >> 1] >> (4 * (L & 1))) & 15));
     StateBits[size_t(W)] = Sb;
+    if ((Hd.Flags & 4) && SWords[size_t(W)] != (Sb + 31) / 32)
+    {
+      *Err = "v7 stream: bad warp directory (state words)";
+      return false;
+    }
     SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t((Sb + 31) / 32) * 4 + uint64_t((NWords[size_t(W)] + 1) / 2) * 4;
     PayOff[size_t(W) + 1] = PayOff[size_t(W)] + (TailB[size_t(W)] - std::min<uint32_t>(TailB[size_t(W)], CarryBytes));
   }
@@ -4592,7 +4434,9 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
   Hd.NChunks = D.NChunks;
   /* flags: 1, + 2: a warp's frames with its full units first (IDX2V7_FULLFIRST=0: unit order) */
   static const bool FullFirstOff = getenv("IDX2V7_FULLFIRST") && atoi(getenv("IDX2V7_FULLFIRST")) == 0;
-  Hd.Flags = FullFirstOff ? 1 : 3;
+  /* (IDX2V7_STATEWORDS=0: no state words in the directory) */
+  static const bool StateWordsOff = getenv("IDX2V7_STATEWORDS") && atoi(getenv("IDX2V7_STATEWORDS")) == 0;
+  Hd.Flags = (FullFirstOff ? 1 : 3) | (StateWordsOff ? 0 : 4);
   Hd.Reserved6[1] = SepBrick;
   return Hd.F32Transform ? CompressT<float>(In, Dims, F64Input, O, Ly, &Hd, Out, Err)
                          : CompressT<double>(In, Dims, F64Input, O, Ly, &Hd, Out, Err);
