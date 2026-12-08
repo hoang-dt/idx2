@@ -1095,9 +1095,24 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
   __m256i OrV = Zero;
   uint32_t BigM = 0;
   const uint64_t CyA = CyNow();
+  /* (rows of the unit's next plane prefetched while this plane is quantized: the rows sit at large strides, the
+  hardware prefetchers do not follow; IDX2V7_ENCPF=0: off) */
+  static const int EncPf = getenv("IDX2V7_ENCPF") ? atoi(getenv("IDX2V7_ENCPF")) : 1;
   for (int Z = 0; Z < 16; ++Z)
   {
     const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
+    if (EncPf && Z + EncPf < 16)
+    {
+      const int Pzn = Pz + EncPf * S.Strd[2];
+      for (int Y = 0; Y < 16; ++Y)
+      {
+        const char* Rn = (const char*)(A + (int64_t(Pzn) * N[1] + G.O[1] + S.From[1] + Y * S.Strd[1]) * N[0] + Px0);
+        _mm_prefetch(Rn, _MM_HINT_T0);
+        _mm_prefetch(Rn + 63, _MM_HINT_T0);
+        if (Sx != 1)
+          _mm_prefetch(Rn + 127, _MM_HINT_T0);
+      }
+    }
     for (int Y = 0; Y < 16; ++Y)
     {
       const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
@@ -1921,6 +1936,11 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   std::vector<uint32_t> FC(Mo.F.size());
   for (size_t K = 0; K < FC.size(); ++K)
     FC[K] = uint32_t(Mo.F[K]) | (uint32_t(Mo.Cum[K]) << 16);
+  /* 1 / F in double (F <= 4096; [4096]: the no-symbol step) for the vector encoder's quotients */
+  std::vector<double> RcpD((size_t(1) << RansQ) + 1, 0.0);
+  for (size_t F = 1; F < RcpD.size(); ++F)
+    RcpD[F] = 1.0 / double(F);
+  static const bool RcpEnc = !getenv("IDX2V7_RCPENC") || atoi(getenv("IDX2V7_RCPENC")) != 0;
   static const bool VecEnc = !getenv("IDX2V7_VECENC") || atoi(getenv("IDX2V7_VECENC")) != 0;
   /* the warps: ranges of units of about equal decoding work (symbols + coefficients / 4) */
   std::vector<uint64_t> Cost(size_t(NU) + 1, 0);
@@ -1985,6 +2005,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     static thread_local std::vector<std::vector<wfr>> Dl(MaxDepth7);
     static thread_local std::vector<uint16_t> Rev;
     static thread_local std::vector<uint32_t> SoaT;
+    static thread_local std::vector<double> SoaR;
 #pragma omp for schedule(dynamic, 1)
     for (int W = 0; W < NW; ++W)
     {
@@ -2049,17 +2070,22 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
         (no symbol: 4096, a step that changes nothing); (2) the 4 x 8 lanes in AVX2: renormalization (x >= F << 20; the
         words of a vector in descending lane order), x + floor(x / F) (4096 - F) + cumulative (the quotient by a double
         division: x / F < 2^20 with a fraction <= 1 - 2^-12, so its rounding never reaches the next integer) */
-        constexpr int SCh = 128;
+        constexpr int SCh = 64;
         if (SoaT.size() < size_t(SCh) * NLanes)
           SoaT.resize(size_t(SCh) * NLanes);
+        if (SoaR.size() < size_t(SCh) * NLanes)
+          SoaR.resize(size_t(SCh) * NLanes);
         uint32_t* FcB = SoaT.data();
+        double* RcB = SoaR.data(); // (1 / F per lane: the quotient floor(x / F) = floor((x + 1/2) / F) by a product, exact:
+        // x / F < 2^20 is k / F from an integer (k < F), x + 1/2 keeps it 1 / (2 F) >= 2^-13 away, the error is ~2^-32)
+        const double* RcpP = RcpD.data();
         __m256i Xv[4];
         for (int V = 0; V < 4; ++V)
           Xv[V] = _mm256_loadu_si256((const __m256i*)(X + 8 * V));
         int NSt = 0;
         const __m256i Sgn = _mm256_set1_epi32(int(0x80000000u)), K16 = _mm256_set1_epi32(0xFFFF),
                       KQ = _mm256_set1_epi32(1 << RansQ), One = _mm256_set1_epi32(1);
-        const __m256d Two31 = _mm256_set1_pd(2147483648.0);
+        const __m256d Two31 = _mm256_set1_pd(2147483648.0), Two31h = _mm256_set1_pd(2147483648.5);
         auto Flush = [&]() {
           for (int St = 0; St < NSt; ++St)
           {
@@ -2079,11 +2105,23 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
               NRw += size_t(__builtin_popcount(M));
               Xx = _mm256_blendv_epi8(Xx, _mm256_srli_epi32(Xx, 16), Gt);
               const __m256i Sx = _mm256_xor_si256(Xx, Sgn);
-              const __m256d Xl = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(Sx)), Two31);
-              const __m256d Xh = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(Sx, 1)), Two31);
-              const __m128i Ql = _mm256_cvttpd_epi32(_mm256_div_pd(Xl, _mm256_cvtepi32_pd(_mm256_castsi256_si128(Fq))));
-              const __m128i Qh = _mm256_cvttpd_epi32(_mm256_div_pd(Xh, _mm256_cvtepi32_pd(_mm256_extracti128_si256(Fq, 1))));
-              const __m256i Q = _mm256_set_m128i(Qh, Ql);
+              __m256i Q;
+              if (RcpEnc)
+              {
+                const __m256d Xl = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(Sx)), Two31h);
+                const __m256d Xh = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(Sx, 1)), Two31h);
+                const __m128i Ql = _mm256_cvttpd_epi32(_mm256_mul_pd(Xl, _mm256_loadu_pd(RcB + O + 8 * V)));
+                const __m128i Qh = _mm256_cvttpd_epi32(_mm256_mul_pd(Xh, _mm256_loadu_pd(RcB + O + 8 * V + 4)));
+                Q = _mm256_set_m128i(Qh, Ql);
+              }
+              else
+              {
+                const __m256d Xl = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(Sx)), Two31);
+                const __m256d Xh = _mm256_add_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(Sx, 1)), Two31);
+                const __m128i Ql = _mm256_cvttpd_epi32(_mm256_div_pd(Xl, _mm256_cvtepi32_pd(_mm256_castsi256_si128(Fq))));
+                const __m128i Qh = _mm256_cvttpd_epi32(_mm256_div_pd(Xh, _mm256_cvtepi32_pd(_mm256_extracti128_si256(Fq, 1))));
+                Q = _mm256_set_m128i(Qh, Ql);
+              }
               Xx = _mm256_add_epi32(_mm256_add_epi32(Xx, _mm256_mullo_epi32(Q, _mm256_sub_epi32(KQ, Fq))),
                                     _mm256_srli_epi32(Fc, 16));
               Xv[V] = Xx;
@@ -2110,14 +2148,21 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
             for (int C = 31 - Clz32(AllEx | 1u); C >= 0; --C)
             {
               uint32_t* Fo = FcB + size_t(NSt) * NLanes;
+              double* Ro = RcB + size_t(NSt) * NLanes;
               if (Full)
                 for (int L = 0; L < NLanes; ++L)
-                  Fo[L] = FC[Kl[L][C]];
+                {
+                  const uint32_t Fc = FC[Kl[L][C]];
+                  Fo[L] = Fc;
+                  Ro[L] = RcpP[Fc & 0xFFFFu];
+                }
               else
                 for (int L = 0; L < NLanes; ++L)
                 {
                   const uint32_t Ex = L < NLn ? F[L].Ex : 0u;
-                  Fo[L] = ((Ex >> C) & 1u) ? FC[Kl[L][Popc32(Ex & ((1u << C) - 1u))]] : (1u << RansQ);
+                  const uint32_t Fc = ((Ex >> C) & 1u) ? FC[Kl[L][Popc32(Ex & ((1u << C) - 1u))]] : (1u << RansQ);
+                  Fo[L] = Fc;
+                  Ro[L] = RcpP[Fc & 0xFFFFu];
                 }
               if (++NSt == SCh)
                 Flush();
