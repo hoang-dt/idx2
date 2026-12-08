@@ -7,7 +7,7 @@ data); the coding of the units is new, built for fast CPU encoding and decoding:
 - symbol set T: every existing child of a significant node gets one symbol, so a node (frame) always takes one step
   per child; contexts depend on the frame and on the previous siblings only.
 
-Stream (idx2Stream.h header, Version 7, Flags 1):
+Stream (idx2Stream.h header, Version 7, Flags 1 or 3; bit 1: a warp's frames with its full units first):
 - TableOffset (TableBits): the unit exponents E (bits of the largest quantized magnitude, 0 = an empty unit) in v7
   order: a binary interpolative code (BIC) of the bit lengths of the segments of 64 units, then per segment the BIC
   of E + 1.
@@ -1730,7 +1730,7 @@ PassGeometry(const plan_desc& D, int K, v3i* Count3, v3i* Stride3, int* DoMask)
 inline bool
 ValidHeader(const stream_header& Hd, size_t Bytes)
 {
-  return Hd.Magic == stream_header().Magic && Hd.Version == 7 && Hd.Flags == 1 && Hd.TotalBytes <= Bytes;
+  return Hd.Magic == stream_header().Magic && Hd.Version == 7 && (Hd.Flags == 1 || Hd.Flags == 3) && Hd.TotalBytes <= Bytes;
 }
 
 struct prof
@@ -2080,11 +2080,15 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
         L.clear();
       int ND = 0;
       size_t NSy = 0;
+      const bool FullFirst = (Hd->Flags & 2) != 0;
+      for (int Pass = FullFirst ? 0 : 1; Pass < 2; ++Pass)
       for (int U = U0; U < U1; ++U)
       {
         const unit_out& Uu = Uo[size_t(U)];
         if (!Uu.E || !Uu.NFx)
           continue;
+        if (FullFirst && Ly.U[size_t(Ly.Ord[size_t(U)])].Full != (Pass == 0))
+          continue; // (pass 0: the full units, pass 1: the others)
         const uint16_t* K = ArP[Uu.Tid]->Keys.data() + Uu.KeyOff;
         const uint8_t* Fxp = ArP[Uu.Tid]->Fx.data() + Uu.FxOff;
         size_t F = 0;
@@ -2912,9 +2916,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       Ui.resize(size_t(NWu));
       uint32_t LeafN = 0;
       FA.clear();
-      /* WUni: every non-empty unit full, of one tree (then every round is uniform: no per-round scan) */
+      /* WUni: every non-empty unit full, of one tree (then every round is uniform: no per-round scan). FullFirst
+      streams: the frames of the full units first (roots, then by depth their children), NFullD of them at the depth:
+      the rounds within them are uniform when the full units share one tree */
       bool WUni = true;
       const tree_desc* WTree = nullptr;
+      const tree_desc* FTree = nullptr;
+      bool FUni = true;
+      const bool FullFirst = (Hd.Flags & 2) != 0;
       for (int U = 0; U < NWu; ++U)
       {
         uinfo& I = Ui[size_t(U)];
@@ -2925,14 +2934,31 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         if (Exps[size_t(U0 + U)] && I.T->Height >= 1)
         {
           LeafN += uint32_t(I.T->NLeaves);
-          FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
+          if (!FullFirst || I.G->Full)
+            FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
           if (!WTree)
             WTree = I.T;
           WUni = WUni && I.T == WTree && I.G->Full;
+          if (I.G->Full)
+          {
+            if (!FTree)
+              FTree = I.T;
+            FUni = FUni && I.T == FTree;
+          }
         }
       }
+      size_t NFullD = FullFirst && FUni ? FA.size() : 0; // (the leading frames of the depth from full units)
+      if (FullFirst)
+        for (int U = 0; U < NWu; ++U)
+        {
+          const uinfo& I = Ui[size_t(U)];
+          if (Exps[size_t(U0 + U)] && I.T->Height >= 1 && !I.G->Full)
+            FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
+        }
       static const bool UniOff = getenv("IDX2V7_WUNI") && atoi(getenv("IDX2V7_WUNI")) == 0;
       WUni = WUni && !UniOff;
+      if (UniOff)
+        NFullD = 0;
       LeafB.resize(size_t(LeafN) + 8);
       memset(LeafB.data(), 0xFF, LeafB.size());
       const uint32_t* E32 = Mo.E32;
@@ -2967,14 +2993,17 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       for (int Dp = 0; !FA.empty() && !WBad; ++Dp)
       {
         FB.resize(FA.size() * 8 + NLanes);
-        size_t NB = 0;
+        size_t NB = 0, NFullN = 0;
         for (size_t R = 0; R < FA.size() && !WBad; R += NLanes)
         {
           const int NLn = int(std::min<size_t>(NLanes, FA.size() - R));
+          const bool RUni = WUni || R + size_t(NLn) <= NFullD; // (every lane: a full unit of the one tree)
           const dframe* Fr = FA.data() + R;
           const uinfo& I0 = Ui[size_t(Fr[0].U)];
           bool Uni = true, AllFull = I0.G->Full; // (Uni: every lane's unit has the same tree)
-          for (int L = 1; L < NLn && Uni && !WUni; ++L)
+          if (RUni)
+            AllFull = true;
+          for (int L = 1; L < NLn && Uni && !RUni; ++L)
           {
             const uinfo& I = Ui[size_t(Fr[L].U)];
             Uni = I.T == I0.T;
@@ -2996,7 +3025,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             alignas(32) uint32_t CbV[NLanes], PsV[NLanes], StV[NLanes], CnV[NLanes], ExV[NLanes];
             alignas(32) int32_t PcV[8][NLanes];
             const uint32_t FullEx = (1u << Nc) - 1u;
-            if (WUni && NLn == NLanes)
+            if (RUni && NLn == NLanes)
             { /* every lane: a full frame of the warp's tree */
               const uint32_t StF = (FullEx & (FullEx - 1u)) == 0 ? 1u : 0u;
               for (int L = 0; L < NLanes; ++L)
@@ -3041,7 +3070,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                           K40 = _mm256_set1_epi32(0x40);
             __m256i Bad8 = Zero;
             bool Lean = Leaf && Nc == 8 && NLn == NLanes && !LeanOff; // (every lane: a full frame of 8 leaves)
-            for (int L = 0; L < NLanes && Lean && !WUni; ++L)
+            for (int L = 0; L < NLanes && Lean && !RUni; ++L)
               Lean = ExV[L] == 0xFFu;
             if (Lean)
             { /* full leaf frames: no inactive lanes, the last child known by the step */
@@ -3309,12 +3338,16 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               }
             else
               for (int L = 0; L < NLn; ++L)
+              {
                 for (int C = 0; C < Nc; ++C)
                 {
                   const int32_t Pc = PcV[C][L];
                   FB[NB] = { Fr[L].U, Fr[L].Node * Nc + C, Pc };
                   NB += Pc >= 0;
                 }
+                if (R + size_t(L) + 1 == NFullD)
+                  NFullN = NB;
+              }
             (Leaf ? CyLeaf : CyInner) += CyP() - CyR;
             (Leaf ? NLeafS : NInnerS) += uint64_t(NLn) * uint64_t(Nc);
             continue;
@@ -3387,19 +3420,21 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           if (AnyInner)
             for (int L = 0; L < NLn; ++L)
             {
-              if (Lf[L])
-                continue;
-              for (int C = 0; C < Nc[L]; ++C)
-              {
-                FB[NB] = { Fr[L].U, Fr[L].Node * Nc[L] + C, Pk[L][C] };
-                NB += Pk[L][C] >= 0;
-              }
+              if (!Lf[L])
+                for (int C = 0; C < Nc[L]; ++C)
+                {
+                  FB[NB] = { Fr[L].U, Fr[L].Node * Nc[L] + C, Pk[L][C] };
+                  NB += Pk[L][C] >= 0;
+                }
+              if (R + size_t(L) + 1 == NFullD)
+                NFullN = NB;
             }
           CyGen += CyP() - CyR;
           NGenS += uint64_t(NLn) * 8;
         }
         FB.resize(NB);
         std::swap(FA, FB);
+        NFullD = NFullN;
       }
       if (WBad || Ptr > NWd)
       {
@@ -4371,7 +4406,9 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
   Hd.Tolerance = Tolerance;
   Hd.NUnits = D.NUnits;
   Hd.NChunks = D.NChunks;
-  Hd.Flags = 1;
+  /* flags: 1, + 2: a warp's frames with its full units first (IDX2V7_FULLFIRST=0: unit order) */
+  static const bool FullFirstOff = getenv("IDX2V7_FULLFIRST") && atoi(getenv("IDX2V7_FULLFIRST")) == 0;
+  Hd.Flags = FullFirstOff ? 1 : 3;
   Hd.Reserved6[1] = SepBrick;
   return Hd.F32Transform ? CompressT<float>(In, Dims, F64Input, O, Ly, &Hd, Out, Err)
                          : CompressT<double>(In, Dims, F64Input, O, Ly, &Hd, Out, Err);
