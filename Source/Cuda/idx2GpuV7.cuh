@@ -1338,7 +1338,8 @@ RansEnc7Body(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const l
     return;
   const int U0 = WarpU[Wp], U1 = WarpU[Wp + 1];
   const int64_t WS = int64_t(CostPre[U0]) + 2 * int64_t(Wp), WEnd = int64_t(CostPre[U1]) + 2 * int64_t(Wp) + 2;
-  uint16_t* const WB = Words + WS; // (the warp's region)
+  uint16_t* WB = Words + WS; // (the warp's region)
+  asm volatile("" : "+l"(WB)); // (opaque: a register base, each store's address one wide multiply-add of the index)
   uint32_t Wi = uint32_t(WEnd - WS);
   uint32_t X = 0x80000000u | GetRun(Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
   /* lane d: depth d's records of the warp */

@@ -60,7 +60,13 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
         atomics were not the cost). Kept: on sparse data the big units as 64-node chunks of a depth (each chunk's
         first record by ballots over the nodes before it), chunks first, the other units in plan order: Miranda
         27.6 -> 21.6, Nyx 45.3 -> 33.9, Scale 54.7 -> 47.6, Hurricane 40.3 -> 28.3 us; 1e-4 / 1e-6 +0..2.3%.
-  - [ ] G4o. K7Order + GS7 scan (13 us on S at 1e-2); K7Model1 (FP64 log2, 7 us); K7Tail (7.5 us).
+  - [x] G4o. K7Model1 codes in float (double only within 1e-3 of a rounding boundary: identical codes): 7.3 -> 3.5
+        us; K7Model2's zeroing of the model words moved to K7Cand: 5.3 -> 3.0 us; the model bits copied by
+        KGather7's blocks: K7Tail 7.6 -> 6.4 us (beb40a7). Coding phase at Miranda 1e-2: v7 102-111 us, v6 117-150.
+  - [ ] G4p. K7Order + GS7 scan (~10 us on S at 1e-2: 3 kernels + 2 cub init kernels).
+  - [~] G4q. KRecon<Real, true>: the leaf-index (InvLeaf) loads before the block barrier (beside W's load).
+  - [ ] G4r. Decoder host parse (~35 us of codes, overlapped with KTopTableDec / KSegTablesDec7; under CPU load it
+        can delay the table upload): a device-side model parse.
   - [ ] G4f. KRecon / transforms: shared with v6 (no gap).
 - [x] G5. Sizes: 7200 lane steps per warp: 1e-2 +1.0..1.8% vs v6 (3600: up to +6.4%).
 

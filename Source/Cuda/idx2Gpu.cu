@@ -2979,6 +2979,26 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
   {
     uint4 W = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
     uint32_t Ok = 0; // leaves whose ancestors are all significant (the planes below an insignificant node are not written)
+    uint32_t Ir[LPT / 2]; // (V7: this thread's raster positions' leaf indices, loaded first: their latency beside W's)
+    if (V7)
+    {
+      const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
+      if (Tid * LPT + 16 <= NLeaves)
+      {
+        const uint4 A0 = __ldg((const uint4*)(Inv + Tid * LPT)), A1 = __ldg((const uint4*)(Inv + Tid * LPT + 8));
+        Ir[0] = A0.x; Ir[1] = A0.y; Ir[2] = A0.z; Ir[3] = A0.w;
+        Ir[4] = A1.x; Ir[5] = A1.y; Ir[6] = A1.z; Ir[7] = A1.w;
+      }
+      else
+      {
+#pragma unroll
+        for (int K = 0; K < LPT / 2; ++K)
+        {
+          const int R = Tid * LPT + 2 * K;
+          Ir[K] = (R < NLeaves ? uint32_t(__ldg(&Inv[R])) : 0u) | (R + 1 < NLeaves ? uint32_t(__ldg(&Inv[R + 1])) << 16 : 0u);
+        }
+      }
+    }
     if (Tid * LPT < NLeaves)
     {
       const chunk_desc& Cd = Tb.Chunks[G.Chunk];
@@ -3008,23 +3028,6 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
             Ls[Tid * LPT + K] = uint8_t(Ws[K >> 2] >> (8 * (K & 3)));
       }
       __syncthreads();
-      const uint16_t* Inv = Tb.InvLeaf + T.InvBase;
-      uint32_t Ir[LPT / 2];
-      if (Tid * LPT + 16 <= NLeaves)
-      {
-        const uint4 A0 = __ldg((const uint4*)(Inv + Tid * LPT)), A1 = __ldg((const uint4*)(Inv + Tid * LPT + 8));
-        Ir[0] = A0.x; Ir[1] = A0.y; Ir[2] = A0.z; Ir[3] = A0.w;
-        Ir[4] = A1.x; Ir[5] = A1.y; Ir[6] = A1.z; Ir[7] = A1.w;
-      }
-      else
-      {
-#pragma unroll
-        for (int K = 0; K < LPT / 2; ++K)
-        {
-          const int R = Tid * LPT + 2 * K;
-          Ir[K] = (R < NLeaves ? uint32_t(__ldg(&Inv[R])) : 0u) | (R + 1 < NLeaves ? uint32_t(__ldg(&Inv[R + 1])) << 16 : 0u);
-        }
-      }
 #pragma unroll
       for (int K = 0; K < LPT; ++K)
       {
