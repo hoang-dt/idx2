@@ -2520,6 +2520,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
 #if defined(__AVX2__)
           static const bool NoVec = getenv("IDX2V7_NOVEC") && atoi(getenv("IDX2V7_NOVEC")) != 0;
           static const bool LeanOff = getenv("IDX2V7_LEAN") && atoi(getenv("IDX2V7_LEAN")) == 0;
+          (void)LeanOff;
           if (Uni && !NoVec)
           { /* every lane: a unit of the same tree (the common case): 4 x 8 lanes in AVX2 registers; a step issues the
             gathers of its 4 vectors first (their latencies overlap), then the renormalizations in lane order, then the
@@ -2946,6 +2947,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
                       KFF = _mm256_set1_epi32(0xFF);
         const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f);
+        static const bool Rows16Off = getenv("IDX2V7_ROWS16") && atoi(getenv("IDX2V7_ROWS16")) == 0;
         for (int Ub = 0; Ub < NWu; Ub += NSubL)
         {
           const unit_geo& Gb = *Ui[size_t(Ub)].G;
@@ -2987,6 +2989,54 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             for (int Xx = 0; Xx < Nx; ++Xx)
               Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
             const bool Vec = (Nx & 7) == 0;
+            if (Nx == 16 && T.D[0] == 16 && E <= 31 && !Rows16Off)
+            { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
+              const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
+              const __m256i K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32), KM1 = _mm256_set1_epi32(-1);
+              auto Vals8 = [&](const uint8_t* L8, __m256 Wv) -> __m256 {
+                const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
+                const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), KM1);
+                const __m256i Pl = _mm256_and_si256(Bb, K31);
+                const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
+                const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One); // (set only with Jr)
+                const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
+                __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+                Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+                Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+                const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+                const uint8_t* Wb = Tp + (Pr >> 3);
+                const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+                const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+                __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
+                                              _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
+                Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+                Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+                /* the magnitude: (2 + r) << Pl >> 1 (Pl = 0: 1), then the bits below r */
+                const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
+                                                   _mm256_srli_epi32(Val, 1));
+                const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
+                return _mm256_castsi256_ps(_mm256_and_si256(
+                  _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+              };
+              const uint8_t* Lb = LeafB.data() + I.LeafOff;
+              for (int Z = 0; Z < G.SbV[2]; ++Z)
+              {
+                const Real Wz = RWz[G.O[2] + S.From[2] + Z * S.Strd[2]];
+                const Real* Wyp = RWy + G.O[1] + S.From[1];
+                float* Row = B + int64_t(Z) * SB1 * SB0;
+                const uint8_t* Lz = Lb + size_t(Z) * T.D[1] * 16;
+                for (int Y = 0; Y < G.SbV[1]; ++Y, Row += SB0, Lz += 16)
+                {
+                  const __m256 FyzV = _mm256_set1_ps(float(Wyp[Y * S.Strd[1]] * Wz));
+                  const __m256 A0 = Vals8(Lz, _mm256_mul_ps(Wx0, FyzV));
+                  const __m256 A1 = Vals8(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
+                  _mm256_storeu_ps(Row, A0);
+                  _mm256_storeu_ps(Row + 8, A1);
+                }
+              }
+              NRowVec += uint64_t(G.SbV[1]) * G.SbV[2];
+              continue;
+            }
             for (int Z = 0; Z < G.SbV[2]; ++Z)
             {
               const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
