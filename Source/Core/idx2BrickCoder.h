@@ -71,6 +71,12 @@ GetLiftThreads();
 void
 SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses);
 
+/* The same in one sweep (all passes per tile of lines; the same results). Forward may read its input from Src
+(float32 or float64, minus Center); inverse adds AddC to every sample it writes. */
+void
+SeparableLiftSweep(bool Forward, volume* Vol, int Axis, int NPasses, const void* Src = nullptr, bool SrcF64 = false,
+                   f64 Center = 0, f64 AddC = 0);
+
 
 /* Number of valid coefficients of a subband (grid) given the valid extent of the brick */
 idx2_Inline v3i

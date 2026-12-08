@@ -414,7 +414,7 @@ LiftPlaneX(bool Forward, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
 }
 
 
-static constexpr int ZChunkBytes_ = 32768; // rows of a plane lifted together along Z
+static const int ZChunkBytes_ = getenv("IDX2_ZCHUNK") ? atoi(getenv("IDX2_ZCHUNK")) : 32768; // rows lifted together along Z
 
 
 /* Lines along Y of one Z plane of the lattice, vector over X (tiles of X keep the working set in
@@ -993,6 +993,139 @@ LiftDeinterleave(bool Forward, Real* R, const v3i& D3, const v3i& E3, int A)
   }
 }
 
+
+/* SeparableLift in one sweep: every pass of a tile of lines in a buffer (one read and one write of the volume
+instead of one per pass; the same arithmetic). Forward may read its input from Src (float or double, minus Center:
+the copy into the working array fused in); inverse adds AddC to every sample it writes. */
+template <typename Real> static void
+SeparableLiftSweepT(bool Forward, volume* Vol, int Axis, int NPasses, const void* Src, bool SrcF64, f64 Center,
+                    f64 AddC)
+{
+  const v3i D3 = Dims(*Vol);
+  Real* R = (Real*)Vol->Buffer.Data;
+  const int N0 = D3[Axis];
+  int Nk[32], NP = 0;
+  for (int K = 0, N = N0; K < NPasses && N >= 2; ++K, N = (N + 1) / 2)
+    Nk[NP++] = N;
+  const Real Cr = Real(Center), Ar = Real(AddC);
+  auto Load = [&](i64 Idx, Real* Dst, int Na) { // (Na samples from Idx: the array, or the source minus the center)
+    if (Forward && Src)
+    {
+      if (SrcF64)
+        for (int A = 0; A < Na; ++A)
+          Dst[A] = Real(((const f64*)Src)[Idx + A]) - Cr;
+      else
+        for (int A = 0; A < Na; ++A)
+          Dst[A] = Real(((const f32*)Src)[Idx + A]) - Cr;
+    }
+    else
+      memcpy(Dst, R + Idx, size_t(Na) * sizeof(Real));
+  };
+  auto Store = [&](i64 Idx, const Real* S, int Na) {
+    if (!Forward && AddC != 0)
+      for (int A = 0; A < Na; ++A)
+        R[Idx + A] = S[A] + Ar;
+    else
+      memcpy(R + Idx, S, size_t(Na) * sizeof(Real));
+  };
+  if (Axis == 0)
+  { // contiguous lines
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && D3.Z > 1)
+    for (int Z = 0; Z < D3.Z; ++Z)
+    {
+      static thread_local std::vector<Real> BufA, BufB;
+      if (i64(BufA.size()) < i64(N0))
+      {
+        BufA.resize(N0);
+        BufB.resize(N0);
+      }
+      Real* B = BufA.data();
+      Real* T = BufB.data();
+      for (int Y = 0; Y < D3.Y; ++Y)
+      {
+        const i64 Ix = (i64(Z) * D3.Y + Y) * D3.X;
+        Load(Ix, B, N0);
+        if (Forward)
+          for (int K = 0; K < NP; ++K)
+          {
+            const int N = Nk[K], NE = (N + 1) / 2;
+            for (int I = 0; I < N; ++I)
+              T[(I & 1) ? NE + I / 2 : I / 2] = B[I];
+            LiftEO(true, T, T + NE, N);
+            memcpy(B, T, size_t(N) * sizeof(Real));
+          }
+        else
+          for (int K = NP - 1; K >= 0; --K)
+          {
+            const int N = Nk[K], NE = (N + 1) / 2;
+            LiftEO(false, B, B + NE, N);
+            for (int I = 0; I < N; ++I)
+              T[I] = (I & 1) ? B[NE + I / 2] : B[I / 2];
+            memcpy(B, T, size_t(N) * sizeof(Real));
+          }
+        Store(Ix, B, N0);
+      }
+    }
+    return;
+  }
+  const i64 St = Axis == 1 ? i64(D3.X) : i64(D3.X) * D3.Y;  // between samples of a line
+  const i64 So = Axis == 1 ? i64(D3.X) * D3.Y : i64(D3.X); // along the outer axis
+  const int NOut = Axis == 1 ? D3.Z : D3.Y;
+  int Tile = int(Min(i64(256), Max(i64(16), (i64(128) << 10) / (i64(N0) * i64(sizeof(Real))))));
+  Tile &= ~7;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && NOut > 1)
+  for (int Ou = 0; Ou < NOut; ++Ou)
+  {
+    static thread_local std::vector<Real> BufA, BufB;
+    if (i64(BufA.size()) < i64(N0) * Tile)
+    {
+      BufA.resize(i64(N0) * Tile);
+      BufB.resize(i64(N0) * Tile);
+    }
+    Real* B = BufA.data();
+    Real* T = BufB.data();
+    for (int X0 = 0; X0 < D3.X; X0 += Tile)
+    {
+      const int Na = Min(Tile, D3.X - X0);
+      const i64 L0 = i64(Ou) * So + X0;
+      for (int J = 0; J < N0; ++J)
+        Load(L0 + J * St, B + i64(J) * Tile, Na);
+      if (Forward)
+        for (int K = 0; K < NP; ++K)
+        {
+          const int N = Nk[K], NE = (N + 1) / 2;
+          for (int I = 0; I < N; ++I)
+            memcpy(T + i64((I & 1) ? NE + I / 2 : I / 2) * Tile, B + i64(I) * Tile, size_t(Na) * sizeof(Real));
+          LiftEOLanes(true, T, T + i64(NE) * Tile, N, Na, Tile);
+          for (int J = 0; J < N; ++J)
+            memcpy(B + i64(J) * Tile, T + i64(J) * Tile, size_t(Na) * sizeof(Real));
+        }
+      else
+        for (int K = NP - 1; K >= 0; --K)
+        {
+          const int N = Nk[K], NE = (N + 1) / 2;
+          LiftEOLanes(false, B, B + i64(NE) * Tile, N, Na, Tile);
+          for (int I = 0; I < N; ++I)
+            memcpy(T + i64(I) * Tile, B + i64((I & 1) ? NE + I / 2 : I / 2) * Tile, size_t(Na) * sizeof(Real));
+          for (int J = 0; J < N; ++J)
+            memcpy(B + i64(J) * Tile, T + i64(J) * Tile, size_t(Na) * sizeof(Real));
+        }
+      for (int J = 0; J < N0; ++J)
+        Store(L0 + J * St, B + i64(J) * Tile, Na);
+    }
+  }
+}
+
+
+void
+SeparableLiftSweep(bool Forward, volume* Vol, int Axis, int NPasses, const void* Src, bool SrcF64, f64 Center, f64 AddC)
+{
+  idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
+  if (Vol->Type == dtype::float32)
+    SeparableLiftSweepT<f32>(Forward, Vol, Axis, NPasses, Src, SrcF64, Center, AddC);
+  else
+    SeparableLiftSweepT<f64>(Forward, Vol, Axis, NPasses, Src, SrcF64, Center, AddC);
+}
 
 
 /* Multi-level 1D lifting along one axis of a whole volume, with the result in Mallat order along that

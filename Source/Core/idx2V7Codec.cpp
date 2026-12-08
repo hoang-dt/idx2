@@ -917,6 +917,262 @@ Pack8(__m256i V)
 }
 #endif
 
+#if defined(__AVX2__)
+/* The encoder's fast path: a full unit of 16 x 16 x 16 (the tree of 4 levels of 8 children, leaves in Morton order,
+x fastest), float level array, subband stride 1 or 2 along x. Planes in raster order with SIMD maxima per level
+(a node's children are 2 x 2 x 2 at doubled coordinates), frames with their coordinates, the 8 symbols of a frame
+in 16-bit SSE lanes (keys: the contexts of a (child height, plane class) are consecutive, with equal alphabets).
+Returns false (nothing written) if a value needs 32 bits: the generic path takes the unit. */
+inline uint64_t
+Pairs4(const int8_t* P, int G, int R0)
+{ // the 8 bytes of the 2 x 2 x 2 block at raster R0 of a grid of side G (child c = cx + 2 cy + 4 cz at byte c)
+  uint16_t A, B, C, D;
+  memcpy(&A, P + R0, 2);
+  memcpy(&B, P + R0 + G, 2);
+  memcpy(&C, P + R0 + G * G, 2);
+  memcpy(&D, P + R0 + G + G * G, 2);
+  return uint64_t(A) | (uint64_t(B) << 16) | (uint64_t(C) << 32) | (uint64_t(D) << 48);
+}
+
+bool
+EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3], int Cut, double Rounding,
+             unit_out* Out, uint32_t* Hist, unit_ws& Ws, enc_arena& Ar)
+{
+  const key_tab& Kt = Keys();
+  const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
+  const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
+  const double* Wx = &Ly.Plan.Weights[size_t(Cd.WBase[0])];
+  const double* Wy = &Ly.Plan.Weights[size_t(Cd.WBase[1])];
+  const double* Wz = &Ly.Plan.Weights[size_t(Cd.WBase[2])];
+  const int Sx = S.Strd[0], Px0 = G.O[0] + S.From[0];
+  if (Ws.Mg.size() < 4096 + 8)
+  {
+    Ws.Mg.resize(4096 + 8);
+    Ws.Neg.resize(4096 + 8);
+    Ws.Pl.resize(4096 + 8);
+  }
+  if (Ws.RfL.size() < 4096 + 8)
+    Ws.RfL.resize(4096 + 8);
+  uint32_t* MgR = Ws.Mg.data();
+  uint8_t* NegR = Ws.Neg.data();
+  int8_t* PlR = Ws.Pl.data();
+  uint8_t* RfR = Ws.RfL.data(); // (raster here: the refinement bits)
+  alignas(32) float WxF[16];
+  for (int X = 0; X < 16; ++X)
+    WxF[X] = float(Wx[Px0 + X * Sx]);
+  const __m256 ScaleV = _mm256_set1_ps(float(std::ldexp(1.0, -Cut))), RoundV = _mm256_set1_ps(float(Rounding)),
+               Lim = _mm256_set1_ps(2147483520.0f), AbsM = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+  const __m256i KM = _mm256_set1_epi32(~0xFF), K127 = _mm256_set1_epi32(127), Zero = _mm256_setzero_si256(),
+                One = _mm256_set1_epi32(1), K24m = _mm256_set1_epi32((1 << 24) - 1);
+  const __m256 Wx0 = _mm256_load_ps(WxF), Wx1 = _mm256_load_ps(WxF + 8);
+  __m256i OrV = Zero;
+  uint32_t BigM = 0;
+  for (int Z = 0; Z < 16; ++Z)
+  {
+    const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
+    for (int Y = 0; Y < 16; ++Y)
+    {
+      const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
+      const __m256 WyzV = _mm256_set1_ps(float(Wy[Py] * Wz[Pz]));
+      const float* Row = A + (int64_t(Pz) * N[1] + Py) * N[0] + Px0;
+      const int R0 = (Z * 16 + Y) * 16;
+      for (int H = 0; H < 2; ++H)
+      {
+        __m256 V8;
+        if (Sx == 1)
+          V8 = _mm256_loadu_ps(Row + 8 * H);
+        else
+        {
+          const __m256 Lo = _mm256_loadu_ps(Row + 16 * H), Hi = _mm256_loadu_ps(Row + 16 * H + 8);
+          V8 = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(Lo, Hi, 0x88)), 0xD8));
+        }
+        const __m256 V = _mm256_mul_ps(V8, _mm256_mul_ps(H ? Wx1 : Wx0, WyzV));
+        const __m256 Aq = _mm256_add_ps(_mm256_mul_ps(_mm256_and_ps(V, AbsM), ScaleV), RoundV);
+        BigM |= uint32_t(_mm256_movemask_ps(_mm256_cmp_ps(Aq, Lim, _CMP_GE_OQ)));
+        const __m256i Q = _mm256_cvttps_epi32(Aq);
+        _mm256_storeu_si256((__m256i*)(MgR + R0 + 8 * H), Q);
+        OrV = _mm256_or_si256(OrV, Q);
+        const uint64_t Ng = Pack8(_mm256_srli_epi32(_mm256_castps_si256(V), 31));
+        memcpy(NegR + R0 + 8 * H, &Ng, 8);
+        const __m256i Q2 = _mm256_blendv_epi8(Q, _mm256_and_si256(Q, KM), _mm256_cmpgt_epi32(Q, K24m));
+        const __m256i Ex = _mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(Q2)), 23), K127);
+        const __m256i Pl = _mm256_blendv_epi8(Ex, _mm256_set1_epi32(-1), _mm256_cmpeq_epi32(Q, Zero));
+        const uint64_t Pp = Pack8(Pl);
+        memcpy(PlR + R0 + 8 * H, &Pp, 8);
+        const __m256i Ge1 = _mm256_cmpgt_epi32(Pl, Zero);
+        const __m256i Rb = _mm256_and_si256(_mm256_and_si256(_mm256_srlv_epi32(Q, _mm256_sub_epi32(Pl, One)), One), Ge1);
+        const uint64_t Rp = Pack8(Rb);
+        memcpy(RfR + R0 + 8 * H, &Rp, 8);
+      }
+    }
+  }
+  if (BigM)
+    return false;
+  uint32_t OrAll = 0;
+  {
+    alignas(32) uint32_t O8[8];
+    _mm256_store_si256((__m256i*)O8, OrV);
+    for (int K = 0; K < 8; ++K)
+      OrAll |= O8[K];
+  }
+  Out->E = 0;
+  Out->Err = false;
+  Out->NSym = Out->NFx = Out->TailBits = 0;
+  memset(Out->NFr, 0, sizeof(Out->NFr));
+  if (!OrAll)
+    return true;
+  const int E = 32 - Clz32(OrAll);
+  Out->E = uint8_t(E);
+  /* the planes of the levels: P3 (8^3) from the leaves, P2 (4^3), P1 (2^3) */
+  alignas(16) int8_t P3[512 + 16], P2[64 + 16], P1[8 + 8];
+  {
+    const __m128i Odd = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    for (int Z = 0; Z < 8; ++Z)
+      for (int Y = 0; Y < 8; ++Y)
+      {
+        const int8_t* B = PlR + (2 * Z * 16 + 2 * Y) * 16;
+        const __m128i M = _mm_max_epi8(_mm_max_epi8(_mm_loadu_si128((const __m128i*)B), _mm_loadu_si128((const __m128i*)(B + 16))),
+                                       _mm_max_epi8(_mm_loadu_si128((const __m128i*)(B + 256)), _mm_loadu_si128((const __m128i*)(B + 272))));
+        const __m128i M2 = _mm_max_epi8(M, _mm_srli_epi16(M, 8));
+        _mm_storel_epi64((__m128i*)(P3 + (Z * 8 + Y) * 8), _mm_shuffle_epi8(M2, Odd));
+      }
+    for (int Z = 0; Z < 4; ++Z)
+      for (int Y = 0; Y < 4; ++Y)
+        for (int X = 0; X < 4; ++X)
+        {
+          const int8_t* B = P3 + (2 * Z * 8 + 2 * Y) * 8 + 2 * X;
+          P2[(Z * 4 + Y) * 4 + X] = std::max(std::max(std::max(B[0], B[1]), std::max(B[8], B[9])),
+                                             std::max(std::max(B[64], B[65]), std::max(B[72], B[73])));
+        }
+    for (int C = 0; C < 8; ++C)
+    {
+      const int8_t* B = P2 + ((C >> 2) * 2 * 4 + ((C >> 1) & 1) * 2) * 4 + (C & 1) * 2;
+      P1[C] = std::max(std::max(std::max(B[0], B[1]), std::max(B[4], B[5])),
+                       std::max(std::max(B[16], B[17]), std::max(B[20], B[21])));
+    }
+  }
+  /* the frames, depth by depth: coordinates (4 bits each) and plane; children 2 x 2 x 2 at doubled coordinates */
+  if (Ar.Keys.size() < Ar.NK + 4681)
+    Ar.Keys.resize(std::max(Ar.Keys.size() * 2, Ar.NK + 4681));
+  if (Ar.Fx.size() < Ar.NF + 4681)
+    Ar.Fx.resize(std::max(Ar.Fx.size() * 2, Ar.NF + 4681));
+  uint16_t* Kp = Ar.Keys.data() + Ar.NK;
+  uint8_t* Fp = Ar.Fx.data() + Ar.NF;
+  Out->KeyOff = Ar.NK;
+  Out->FxOff = Ar.NF;
+  const uint16_t* const Kp0 = Kp;
+  const uint8_t* const Fp0 = Fp;
+  uint16_t FaP[512], FbP[512];
+  int8_t FaS[512], FbS[512];
+  int NFa = 1, NFb = 0;
+  FaP[0] = 0;
+  FaS[0] = int8_t(E - 1);
+  const int8_t* Pd[5] = { nullptr, P1, P2, P3, PlR };
+  const __m128i Lane = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7), IsLast = _mm_setr_epi16(0, 0, 0, 0, 0, 0, 0, 1);
+  const __m128i One16 = _mm_set1_epi16(1), Two16 = _mm_set1_epi16(2), Three16 = _mm_set1_epi16(3),
+                Five16 = _mm_set1_epi16(5), Zero16 = _mm_setzero_si128();
+  (void)Lane;
+  for (int D = 0; D < 4; ++D)
+  {
+    const int Gc = 2 << D; // (the children's grid side)
+    const int8_t* Pc = Pd[D + 1];
+    const bool Leaf = D == 3;
+    const int Hc = 3 - D;
+    NFb = 0;
+    for (int F = 0; F < NFa; ++F)
+    {
+      const int X = FaP[F] & 15, Y = (FaP[F] >> 4) & 15, Z = FaP[F] >> 8, Ps = FaS[F];
+      const int R0 = 2 * X + Gc * (2 * Y + Gc * 2 * Z);
+      const uint64_t Pw = Pairs4(Pc, Gc, R0);
+      const int Psc = PsClass(Ps), Cx = CtxOf(Hc, Psc, 0), Al = Alphabet(Cx);
+      const __m128i PcV = _mm_cvtepi8_epi16(_mm_cvtsi64_si128(int64_t(Pw)));
+      const __m128i Sv = _mm_sub_epi16(_mm_set1_epi16(int16_t(Ps)), PcV);
+      __m128i Sy = Sv;
+      if (Leaf)
+      {
+        const uint64_t Rw = Pairs4((const int8_t*)RfR, 16, R0);
+        Sy = _mm_add_epi16(_mm_add_epi16(Sv, Sv), _mm_cvtepu8_epi16(_mm_cvtsi64_si128(int64_t(Rw))));
+      }
+      const __m128i Insig = _mm_cmpgt_epi16(Zero16, PcV);
+      const __m128i PvS = _mm_blendv_epi8(_mm_add_epi16(_mm_min_epi16(Sv, Three16), One16), Five16, Insig);
+      const __m128i Pv = _mm_slli_si128(PvS, 2); // (the previous sibling's; none for child 0)
+      __m128i Cn = _mm_and_si128(_mm_cmpeq_epi16(Sv, Zero16), One16);
+      Cn = _mm_add_epi16(Cn, _mm_slli_si128(Cn, 2));
+      Cn = _mm_add_epi16(Cn, _mm_slli_si128(Cn, 4));
+      Cn = _mm_add_epi16(Cn, _mm_slli_si128(Cn, 8));
+      Cn = _mm_min_epi16(_mm_slli_si128(Cn, 2), Two16); // (exclusive: at Ps before the child, capped)
+      const __m128i Cs = _mm_blendv_epi8(_mm_add_epi16(Cn, One16), IsLast, _mm_cmpeq_epi16(Cn, Zero16));
+      const __m128i Key = _mm_add_epi16(
+        _mm_add_epi16(_mm_set1_epi16(int16_t(Kt.Base[size_t(Cx)])),
+                      _mm_mullo_epi16(_mm_add_epi16(_mm_slli_epi16(Pv, 2), Cs), _mm_set1_epi16(int16_t(Al)))),
+        Sy);
+      _mm_storeu_si128((__m128i*)Kp, Key);
+      for (int C = 0; C < 8; ++C)
+        ++Hist[size_t(Kp[C]) + (size_t(C & 1) << 15)];
+      Kp += 8;
+      *Fp++ = 0xFF;
+      if (!Leaf)
+      {
+        uint32_t Sm = uint32_t(_mm_movemask_epi8(_mm_packs_epi16(_mm_cmpgt_epi16(PcV, _mm_set1_epi16(-1)), Zero16))) & 0xFFu;
+        for (; Sm; Sm &= Sm - 1)
+        {
+          const int C = __builtin_ctz(Sm);
+          FbP[NFb] = uint16_t((2 * X + (C & 1)) | ((2 * Y + ((C >> 1) & 1)) << 4) | ((2 * Z + (C >> 2)) << 8));
+          FbS[NFb] = int8_t(uint8_t(Pw >> (8 * C)));
+          ++NFb;
+        }
+      }
+    }
+    Out->NFr[D] = uint16_t(NFa);
+    if (!Leaf)
+    {
+      memcpy(FaP, FbP, size_t(NFb) * 2);
+      memcpy(FaS, FbS, size_t(NFb));
+      NFa = NFb;
+    }
+  }
+  (void)Five16;
+  Out->NSym = uint32_t(Kp - Kp0);
+  Out->NFx = uint32_t(Fp - Fp0);
+  Ar.NK += Out->NSym;
+  Ar.NF += Out->NFx;
+  /* the tails, raster order: the significant positions of each row from a mask */
+  const size_t NTw = size_t(4096) * 33 / 64 + 2;
+  if (Ar.Tail.size() < Ar.NT + NTw)
+    Ar.Tail.resize(std::max(Ar.Tail.size() * 2, Ar.NT + NTw));
+  uint64_t* Tw = Ar.Tail.data() + Ar.NT;
+  Out->TailOff = Ar.NT;
+  uint64_t Acc = 0;
+  int Nb = 0;
+  uint64_t* Wp = Tw;
+  for (int R = 0; R < 256; ++R)
+  {
+    const int8_t* Pr = PlR + R * 16;
+    uint32_t Sm = uint32_t(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i*)Pr), _mm_set1_epi8(-1))));
+    for (; Sm; Sm &= Sm - 1)
+    {
+      const int X = __builtin_ctz(Sm), I = R * 16 + X;
+      const int Pl = Pr[X];
+      const int Lb = Pl >= 1 ? Pl - 1 : 0, W = 1 + Lb;
+      const uint64_t V = uint64_t(NegR[I]) | (uint64_t(MgR[I] & ((1u << Lb) - 1u)) << 1);
+      Acc |= V << Nb;
+      Nb += W;
+      if (Nb >= 64)
+      {
+        *Wp++ = Acc;
+        Nb -= 64;
+        Acc = Nb ? V >> (W - Nb) : 0;
+      }
+    }
+  }
+  if (Nb)
+    *Wp++ = Acc;
+  Out->TailBits = uint32_t((Wp - Tw) * 64 - (Nb ? 64 - Nb : 0));
+  Ar.NT += size_t(Wp - Tw);
+  return true;
+}
+#endif
+
 template <typename Real> void
 EncodeUnit(const layout& Ly, int U, const Real* A, const int N[3], int Cut, double Rounding, unit_out* Out,
            uint32_t* Hist, unit_ws& Ws, enc_arena& Ar, uint16_t Tid)
@@ -927,9 +1183,20 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int N[3], int Cut, doub
   const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
   const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
   const int NL = T.NLeaves, H = T.Height, D0 = T.D[0], D1 = T.D[1];
+  Out->Tid = Tid;
+#if defined(__AVX2__)
+  if (std::is_same<Real, float>::value && G.Full && T.D[0] == 16 && T.D[1] == 16 && T.D[2] == 16 &&
+      (S.Strd[0] == 1 || S.Strd[0] == 2))
+  {
+    const uint64_t Cy0 = CyNow();
+    const bool Done = EncodeUnit16(Ly, G, (const float*)A, N, Cut, Rounding, Out, Hist, Ws, Ar);
+    Ws.Cy[2] += CyNow() - Cy0;
+    if (Done)
+      return;
+  }
+#endif
   Out->E = 0;
   Out->Err = false;
-  Out->Tid = Tid;
   Out->NSym = Out->NFx = Out->TailBits = 0;
   memset(Out->NFr, 0, sizeof(Out->NFr));
   if (Ws.Mg.size() < size_t(NL) + 8)
@@ -1256,20 +1523,34 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   auto LevelN = [&](int L) { return L < NLv ? size_t(D.Levels[L].D[0]) * D.Levels[L].D[1] * D.Levels[L].D[2] : size_t(0); };
   scratch WorkS(size_t(NV) * sizeof(Real)), SA(LevelN(1) * sizeof(Real)), SB(LevelN(2) * sizeof(Real));
   Real* A = WorkS.As<Real>();
-  {
-    const Real C = Real(Hd->Center);
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
-    for (int64_t I = 0; I < NV; ++I)
-      A[I] = (F64In ? Real(((const double*)In)[I]) : Real(((const float*)In)[I])) - C;
-  }
-  Pf.Mark("center");
   idx2::SetLiftThreads(NT);
   const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
-  {
+  if (!D.SepAxes)
+  { /* the data minus the center */
+    const Real C = Real(Hd->Center);
+    if (F64In)
+    {
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (int64_t I = 0; I < NV; ++I)
+        A[I] = Real(((const double*)In)[I]) - C;
+    }
+    else
+    {
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (int64_t I = 0; I < NV; ++I)
+        A[I] = Real(((const float*)In)[I]) - C;
+    }
+  }
+  else
+  { /* the separable axes in one sweep each, the first one reading the data minus the center */
     idx2::volume Vol(idx2::buffer((const idx2::byte*)A, NV * int64_t(sizeof(Real))), v3i(Dims[0], Dims[1], Dims[2]), Dt);
+    bool First = true;
     for (int Ax = 0; Ax < 3; ++Ax)
       if (D.SepAxes & (1 << Ax))
-        idx2::SeparableLift(true, &Vol, Ax, D.SepPasses);
+      {
+        idx2::SeparableLiftSweep(true, &Vol, Ax, D.SepPasses, First ? In : nullptr, F64In, Hd->Center);
+        First = false;
+      }
   }
   Pf.Mark("sep");
   /* the levels: lift, code the units, extract the low pass */
@@ -1347,6 +1628,10 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   std::vector<uint64_t> Rcp((size_t(1) << RansQ) + 1, 0);
   for (uint64_t F = 1; F <= (uint64_t(1) << RansQ); ++F)
     Rcp[size_t(F)] = ((uint64_t(1) << 45) + F - 1) / F;
+  /* per key: frequency | cumulative << 16 (one load) */
+  std::vector<uint32_t> FC(Mo.F.size());
+  for (size_t K = 0; K < FC.size(); ++K)
+    FC[K] = uint32_t(Mo.F[K]) | (uint32_t(Mo.Cum[K]) << 16);
   /* the warps: ranges of units of about equal decoding work (symbols + coefficients / 4) */
   std::vector<uint64_t> Cost(size_t(NU) + 1, 0);
   uint64_t TotSym = 0;
@@ -1476,14 +1761,17 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
           uint32_t AllEx = 0;
           for (int L = 0; L < NLn; ++L)
             AllEx |= F[L].Ex;
+          bool AllFull = true; // (every lane: 8 children)
+          for (int L = 0; L < NLn; ++L)
+            AllFull = AllFull && F[L].Ex == 0xFF;
           for (int C = 31 - Clz32(AllEx | 1u); C >= 0; --C)
             for (int L = NLn - 1; L >= 0; --L)
             {
               const uint32_t Ex = F[L].Ex;
-              if (!((Ex >> C) & 1u))
+              if (!AllFull && !((Ex >> C) & 1u))
                 continue;
-              const uint16_t K = F[L].K[Popc32(Ex & ((1u << C) - 1u))];
-              const uint32_t Fq = Mo.F[K], Cm = Mo.Cum[K];
+              const uint16_t K = F[L].K[AllFull ? C : Popc32(Ex & ((1u << C) - 1u))];
+              const uint32_t Fc = FC[K], Fq = Fc & 0xFFFFu, Cm = Fc >> 16;
               uint32_t Xs = X[L];
               const uint32_t Rn = uint64_t(Xs) >= (uint64_t(Fq) << 20);
               Rw[NRw] = uint16_t(Xs & 0xFFFFu);
@@ -2017,7 +2305,37 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               CyLSetup += CyS0 - CyR;
               CyLSteps += CyS1 - CyS0;
             }
-            if (Leaf)
+            if (Leaf && Nc == 8 && T.D[0] == 16 && T.D[1] == 16 && T.D[2] == 16)
+              { /* 16^3 (leaves in Morton order): the 8 leaves of a node form a 2 x 2 x 2 block: 4 pairs of bytes */
+                static const uint16_t* MortR = [] {
+                  uint16_t* M = new uint16_t[512];
+                  for (int J = 0; J < 512; ++J)
+                  {
+                    int X = 0, Y = 0, Z = 0;
+                    for (int B = 0; B < 3; ++B)
+                    {
+                      X |= ((J >> (3 * B)) & 1) << B;
+                      Y |= ((J >> (3 * B + 1)) & 1) << B;
+                      Z |= ((J >> (3 * B + 2)) & 1) << B;
+                    }
+                    M[J] = uint16_t(2 * X + 16 * (2 * Y + 16 * 2 * Z));
+                  }
+                  return M;
+                }();
+                for (int L = 0; L < NLn; ++L)
+                {
+                  uint8_t* Lb = LeafB.data() + Ui[size_t(Fr[L].U)].LeafOff + MortR[Fr[L].Node];
+                  const uint16_t P01 = uint16_t((PcV[0][L] & 0xFF) | (PcV[1][L] << 8)),
+                                 P23 = uint16_t((PcV[2][L] & 0xFF) | (PcV[3][L] << 8)),
+                                 P45 = uint16_t((PcV[4][L] & 0xFF) | (PcV[5][L] << 8)),
+                                 P67 = uint16_t((PcV[6][L] & 0xFF) | (PcV[7][L] << 8));
+                  memcpy(Lb, &P01, 2);
+                  memcpy(Lb + 16, &P23, 2);
+                  memcpy(Lb + 256, &P45, 2);
+                  memcpy(Lb + 272, &P67, 2);
+                }
+              }
+              else if (Leaf)
               for (int L = 0; L < NLn; ++L)
               { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
                 uint8_t* Lb = LeafB.data() + Ui[size_t(Fr[L].U)].LeafOff;
@@ -2470,9 +2788,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             double(NRowVecAll) / 1e6, double(NRowScalAll) / 1e6, double(CyLSetup) / 1e6, double(CyLSteps) / 1e6);
   /* the separable axes */
   idx2::volume Vol(idx2::buffer((const idx2::byte*)Ar, NV * int64_t(sizeof(Real))), v3i(N3[0], N3[1], N3[2]), Dt);
-  for (int Ax = 2; Ax >= 0; --Ax)
+  const bool Direct = (sizeof(Real) == 8) == (Hd.F64Input != 0); // (the output is the transform's array)
+  int LastSep = -1;
+  for (int Ax = 0; Ax < 3 && LastSep < 0; ++Ax)
     if (D.SepAxes & (1 << Ax))
-      idx2::SeparableLift(false, &Vol, Ax, D.SepPasses);
+      LastSep = Ax;
+  for (int Ax = 2; Ax >= 0; --Ax)
+    if (D.SepAxes & (1 << Ax)) // (the last sweep adds the center when the output is the transform's array)
+      idx2::SeparableLiftSweep(false, &Vol, Ax, D.SepPasses, nullptr, false, 0, Direct && Ax == LastSep ? Hd.Center : 0);
   Pf.Mark("lift");
   const double C0 = Hd.Center;
   if (sizeof(Real) == 4 && Hd.F64Input)
@@ -2501,7 +2824,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     for (int64_t I = 0; I < NV; ++I)
       ((float*)OutV)[I] = float(double(Ar[I]) + C0);
   }
-  else
+  else if (LastSep < 0)
   {
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
     for (int64_t I = 0; I < NV; ++I)
