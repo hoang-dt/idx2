@@ -856,7 +856,22 @@ ExtractLow(const Real* A, const int D[3], Real* B, const int Dn[3], int Axes, in
     {
       const Real* Src = A + (int64_t(Z * S2) * D[1] + Y * S1) * D[0];
       Real* Dst = B + (int64_t(Z) * Dn[1] + Y) * Dn[0];
-      for (int X = 0; X < Dn[0]; ++X)
+      int X = 0;
+#if defined(__AVX2__)
+      if (S0 == 2 && std::is_same<Real, float>::value)
+        for (; X + 8 <= Dn[0] && 2 * X + 16 <= D[0]; X += 8)
+        {
+          const __m256 Lo = _mm256_loadu_ps((const float*)Src + 2 * X), Hi = _mm256_loadu_ps((const float*)Src + 2 * X + 8);
+          _mm256_storeu_ps((float*)Dst + X, _mm256_castpd_ps(_mm256_permute4x64_pd(
+                                               _mm256_castps_pd(_mm256_shuffle_ps(Lo, Hi, _MM_SHUFFLE(2, 0, 2, 0))), 0xD8)));
+        }
+      else if (S0 == 1)
+      {
+        memcpy(Dst, Src, size_t(Dn[0]) * sizeof(Real));
+        X = Dn[0];
+      }
+#endif
+      for (; X < Dn[0]; ++X)
         Dst[X] = Src[X * S0];
     }
 }
@@ -3028,6 +3043,73 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
 
 } // namespace
 
+/* the range of values [I0, E) (finite data), into *Lo / *Hi (already holding a value of the range) */
+void
+MinMax(const void* In, bool F64, int64_t I0, int64_t E, double* Lo, double* Hi)
+{
+  int64_t I = I0;
+  if (F64)
+  {
+    const double* P = (const double*)In;
+    double L = *Lo, H = *Hi;
+#if defined(__AVX2__)
+    __m256d L4 = _mm256_set1_pd(L), H4 = L4, L4b = L4, H4b = L4;
+    for (; I + 8 <= E; I += 8)
+    {
+      const __m256d A = _mm256_loadu_pd(P + I), B = _mm256_loadu_pd(P + I + 4);
+      L4 = _mm256_min_pd(L4, A);
+      H4 = _mm256_max_pd(H4, A);
+      L4b = _mm256_min_pd(L4b, B);
+      H4b = _mm256_max_pd(H4b, B);
+    }
+    alignas(32) double Lt[4], Ht[4];
+    _mm256_store_pd(Lt, _mm256_min_pd(L4, L4b));
+    _mm256_store_pd(Ht, _mm256_max_pd(H4, H4b));
+    for (int K = 0; K < 4; ++K)
+    {
+      L = std::min(L, Lt[K]);
+      H = std::max(H, Ht[K]);
+    }
+#endif
+    for (; I < E; ++I)
+    {
+      L = std::min(L, P[I]);
+      H = std::max(H, P[I]);
+    }
+    *Lo = L;
+    *Hi = H;
+    return;
+  }
+  const float* P = (const float*)In;
+  float L = float(*Lo), H = float(*Hi);
+#if defined(__AVX2__)
+  __m256 L8 = _mm256_set1_ps(L), H8 = L8, L8b = L8, H8b = L8;
+  for (; I + 16 <= E; I += 16)
+  {
+    const __m256 A = _mm256_loadu_ps(P + I), B = _mm256_loadu_ps(P + I + 8);
+    L8 = _mm256_min_ps(L8, A);
+    H8 = _mm256_max_ps(H8, A);
+    L8b = _mm256_min_ps(L8b, B);
+    H8b = _mm256_max_ps(H8b, B);
+  }
+  alignas(32) float Lt[8], Ht[8];
+  _mm256_store_ps(Lt, _mm256_min_ps(L8, L8b));
+  _mm256_store_ps(Ht, _mm256_max_ps(H8, H8b));
+  for (int K = 0; K < 8; ++K)
+  {
+    L = std::min(L, Lt[K]);
+    H = std::max(H, Ht[K]);
+  }
+#endif
+  for (; I < E; ++I)
+  {
+    L = std::min(L, P[I]);
+    H = std::max(H, P[I]);
+  }
+  *Lo = double(L);
+  *Hi = double(H);
+}
+
 bool
 Peek(const uint8_t* In, size_t Bytes, int Dims[3], bool* F64Input)
 {
@@ -3068,17 +3150,17 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
 #pragma omp parallel for num_threads(NT) schedule(static) reduction(min : Lo) reduction(max : Hi) if (NT > 1)
     for (int64_t Bk = 0; Bk < NBlk; ++Bk)
     {
+      const int64_t I0 = Bk * BlkN, E = std::min(NV, I0 + BlkN);
+      double Lb = At(I0), Hb = Lb;
+      MinMax(In, F64Input, I0, E, &Lb, &Hb);
+      Lo = std::min(Lo, Lb);
+      Hi = std::max(Hi, Hb);
       double S1 = 0, S2 = 0;
-      for (int64_t I = Bk * BlkN, E = std::min(NV, I + BlkN); I < E; ++I)
+      for (int64_t I = (I0 + 63) & ~int64_t(63); I < E; I += 64)
       {
         const double V = At(I);
-        Lo = std::min(Lo, V);
-        Hi = std::max(Hi, V);
-        if ((I & 63) == 0)
-        {
-          S1 += V - X0;
-          S2 += (V - X0) * (V - X0);
-        }
+        S1 += V - X0;
+        S2 += (V - X0) * (V - X0);
       }
       BSum[size_t(Bk)] = S1;
       BSq[size_t(Bk)] = S2;
