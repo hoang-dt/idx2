@@ -45,7 +45,9 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
   - [x] F9.1 Same codec, same field, equal PSNR, PR #2's data vs ours (bench/figures/session_change.py).
   - [x] F9.2 Code A/B: idx2App of 9a717e7 (PR #2's build) vs master 1d3ca15, whole commands as PR #2 timed them.
 - [x] F10. User request: the library sets OMP_WAIT_POLICY=passive itself (branch omp-passive, 01cf17d; skill
-      idx2-omp-wait-policy).
+      idx2-omp-wait-policy). Pushed, PR #7.
+- [x] F11. Speed ratio table idx2 / other codec at equal PSNR, now and in PR #2's data (make_figures.py's rule
+      applied to PR #2's speed.csv); PR #6's table caption says which side of 1 is faster.
 
 ## Log
 - F3: progressive off fails at the tightest 2-4 tolerances of the k = 5..32 sweep on every field ("more than 32 bit
@@ -85,6 +87,10 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
   the variable into that array in the slot of "_" / SHLVL / OLDPWD and the first constructor restores it. idx2Bench
   16t (ompab.sh, 3 rounds): on 1552 MB/s with the hook / 1187 master / 1599 master + passive; off 1450 / 1476 / 1485.
 
+- F11: idx2 progressive on / other, median at equal PSNR (1t enc, 1t dec, 16t enc, 16t dec), now vs PR #2's data:
+  SZx 0.69 0.48 1.9 0.26 (PR #2: 1.2 1.5 4.7 4.0), SZ3 1.6 0.81 (1.8 1.8), SPERR 4.5 3.4 6.5 5.6 (4.8 3.5 5.3 4.8),
+  v1.0 3.1 2.6 (3.0 2.9), MGARD 11 13 (23 10), tthresh 70 30 125 48 (64 22 100 20).
+
 ## Summary (kept up to date)
 - RD data, CPU timing (1 thread: session 1; 16 threads: session 2 rounds), GPU rounds and all six figures done.
   Findings: CPU BD-rate vs SPERR +14% (on) / +8.5% (off), SZ3 +69%, tthresh +60%, MGARD +129%, v1.0 +167%, SZx
@@ -92,4 +98,5 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
   progressive off runs at cuSZ's speed. From-scratch test passed; PR #6 open (figures: bench-comparison-figures).
 - vs PR #2: idx2 is not slower (same files, master 1.5-3% faster); its ratios moved because the other codecs lost
   their file I/O and process start (SZx, SZ3 decompress most) and SZx now runs its OpenMP mode at 16 threads.
-- OMP_WAIT_POLICY=passive is now set by the library for executables (branch omp-passive, not pushed yet).
+- OMP_WAIT_POLICY=passive is now set by the library for executables: PR #7 (branch omp-passive). PR #6's
+  limitation note points to it.
