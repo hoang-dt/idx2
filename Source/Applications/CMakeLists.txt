@@ -31,3 +31,6 @@ target_link_libraries(idx2App idx2 Threads::Threads)
 
 add_executable(idx2V6Tool idx2V6Tool.cpp)
 target_link_libraries(idx2V6Tool idx2 Threads::Threads)
+
+add_executable(idx2V7Tool idx2V7Tool.cpp)
+target_link_libraries(idx2V7Tool idx2 Threads::Threads)

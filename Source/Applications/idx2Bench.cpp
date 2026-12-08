@@ -11,6 +11,7 @@ gpu12 = GPU, progressive on (v1.2 files, coded on the GPU); gpu6 = GPU, progress
 - cpu12 encode: idx2_file setup + Encode (files into the store); decode: Init (metadata from the store) + Decode
   into a host array (the significance model is read again for each decode).
 - cpu6: idx2v6::Compress into a host vector; Decompress into a host array.
+- cpu7: the same with stream v7 (idx2v7).
 - gpu6: codec::Compress (device input, the stream stays on the device); Decompress (device stream to a device
   array). The codec is set up once (Init, not timed).
 - gpu12 encode: idx2_file setup + the separable-axes trial (host, on a crop of the host copy) + EncodeV12 (device
@@ -22,6 +23,7 @@ Output: one line per (mode, threads, k): "@@ {json}". */
 #include "../idx2.h"
 #include "../Core/MemFiles.h"
 #include "../Core/idx2V6Codec.h"
+#include "../Core/idx2V7Codec.h"
 #if IDX2_HAVE_GPU
 #include "../Cuda/idx2Gpu.h"
 #include "../Cuda/idx2GpuV12.h"
@@ -287,6 +289,47 @@ RunCpu6(const field& F, double Tol, int Threads, int Reps)
   return R;
 }
 
+/* ---------------- CPU, progressive off (stream v7) ---------------- */
+
+static result
+RunCpu7(const field& F, double Tol, int Threads, int Reps)
+{
+  result R;
+  idx2v7::cpu_options O;
+  O.NThreads = Threads;
+  std::vector<uint8_t> S;
+  for (int I = 0; I <= Reps; ++I)
+  {
+    std::string Err;
+    const double T0 = NowMs();
+    const bool Ok = idx2v7::Compress(F.Host.data(), F.Dims, F.F64, Tol, O, &S, &Err);
+    const double T1 = NowMs();
+    if (!Ok)
+    {
+      R.Err = "compress: " + Err;
+      return R;
+    }
+    R.Enc.push_back(T1 - T0);
+  }
+  R.Bytes = S.size();
+  std::vector<uint8_t> Out(F.Host.size(), 0);
+  for (int I = 0; I <= Reps; ++I)
+  {
+    std::string Err;
+    const double T0 = NowMs();
+    const bool Ok = idx2v7::Decompress(S.data(), S.size(), Out.data(), Threads, &Err);
+    const double T1 = NowMs();
+    if (!Ok)
+    {
+      R.Err = "decompress: " + Err;
+      return R;
+    }
+    R.Dec.push_back(T1 - T0);
+  }
+  R.Psnr = Psnr(F, Out.data());
+  return R;
+}
+
 #if IDX2_HAVE_GPU
 /* ---------------- GPU, progressive off (the GPU codec's stream) ---------------- */
 
@@ -538,6 +581,8 @@ main(int Argc, const char* Argv[])
         Print(Tag.c_str(), "cpu12", F, T, K, Tol, RunCpu12(F, Tol, T, Reps, &Store));
       if (Has("cpu6"))
         Print(Tag.c_str(), "cpu6", F, T, K, Tol, RunCpu6(F, Tol, T, Reps));
+      if (Has("cpu7"))
+        Print(Tag.c_str(), "cpu7", F, T, K, Tol, RunCpu7(F, Tol, T, Reps));
     }
     Store.Clear();
 #if IDX2_HAVE_GPU

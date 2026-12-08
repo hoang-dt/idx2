@@ -566,6 +566,86 @@ InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 }
 
 
+/* One lifting pass on the lattice with a stride per axis (Count3 samples per axis), lifting the axes of DoMask:
+forward X and Y (plane by plane), then Z; inverse Z, then Y and X. The same arithmetic as ForwardBrickLift /
+InverseBrickLift, whose passes stride all three axes. */
+template <typename Real> static void
+LiftPassT(bool Forward, volume* Vol, const v3i& n3, const v3i& S3, int DoMask)
+{
+  const v3i N3 = Dims(*Vol);
+  Real* Base = (Real*)Vol->Buffer.Data;
+  const i64 Sx = S3.X, Sy = i64(N3.X) * S3.Y, Sz = i64(N3.X) * N3.Y * S3.Z;
+  const bool DoX = (DoMask & 1) != 0, DoY = (DoMask & 2) != 0, DoZ = (DoMask & 4) != 0;
+  auto Xy = [&](bool Fw) {
+    if (!DoX && !DoY)
+      return;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
+    for (int Z = 0; Z < n3.Z; ++Z)
+    {
+      Real* Plane = Base + Z * Sz;
+      if (Fw)
+      {
+        if (DoX)
+          LiftPlaneX(true, Plane, n3, Sx, Sy);
+        if (DoY)
+          LiftPlaneY(true, Plane, n3, Sx, Sy);
+      }
+      else
+      {
+        if (DoY)
+          LiftPlaneY(false, Plane, n3, Sx, Sy);
+        if (DoX)
+          LiftPlaneX(false, Plane, n3, Sx, Sy);
+      }
+    }
+  };
+  auto Zl = [&](bool Fw) {
+    if (!DoZ)
+      return;
+    if (Sx == 1 && Sy == n3.X)
+    { // whole rows contiguous: chunks of consecutive rows
+      const int Ky = Max(1, Min(n3.Y, int(ZChunkBytes_ / (i64(n3.X) * i64(sizeof(Real))))));
+      const int NC = (n3.Y + Ky - 1) / Ky;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && NC > 1)
+      for (int C = 0; C < NC; ++C)
+      {
+        int Y0 = C * Ky, Y1 = Min(n3.Y, Y0 + Ky);
+        LiftLines(Fw, Base + Y0 * Sy, n3.Z, Sz, (Y1 - Y0) * n3.X, 1);
+      }
+    }
+    else
+    {
+      const int Tile = TileYZ_;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Y > 1)
+      for (int Y = 0; Y < n3.Y; ++Y)
+        for (int X0 = 0; X0 < n3.X; X0 += Tile)
+          LiftLines(Fw, Base + Y * Sy + X0 * Sx, n3.Z, Sz, Min(Tile, n3.X - X0), Sx);
+    }
+  };
+  if (Forward)
+  {
+    Xy(true);
+    Zl(true);
+  }
+  else
+  {
+    Zl(false);
+    Xy(false);
+  }
+}
+
+
+void
+LiftPass(bool Forward, volume* Vol, const v3i& Count3, const v3i& Stride3, int DoMask)
+{
+  idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
+  if (Vol->Type == dtype::float32)
+    LiftPassT<f32>(Forward, Vol, Count3, Stride3, DoMask);
+  else
+    LiftPassT<f64>(Forward, Vol, Count3, Stride3, DoMask);
+}
+
+
 /* ------------------------------------------------------------------------------------------------
 Basis norms (computed numerically from the lifting itself, so they match the transform exactly)
 ------------------------------------------------------------------------------------------------ */
