@@ -708,6 +708,136 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
   }
 }
 
+/* ---------------- lifting of rows arriving in order (the decoder's column of bricks along z) ---------------- */
+
+template <typename Real> void
+lift_stream<Real>::Begin(Real* P0, int N0, int64_t St0, int Na0, void (*Fin)(void*, int), void* Ctx0)
+{
+  P = P0;
+  N = N0;
+  St = St0;
+  Na = Na0;
+  Final = Fin;
+  Ctx = Ctx0;
+  W = 0;
+  HaveRE = false;
+  Plain = N < 32;
+  if (Plain)
+    return;
+  const size_t Need = size_t(32 + 2 * NS) * size_t(Na);
+  if (Buf.size() < Need)
+    Buf.resize(Need);
+  /* the left window (rows [0, 16), raw: no iteration ran) lifted stage by stage: the left extrapolations */
+  Real* Wl = Buf.data();
+  Real* LE = Wl + size_t(32) * Na;
+  auto Row = [&](int R) { return P + int64_t(R) * St; };
+  for (int R = 0; R < 16; ++R)
+    memcpy(Wl + size_t(R) * Na, Row(R), size_t(Na) * sizeof(Real));
+  for (int Sg = 0; Sg < NS; ++Sg)
+  {
+    if (InvSt[Sg].Par < 0)
+    {
+      for (int R = 0; R < 16; ++R)
+        ScaleRowV(Wl + size_t(R) * Na, Na, Real((R & 1) ? InvSt[Sg].SO : InvSt[Sg].SE));
+      continue;
+    }
+    Real* Ls = LE + size_t(Sg) * Na;
+    if (InvSt[Sg].Par == 0)
+      ExtV(Ls, Wl + size_t(1) * Na, Wl + size_t(3) * Na, Wl + size_t(5) * Na, Na, N);
+    for (int R = InvSt[Sg].Par; R < 16; R += 2)
+      StepRowV(Wl + size_t(R) * Na, R > 0 ? Wl + size_t(R - 1) * Na : Ls, R + 1 < 16 ? Wl + size_t(R + 1) * Na : Wl + size_t(R - 1) * Na,
+               Na, Real(InvSt[Sg].C));
+  }
+}
+
+template <typename Real> void
+lift_stream<Real>::Advance(int Avail)
+{
+  if (Plain)
+  {
+    if (Avail < N)
+      return;
+    /* a short line: stage by stage once all rows are there */
+    if (Buf.size() < size_t(2) * Na)
+      Buf.resize(size_t(2) * Na);
+    Real* LEp = Buf.data();
+    Real* REp = LEp + Na;
+    auto Row = [&](int R) { return P + int64_t(R) * St; };
+    for (int Sg = 0; Sg < NS && N >= 2; ++Sg)
+    {
+      if (InvSt[Sg].Par < 0)
+      {
+        for (int R = 0; R < N; ++R)
+          ScaleRowV(Row(R), Na, Real((R & 1) ? InvSt[Sg].SO : InvSt[Sg].SE));
+        continue;
+      }
+      if (InvSt[Sg].Par == 0)
+        ExtV(LEp, Row(1), N >= 4 ? Row(3) : Row(1), N >= 6 ? Row(5) : Row(1), Na, N);
+      if (((N - 1) & 1) == InvSt[Sg].Par)
+        ExtV(REp, Row(N - 2), N >= 4 ? Row(N - 4) : Row(N - 2), N >= 6 ? Row(N - 6) : Row(N - 2), Na, N);
+      for (int R = InvSt[Sg].Par; R < N; R += 2)
+        StepRowV(Row(R), R > 0 ? Row(R - 1) : LEp, R + 1 < N ? Row(R + 1) : REp, Na, Real(InvSt[Sg].C));
+    }
+    for (int R = 0; R < N; ++R)
+      Final(Ctx, R);
+    Plain = false;
+    W = N + NS + 1;
+    return;
+  }
+  Real* Wr = Buf.data() + size_t(16) * Na;
+  Real* LE = Buf.data() + size_t(32) * Na;
+  Real* RE = LE + size_t(NS) * Na;
+  auto Row = [&](int R) { return P + int64_t(R) * St; };
+  if (!HaveRE && Avail >= N)
+  { /* the right window (rows [N - 16, N), still raw: the iterations stopped before N - 16) */
+    for (int R = 0; R < 16; ++R)
+      memcpy(Wr + size_t(R) * Na, Row(N - 16 + R), size_t(Na) * sizeof(Real));
+    const int ParLast = (N - 1) & 1;
+    for (int Sg = 0; Sg < NS; ++Sg)
+    {
+      if (InvSt[Sg].Par < 0)
+      {
+        for (int R = 0; R < 16; ++R)
+          ScaleRowV(Wr + size_t(R) * Na, Na, Real(((N - 16 + R) & 1) ? InvSt[Sg].SO : InvSt[Sg].SE));
+        continue;
+      }
+      Real* Rs = RE + size_t(Sg) * Na;
+      if (ParLast == InvSt[Sg].Par)
+        ExtV(Rs, Wr + size_t(14) * Na, Wr + size_t(12) * Na, Wr + size_t(10) * Na, Na, N);
+      for (int R = 0; R < 16; ++R)
+      {
+        const int Rg = N - 16 + R;
+        if ((Rg & 1) != InvSt[Sg].Par)
+          continue;
+        StepRowV(Wr + size_t(R) * Na, R > 0 ? Wr + size_t(R - 1) * Na : Wr + size_t(R + 1) * Na,
+                 Rg + 1 < N ? Wr + size_t(R + 1) * Na : Rs, Na, Real(InvSt[Sg].C));
+      }
+    }
+    HaveRE = true;
+  }
+  const int WEnd = HaveRE ? N + NS + 1 : std::min(Avail, N - 16); // (rows [N - 16, N) stay raw until RE)
+  for (; W < WEnd; ++W)
+  {
+    for (int Sg = 0; Sg < NS; ++Sg)
+    {
+      const int R = W - 1 - Sg;
+      if (R < 0 || R >= N)
+        continue;
+      if (InvSt[Sg].Par < 0)
+        ScaleRowV(Row(R), Na, Real((R & 1) ? InvSt[Sg].SO : InvSt[Sg].SE));
+      else if ((R & 1) == InvSt[Sg].Par)
+        StepRowV(Row(R), R > 0 ? Row(R - 1) : LE + size_t(Sg) * Na, R + 1 < N ? Row(R + 1) : RE + size_t(Sg) * Na, Na,
+                 Real(InvSt[Sg].C));
+    }
+    const int F = W - NS - 1;
+    if (F >= 0 && F < N)
+      Final(Ctx, F);
+  }
+}
+
+template class lift_stream<float>;
+template class lift_stream<double>;
+
 template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
                               const low_pass<float>*);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,

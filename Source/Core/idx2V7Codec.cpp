@@ -755,7 +755,8 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
   /* v7 order: levels finest first, bricks x fastest (a separable Z with XY levels: columns of bricks along z, x fastest,
   then the bricks of a column), the subbands of a brick together */
   static const bool ColEnv = !getenv("IDX2V7_COLS") || atoi(getenv("IDX2V7_COLS")) != 0;
-  Ly->ColOrder = ColEnv && D.SepAxes == 4 && !(D.Axes & 4);
+  static const bool Col3Env = getenv("IDX2V7_COLS3D") && atoi(getenv("IDX2V7_COLS3D")) != 0; // (3D: off: -11% decode at 1 thread, writes lose locality)
+  Ly->ColOrder = ColEnv && ((D.SepAxes == 4 && !(D.Axes & 4)) || (Col3Env && !D.SepAxes && D.Axes == 7));
   Ly->Ord.clear();
   Ly->BStart.clear();
   Ly->CStart.clear();
@@ -2318,6 +2319,21 @@ struct uinfo
   uint32_t LeafOff;
 };
 
+/* a column of bricks (3D, column order): its final planes to the level array */
+struct col_ctx
+{
+  float *LA = nullptr, *CB = nullptr;
+  int64_t RowY = 0, RowZ = 0, CRow = 0, CPl = 0;
+  int O0 = 0, O1 = 0, Vx = 0, Vy = 0;
+  static void Out(void* C, int Z)
+  {
+    const col_ctx& X = *(const col_ctx*)C;
+    for (int Y = 0; Y < X.Vy; ++Y)
+      memcpy(X.LA + int64_t(Z) * X.RowZ + (int64_t(X.O1) + Y) * X.RowY + X.O0, X.CB + Z * X.CPl + Y * X.CRow,
+             size_t(X.Vx) * 4);
+  }
+};
+
 /* a decoding thread's buffers */
 struct dec_ws
 {
@@ -2326,6 +2342,8 @@ struct dec_ws
   std::vector<uint8_t> LeafB, Tails;
   std::vector<uint16_t> Wpad;
   std::vector<float> BrickBuf, ColBuf;
+  lift_stream<float> ZS;
+  col_ctx ColCtx;
 };
 
 template <typename Real> bool
@@ -2474,7 +2492,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   /* column order: the separable Z per level (in the warps' columns: one pass over memory less; worth it when memory
   bound, with several threads) or one sweep at the end (IDX2V7_COLDBG=2, or fewer than IDX2V7_COLTHREADS threads) */
   static const int ColThreads = getenv("IDX2V7_COLTHREADS") ? atoi(getenv("IDX2V7_COLTHREADS")) : 4;
-  const bool PerLevelZ = Ly.ColOrder && ColDbgG != 2 && NT >= ColThreads;
+  const bool PerLevelZ = Ly.ColOrder && D.SepAxes && ColDbgG != 2 && NT >= ColThreads;
   static const bool NoFuseC = getenv("IDX2V7_NOFUSEC") && atoi(getenv("IDX2V7_NOFUSEC")) != 0;
   const bool FuseCenter = !NoFuseC && ((sizeof(Real) == 8) == (Hd.F64Input != 0)) && (!D.SepAxes || PerLevelZ) && NewLiftLevel(D, 0);
   /* per level: bricks assembled in a buffer (the subband units of a brick decoded into blocks of contiguous rows, the
@@ -2509,7 +2527,22 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   for (int Lev = 0; Lev < NLv; ++Lev)
     for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1]; ++W)
       WLev[size_t(W)] = Lev;
+  /* 3D plans in column order: the levels coarse to fine; a warp assembles its columns brick by brick (the low pass
+  from the next level's reconstruction), lifts their z as the planes arrive, writes the final planes; then the level's
+  XY lifting */
+  /* (decoder only, off by default: the levels' barriers and the few warps of low rates cost more than the pass saved;
+  IDX2V7_COL3D=1 turns it on) */
+  static const bool Col3DOn = getenv("IDX2V7_COL3D") && atoi(getenv("IDX2V7_COL3D")) != 0;
+  const bool Col3D = Ly.ColOrder && (D.Axes & 4) && !D.SepAxes && NewLift() && Col3DOn;
+  std::vector<std::pair<int, int>> WRanges;
+  if (Col3D)
+    for (int Lev = NLv - 1; Lev >= 0; --Lev)
+      WRanges.push_back({ WLo[size_t(Lev)], WLo[size_t(Lev) + 1] });
+  else
+    WRanges.push_back({ 0, NW });
+  for (size_t Rg = 0; Rg < WRanges.size() && !Bad; ++Rg)
   {
+  const int WA0 = WRanges[Rg].first, WA1 = WRanges[Rg].second;
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
     static thread_local dec_ws Dw; // (kept across levels and calls: no allocation, no page faults)
@@ -2519,13 +2552,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     std::vector<uint16_t>& Wpad = Dw.Wpad;
     std::vector<float>& BrickBuf = Dw.BrickBuf;
     std::vector<float>& ColBuf = Dw.ColBuf;
+    lift_stream<float>& ZS = Dw.ZS;
+    col_ctx& ColCtx = Dw.ColCtx;
 #pragma omp for schedule(dynamic, 1)
-    for (int W = 0; W < NW; ++W)
+    for (int W = WA0; W < WA1; ++W)
     {
       const int Lev = WLev[size_t(W)];
       Real* LA = LvA[size_t(Lev)];
       const int* LD = D.Levels[Lev].D;
-      const Real* LN = nullptr; // (the low pass goes in during the lifting)
+      const Real* LN = Col3D && Lev + 1 < NLv ? LvA[size_t(Lev) + 1] : nullptr; // (else the low pass goes in during the lifting)
       const int* LDN = Lev + 1 < NLv ? D.Levels[Lev + 1].D : nullptr;
       const int NSubL = LvNSub[size_t(Lev)];
       const bool BrickPath = LvBrick[size_t(Lev)] != 0;
@@ -3051,7 +3086,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         /* column order: a column of bricks assembled in a buffer (BD[0] x BD[1] x the level's planes), its separable Z
         lifted there, then written to the level array */
         static const bool ColDbg = getenv("IDX2V7_COLDBG") && atoi(getenv("IDX2V7_COLDBG")) != 0;
-        const bool Cols = PerLevelZ && !ColDbg && D.Levels[Lev].Passes == 1; // (COLDBG=1: per level, not in columns)
+        const bool Cols3 = Col3D && D.Levels[Lev].Passes == 1;
+        const bool Cols = (PerLevelZ && !ColDbg && D.Levels[Lev].Passes == 1) || Cols3; // (COLDBG=1: per level, not in columns)
         static const int ColLanes = getenv("IDX2V7_COLLANES") ? atoi(getenv("IDX2V7_COLLANES")) : 256;
         const int64_t CRow = BD[0], CPl = int64_t(BD[0]) * BD[1];
         if (Cols && ColBuf.size() < size_t(CPl) * size_t(LD[2]) + 16)
@@ -3145,6 +3181,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 };
                 Init(A, UA, Sp);
                 Init(Bq, UB, Sp | 1);
+                const bool LLA = UA < 0 && Sp == 0 && LN; // (the low pass: the next level's reconstruction)
                 for (int Zu = 0; Zu < SB2; ++Zu)
                 {
                   const int Zb = Tz ? 2 * Zu + Sz : Zu;
@@ -3152,7 +3189,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   {
                     const int Yb = Ty ? 2 * Yu + Sy : Yu;
                     __m256 A0 = Zv, A1 = Zv, B0 = Zv, B1 = Zv;
-                    if (A.On)
+                    if (LLA)
+                    {
+                      const float* Lr = (const float*)LN + ((int64_t(Gb.O[2] >> Tz) + Zu) * LDN[1] + (Gb.O[1] >> Ty) + Yu) * LDN[0] +
+                                        (Gb.O[0] >> Tx);
+                      A0 = _mm256_loadu_ps(Lr);
+                      A1 = _mm256_loadu_ps(Lr + 8);
+                    }
+                    else if (A.On)
                     {
                       const __m256 Fv = _mm256_set1_ps(float(A.RWy[A.Py0 + Yu * A.Sy] * A.RWz[A.Pz0 + Zu * A.Sz]));
                       const uint8_t* Lr = A.L + (size_t(Zu) * SB1 + Yu) * 16;
@@ -3380,7 +3424,25 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             }
           }
           } // (!PairDone)
-          if (Cols && (Ub + NSubL >= NWu || Ly.CStart[size_t(U0 + Ub + NSubL)]))
+          if (Cols3)
+          { /* the column's z lifting as its planes arrive; the final planes to the level array */
+            if (Ly.CStart[size_t(U0 + Ub)])
+            {
+              ColCtx.LA = (float*)LA;
+              ColCtx.CB = CB;
+              ColCtx.RowY = RowY;
+              ColCtx.RowZ = RowZ;
+              ColCtx.CRow = CRow;
+              ColCtx.CPl = CPl;
+              ColCtx.O0 = Gb.O[0];
+              ColCtx.O1 = Gb.O[1];
+              ColCtx.Vx = V0x;
+              ColCtx.Vy = V0y;
+              ZS.Begin(CB, LD[2], CPl, int(CPl), &col_ctx::Out, &ColCtx);
+            }
+            ZS.Advance(Gb.O[2] + V0z);
+          }
+          else if (Cols && (Ub + NSubL >= NWu || Ly.CStart[size_t(U0 + Ub + NSubL)]))
           { /* the column's last brick: its separable Z, then its rows to the level array */
             Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
             for (int Z = 0; Z < LD[2]; ++Z)
@@ -3546,10 +3608,42 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       }
     }
   }
+  if (Col3D && !Bad)
+  { /* the level just decoded: its XY lifting (its z in the warps' columns), else its whole lifting */
+    const int Lev = NLv - 1 - int(Rg);
+    Real* LA = LvA[size_t(Lev)];
+    const int* LD = D.Levels[Lev].D;
+    const double AddC = Lev == 0 && FuseCenter ? Hd.Center : 0;
+    if (LvBrick[size_t(Lev)] && D.Levels[Lev].Passes == 1)
+    {
+      const int64_t PS = int64_t(LD[0]) * LD[1];
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+      for (int Z = 0; Z < LD[2]; ++Z)
+        Lift97XY<Real>(false, LA, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, AddC);
+    }
+    else
+    {
+      if (Lev + 1 < NLv)
+        InsertLow<Real>(LA, LD, LvA[size_t(Lev) + 1], D.Levels[Lev + 1].D, D.Axes, NT);
+      if (NewLiftLevel(D, Lev))
+        LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, AddC);
+      else
+      {
+        idx2::volume Vl(idx2::buffer((const idx2::byte*)LA, int64_t(LevelN(Lev) * sizeof(Real))), v3i(LD[0], LD[1], LD[2]), Dt);
+        idx2::InverseBrickLift(&Vl, v3i(LD[0], LD[1], LD[2]), D.Levels[Lev].Passes, D.Axes);
+      }
+    }
+    if (Pf.On)
+    {
+      char Nm[16];
+      snprintf(Nm, sizeof(Nm), "L%d", Lev);
+      Pf.Mark(Nm);
+    }
   }
+  } // (warp ranges)
   Pf.Mark("decode");
   /* the lifting, coarse to fine (the low pass of a brick-path level inserted as its rows enter the XY lifting) */
-  for (int Lev = NLv - 1; Lev >= 0 && !Bad; --Lev)
+  for (int Lev = NLv - 1; Lev >= 0 && !Bad && !Col3D; --Lev)
   {
     Real* LA = LvA[size_t(Lev)];
     const int* LD = D.Levels[Lev].D;
