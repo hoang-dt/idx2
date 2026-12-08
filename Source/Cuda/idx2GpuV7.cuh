@@ -909,31 +909,29 @@ Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
   int Pv = 0, Cn = 0;
 #pragma unroll
   for (int C = 0; C < 8; ++C)
-  {
-    T.E[C] = make_uint2(0u, 0u);
-    if ((Ex >> C) & 1u)
-    {
-      const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
-      const int Sv = Leaf ? Sy >> 1 : Sy;
-      const int Cs = Cn ? Cn + 1 : (C == Last ? 1 : 0);
-      T.E[C] = __ldg(&ETab[Kb + (Pv * 4 + Cs) * Al + Sy]);
-      Pv = Sv > Ps ? 5 : 1 + min(Sv, 3);
-      Cn = min(2, Cn + (Sv == 0 ? 1 : 0));
-    }
+  { /* branch-free: an absent child loads entry 0 (its steps are inactive) and keeps the state */
+    const bool Has = (Ex >> C) & 1u;
+    const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
+    const int Sv = Leaf ? Sy >> 1 : Sy;
+    const int Cs = Cn ? Cn + 1 : (C == Last ? 1 : 0);
+    T.E[C] = __ldg(&ETab[Has ? Kb + (Pv * 4 + Cs) * Al + Sy : 0]);
+    Pv = Has ? (Sv > Ps ? 5 : 1 + min(Sv, 3)) : Pv;
+    Cn = Has ? min(2, Cn + (Sv == 0 ? 1 : 0)) : Cn;
   }
   T.Ex = Ex;
 }
 
 /* one encoder step (the lanes with the child): the words of the step in lane order, written backwards from WP */
 __device__ __forceinline__ void
-Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t* __restrict__ Words, int64_t& Wi, unsigned LtM)
-{ // (the words by index into the global array: explicit global stores)
+Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t* __restrict__ WB, int& Wi, unsigned LtM)
+{ // (the words by a 32-bit index from the warp's region WB; the address formed in every lane: a predicated store)
   const uint32_t Fm = (Ec.y >> 12) & 0x1FFFu, Fu = (1u << RansQ) - Fm;
   const bool Emit = Act && (X >> (32 - RansQ)) >= Fu; // (x >= f << 20)
   const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
   Wi -= __popc(Bm);
+  uint16_t* const Wa = WB + (Wi + int(__popc(Bm & LtM)));
   if (Emit)
-    Words[Wi + __popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+    *Wa = uint16_t(X & 0xFFFFu);
   const uint32_t Xs = Emit ? X >> 16 : X;
   const uint32_t T = __umulhi(Ec.x, Xs);
   const uint32_t Q = (T + ((Xs - T) >> ((Ec.y >> 25) & 1u))) >> ((Ec.y >> 26) & 31u);
@@ -954,13 +952,15 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
     KBase[I] = KBaseG[I];
   __syncthreads();
   const int Lane = threadIdx.x & 31;
-  const unsigned LtM = (1u << Lane) - 1u;
+  unsigned LtM;
+  asm("mov.u32 %0, %%lanemask_lt;" : "=r"(LtM));
   const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (Wp >= Lay->NW)
     return;
   const int U0 = WarpU[Wp], U1 = WarpU[Wp + 1];
-  const int64_t WEnd = int64_t(CostPre[U1]) + 2 * int64_t(Wp) + 2;
-  int64_t Wi = WEnd;
+  const int64_t WS = int64_t(CostPre[U0]) + 2 * int64_t(Wp), WEnd = int64_t(CostPre[U1]) + 2 * int64_t(Wp) + 2;
+  uint16_t* const WB = Words + WS; // (the warp's region)
+  int Wi = int(WEnd - WS);
   uint32_t X = 0x80000000u | GetRun(Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
   /* lane d: depth d's records of the warp */
   const uint32_t R0L = Lane < NDepth ? GS7[int64_t(Lane) * NU + U0] : 0u;
@@ -1013,10 +1013,17 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
     re7_tab Tc;
     Re7Tab(RcC, HasC, ETab, KBase, Tc); // two rounds ahead
     const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ta.Ex);
+    if (__all_sync(0xFFFFFFFFu, Ta.Ex == 0xFFu))
+    { // (every lane: 8 children)
 #pragma unroll
-    for (int C = 7; C >= 0; --C)
-      if ((AllEx >> C) & 1u)
-        Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, Words, Wi, LtM);
+      for (int C = 7; C >= 0; --C)
+        Re7Step(true, Ta.E[C], X, WB, Wi, LtM);
+    }
+    else
+#pragma unroll
+      for (int C = 7; C >= 0; --C)
+        if ((AllEx >> C) & 1u)
+          Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, WB, Wi, LtM);
     Da = Db;
     Ta = Tb;
     Db = Dc;
@@ -1030,7 +1037,7 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
   const unsigned Sb = __reduce_add_sync(0xFFFFFFFFu, unsigned(31 - __clz(X)));
   if (Lane == 0)
   {
-    NWords[Wp] = uint32_t(WEnd - Wi);
+    NWords[Wp] = uint32_t(int(WEnd - WS) - Wi);
     SWords[Wp] = (Sb + 31) / 32;
   }
 }
