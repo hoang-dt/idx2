@@ -1704,7 +1704,8 @@ template <typename Real> void
 SepLiftZ(bool Forward, Real* A, const int* N3, int NPasses, int NT, const void* Src, bool SrcF64, double Center, double AddC)
 {
   const int64_t PS = int64_t(N3[0]) * N3[1];
-  constexpr int64_t Ch = 2048;
+  static const bool V2 = !getenv("IDX2V7_SEPV2") || atoi(getenv("IDX2V7_SEPV2")) != 0;
+  const int64_t Ch = V2 ? 4 * int64_t(SepChunk(N3[2], int(sizeof(Real)))) : 2048; // (a task: whole chunks)
   const int64_t NCh = (PS + Ch - 1) / Ch;
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
   for (int64_t C = 0; C < NCh; ++C)

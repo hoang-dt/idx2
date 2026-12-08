@@ -13,6 +13,10 @@
 #include <x86intrin.h>
 #endif
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -21,6 +25,53 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+/* a buffer of N bytes, on 2 MB pages if Huge (madvise before the first touch; experiment IDX2V7_HUGE), zeroed */
+struct big_buf
+{
+  uint8_t* P = nullptr;
+  size_t N = 0;
+  bool Mapped = false;
+  big_buf(size_t N0, bool Huge) : N(N0)
+  {
+#if defined(__linux__)
+    if (Huge)
+    {
+      const size_t A = size_t(2) << 20;
+      void* Q = mmap(nullptr, (N + A - 1) / A * A, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (Q != MAP_FAILED)
+      {
+        madvise(Q, (N + A - 1) / A * A, MADV_HUGEPAGE);
+        P = (uint8_t*)Q;
+        Mapped = true;
+      }
+    }
+#endif
+    if (!P)
+      P = (uint8_t*)malloc(N ? N : 1);
+    memset(P, 0, N);
+  }
+  ~big_buf()
+  {
+#if defined(__linux__)
+    if (Mapped)
+    {
+      const size_t A = size_t(2) << 20;
+      munmap(P, (N + A - 1) / A * A);
+      return;
+    }
+#endif
+    free(P);
+  }
+  uint8_t* data() { return P; }
+  size_t size() const { return N; }
+};
+
+static int
+HugeMode()
+{
+  return getenv("IDX2V7_HUGE") ? atoi(getenv("IDX2V7_HUGE")) : 0;
+}
 
 static bool
 ReadFile(const char* F, std::vector<uint8_t>* B)
@@ -135,9 +186,58 @@ LiftBench(int NX, int NY, int NZ, int Reps, int NT)
   return 0;
 }
 
+/* sepz nx ny nz passes [reps] [threads]: the separable multi-pass Z lifting (forward, inverse) of a random array */
+static int
+SepZBench(int NX, int NY, int NZ, int NP, int Reps, int NT)
+{
+  const int64_t NV = int64_t(NX) * NY * NZ, PS = int64_t(NX) * NY;
+  std::vector<float> A(static_cast<size_t>(NV)), Src(static_cast<size_t>(NV));
+  uint32_t R = 12345;
+  for (int64_t I = 0; I < NV; ++I)
+  {
+    R = R * 1664525u + 1013904223u;
+    Src[size_t(I)] = float(double(R >> 8) / 16777216.0 * 100.0 + 1000.0);
+  }
+  memcpy(A.data(), Src.data(), size_t(NV) * sizeof(float));
+  const int64_t Ch = 4 * int64_t(idx2v7::SepChunk(NZ, 4));
+  const int64_t NCh = (PS + Ch - 1) / Ch;
+  double Best[2] = { 1e30, 1e30 };
+  const int Ph = getenv("LB_PHASE") ? atoi(getenv("LB_PHASE")) : 3; // (bits: forward, inverse)
+  for (int Rp = 0; Rp < Reps; ++Rp)
+  {
+    double T[3];
+    T[0] = NowS();
+    if (Ph & 1)
+    {
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+      for (int64_t C = 0; C < NCh; ++C)
+        idx2v7::Lift97ZSep<float>(true, A.data(), NZ, PS, NP, C * Ch, std::min(PS, (C + 1) * Ch), Src.data(), false, 1000.0, 0);
+    }
+    T[1] = NowS();
+    if (Ph & 2)
+    {
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+      for (int64_t C = 0; C < NCh; ++C)
+        idx2v7::Lift97ZSep<float>(false, A.data(), NZ, PS, NP, C * Ch, std::min(PS, (C + 1) * Ch), nullptr, false, 0, 1000.0);
+    }
+    T[2] = NowS();
+    for (int K = 0; K < 2; ++K)
+      Best[K] = std::min(Best[K], T[K + 1] - T[K]);
+  }
+  double Me = 0;
+  for (int64_t I = 0; I < NV; ++I)
+    Me = std::max(Me, std::fabs(double(A[size_t(I)]) - double(Src[size_t(I)])));
+  printf("{\"sepz\":\"%dx%dx%d\",\"passes\":%d,\"threads\":%d,\"fwd_ms\":%.2f,\"inv_ms\":%.2f,\"maxerr\":%.3g}\n", NX, NY, NZ, NP,
+         NT, Best[0] * 1e3, Best[1] * 1e3, Me);
+  return 0;
+}
+
 int
 main(int Argc, char** Argv)
 {
+  if (Argc >= 6 && !strcmp(Argv[1], "sepz"))
+    return SepZBench(atoi(Argv[2]), atoi(Argv[3]), atoi(Argv[4]), atoi(Argv[5]), Argc > 6 ? atoi(Argv[6]) : 5,
+                     Argc > 7 ? atoi(Argv[7]) : 1);
   if (Argc >= 5 && !strcmp(Argv[1], "comm"))
   { // comm nx ny nz [passes]: forward XY then separable Z vs separable Z then XY (max abs difference)
     const int NX = atoi(Argv[2]), NY = atoi(Argv[3]), NZ = atoi(Argv[4]), NP = Argc > 5 ? atoi(Argv[5]) : 4;
@@ -266,10 +366,14 @@ main(int Argc, char** Argv)
     std::vector<uint8_t> S;
     std::string Err;
     double Te = 1e30, Td = 1e30;
+    big_buf InH((HugeMode() & 2) ? In.size() : 0, true);
+    if (HugeMode() & 2)
+      memcpy(InH.data(), In.data(), In.size());
+    const uint8_t* InP = (HugeMode() & 2) ? InH.data() : In.data();
     for (int R = 0; R < Reps; ++R)
     {
       const double T0 = NowS();
-      if (!idx2v7::Compress(In.data(), Dims, F64, Tol, O, &S, &Err))
+      if (!idx2v7::Compress(InP, Dims, F64, Tol, O, &S, &Err))
       {
         printf("{\"codec\":\"idx2-v7-cpu\",\"rel_eb\":%g,\"error\":\"%s\"}\n", Rel, Err.c_str());
         return 1;
@@ -278,7 +382,7 @@ main(int Argc, char** Argv)
     }
     if (OutF)
       WriteFile(OutF, S.data(), S.size());
-    std::vector<uint8_t> Dec(In.size());
+    big_buf Dec(In.size(), (HugeMode() & 1) != 0);
     for (int R = 0; R < Reps; ++R)
     {
       const double T0 = NowS();

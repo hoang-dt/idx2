@@ -44,6 +44,9 @@ template <typename Real>
 void Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1,
                 const void* Src, bool SrcF64, double Center, double AddC, int ChunkLanes = 0);
 
+/* the chunk of lanes of Lift97ZSep (version 2) for NZ planes (its buffers in about half of L2) */
+int SepChunk(int NZ, int RealBytes);
+
 /* The inverse lifting of N rows (St elements apart, Na contiguous lanes) that arrive in order: Begin once rows [0, 16)
 are there, Advance(rows there so far) runs the lag-1 pipeline as far as it can (it keeps the last 16 rows raw until all
 are there), Final(Ctx, r) once row r is final. Same arithmetic as Lift97Z. */

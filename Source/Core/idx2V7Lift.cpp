@@ -110,6 +110,48 @@ ScaleRowV(Real* X, int Na, Real S)
     X[A] *= S;
 }
 
+/* Dst[a] = Src[a] S */
+template <typename Real> inline void
+ScaleToV(Real* Dst, const Real* Src, int Na, Real S)
+{
+  int A = 0;
+#if defined(__AVX2__)
+  using T = vt<Real>;
+  const typename T::V Sv = T::Set(S);
+  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  {
+    const typename T::V X0 = T::Mul(T::Ld(Src + A), Sv), X1 = T::Mul(T::Ld(Src + A + T::W), Sv);
+    T::St(Dst + A, X0);
+    T::St(Dst + A + T::W, X1);
+  }
+  for (; A + T::W <= Na; A += T::W)
+    T::St(Dst + A, T::Mul(T::Ld(Src + A), Sv));
+#endif
+  for (; A < Na; ++A)
+    Dst[A] = Src[A] * S;
+}
+
+/* Dst[a] = Src[a] + C */
+template <typename Real> inline void
+AddToV(Real* Dst, const Real* Src, int Na, Real C)
+{
+  int A = 0;
+#if defined(__AVX2__)
+  using T = vt<Real>;
+  const typename T::V Cv = T::Set(C);
+  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  {
+    const typename T::V X0 = T::Add(T::Ld(Src + A), Cv), X1 = T::Add(T::Ld(Src + A + T::W), Cv);
+    T::St(Dst + A, X0);
+    T::St(Dst + A + T::W, X1);
+  }
+  for (; A + T::W <= Na; A += T::W)
+    T::St(Dst + A, T::Add(T::Ld(Src + A), Cv));
+#endif
+  for (; A < Na; ++A)
+    Dst[A] = Src[A] + C;
+}
+
 /* the extrapolated neighbor from the three nearest samples of the other parity (P1 nearest; ExtLeft / ExtRight) */
 template <typename Real> inline void
 ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
@@ -138,7 +180,7 @@ ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
 pipeline (iteration W: row W arrives, stage s lifts row W - 1 - s, row W - 6 leaves); the extrapolated neighbors of
 rows 0 and N - 1 come from copies of the first and last 16 rows lifted stage by stage beforehand. */
 template <typename Real, typename FA, typename FF> void
-Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, int MinPipe = 32)
+Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, int MinPipe = 32, bool SkipScale = false)
 {
   const stage* S = Forward ? FwdSt : InvSt;
   auto Row = [&](int R) { return P + int64_t(R) * St; };
@@ -163,8 +205,9 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
     {
       if (S[Sg].Par < 0)
       {
-        for (int R = 0; R < N; ++R)
-          ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+        if (!SkipScale)
+          for (int R = 0; R < N; ++R)
+            ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
         continue;
       }
       if (S[Sg].Par == 0)
@@ -176,6 +219,58 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
     }
     for (int R = 0; R < N; ++R)
       Final(R);
+    return;
+  }
+  static const bool Windows = getenv("IDX2V7_PIPE2") && atoi(getenv("IDX2V7_PIPE2")) == 0;
+  if (!Windows && N >= 24)
+  { /* no end windows: rows [0, 16) by a staircase in place (stage s on rows [0, 15 - s), as the pipeline would have
+    them after iteration 15, the left extrapolations from the rows then in place), the lag-1 pipeline while its first
+    stage is 10 rows from the end, then the remaining rows stage by stage (the right extrapolation of stage s from
+    rows N - 2, N - 4, N - 6 once stage s - 1 is done with them, before stage s + 1 reaches them) */
+    if (Buf.size() < size_t(2) * size_t(Na))
+      Buf.resize(size_t(2) * size_t(Na));
+    Real* LE = Buf.data();
+    Real* RE = LE + Na;
+    auto Do = [&](int Sg, int R) {
+      if (S[Sg].Par < 0)
+      {
+        if (!SkipScale)
+          ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+        return;
+      }
+      if ((R & 1) != S[Sg].Par)
+        return;
+      const Real* L = R > 0 ? Row(R - 1) : LE;
+      const Real* Rt = R + 1 < N ? Row(R + 1) : RE;
+      if (R == 0)
+        ExtV(LE, Row(1), Row(3), Row(5), Na, N);
+      if (R + 1 == N)
+        ExtV(RE, Row(N - 2), Row(N - 4), Row(N - 6), Na, N);
+      StepRowV(Row(R), L, Rt, Na, Real(S[Sg].C));
+    };
+    constexpr int WP = 16;
+    for (int R = 0; R < WP; ++R)
+      Arrive(R);
+    for (int Sg = 0; Sg < NS; ++Sg)
+      for (int R = 0; R < WP - 1 - Sg; ++R)
+        Do(Sg, R);
+    for (int F = 0; F < WP - NS - 1; ++F)
+      Final(F);
+    const int WE = N - 9; // (the last iteration of the pipeline: stage 0 at row N - 10)
+    for (int W = WP; W <= WE; ++W)
+    {
+      Arrive(W);
+      for (int Sg = 0; Sg < NS; ++Sg)
+        Do(Sg, W - 1 - Sg);
+      Final(W - NS - 1);
+    }
+    for (int R = WE + 1; R < N; ++R)
+      Arrive(R);
+    for (int Sg = 0; Sg < NS; ++Sg)
+      for (int R = WE - Sg; R < N; ++R)
+        Do(Sg, R);
+    for (int F = WE - NS; F < N; ++F)
+      Final(F);
     return;
   }
   constexpr int WA = 16, WB = 16;
@@ -200,6 +295,8 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
     never reach the rows the extrapolations read) */
     if (S[Sg].Par < 0)
     {
+      if (SkipScale)
+        continue;
       for (int R = 0; R < WA; ++R)
         ScaleRowV(Wl + size_t(R) * Na, Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
       for (int R = 0; R < WB; ++R)
@@ -235,7 +332,10 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
       if (R < 0 || R >= N)
         continue;
       if (S[Sg].Par < 0)
-        ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+      {
+        if (!SkipScale)
+          ScaleRowV(Row(R), Na, Real((R & 1) ? S[Sg].SO : S[Sg].SE));
+      }
       else if ((R & 1) == S[Sg].Par)
         StepRowV(Row(R), R > 0 ? Row(R - 1) : LE + size_t(Sg) * Na, R + 1 < N ? Row(R + 1) : RE + size_t(Sg) * Na, Na,
                  Real(S[Sg].C));
@@ -600,10 +700,159 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
   }
 }
 
+int
+SepChunk(int NZ, int RealBytes)
+{
+  static const int ChunkEnv = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 0;
+  if (ChunkEnv > 0)
+    return ChunkEnv;
+  /* the chunk's two buffers (NZ rows each) in about half of L2 */
+  return std::max(64, std::min(1024, int(int64_t(128 << 10) / (int64_t(std::max(NZ, 1)) * RealBytes) / 32 * 32)));
+}
+
+/* Lift97ZSep, version 2 (the same arithmetic): chunks sized to L2, each pass a lag-1 pipeline over its working buffer,
+the scale fused into the arrival (inverse) / the final write (forward), the center add into the final write */
+template <typename Real> void
+Lift97ZSep2(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, const void* Src,
+            bool SrcF64, double Center, double AddC, int ChunkLanes)
+{
+  static const int MinPipe = getenv("IDX2V7_SEPPIPE") ? atoi(getenv("IDX2V7_SEPPIPE")) : 32;
+  static const bool AddInDouble = getenv("IDX2V7_ADDD") && atoi(getenv("IDX2V7_ADDD")) != 0;
+  /* software prefetch of the array rows PfD rows ahead (a row of the chunk is a short run at a large stride: the
+  hardware prefetchers start late on each) */
+  static const int PfD = getenv("IDX2V7_SEPPF2") ? atoi(getenv("IDX2V7_SEPPF2")) : 2;
+  auto PfRow = [](const void* Q, size_t Bytes, bool Write) {
+    for (size_t O = 0; O < Bytes; O += 64)
+    {
+      if (Write)
+        __builtin_prefetch((const char*)Q + O, 1, 3); // (prefetchw: -mprfchw)
+      else
+        __builtin_prefetch((const char*)Q + O, 0, 3);
+    }
+  };
+  const int Chunk = ChunkLanes > 0 ? ChunkLanes : SepChunk(NZ, int(sizeof(Real)));
+  int Nk[32], NP = 0;
+  for (int K = 0, N = NZ; K < NPasses && N >= 2 && NP < 32; ++K, N = (N + 1) / 2)
+    Nk[NP++] = N;
+  thread_local std::vector<Real> Buf;
+  if (Buf.size() < size_t(2) * size_t(NZ) * size_t(Chunk))
+    Buf.resize(size_t(2) * size_t(NZ) * size_t(Chunk));
+  const Real C = Real(Center), AddF = Real(AddC);
+  const stage& Sc = Forward ? FwdSt[NS - 1] : InvSt[0];
+  const Real SE = Real(Sc.SE), SO = Real(Sc.SO);
+  for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
+  {
+    const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
+    const size_t RB = size_t(Na) * sizeof(Real);
+    Real* P = A + C0;
+    Real* T = Buf.data();                   // (rows Na apart)
+    Real* B = Buf.data() + size_t(NZ) * Na; // (the low band of the next pass)
+    auto ARow = [&](int Z) { return P + int64_t(Z) * PlaneStride; };
+    if (NP == 0)
+    { // (a single plane, or no pass: the data minus the center / plus AddC)
+      for (int Z = 0; Z < NZ; ++Z)
+      {
+        if (Forward && Src)
+          LoadRow(ARow(Z), Src, SrcF64, C0 + int64_t(Z) * PlaneStride, Na, C);
+        else if (!Forward && AddC != 0)
+          AddRowD(ARow(Z), Na, AddC);
+      }
+      continue;
+    }
+    if (Forward)
+    { /* the chunk into T; pass k lifts its N_k rows (T, then B in place), its final rows scaled: the even ones compacted
+      into B[r / 2] (low band), the odd ones to their high-band planes of the array */
+      const size_t SrcB = Src ? size_t(Na) * (SrcF64 ? 8 : 4) : RB;
+      for (int Z = 0; Z < NZ; ++Z)
+      {
+        if (PfD > 0 && Z + PfD < NZ)
+          PfRow(Src ? (const char*)Src + (C0 + int64_t(Z + PfD) * PlaneStride) * (SrcF64 ? 8 : 4) : (const char*)ARow(Z + PfD),
+                SrcB, false);
+        if (Src)
+          LoadRow(T + size_t(Z) * Na, Src, SrcF64, C0 + int64_t(Z) * PlaneStride, Na, C);
+        else
+          memcpy(T + size_t(Z) * Na, ARow(Z), RB);
+      }
+      for (int K = 0; K < NP; ++K)
+      {
+        const int N = Nk[K], NE = (N + 1) / 2;
+        Real* In = K == 0 ? T : B;
+        auto Final = [&](int R) {
+          const Real* Rw = In + size_t(R) * Na;
+          if (PfD > 0 && (R & 1) && R + 2 * PfD < N)
+            PfRow(ARow(NE + (R + 2 * PfD) / 2), RB, true);
+          if (R & 1)
+            ScaleToV(ARow(NE + R / 2), Rw, Na, SO);
+          else
+            ScaleToV(B + size_t(R / 2) * Na, Rw, Na, SE);
+        };
+        Pipe(true, In, N, int64_t(Na), Na, [](int) {}, Final, MinPipe, true);
+      }
+      const int NL = (Nk[NP - 1] + 1) / 2; // (the coarsest low band)
+      for (int Z = 0; Z < NL; ++Z)
+        memcpy(ARow(Z), B + size_t(Z) * Na, RB);
+      continue;
+    }
+    /* inverse, coarsest pass first: pass k gathers its rows scaled as they arrive into its working buffer (T and B in
+    turn; even r: the low band = the previous pass's working buffer row r / 2, the array's first planes for the
+    coarsest pass; odd r: the array's high-band plane NE + r / 2), lifts them in place, the last pass's final rows to
+    the array (+ AddC) */
+    for (int K = NP - 1; K >= 0; --K)
+    {
+      const int N = Nk[K], NE = (N + 1) / 2;
+      const bool Coarsest = K == NP - 1, Last = K == 0;
+      Real* Wk = ((NP - 1 - K) & 1) ? B : T;
+      Real* Lo = ((NP - 1 - K) & 1) ? T : B;
+      const bool LoArray = Coarsest && !Last; // (a single pass writes the array: its low band copied first)
+      if (Coarsest && Last)
+        for (int Z = 0; Z < NE; ++Z)
+          memcpy(Lo + size_t(Z) * Na, ARow(Z), RB);
+      auto Arrive = [&](int R) {
+        Real* Dst = Wk + size_t(R) * Na;
+        if (PfD > 0)
+        { // (the array rows of arrival R + PfD: the odd ones, the even ones of the coarsest pass)
+          const int Rp = R + PfD;
+          if (Rp < N && (Rp & 1))
+            PfRow(ARow(NE + Rp / 2), RB, false);
+          else if (Rp < N && LoArray)
+            PfRow(ARow(Rp / 2), RB, false);
+        }
+        if (R & 1)
+          ScaleToV(Dst, ARow(NE + R / 2), Na, SO);
+        else
+          ScaleToV(Dst, LoArray ? ARow(R / 2) : Lo + size_t(R / 2) * Na, Na, SE);
+      };
+      auto Final = [&](int R) {
+        if (!Last)
+          return;
+        Real* Dst = ARow(R);
+        if (PfD > 0 && R + PfD < N)
+          PfRow(ARow(R + PfD), RB, true);
+        const Real* Rw = Wk + size_t(R) * Na;
+        if (AddC != 0 && !AddInDouble)
+          AddToV(Dst, Rw, Na, AddF);
+        else
+        {
+          memcpy(Dst, Rw, RB);
+          if (AddC != 0)
+            AddRowD(Dst, Na, AddC);
+        }
+      };
+      Pipe(false, Wk, N, int64_t(Na), Na, Arrive, Final, MinPipe, true);
+    }
+  }
+}
+
 template <typename Real> void
 Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, const void* Src,
            bool SrcF64, double Center, double AddC, int ChunkLanes)
 {
+  static const bool V2 = !getenv("IDX2V7_SEPV2") || atoi(getenv("IDX2V7_SEPV2")) != 0;
+  if (V2)
+  {
+    Lift97ZSep2(Forward, A, NZ, PlaneStride, NPasses, L0, L1, Src, SrcF64, Center, AddC, ChunkLanes);
+    return;
+  }
   static const int ChunkEnv = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 1024;
   const int Chunk = ChunkLanes > 0 ? ChunkLanes : ChunkEnv;
   static const int SepPf = getenv("IDX2V7_SEPPF") ? atoi(getenv("IDX2V7_SEPPF")) : 0; // (prefetch the next chunk)
