@@ -134,7 +134,7 @@ if (MSVC)
   target_compile_options(idx2Core PUBLIC /arch:AVX2 /Zc:preprocessor /Zc:__cplusplus /wd5105)
   target_link_options(idx2Core PUBLIC dbghelp.lib)
 elseif (UNIX)
-  target_compile_options(idx2Core PUBLIC -Wno-format-zero-length -mavx2)
+  target_compile_options(idx2Core PUBLIC -Wno-format-zero-length -mavx2 -mbmi2 -mlzcnt)
 endif()
 
 #export(TARGETS faster idx2Core NAMESPACE idx2CoreConfig:: FILE idx2CoreConfig.cmake)

@@ -86,25 +86,40 @@ LiftBench(int NX, int NY, int NZ, int Reps, int NT)
   const int64_t Ch = Env ? atoll(Env) : 4096;
   const int64_t NCh = (PS + Ch - 1) / Ch;
   double Best[4] = { 1e30, 1e30, 1e30, 1e30 };
+  const int Ph = getenv("LB_PHASE") ? atoi(getenv("LB_PHASE")) : 15; // (bits: forward XY, forward Z, inverse XY, inverse Z)
   for (int Rp = 0; Rp < Reps; ++Rp)
   {
     double T[5];
+    if (Ph != 15)
+      memcpy(A.data(), Src.data(), size_t(NV) * sizeof(Real));
     T[0] = NowS();
+    if (Ph & 1)
+    {
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int Z = 0; Z < NZ; ++Z)
-      idx2v7::Lift97XY<Real>(true, A.data(), NX, NY, NX, PS, Z, Z + 1, Src.data(), sizeof(Real) == 8, 1000.0, 0);
+      for (int Z = 0; Z < NZ; ++Z)
+        idx2v7::Lift97XY<Real>(true, A.data(), NX, NY, NX, PS, Z, Z + 1, Src.data(), sizeof(Real) == 8, 1000.0, 0);
+    }
     T[1] = NowS();
+    if (Ph & 2)
+    {
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C)
-      idx2v7::Lift97Z<Real>(true, A.data(), NZ, PS, C * Ch, std::min(PS, (C + 1) * Ch), 0);
+      for (int64_t C = 0; C < NCh; ++C)
+        idx2v7::Lift97Z<Real>(true, A.data(), NZ, PS, C * Ch, std::min(PS, (C + 1) * Ch), 0);
+    }
     T[2] = NowS();
+    if (Ph & 4)
+    {
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int Z = 0; Z < NZ; ++Z)
-      idx2v7::Lift97XY<Real>(false, A.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+      for (int Z = 0; Z < NZ; ++Z)
+        idx2v7::Lift97XY<Real>(false, A.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+    }
     T[3] = NowS();
+    if (Ph & 8)
+    {
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C)
-      idx2v7::Lift97Z<Real>(false, A.data(), NZ, PS, C * Ch, std::min(PS, (C + 1) * Ch), 1000.0);
+      for (int64_t C = 0; C < NCh; ++C)
+        idx2v7::Lift97Z<Real>(false, A.data(), NZ, PS, C * Ch, std::min(PS, (C + 1) * Ch), 1000.0);
+    }
     T[4] = NowS();
     for (int K = 0; K < 4; ++K)
       Best[K] = std::min(Best[K], T[K + 1] - T[K]);

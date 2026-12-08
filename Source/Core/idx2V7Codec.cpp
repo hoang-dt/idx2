@@ -934,7 +934,9 @@ struct unit_ws
   std::vector<uint8_t> RfL;   // tree order: the leaves' refinement bits
   std::vector<int8_t> V;      // node planes (tree order)
   std::vector<float> WxF;     // the unit's x weights
-  uint64_t Cy[4] = {};        // (IDX2V7_PROF) cycles: gather + quantize, planes, frames, tails
+  std::vector<uint64_t> TailB; // (16^3 path) the tails of a unit's second half
+  uint64_t Cy[10] = {};       // (IDX2V7_PROF) cycles: gather + quantize, planes, frames, tails (generic path);
+                              // the same for the 16^3 path; units of the generic / 16^3 path
 };
 
 #if defined(__AVX2__)
@@ -998,6 +1000,7 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
   const __m256 Wx0 = _mm256_load_ps(WxF), Wx1 = _mm256_load_ps(WxF + 8);
   __m256i OrV = Zero;
   uint32_t BigM = 0;
+  const uint64_t CyA = CyNow();
   for (int Z = 0; Z < 16; ++Z)
   {
     const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
@@ -1023,22 +1026,27 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
         const __m256i Q = _mm256_cvttps_epi32(Aq);
         _mm256_storeu_si256((__m256i*)(MgR + R0 + 8 * H), Q);
         OrV = _mm256_or_si256(OrV, Q);
-        const uint64_t Ng = Pack8(_mm256_srli_epi32(_mm256_castps_si256(V), 31));
-        memcpy(NegR + R0 + 8 * H, &Ng, 8);
+        const __m256i Ngv = _mm256_srli_epi32(_mm256_castps_si256(V), 31);
         const __m256i Q2 = _mm256_blendv_epi8(Q, _mm256_and_si256(Q, KM), _mm256_cmpgt_epi32(Q, K24m));
         const __m256i Ex = _mm256_sub_epi32(_mm256_srli_epi32(_mm256_castps_si256(_mm256_cvtepi32_ps(Q2)), 23), K127);
         const __m256i Pl = _mm256_blendv_epi8(Ex, _mm256_set1_epi32(-1), _mm256_cmpeq_epi32(Q, Zero));
-        const uint64_t Pp = Pack8(Pl);
-        memcpy(PlR + R0 + 8 * H, &Pp, 8);
         const __m256i Ge1 = _mm256_cmpgt_epi32(Pl, Zero);
         const __m256i Rb = _mm256_and_si256(_mm256_and_si256(_mm256_srlv_epi32(Q, _mm256_sub_epi32(Pl, One)), One), Ge1);
-        const uint64_t Rp = Pack8(Rb);
-        memcpy(RfR + R0 + 8 * H, &Rp, 8);
+        { // (the three byte rows in one packing: planes, signs, refinement bits)
+          const __m256i B8 = _mm256_permutevar8x32_epi32(
+            _mm256_packs_epi16(_mm256_packs_epi32(Pl, Ngv), _mm256_packs_epi32(Rb, Rb)), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+          const __m128i Lo = _mm256_castsi256_si128(B8);
+          _mm_storel_epi64((__m128i*)(PlR + R0 + 8 * H), Lo);
+          _mm_storeh_pd((double*)(NegR + R0 + 8 * H), _mm_castsi128_pd(Lo));
+          _mm_storel_epi64((__m128i*)(RfR + R0 + 8 * H), _mm256_extracti128_si256(B8, 1));
+        }
       }
     }
   }
   if (BigM)
     return false;
+  const uint64_t CyB = CyNow();
+  Ws.Cy[4] += CyB - CyA;
   uint32_t OrAll = 0;
   {
     alignas(32) uint32_t O8[8];
@@ -1082,6 +1090,8 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
                        std::max(std::max(B[16], B[17]), std::max(B[20], B[21])));
     }
   }
+  const uint64_t CyC = CyNow();
+  Ws.Cy[5] += CyC - CyB;
   /* the frames, depth by depth: coordinates (4 bits each) and plane; children 2 x 2 x 2 at doubled coordinates */
   if (Ar.Keys.size() < Ar.NK + 4681)
     Ar.Keys.resize(std::max(Ar.Keys.size() * 2, Ar.NK + 4681));
@@ -1167,39 +1177,97 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
   Out->NFx = uint32_t(Fp - Fp0);
   Ar.NK += Out->NSym;
   Ar.NF += Out->NFx;
-  /* the tails, raster order: the significant positions of each row from a mask */
-  const size_t NTw = size_t(4096) * 33 / 64 + 2;
+  const uint64_t CyD = CyNow();
+  Ws.Cy[6] += CyD - CyC;
+  /* the tails, raster order: per row of 16 its widths and fields in AVX2 (0 bits for an insignificant position),
+  then a branch-free bit writer (byte granular: at most 7 + 32 bits pending) */
+  const size_t NTw = size_t(4096) * 33 / 64 + 4;
   if (Ar.Tail.size() < Ar.NT + NTw)
     Ar.Tail.resize(std::max(Ar.Tail.size() * 2, Ar.NT + NTw));
   uint64_t* Tw = Ar.Tail.data() + Ar.NT;
   Out->TailOff = Ar.NT;
-  uint64_t Acc = 0;
-  int Nb = 0;
-  uint64_t* Wp = Tw;
-  for (int R = 0; R < 256; ++R)
-  {
+  if (Ws.TailB.size() < NTw)
+    Ws.TailB.resize(NTw);
+  uint8_t* BpA = (uint8_t*)Tw;
+  uint8_t* BpB = (uint8_t*)Ws.TailB.data();
+  uint64_t AccA = 0, AccB = 0;
+  uint32_t NbA = 0, NbB = 0;
+  alignas(32) uint32_t Wd[32], Fv[32];
+  auto Fields = [&](int R, uint32_t* Wo, uint32_t* Fo) { // (row R: widths, fields; 0 bits where insignificant)
     const int8_t* Pr = PlR + R * 16;
-    uint32_t Sm = uint32_t(_mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i*)Pr), _mm_set1_epi8(-1))));
-    for (; Sm; Sm &= Sm - 1)
+    for (int H = 0; H < 2; ++H)
     {
-      const int X = __builtin_ctz(Sm), I = R * 16 + X;
-      const int Pl = Pr[X];
-      const int Lb = Pl >= 1 ? Pl - 1 : 0, W = 1 + Lb;
-      const uint64_t V = uint64_t(NegR[I]) | (uint64_t(MgR[I] & ((1u << Lb) - 1u)) << 1);
-      Acc |= V << Nb;
-      Nb += W;
-      if (Nb >= 64)
+      const __m256i Pl = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(Pr + 8 * H)));
+      const __m256i Sig = _mm256_cmpgt_epi32(Pl, _mm256_set1_epi32(-1));
+      const __m256i Lb = _mm256_max_epi32(_mm256_sub_epi32(Pl, One), Zero);
+      const __m256i Mg = _mm256_loadu_si256((const __m256i*)(MgR + R * 16 + 8 * H));
+      const __m256i Ng = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(NegR + R * 16 + 8 * H)));
+      const __m256i Lo = _mm256_and_si256(Mg, _mm256_sub_epi32(_mm256_sllv_epi32(One, Lb), One));
+      _mm256_store_si256((__m256i*)(Wo + 8 * H), _mm256_and_si256(_mm256_add_epi32(Lb, One), Sig));
+      _mm256_store_si256((__m256i*)(Fo + 8 * H), _mm256_and_si256(_mm256_or_si256(Ng, _mm256_slli_epi32(Lo, 1)), Sig));
+    }
+  };
+  auto RowSig = [&](int R) {
+    return _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i*)(PlR + R * 16)), _mm_set1_epi8(-1)));
+  };
+  for (int R = 0; R < 128; ++R)
+  { /* two independent writers (two dependency chains): row R into the unit's words, row R + 128 into a buffer */
+    const bool SA = RowSig(R) != 0, SB = RowSig(R + 128) != 0;
+    if (!SA && !SB)
+      continue;
+    if (SA)
+      Fields(R, Wd, Fv);
+    else
+    {
+      memset(Wd, 0, 64);
+      memset(Fv, 0, 64);
+    }
+    if (SB)
+      Fields(R + 128, Wd + 16, Fv + 16);
+    else
+    {
+      memset(Wd + 16, 0, 64);
+      memset(Fv + 16, 0, 64);
+    }
+    for (int X = 0; X < 16; ++X)
+    {
+      AccA |= uint64_t(Fv[X]) << NbA;
+      AccB |= uint64_t(Fv[16 + X]) << NbB;
+      NbA += Wd[X];
+      NbB += Wd[16 + X];
+      memcpy(BpA, &AccA, 8);
+      memcpy(BpB, &AccB, 8);
+      BpA += NbA >> 3;
+      BpB += NbB >> 3;
+      AccA >>= NbA & ~7u;
+      AccB >>= NbB & ~7u;
+      NbA &= 7u;
+      NbB &= 7u;
+    }
+  }
+  memcpy(BpA, &AccA, 8);
+  memcpy(BpB, &AccB, 8);
+  const uint64_t LenA = uint64_t(BpA - (uint8_t*)Tw) * 8 + NbA, LenB = uint64_t(BpB - (uint8_t*)Ws.TailB.data()) * 8 + NbB;
+  { /* the second half appended at bit LenA (the words past the first half's bits hold zeros) */
+    const uint64_t* Bw = Ws.TailB.data();
+    const size_t W0 = size_t(LenA >> 6), NBw = size_t((LenB + 63) >> 6);
+    const uint32_t Sh = uint32_t(LenA & 63);
+    if (Sh == 0)
+      memcpy(Tw + W0, Bw, NBw * 8);
+    else
+    {
+      Tw[W0] &= (uint64_t(1) << Sh) - 1u;
+      for (size_t I = 0; I < NBw; ++I)
       {
-        *Wp++ = Acc;
-        Nb -= 64;
-        Acc = Nb ? V >> (W - Nb) : 0;
+        Tw[W0 + I] |= Bw[I] << Sh;
+        Tw[W0 + I + 1] = Bw[I] >> (64 - Sh);
       }
     }
   }
-  if (Nb)
-    *Wp++ = Acc;
-  Out->TailBits = uint32_t((Wp - Tw) * 64 - (Nb ? 64 - Nb : 0));
-  Ar.NT += size_t(Wp - Tw);
+  const uint64_t TBits = LenA + LenB;
+  Out->TailBits = uint32_t(TBits);
+  Ar.NT += size_t((TBits + 63) / 64);
+  Ws.Cy[7] += CyNow() - CyD;
   return true;
 }
 #endif
@@ -1219,11 +1287,12 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int N[3], int Cut, doub
   if (std::is_same<Real, float>::value && G.Full && T.D[0] == 16 && T.D[1] == 16 && T.D[2] == 16 &&
       (S.Strd[0] == 1 || S.Strd[0] == 2))
   {
-    const uint64_t Cy0 = CyNow();
     const bool Done = EncodeUnit16(Ly, G, (const float*)A, N, Cut, Rounding, Out, Hist, Ws, Ar);
-    Ws.Cy[2] += CyNow() - Cy0;
     if (Done)
+    {
+      ++Ws.Cy[9];
       return;
+    }
   }
 #endif
   Out->E = 0;
@@ -1488,6 +1557,7 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int N[3], int Cut, doub
   Out->TailBits = uint32_t((Wp - Tw) * 64 - (Nb ? 64 - Nb : 0));
   Ar.NT += size_t(Wp - Tw);
   Ws.Cy[3] += CyNow() - Cy0;
+  ++Ws.Cy[8];
 }
 
 /* pass K of the in-place pyramid: level L = min(K, NLevels - 1), pass k = K - L inside it; as v6 (the level array
@@ -1670,7 +1740,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     Hi.assign(size_t(2) << 15, 0); // (two copies of 32768 keys)
   std::atomic<int> Bad(0);
   Real* Cur = A;
-  uint64_t CyU[4] = {};
+  uint64_t CyU[10] = {};
   for (int L = 0; L < NLv; ++L)
   {
     const level_desc& Lv = D.Levels[L];
@@ -1699,7 +1769,7 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
         if (Uo[size_t(I)].Err)
           ++Bad;
       }
-      for (int K = 0; K < 4; ++K)
+      for (int K = 0; K < 10; ++K)
         CyU[K] += Ws.Cy[K];
     }
     Pf.Mark("units");
@@ -2063,8 +2133,11 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   Pf.Mark("out");
   Pf.Print("v7 enc");
   if (Pf.On)
-    fprintf(stderr, "v7 enc unit Mcycles (all threads): gather+quantize %.1f planes %.1f frames %.1f tails %.1f\n",
-            double(CyU[0]) / 1e6, double(CyU[1]) / 1e6, double(CyU[2]) / 1e6, double(CyU[3]) / 1e6);
+    fprintf(stderr, "v7 enc unit Mcycles (all threads): generic (%llu units) gather+quantize %.1f planes %.1f frames %.1f "
+                    "tails %.1f | 16^3 (%llu units) quantize %.1f planes %.1f frames %.1f tails %.1f\n",
+            (unsigned long long)CyU[8], double(CyU[0]) / 1e6, double(CyU[1]) / 1e6, double(CyU[2]) / 1e6,
+            double(CyU[3]) / 1e6, (unsigned long long)CyU[9], double(CyU[4]) / 1e6, double(CyU[5]) / 1e6,
+            double(CyU[6]) / 1e6, double(CyU[7]) / 1e6);
   if (Pf.On)
     fprintf(stderr, "v7 bytes: total %llu tables %llu model %llu sym %llu payload %llu (symbols %llu, warps %d)\n",
             (unsigned long long)Hd->TotalBytes, (unsigned long long)((Hd->TableBits + 7) / 8),
@@ -2791,6 +2864,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                        LN + ((int64_t(Gb.O[2] >> Tz) + Z) * LDN[1] + (Gb.O[1] >> Ty) + Y) * LDN[0] + (Gb.O[0] >> Tx),
                        size_t(NLx) * 4);
           /* the brick, interleaved into the level array */
+          static const bool NtStore = getenv("IDX2V7_NT") && atoi(getenv("IDX2V7_NT")) != 0;
           for (int Z = 0; Z < V0z; ++Z)
           {
             const int Zb = Tz ? Z >> 1 : Z, Sz = Tz ? (Z & 1) << 2 : 0;
@@ -2806,6 +2880,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               }
               const float* Od = Blk + (1 | Sy | Sz) * BlkN + (int64_t(Zb) * SB1 + Yb) * SB0;
               int X = 0;
+              if (NtStore && ((uintptr_t)Dst & 31) == 0)
+                for (; X + 16 <= V0x; X += 16)
+                { // (streaming stores: no read for ownership of the level array's lines)
+                  const __m256 E0 = _mm256_loadu_ps(Ev + X / 2), O0 = _mm256_loadu_ps(Od + X / 2);
+                  const __m256 Lo = _mm256_unpacklo_ps(E0, O0), Hi = _mm256_unpackhi_ps(E0, O0);
+                  _mm256_stream_ps(Dst + X, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+                  _mm256_stream_ps(Dst + X + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+                }
               for (; X + 16 <= V0x; X += 16)
               {
                 const __m256 E0 = _mm256_loadu_ps(Ev + X / 2), O0 = _mm256_loadu_ps(Od + X / 2);
