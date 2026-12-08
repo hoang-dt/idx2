@@ -724,12 +724,11 @@ Idx2App(int Argc, const char* Argv[])
 #include <string.h>
 #include <unistd.h>
 
-/* With more than one thread, run with OMP_WAIT_POLICY=passive unless the user chose a policy. The
-encoder and decoder alternate many short OpenMP regions with work on their own thread pool; with the
-default (spinning) policy the idle OpenMP threads keep every core busy, so any other process on one
-of the cores (or the pool threads) preempts a thread that the next barrier waits for: 16-thread runs
-on a shared machine were 1.2-3x slower. libgomp reads the policy when it is loaded, before main, so
-the process re-executes itself once with the variable set. */
+/* With more than one thread, run with OMP_WAIT_POLICY=passive unless the user chose a policy (why:
+Core/idx2WaitPolicy.cpp). The library sets it before libgomp starts in static ELF builds, so the
+variable is already set here; otherwise (a shared idx2Core, or an environment without the variable
+the library borrows, e.g. env -i) libgomp has read the default policy before main, and the process
+re-executes itself once with the variable set. */
 static void
 SetPassiveWaitPolicy(int Argc, const char* Argv[])
 {
