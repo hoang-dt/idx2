@@ -499,7 +499,7 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
 bool
 ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
 {
-  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(0, std::min(7, atoi(getenv("IDX2V7_BS")))) : 4;
+  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(0, std::min(7, atoi(getenv("IDX2V7_BS")))) : 3;
   M->BS = BsEnv;
   M->NBk = 4096 >> BsEnv;
   M->Stride = M->NBk + 64;
