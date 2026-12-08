@@ -1790,7 +1790,9 @@ LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Sr
 {
   const int64_t PS = int64_t(LD[0]) * LD[1];
   const bool HasZ = (Axes & 4) && LD[2] > 1;
-  constexpr int64_t Ch = 4096; // (lanes per Z task)
+  /* lanes per Z task (IDX2V7_ZTASK; 4096: smaller tasks were slower, e.g. 256^3 at 16 threads 2.3 ms with 512 vs 1.3) */
+  static const int ZTask = getenv("IDX2V7_ZTASK") ? atoi(getenv("IDX2V7_ZTASK")) : 0;
+  const int64_t Ch = ZTask > 0 ? ZTask : 4096;
   const int64_t NCh = (PS + Ch - 1) / Ch;
   static const bool ZFirst = getenv("IDX2V7_INVZFIRST") && atoi(getenv("IDX2V7_INVZFIRST")) != 0;
   if (!Forward && HasZ && ZFirst)
@@ -2621,7 +2623,20 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   /* column order: the separable Z per level (in the warps' columns: one pass over memory less; worth it when memory
   bound, with several threads) or one sweep at the end (IDX2V7_COLDBG=2, or fewer than IDX2V7_COLTHREADS threads) */
   static const int ColThreads = getenv("IDX2V7_COLTHREADS") ? atoi(getenv("IDX2V7_COLTHREADS")) : 4;
-  const bool PerLevelZ = Ly.ColOrder && D.SepAxes && ColDbgG != 2 && NT >= ColThreads;
+  /* (the final sweep also when few of level 0's units are non-empty: the warps skip the empty bricks then, the
+  columns only the empty columns; IDX2V7_COLFILL: the least fraction of non-empty units for the columns) */
+  double Fill0 = 1;
+  {
+    int Ne = 0;
+    for (int U = ULo[0]; U < ULo[1]; ++U)
+      Ne += Exps[size_t(U)] != 0;
+    Fill0 = double(Ne) / double(std::max(1, ULo[1] - ULo[0]));
+  }
+  static const double ColFill = getenv("IDX2V7_COLFILL") ? atof(getenv("IDX2V7_COLFILL")) : 0.65;
+  const bool PerLevelZ = Ly.ColOrder && D.SepAxes && ColDbgG != 2 && NT >= ColThreads && Fill0 >= ColFill;
+  if (ProfOn)
+    fprintf(stderr, "v7 dec level 0: %.3f of the units non-empty; separable Z %s\n", Fill0,
+            !D.SepAxes ? "none" : PerLevelZ ? "per level (columns)" : "final sweep");
   static const bool NoFuseC = getenv("IDX2V7_NOFUSEC") && atoi(getenv("IDX2V7_NOFUSEC")) != 0;
   const bool FuseCenter = !NoFuseC && ((sizeof(Real) == 8) == (Hd.F64Input != 0)) && (!D.SepAxes || PerLevelZ) && NewLiftLevel(D, 0);
   /* per level: bricks assembled in a buffer (the subband units of a brick decoded into blocks of contiguous rows, the
@@ -3364,6 +3379,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             if (Ok)
             {
               float* DBaseP = Cols ? CB : (float*)LA + int64_t(Gb.O[1]) * RowY + Gb.O[0];
+              /* (IDX2V7_VALNT=1, from IDX2V7_VALNTT threads (8): the brick's rows by streaming stores when 64-byte
+              aligned, to the level array) */
+              static const int ValNTEnv = getenv("IDX2V7_VALNT") ? atoi(getenv("IDX2V7_VALNT")) : 0;
+              static const int ValNTT = getenv("IDX2V7_VALNTT") ? atoi(getenv("IDX2V7_VALNTT")) : 8;
+              const bool ValNT = ValNTEnv && !Cols && NT >= ValNTT && !((uintptr_t)DBaseP & 63) && !(RowY & 15) && !(RowZ & 15);
               const int64_t PRowY = Cols ? CRow : RowY, PRowZ = Cols ? CPl : RowZ;
               const __m256 Zv = _mm256_setzero_ps();
               for (int Sp = 0; Sp < 8; Sp += 2) // (Sp: the y, z parity bits of the pair, x bit 0)
@@ -3438,10 +3458,20 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     float* Dst = DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
                     const __m256 L0 = _mm256_unpacklo_ps(A0, B0), H0 = _mm256_unpackhi_ps(A0, B0);
                     const __m256 L1 = _mm256_unpacklo_ps(A1, B1), H1 = _mm256_unpackhi_ps(A1, B1);
-                    _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
-                    _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
-                    _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
-                    _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
+                    if (ValNT)
+                    { // (streaming: the row's two lines written whole, no read for ownership)
+                      _mm256_stream_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
+                      _mm256_stream_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
+                      _mm256_stream_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
+                      _mm256_stream_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
+                    }
+                    else
+                    {
+                      _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
+                      _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
+                      _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
+                      _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
+                    }
                   }
                 }
                 NRowVec += uint64_t(SB1) * SB2 * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
@@ -3680,10 +3710,23 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             else
             {
               Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
+              /* (IDX2V7_COLNT=1: full 32-float rows at 32-byte aligned places by streaming stores, no read for ownership) */
+              static const bool ColNT = getenv("IDX2V7_COLNT") && atoi(getenv("IDX2V7_COLNT")) != 0;
               for (int Z = 0; Z < LD[2]; ++Z)
                 for (int Y = 0; Y < V0y; ++Y)
-                  memcpy((float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0], CB + Z * CPl + Y * CRow,
-                         size_t(V0x) * 4);
+                {
+                  float* Dr = (float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0];
+                  const float* Sr = CB + Z * CPl + Y * CRow;
+                  if (ColNT && V0x == 32 && !((uintptr_t)Dr & 31))
+                  {
+                    for (int I = 0; I < 32; I += 8)
+                      _mm256_stream_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                  }
+                  else
+                    memcpy(Dr, Sr, size_t(V0x) * 4);
+                }
+              if (ColNT)
+                _mm_sfence();
             }
           }
         }
@@ -3822,6 +3865,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       }
       if (Pr > uint64_t(TB) * 8)
         Bad = 1;
+#if defined(__AVX2__)
+      _mm_sfence(); // (any streaming stores of the warp visible before the lifting)
+#endif
       CyVal += CyP() - Cy1;
       NRowVecAll += NRowVec;
       NRowScalAll += NRowScal;
