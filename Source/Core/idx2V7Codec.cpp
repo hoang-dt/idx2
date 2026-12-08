@@ -594,6 +594,21 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
 /* AVX2 lane tables: per 8-bit mask the lanes as int32 masks, and the permutation that gives the k-th set lane the
 k-th word */
 alignas(32) static int32_t RevLut[256][8]; // (encoder) the set lanes of a mask, descending
+/* CompLut[m]: the indices of the set bits of m (8 bits) first, in order (a compress by vpermd) */
+alignas(32) static int32_t CompLut[256][8];
+static const bool CompLutInit = [] {
+  for (int M = 0; M < 256; ++M)
+  {
+    int K = 0;
+    for (int B = 0; B < 8; ++B)
+      if (M & (1 << B))
+        CompLut[M][K++] = B;
+    for (; K < 8; ++K)
+      CompLut[M][K] = 0;
+  }
+  return true;
+}();
+
 static const bool RevLutInit = [] {
   for (int M = 0; M < 256; ++M)
   {
@@ -2359,6 +2374,41 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
 
 /* ---------------- decompression ---------------- */
 
+/* frame lists of the decoder (structure of arrays: unit, node, plane); resizes do not zero-fill */
+struct ni32
+{
+  int32_t V;
+  ni32() {}
+  ni32(int32_t v) : V(v) {}
+};
+struct dframes
+{
+  std::vector<ni32> U, N, P;
+  size_t size() const { return U.size(); }
+  bool empty() const { return U.empty(); }
+  void clear()
+  {
+    U.clear();
+    N.clear();
+    P.clear();
+  }
+  void resize(size_t S)
+  {
+    U.resize(S);
+    N.resize(S);
+    P.resize(S);
+  }
+  void push(int u, int n, int p)
+  {
+    U.push_back(u);
+    N.push_back(n);
+    P.push_back(p);
+  }
+  int32_t* Ud() { return (int32_t*)U.data(); }
+  int32_t* Nd() { return (int32_t*)N.data(); }
+  int32_t* Pd() { return (int32_t*)P.data(); }
+};
+
 struct dframe
 {
   int U;    // v7 unit index
@@ -2473,7 +2523,7 @@ struct col_out
 struct dec_ws
 {
   std::vector<uinfo> Ui;
-  std::vector<dframe> FA, FB;
+  dframes FA, FB;
   std::vector<uint8_t> LeafB, Tails;
   std::vector<uint16_t> Wpad;
   std::vector<float> BrickBuf, ColBuf;
@@ -2891,7 +2941,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     };
     static thread_local dec_ws Dw; // (kept across levels and calls: no allocation, no page faults)
     std::vector<uinfo>& Ui = Dw.Ui;
-    std::vector<dframe>&FA = Dw.FA, &FB = Dw.FB;
+    dframes &FA = Dw.FA, &FB = Dw.FB;
     std::vector<uint8_t>&LeafB = Dw.LeafB, &Tails = Dw.Tails;
     std::vector<uint16_t>& Wpad = Dw.Wpad;
     std::vector<float>& BrickBuf = Dw.BrickBuf;
@@ -2952,7 +3002,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         {
           LeafN += uint32_t(I.T->NLeaves);
           if (!FullFirst || I.G->Full)
-            FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
+            FA.push(U, 0, int(Exps[size_t(U0 + U)]) - 1);
           if (!WTree)
             WTree = I.T;
           WUni = WUni && I.T == WTree && I.G->Full;
@@ -2970,9 +3020,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         {
           const uinfo& I = Ui[size_t(U)];
           if (Exps[size_t(U0 + U)] && I.T->Height >= 1 && !I.G->Full)
-            FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
+            FA.push(U, 0, int(Exps[size_t(U0 + U)]) - 1);
         }
       static const bool UniOff = getenv("IDX2V7_WUNI") && atoi(getenv("IDX2V7_WUNI")) == 0;
+      static const bool PushOff = getenv("IDX2V7_VPUSH") && atoi(getenv("IDX2V7_VPUSH")) == 0; // (vector push of frames)
+      (void)CompLutInit;
       WUni = WUni && !UniOff;
       if (UniOff)
         NFullD = 0;
@@ -3015,14 +3067,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         {
           const int NLn = int(std::min<size_t>(NLanes, FA.size() - R));
           const bool RUni = WUni || R + size_t(NLn) <= NFullD; // (every lane: a full unit of the one tree)
-          const dframe* Fr = FA.data() + R;
-          const uinfo& I0 = Ui[size_t(Fr[0].U)];
+          const int32_t *FrU = FA.Ud() + R, *FrN = FA.Nd() + R, *FrP = FA.Pd() + R;
+          int32_t *FbU = FB.Ud(), *FbN = FB.Nd(), *FbP = FB.Pd();
+          const uinfo& I0 = Ui[size_t(FrU[0])];
           bool Uni = true, AllFull = I0.G->Full; // (Uni: every lane's unit has the same tree)
           if (RUni)
             AllFull = true;
           for (int L = 1; L < NLn && Uni && !RUni; ++L)
           {
-            const uinfo& I = Ui[size_t(Fr[L].U)];
+            const uinfo& I = Ui[size_t(FrU[L])];
             Uni = I.T == I0.T;
             AllFull = AllFull && I.G->Full;
           }
@@ -3047,7 +3100,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               const uint32_t StF = (FullEx & (FullEx - 1u)) == 0 ? 1u : 0u;
               for (int L = 0; L < NLanes; ++L)
               {
-                const int Ps = Fr[L].Ps;
+                const int Ps = FrP[L];
                 CbV[L] = uint32_t(CtxOf(Hc, PsClass(Ps), 0));
                 PsV[L] = uint32_t(Ps);
               }
@@ -3064,11 +3117,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             {
               if (L < NLn)
               {
-                const dframe& F = Fr[L];
-                CbV[L] = uint32_t(CtxOf(Hc, PsClass(F.Ps), 0));
-                PsV[L] = uint32_t(F.Ps);
-                const uinfo& I = Ui[size_t(F.U)];
-                ExV[L] = AllFull || I.G->Full ? FullEx : ExistMask(Ly, *I.G, T, Dp, F.Node);
+                CbV[L] = uint32_t(CtxOf(Hc, PsClass(FrP[L]), 0));
+                PsV[L] = uint32_t(FrP[L]);
+                const uinfo& I = Ui[size_t(FrU[L])];
+                ExV[L] = AllFull || I.G->Full ? FullEx : ExistMask(Ly, *I.G, T, Dp, FrN[L]);
               }
               else
               {
@@ -3337,7 +3389,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 }
                 for (int L = 0; L < NLn; ++L)
                 {
-                  uint8_t* Lb = LeafB.data() + Ui[size_t(Fr[L].U)].LeafOff + MortR[Fr[L].Node];
+                  uint8_t* Lb = LeafB.data() + Ui[size_t(FrU[L])].LeafOff + MortR[FrN[L]];
                   const uint64_t Bv = LB8[L];
                   memcpy(Lb, &Bv, 2);
                   memcpy(Lb + 16, (const uint8_t*)&Bv + 2, 2);
@@ -3348,18 +3400,61 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               else if (Leaf)
               for (int L = 0; L < NLn; ++L)
               { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
-                uint8_t* Lb = LeafB.data() + Ui[size_t(Fr[L].U)].LeafOff;
-                const uint16_t* Lr = Ui[size_t(Fr[L].U)].LeafR + size_t(Fr[L].Node) * size_t(Nc);
+                uint8_t* Lb = LeafB.data() + Ui[size_t(FrU[L])].LeafOff;
+                const uint16_t* Lr = Ui[size_t(FrU[L])].LeafR + size_t(FrN[L]) * size_t(Nc);
                 for (int C = 0; C < Nc; ++C)
                   Lb[Lr[C]] = uint8_t(PcV[C][L]);
               }
+            else if (Nc == 8 && !PushOff)
+            { /* per lane its 8 children (an 8 x 8 transpose of the planes), the significant ones compressed by a
+              permutation table into the next lists */
+              for (int V = 0; V < 4 && V * 8 < NLn; ++V)
+              {
+                __m256i Q[8];
+                for (int C = 0; C < 8; ++C)
+                  Q[C] = _mm256_load_si256((const __m256i*)(PcV[C] + 8 * V));
+                const __m256i T0 = _mm256_unpacklo_epi32(Q[0], Q[1]), T1 = _mm256_unpackhi_epi32(Q[0], Q[1]);
+                const __m256i T2 = _mm256_unpacklo_epi32(Q[2], Q[3]), T3 = _mm256_unpackhi_epi32(Q[2], Q[3]);
+                const __m256i T4 = _mm256_unpacklo_epi32(Q[4], Q[5]), T5 = _mm256_unpackhi_epi32(Q[4], Q[5]);
+                const __m256i T6 = _mm256_unpacklo_epi32(Q[6], Q[7]), T7 = _mm256_unpackhi_epi32(Q[6], Q[7]);
+                const __m256i S0 = _mm256_unpacklo_epi64(T0, T2), S1 = _mm256_unpackhi_epi64(T0, T2);
+                const __m256i S2 = _mm256_unpacklo_epi64(T1, T3), S3 = _mm256_unpackhi_epi64(T1, T3);
+                const __m256i S4 = _mm256_unpacklo_epi64(T4, T6), S5 = _mm256_unpackhi_epi64(T4, T6);
+                const __m256i S6 = _mm256_unpacklo_epi64(T5, T7), S7 = _mm256_unpackhi_epi64(T5, T7);
+                __m256i Lc[8]; // (lane 8 V + j: its children 0..7)
+                Lc[0] = _mm256_permute2x128_si256(S0, S4, 0x20);
+                Lc[1] = _mm256_permute2x128_si256(S1, S5, 0x20);
+                Lc[2] = _mm256_permute2x128_si256(S2, S6, 0x20);
+                Lc[3] = _mm256_permute2x128_si256(S3, S7, 0x20);
+                Lc[4] = _mm256_permute2x128_si256(S0, S4, 0x31);
+                Lc[5] = _mm256_permute2x128_si256(S1, S5, 0x31);
+                Lc[6] = _mm256_permute2x128_si256(S2, S6, 0x31);
+                Lc[7] = _mm256_permute2x128_si256(S3, S7, 0x31);
+                const __m256i Iota = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), Neg1 = _mm256_set1_epi32(-1);
+                for (int J = 0; J < 8 && 8 * V + J < NLn; ++J)
+                {
+                  const int L = 8 * V + J;
+                  const uint32_t M = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Lc[J], Neg1))));
+                  const __m256i Pm = _mm256_load_si256((const __m256i*)CompLut[M]);
+                  _mm256_storeu_si256((__m256i*)(FbU + NB), _mm256_set1_epi32(FrU[L]));
+                  _mm256_storeu_si256((__m256i*)(FbN + NB),
+                                      _mm256_permutevar8x32_epi32(_mm256_add_epi32(_mm256_set1_epi32(FrN[L] * 8), Iota), Pm));
+                  _mm256_storeu_si256((__m256i*)(FbP + NB), _mm256_permutevar8x32_epi32(Lc[J], Pm));
+                  NB += size_t(__builtin_popcount(M));
+                  if (R + size_t(L) + 1 == NFullD)
+                    NFullN = NB;
+                }
+              }
+            }
             else
               for (int L = 0; L < NLn; ++L)
               {
                 for (int C = 0; C < Nc; ++C)
                 {
                   const int32_t Pc = PcV[C][L];
-                  FB[NB] = { Fr[L].U, Fr[L].Node * Nc + C, Pc };
+                  FbU[NB] = FrU[L];
+                  FbN[NB] = FrN[L] * Nc + C;
+                  FbP[NB] = Pc;
                   NB += Pc >= 0;
                 }
                 if (R + size_t(L) + 1 == NFullD)
@@ -3383,19 +3478,18 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           uint32_t AllEx = 0, AnyInner = 0;
           for (int L = 0; L < NLn; ++L)
           {
-            const dframe& F = Fr[L];
-            const uinfo& I = Ui[size_t(F.U)];
+            const uinfo& I = Ui[size_t(FrU[L])];
             const tree_desc& T = *I.T;
             const int N = T.NChildren[Dp];
             Nc[L] = N;
-            Ex[L] = I.G->Full ? (1u << N) - 1u : ExistMask(Ly, *I.G, T, Dp, F.Node);
+            Ex[L] = I.G->Full ? (1u << N) - 1u : ExistMask(Ly, *I.G, T, Dp, FrN[L]);
             AllEx |= Ex[L];
             Lf[L] = Dp + 1 == T.Height;
             AnyInner |= !Lf[L];
-            Cb[L] = CtxOf(std::min(T.Height - Dp - 1, 3), PsClass(F.Ps), 0);
-            EfL[L] = (Lf[L] ? Ef.Leaf : Ef.Inner) + F.Ps * 128;
+            Cb[L] = CtxOf(std::min(T.Height - Dp - 1, 3), PsClass(FrP[L]), 0);
+            EfL[L] = (Lf[L] ? Ef.Leaf : Ef.Inner) + FrP[L] * 128;
             LfB[L] = LeafB.data() + I.LeafOff;
-            LfR[L] = I.LeafR + size_t(F.Node) * size_t(N);
+            LfR[L] = I.LeafR + size_t(FrN[L]) * size_t(N);
             St[L] = CsT[0][(Ex[L] & (Ex[L] - 1u)) == 0]; // (the first existing child may be the only one)
             Cn[L] = 0;
             memset(Pk[L], -1, 8);
@@ -3440,7 +3534,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               if (!Lf[L])
                 for (int C = 0; C < Nc[L]; ++C)
                 {
-                  FB[NB] = { Fr[L].U, Fr[L].Node * Nc[L] + C, Pk[L][C] };
+                  FbU[NB] = FrU[L];
+                  FbN[NB] = FrN[L] * Nc[L] + C;
+                  FbP[NB] = Pk[L][C];
                   NB += Pk[L][C] >= 0;
                 }
               if (R + size_t(L) + 1 == NFullD)

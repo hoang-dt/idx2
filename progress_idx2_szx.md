@@ -130,7 +130,20 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
   decode phase = the busiest thread (10-13% imbalance at low rates: few warps, and preemption on the shared host).
   426bdf4 (S8), d9cd958 (S9, huge scratch), encoder prefetch + reciprocal quotients.
 
+- Sessions (marie): v7g (00:35): 1t enc 1.12 / dec 1.01, 16t enc 3.48 / dec 0.95. v7h (01:09, + fill rule): 1t enc
+  1.18 / dec 1.07, 16t enc 3.62 / dec 0.93. v7i (+ full units first, LPT warp order, column copy prefetch): 1t enc
+  1.17 / dec 1.07, 16t enc 3.51 / **dec 1.03** (7/11; Hurricane 16t +10..13%): every median above 1. SZx's 16-thread
+  decode numbers swing +-20% between sessions: against SZx's median over v7e..v7i the 16t decode median is ~1.01.
+- S10 decoder rounds: [x] WUni (warps of full units of one tree: no per-round scan, lean setup); [x] 16^3 leaf bytes
+  transposed in AVX2 before the scatter (Nyx 2^-16 +5..6%); [x] stream flag 2: a warp's frames with its full units
+  first (Hurricane / SCALE: every column ends with a partial brick; +3..4% 1t, +5..11% 16t at 2^-16); [x] frames as
+  structure of arrays, inner children pushed by an 8 x 8 transpose + compress table (inner rounds -18%);
+  [x] LPT warp order at 16 t (+3..7%); [-] overlap of L0's XY with its warps (3D): no gain (shared bandwidth);
+  [-] FMA in the lifting steps (load/store bound); [-] vector partial-width value rows (slower); [-] streaming stores
+  (values, column copy): no clear gain; [x] column copy with prefetchw two planes ahead (copy -10%).
+
 ## Summary (kept up to date)
-- v7 stream (same PSNR as v6, sizes -0.4 .. +1.6% vs v6). vs SZx on marie (v7e): 1 thread compress median 1.14
-  (6/11 wins), decompress 0.93 (5/11); 16 threads compress 3.59 (11/11), decompress 0.95-1.04 (session noise). The
-  weak points are the high rates (2^-16, Hurricane 2^-12): decode 0.62-0.78, encode 0.57-0.88 at 1 thread.
+- v7 stream (same PSNR as v6, sizes -0.4 .. +1.6% vs v6). vs SZx on marie (session v7i): 1 thread compress median
+  1.17 (7/11 wins), decompress 1.07 (6/11); 16 threads compress 3.51 (11/11), decompress 1.03 (7/11). Still losing:
+  the high rates at 1 thread (2^-16 and Hurricane 2^-12: decode 0.71-0.83, encode 0.71-0.87) and at 16 threads
+  Nyx / SCALE 2^-16 (0.71-0.73), SCALE / Nyx 2^-12 (0.93-0.95).
