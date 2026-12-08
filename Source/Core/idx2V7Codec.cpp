@@ -1320,6 +1320,7 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
   auto RowSig = [&](int R) {
     return _mm_movemask_epi8(_mm_cmpgt_epi8(_mm_loadu_si128((const __m128i*)(PlR + R * 16)), _mm_set1_epi8(-1)));
   };
+  static const bool PairTails = !getenv("IDX2V7_PAIRTAILS") || atoi(getenv("IDX2V7_PAIRTAILS")) != 0;
   for (int R = 0; R < 128; ++R)
   { /* two independent writers (two dependency chains): row R into the unit's words, row R + 128 into a buffer */
     const bool SA = RowSig(R) != 0, SB = RowSig(R + 128) != 0;
@@ -1338,6 +1339,43 @@ EncodeUnit16(const layout& Ly, const unit_geo& G, const float* A, const int N[3]
     {
       memset(Wd + 16, 0, 64);
       memset(Fv + 16, 0, 64);
+    }
+    if (PairTails)
+    { /* adjacent fields paired in 64-bit lanes (field 2k at the low bits, 2k + 1 above it): 8 writer steps per row;
+      a row with a pair wider than 56 bits (the writer keeps up to 7 bits pending; a shift by 64 is undefined) takes the
+      per-field steps */
+      alignas(32) uint64_t Cv[16], Cw[16];
+      const __m256i Lo32 = _mm256_set1_epi64x(0xFFFFFFFFll), K56 = _mm256_set1_epi64x(56);
+      __m256i Wide = _mm256_setzero_si256();
+      for (int H = 0; H < 4; ++H)
+      {
+        const __m256i Fq = _mm256_load_si256((const __m256i*)(Fv + 8 * H)), Wq = _mm256_load_si256((const __m256i*)(Wd + 8 * H));
+        const __m256i We = _mm256_and_si256(Wq, Lo32);
+        const __m256i Ws = _mm256_add_epi64(We, _mm256_srli_epi64(Wq, 32));
+        _mm256_store_si256((__m256i*)(Cv + 4 * H),
+                           _mm256_or_si256(_mm256_and_si256(Fq, Lo32), _mm256_sllv_epi64(_mm256_srli_epi64(Fq, 32), We)));
+        _mm256_store_si256((__m256i*)(Cw + 4 * H), Ws);
+        Wide = _mm256_or_si256(Wide, _mm256_cmpgt_epi64(Ws, K56));
+      }
+      if (_mm256_testz_si256(Wide, Wide))
+      {
+        for (int X = 0; X < 8; ++X)
+        {
+          AccA |= Cv[X] << NbA;
+          AccB |= Cv[8 + X] << NbB;
+          NbA += uint32_t(Cw[X]);
+          NbB += uint32_t(Cw[8 + X]);
+          memcpy(BpA, &AccA, 8);
+          memcpy(BpB, &AccB, 8);
+          BpA += NbA >> 3;
+          BpB += NbB >> 3;
+          AccA >>= NbA & ~7u;
+          AccB >>= NbB & ~7u;
+          NbA &= 7u;
+          NbB &= 7u;
+        }
+        continue;
+      }
     }
     for (int X = 0; X < 16; ++X)
     {
@@ -2727,6 +2765,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       Ui.resize(size_t(NWu));
       uint32_t LeafN = 0;
       FA.clear();
+      /* WUni: every non-empty unit full, of one tree (then every round is uniform: no per-round scan) */
+      bool WUni = true;
+      const tree_desc* WTree = nullptr;
       for (int U = 0; U < NWu; ++U)
       {
         uinfo& I = Ui[size_t(U)];
@@ -2738,8 +2779,13 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         {
           LeafN += uint32_t(I.T->NLeaves);
           FA.push_back({ U, 0, int(Exps[size_t(U0 + U)]) - 1 });
+          if (!WTree)
+            WTree = I.T;
+          WUni = WUni && I.T == WTree && I.G->Full;
         }
       }
+      static const bool UniOff = getenv("IDX2V7_WUNI") && atoi(getenv("IDX2V7_WUNI")) == 0;
+      WUni = WUni && !UniOff;
       LeafB.resize(size_t(LeafN) + 8);
       memset(LeafB.data(), 0xFF, LeafB.size());
       const uint32_t* E32 = Mo.E32;
@@ -2781,7 +2827,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const dframe* Fr = FA.data() + R;
           const uinfo& I0 = Ui[size_t(Fr[0].U)];
           bool Uni = true, AllFull = I0.G->Full; // (Uni: every lane's unit has the same tree)
-          for (int L = 1; L < NLn && Uni; ++L)
+          for (int L = 1; L < NLn && Uni && !WUni; ++L)
           {
             const uinfo& I = Ui[size_t(Fr[L].U)];
             Uni = I.T == I0.T;
@@ -2803,6 +2849,24 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             alignas(32) uint32_t CbV[NLanes], PsV[NLanes], StV[NLanes], CnV[NLanes], ExV[NLanes];
             alignas(32) int32_t PcV[8][NLanes];
             const uint32_t FullEx = (1u << Nc) - 1u;
+            if (WUni && NLn == NLanes)
+            { /* every lane: a full frame of the warp's tree */
+              const uint32_t StF = (FullEx & (FullEx - 1u)) == 0 ? 1u : 0u;
+              for (int L = 0; L < NLanes; ++L)
+              {
+                const int Ps = Fr[L].Ps;
+                CbV[L] = uint32_t(CtxOf(Hc, PsClass(Ps), 0));
+                PsV[L] = uint32_t(Ps);
+              }
+              const __m256i FeV = _mm256_set1_epi32(int(FullEx)), StFV = _mm256_set1_epi32(int(StF)), Z8 = _mm256_setzero_si256();
+              for (int V = 0; V < 4; ++V)
+              {
+                _mm256_store_si256((__m256i*)(ExV + 8 * V), FeV);
+                _mm256_store_si256((__m256i*)(StV + 8 * V), StFV);
+                _mm256_store_si256((__m256i*)(CnV + 8 * V), Z8);
+              }
+            }
+            else
             for (int L = 0; L < NLanes; ++L)
             {
               if (L < NLn)
@@ -2830,7 +2894,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                           K40 = _mm256_set1_epi32(0x40);
             __m256i Bad8 = Zero;
             bool Lean = Leaf && Nc == 8 && NLn == NLanes && !LeanOff; // (every lane: a full frame of 8 leaves)
-            for (int L = 0; L < NLanes && Lean; ++L)
+            for (int L = 0; L < NLanes && Lean && !WUni; ++L)
               Lean = ExV[L] == 0xFFu;
             if (Lean)
             { /* full leaf frames: no inactive lanes, the last child known by the step */
@@ -3064,17 +3128,28 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   }
                   return M;
                 }();
+                /* the 8 x 32 leaf bytes transposed: per lane its 8 children in one word (bytes, children in order) */
+                alignas(32) uint64_t LB8[NLanes];
+                const __m128i Tr4 = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+                const __m256i Tr4x2 = _mm256_broadcastsi128_si256(Tr4);
+                for (int V = 0; V < 4; ++V)
+                {
+                  auto Ld = [&](int C) { return _mm256_load_si256((const __m256i*)(PcV[C] + 8 * V)); };
+                  const __m256i B0123 = _mm256_packus_epi16(_mm256_packs_epi32(Ld(0), Ld(1)), _mm256_packs_epi32(Ld(2), Ld(3)));
+                  const __m256i B4567 = _mm256_packus_epi16(_mm256_packs_epi32(Ld(4), Ld(5)), _mm256_packs_epi32(Ld(6), Ld(7)));
+                  const __m256i T0 = _mm256_shuffle_epi8(B0123, Tr4x2), T1 = _mm256_shuffle_epi8(B4567, Tr4x2);
+                  const __m256i U0 = _mm256_unpacklo_epi32(T0, T1), U1 = _mm256_unpackhi_epi32(T0, T1);
+                  _mm256_store_si256((__m256i*)(LB8 + 8 * V), _mm256_permute2x128_si256(U0, U1, 0x20));
+                  _mm256_store_si256((__m256i*)(LB8 + 8 * V + 4), _mm256_permute2x128_si256(U0, U1, 0x31));
+                }
                 for (int L = 0; L < NLn; ++L)
                 {
                   uint8_t* Lb = LeafB.data() + Ui[size_t(Fr[L].U)].LeafOff + MortR[Fr[L].Node];
-                  const uint16_t P01 = uint16_t((PcV[0][L] & 0xFF) | (PcV[1][L] << 8)),
-                                 P23 = uint16_t((PcV[2][L] & 0xFF) | (PcV[3][L] << 8)),
-                                 P45 = uint16_t((PcV[4][L] & 0xFF) | (PcV[5][L] << 8)),
-                                 P67 = uint16_t((PcV[6][L] & 0xFF) | (PcV[7][L] << 8));
-                  memcpy(Lb, &P01, 2);
-                  memcpy(Lb + 16, &P23, 2);
-                  memcpy(Lb + 256, &P45, 2);
-                  memcpy(Lb + 272, &P67, 2);
+                  const uint64_t Bv = LB8[L];
+                  memcpy(Lb, &Bv, 2);
+                  memcpy(Lb + 16, (const uint8_t*)&Bv + 2, 2);
+                  memcpy(Lb + 256, (const uint8_t*)&Bv + 4, 2);
+                  memcpy(Lb + 272, (const uint8_t*)&Bv + 6, 2);
                 }
               }
               else if (Leaf)

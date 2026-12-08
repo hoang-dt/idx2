@@ -41,14 +41,16 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
         division): 1.8x (nyx 2^-16 367 -> 202 ms; pass 1's table lookup now the limit); [x] AVX2 statistics and
         low-pass extraction; [x] one packing of the byte rows; [x] two tail writers (498 -> 430 Mcycles; still ~11
         instructions per coefficient); [ ] 64-bit pair-combined tail fields; [ ] frames (686 Mcycles nyx 2^-16);
-        [ ] the 16^3 path for partial units (Hurricane: 1/3 of units take the generic path).
+        [ ] the 16^3 path for partial units (Hurricane: 1/3 of units take the generic path); [x] rolling prefetch of
+        the next plane's rows in the 16^3 quantize loop (+2..5%); [x] rANS quotients by a double reciprocal from pass 1
+        (exact, same streams; ~2% of rANS: pass 1's key -> frequency lookups are the limit, not the divider);
+        [~] tail fields paired in 64-bit lanes (8 writer steps per row instead of 16).
   - [ ] S3.5 default (trained) model to cut the model bytes of small streams (Hurricane / SCALE 2^-8: +1.3%).
 - [~] S4. Transform: [x] idx2V7Lift: lag-1 pipeline (7-row window) with precomputed boundary extrapolations, X of a
       row as it enters / leaves the Y pipeline, center fused (encoder input conversion, decoder float add), inverse XY
       before Z (identical streams; decode identical with IDX2V7_INVZFIRST=1); per value: forward XY 8.6 instructions
       3.9 cycles, inverse XY 7.6 / 3.3, Z 3.1-3.8 / 1.8-2.0. [ ] register-pipelined XY (column strips in bands, ~3x
-      fewer instructions); [ ] separable Z of Hurricane / SCALE with the new pipeline (old sweep: memcpy, 14 ms at 16
-      threads on SCALE); [-] software prefetch in Z (no gain).
+      fewer instructions); [x] separable Z version 2 (S8); [-] software prefetch in Z (no gain).
   - [-] S4.1 register column pipeline for Y / Z (each vector of lanes walks the rows with its stages in registers,
         rows in bands; bit-identical): 1.1-3x SLOWER on 512^3 (power-of-two row / plane strides: a band of rows maps
         to the same L1 / L2 sets; the 7-row window of the lag-1 pipeline just fits). [-] S4.2 X lifting of 8 rows at
@@ -58,7 +60,18 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
 - [~] S5. Threading / memory traffic at 16 threads: [x] all levels' warps in one loop, LL inserted during the
       lifting; [x] per-warp profile counters (shared atomics per round: 1.5x at 16 threads); [x] parallel model
       tables; [-] streaming stores (no gain). SCALE 16 threads: the L0 XY and the separable Z run at ~90-98 GB/s
-      (memory bound, 12 ms each).
+      (memory bound, 12 ms each). [x] scratch buffers >= 4 MB on 2 MB pages (madvise; neutral..+6% encode at 16 t;
+      the caller's output on 2 MB pages would give +5..12% decode at 16 t, not ours to change). [-] LPT warp order:
+      per-warp profile (IDX2V7_WARPSTAT) shows ~3.1 / 6.3 ms outliers = preemption on the shared host, not cost.
+- [x] S8. Separable Z (Hurricane / SCALE: 26% of the 1-thread decode): version 2 (chunks sized to L2, lag-1 pipeline
+      per pass, scale fused into the arrival / final write, center add fused, prefetch of array rows 2 ahead) and Pipe
+      without end windows (staircase prologue in place, stage-by-stage epilogue): same bits; SCALE sweep 148 -> 115 ms
+      (microbenchmark `idx2V7Tool sepz`: one pass 84 ms = memory + arithmetic poorly overlapped, ~7 instructions /
+      value). [-] column Z writing the level array directly (5-9% slower: rows of a plane written in several visits);
+      [-] column Z at 1 thread (in-cache, still slower than the final sweep).
+- [x] S9. Empty bricks not written by the decoder (brick-path levels lifted by Lift97XY first; column order: whole
+      empty columns), zero-filled by the XY lifting as rows enter: decode +21% Nyx / Miranda 2^-8 and +12% Miranda
+      2^-12 at 16 t, +4..10% at 1 t at 2^-8, SCALE 2^-8 +8% at 16 t (same output).
 
 ## Log
 - S0 (stage profile, 1 thread, Hurricane 2^-16, 431 ms decode): symbols 189 ms, recon (tails + dequantize + scatter
@@ -110,6 +123,12 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
 - S7 decoder values: [x] rows of 16 leaves in one loop with a signed conversion (values -12%); [x] x-pair units
   written straight to the level array / column buffer (no brick buffer, no interleave pass: +1..6%); [-] prefetch
   for write of a brick's rows, streaming stores (no gain: the level array's DRAM write bandwidth at 1 thread).
+
+- 2026-12-08: session v7f (d6c223b; ROUNDS=2): same as v7e (1t enc 1.13 / dec 0.93, 16t enc 3.38 / dec 0.95).
+  Stage profiles: Nyx 2^-16 1 thread decode = symbols 1032 + values 715 + lifting 657 Mcycles (L0); Hurricane /
+  SCALE: the separable Z sweep 26% of the decode; 16 threads: values ~2x their 1-thread cycles (memory), the
+  decode phase = the busiest thread (10-13% imbalance at low rates: few warps, and preemption on the shared host).
+  426bdf4 (S8), d9cd958 (S9, huge scratch), encoder prefetch + reciprocal quotients.
 
 ## Summary (kept up to date)
 - v7 stream (same PSNR as v6, sizes -0.4 .. +1.6% vs v6). vs SZx on marie (v7e): 1 thread compress median 1.14
