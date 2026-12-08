@@ -38,6 +38,21 @@ CpAsync4(uint32_t SmAddr, const void* G, int Bytes)
 {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(SmAddr), "l"(G), "r"(Bytes) : "memory");
 }
+/* 16 bytes global -> shared (both 16-byte aligned; L2 only) */
+__device__ __forceinline__ void
+CpAsync16(uint32_t SmAddr, const void* G)
+{
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(SmAddr), "l"(G) : "memory");
+}
+/* a block's copy of Bytes (rounded up to 16; both ends 16-byte aligned and padded) by 16-byte cp.async (no wait) */
+__device__ __forceinline__ void
+CpBlock16(void* Dst, const void* Src, size_t Bytes)
+{
+  const uint32_t D = uint32_t(__cvta_generic_to_shared(Dst));
+  const int N = int((Bytes + 15) / 16);
+  for (int I = threadIdx.x; I < N; I += blockDim.x)
+    CpAsync16(D + 16u * uint32_t(I), (const uint8_t*)Src + 16 * size_t(I));
+}
 __device__ __forceinline__ void
 CpCommit()
 {
@@ -63,28 +78,29 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   const uint8_t* Lut = Tb.Lut;
   uint8_t* Sp = (uint8_t*)SmW7;
   if (Sh)
-  {
+  { /* the tables by 16-byte asynchronous copies (all in flight at once; the regions are 16-byte aligned and padded in
+    both memories) */
     uint32_t* O = (uint32_t*)Sp;
-    for (int I = threadIdx.x; I < Tb.NCtx; I += blockDim.x)
-      O[I] = Tb.Off[I];
+    CpBlock16(O, Tb.Off, size_t(Tb.NCtx) * 4);
     Off = O;
     Sp += V6Pad16(size_t(Tb.NCtx) * 4);
     uint16_t* C = (uint16_t*)Sp;
-    for (int I = threadIdx.x; I < (Tb.CumN + 1) / 2; I += blockDim.x)
-      ((uint32_t*)C)[I] = ((const uint32_t*)Tb.Cum)[I];
+    CpBlock16(C, Tb.Cum, size_t((Tb.CumN + 1) / 2) * 4);
     Cm = C;
     Sp += V6Pad16(size_t((Tb.CumN + 1) / 2) * 4);
     uint8_t* L = Sp;
-    for (int I = threadIdx.x; I < (Tb.LutN + 3) / 4; I += blockDim.x)
-      ((uint32_t*)L)[I] = ((const uint32_t*)Tb.Lut)[I];
+    CpBlock16(L, Tb.Lut, size_t((Tb.LutN + 3) / 4) * 4);
     Lut = L;
     Sp += V6Pad16(size_t((Tb.LutN + 3) / 4) * 4);
+    CpCommit();
   }
   tree_desc* Trees = (tree_desc*)Sp;
   for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
     ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
   Sp += V6Pad16(size_t(B.NTrees) * sizeof(tree_desc));
   uint16_t* Rg = (uint16_t*)Sp + (threadIdx.x >> 5) * Ring7;
+  if (Sh)
+    CpWait<0>();
   __syncthreads();
   const int Lane = threadIdx.x & 31;
   const unsigned LtM = (1u << Lane) - 1u;
@@ -209,10 +225,8 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
       uint32_t Cn = 0, TBits = 0;
       const uint32_t LeafM = Leaf ? 0xFFFFFFFFu : 0u;
       const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ex);
-      for (uint32_t M = AllEx; M; M &= M - 1u)
-      { /* straight-line for every lane (the inactive ones keep their state) */
-        const int C = __ffs(M) - 1;
-        const bool Act = (Ex >> C) & 1u;
+      auto Step = [&](const int C, const bool Act) {
+        /* straight-line for every lane (the inactive ones keep their state) */
         if (Dbg)
         {
           ++NSteps;
@@ -275,7 +289,19 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
           KLo = (KLo & ~Mk) | ((Bv << Sh8) & Mk);
         else
           KHi = (KHi & ~Mk) | ((Bv << Sh8) & Mk);
+      };
+      if (__all_sync(0xFFFFFFFFu, Ex == 0xFFu))
+      { /* every lane: 8 children (the child index a constant, every lane active) */
+#pragma unroll
+        for (int C = 0; C < 8; ++C)
+          Step(C, true);
       }
+      else
+        for (uint32_t M = AllEx; M; M &= M - 1u)
+        {
+          const int C = __ffs(M) - 1;
+          Step(C, (Ex >> C) & 1u);
+        }
       if (Has)
       {
         if (Nc == 8)
