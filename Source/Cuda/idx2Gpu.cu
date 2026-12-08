@@ -7533,7 +7533,7 @@ struct codec_impl
     KTopTable<<<1, 1024, TopSm, SS>>>(DTSegLen7, NSeg, TopTree, nullptr, DTopBits);
     K7Lay1<<<1, 1, 0, SS>>>(DLay7, DTopBits, DTSegOff7, NSeg);
     K7Zero<<<256, 256, 0, SS>>>(DOut, DLay7, 0, OutCap, nullptr, 0);
-    K7Zero<<<1024, 256, 0, SS>>>(DOut, DLay7, 1, OutCap, nullptr, 0);
+    K7Ends<<<unsigned((NU + 255) / 256), 256, 0, SS>>>(DTot7, DTailPre7, DWarpU7, DPayOff7, DLay7, DOut, NU);
     K7TopTable<<<1, 1024, TopSm, SS>>>(DTSegLen7, NSeg, TopTree, DOut, DLay7, DTopBits);
     KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, SS>>>(DE7, NU, NSeg, DOut, DLay7, DTopBits, DTSegOff7, nullptr);
     KMove7<<<unsigned(std::max(1, NSMr) * 8), 256, 0, SS>>>(DScratch, DUnitBase, DOrd7, DTot7, DTailPre7, DWarpU7, DPayOff7,

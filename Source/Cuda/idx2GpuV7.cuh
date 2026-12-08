@@ -829,6 +829,37 @@ CopyBits7(const uint32_t* Src, uint64_t S0, uint32_t* Dst, uint64_t D0, uint64_t
   }
 }
 
+/* before KMove7 (whose interior words are stored, its end words ORed): the end words of every unit's stored piece
+zeroed (a thread per v7 unit; the stored bytes of the warps abut, each covered by its units' pieces) */
+__global__ void
+K7Ends(const uint32_t* Tot7, const uint64_t* TailPre, const int* WarpU, const uint64_t* PayOff, const lay7* Lay,
+       uint8_t* Out, int NU)
+{
+  const int I = blockIdx.x * blockDim.x + threadIdx.x;
+  if (I >= NU)
+    return;
+  const uint32_t N = Tot7[I];
+  if (!N)
+    return;
+  int Lo = 0, Hi = Lay->NW; // the warp: the last with WarpU <= I
+  while (Hi - Lo > 1)
+  {
+    const int M = (Lo + Hi) >> 1;
+    if (WarpU[M] <= I)
+      Lo = M;
+    else
+      Hi = M;
+  }
+  const uint64_t O = TailPre[I] - TailPre[WarpU[Lo]];
+  if (O + N <= 992)
+    return;
+  const uint64_t S2 = max(uint64_t(O), uint64_t(992));
+  const uint64_t D0 = PayOff[Lo] * 8 + (S2 - 992), D1 = D0 + (O + N - S2);
+  uint32_t* Pay = (uint32_t*)(Out + Lay->PayloadOffset);
+  Pay[D0 >> 5] = 0u;
+  Pay[(D1 - 1) >> 5] = 0u;
+}
+
 /* the tails (a warp per v7 unit): bit b of warp w's tails (the units in v7 order) to its carry words (b < 992: bit
 992 w + b) or to the payload (bit 8 PayOff[w] + b - 992) */
 __global__ void
@@ -1434,7 +1465,9 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
   }
   for (uint32_t I = Tid; I < MBytes; I += NT)
     Out[Mo + Dir0 + DirTot + I] = MBits[I];
-  /* the paddings (the payload's and the table's: zeroed with them) */
+  /* the paddings (after the payload's last word, after the table) */
+  for (uint64_t I = (Lay->PayloadOffset + Lay->PayBytes + 3) / 4 * 4 + Tid; I < Lay->TableOffset; I += NT)
+    Out[I] = 0;
   for (uint64_t I = Lay->TableOffset + (Lay->TableBits + 7) / 8 + Tid; I < Mo; I += NT)
     Out[I] = 0;
   for (uint64_t I = Mo + Lay->ModelBytes + Tid; I < Lay->SymOffset; I += NT)
