@@ -604,7 +604,8 @@ template <typename Real> void
 Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, const void* Src,
            bool SrcF64, double Center, double AddC)
 {
-  static const int Chunk = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 256;
+  static const int Chunk = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 1024;
+  static const int SepPf = getenv("IDX2V7_SEPPF") ? atoi(getenv("IDX2V7_SEPPF")) : 0; // (prefetch the next chunk)
   static const int SepMinPipe = getenv("IDX2V7_SEPPIPE") ? atoi(getenv("IDX2V7_SEPPIPE")) : 1 << 30; // (the chunk is in L2)
   int Nk[32], NP = 0;
   for (int K = 0, N = NZ; K < NPasses && N >= 2 && NP < 32; ++K, N = (N + 1) / 2)
@@ -618,6 +619,18 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
     const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
     const size_t RB = size_t(Na) * sizeof(Real);
     Real* P = A + C0;
+    if (SepPf && C0 + Chunk < L1)
+    { // (the next chunk's rows of the array / the source: fetched while this chunk is lifted)
+      const int64_t Nn = std::min<int64_t>(Chunk, L1 - C0 - Chunk) * int64_t(sizeof(Real));
+      for (int Z = 0; Z < NZ; ++Z)
+      {
+        const char* Q = Forward && Src ? (const char*)Src + (C0 + Chunk + int64_t(Z) * PlaneStride) * (SrcF64 ? 8 : 4)
+                                       : (const char*)(P + Chunk + int64_t(Z) * PlaneStride);
+        const int64_t Nq = Forward && Src ? Nn / int64_t(sizeof(Real)) * (SrcF64 ? 8 : 4) : Nn;
+        for (int64_t B = 0; B < Nq; B += 64)
+          _mm_prefetch(Q + B, SepPf == 2 ? _MM_HINT_T1 : _MM_HINT_T0);
+      }
+    }
     Real* T = Buf.data();                     // (rows Na apart)
     Real* B = Buf.data() + size_t(NZ) * Na;   // (the low band of the next pass)
     auto ARow = [&](int Z) { return P + int64_t(Z) * PlaneStride; };
