@@ -965,44 +965,11 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
 /* ---------------- the model on the device (as idx2v7::BuildModel; the frequencies by NormCodes' integer arithmetic,
 bit-exact with the decoder's) ---------------- */
 
-/* a warp per context: its codes (7-bit log scale of the counts relative to the largest), frequencies (12 bits, sum 4096),
-cumulative, the encoder's entries (as K7ETab), its model entry's length without the context gap (0: unused) */
-__global__ void __launch_bounds__(256)
-K7Model1(const unsigned* Hist, const int* KBase, const uint64_t* CodeW, uint8_t* Codes, uint2* ETab, uint32_t* Len0,
-         uint8_t* AuO)
+/* NormCodes (idx2V7Format.h) by a warp: lane l holds the codes of symbols l + 32 j (j < 3, alphabet A <= 96); the
+frequencies F the same way (bit-exact with the host's) */
+__device__ __forceinline__ void
+NormCodes7W(const uint32_t (&Q)[3], int A, const uint64_t* CodeW, uint32_t (&F)[3], int Lane)
 {
-  const int Lane = threadIdx.x & 31;
-  const int C = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (C >= idx2v7::NCtx)
-    return;
-  const int A = idx2v7::Alphabet(C), B = KBase[C];
-  uint32_t H[3];
-  uint32_t Mx = 0;
-  int Last = -1;
-#pragma unroll
-  for (int J = 0; J < 3; ++J)
-  {
-    const int S = Lane + 32 * J;
-    H[J] = S < A ? Hist[B + S] : 0u;
-    Mx = max(Mx, H[J]);
-    if (H[J])
-      Last = S;
-  }
-  Mx = __reduce_max_sync(0xFFFFFFFFu, Mx);
-  Last = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Last + 1))) - 1;
-  const int Au = Last + 1;
-  /* the codes */
-  uint32_t Q[3];
-#pragma unroll
-  for (int J = 0; J < 3; ++J)
-  {
-    Q[J] = 0;
-    if (H[J])
-    {
-      const double L = 127.0 + rint(8.0 * log2(double(H[J]) / double(Mx)));
-      Q[J] = uint32_t(L < 1.0 ? 1.0 : L > 127.0 ? 127.0 : L);
-    }
-  }
   /* NormCodes: S = sum of the weights, Big = the first symbol with the largest code */
   uint64_t Sw = 0;
   uint32_t BigK = 0xFFFFFFFFu; // (code << 8 | 255 - symbol: the max picks the largest code, then the first symbol)
@@ -1024,7 +991,7 @@ K7Model1(const unsigned* Hist, const int* KBase, const uint64_t* CodeW, uint8_t*
     const uint32_t O = __shfl_xor_sync(0xFFFFFFFFu, BigK, D);
     BigK = BigK == 0xFFFFFFFFu ? O : O == 0xFFFFFFFFu ? BigK : max(BigK, O);
   }
-  uint32_t F[3] = { 0, 0, 0 };
+  F[0] = F[1] = F[2] = 0;
   int Tot = 0;
   if (BigK != 0xFFFFFFFFu)
   {
@@ -1068,6 +1035,48 @@ K7Model1(const unsigned* Hist, const int* KBase, const uint64_t* CodeW, uint8_t*
         break;
     }
   }
+}
+
+/* a warp per context: its codes (7-bit log scale of the counts relative to the largest), frequencies (12 bits, sum 4096),
+cumulative, the encoder's entries (as K7ETab), its model entry's length without the context gap (0: unused) */
+__global__ void __launch_bounds__(256)
+K7Model1(const unsigned* Hist, const int* KBase, const uint64_t* CodeW, uint8_t* Codes, uint2* ETab, uint32_t* Len0,
+         uint8_t* AuO)
+{
+  const int Lane = threadIdx.x & 31;
+  const int C = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (C >= idx2v7::NCtx)
+    return;
+  const int A = idx2v7::Alphabet(C), B = KBase[C];
+  uint32_t H[3];
+  uint32_t Mx = 0;
+  int Last = -1;
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    H[J] = S < A ? Hist[B + S] : 0u;
+    Mx = max(Mx, H[J]);
+    if (H[J])
+      Last = S;
+  }
+  Mx = __reduce_max_sync(0xFFFFFFFFu, Mx);
+  Last = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Last + 1))) - 1;
+  const int Au = Last + 1;
+  /* the codes */
+  uint32_t Q[3];
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    Q[J] = 0;
+    if (H[J])
+    {
+      const double L = 127.0 + rint(8.0 * log2(double(H[J]) / double(Mx)));
+      Q[J] = uint32_t(L < 1.0 ? 1.0 : L > 127.0 ? 127.0 : L);
+    }
+  }
+  uint32_t F[3];
+  NormCodes7W(Q, A, CodeW, F, Lane);
   /* the cumulative, the entries, the codes; the entry's length: gamma(alphabet), per symbol 1 + 7 if coded */
   uint32_t Run = 0, Lb = 0;
 #pragma unroll
@@ -1366,5 +1375,74 @@ KGather7(const uint32_t* States, const uint32_t* NWords, const uint32_t* SWords,
   {
     const uint32_t A = __ldg(&Src[2 * J]), B = 2 * J + 1 < Nw ? uint32_t(__ldg(&Src[2 * J + 1])) : 0u;
     Wd[J] = A | (B << 16);
+  }
+}
+
+/* decoder: the tables of the used contexts (a warp each; Desc: alphabet, cumulative offset, LUT offset, LUT bits | code
+offset << 8): frequencies (NormCodes), the cumulative table (A + 1 entries), the LUT (bucket b: the symbols >= 1 whose
+cumulative is <= b << (12 - bits)), as the host's LutFromCum; block 0 also writes the guard entries after the tables */
+__global__ void __launch_bounds__(256)
+K7DTabs(const uint4* Desc, int NUsed, const uint8_t* Codes, const uint64_t* CodeW, uint16_t* Cum, uint8_t* Lut,
+        uint32_t CumEnd)
+{
+  __shared__ uint16_t SC[8][100];
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
+  if (blockIdx.x == 0 && threadIdx.x < 8)
+    Cum[CumEnd + threadIdx.x] = 0xFFFFu;
+  const int I = blockIdx.x * (blockDim.x >> 5) + Wi;
+  if (I >= NUsed)
+    return;
+  const uint4 Dd = Desc[I];
+  const int A = int(Dd.x), Lb = int(Dd.w & 255u);
+  const uint32_t CumOff = Dd.y, LutOff = Dd.z, CodeOff = Dd.w >> 8;
+  uint32_t Q[3];
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    Q[J] = S < A ? uint32_t(Codes[CodeOff + S]) : 0u;
+  }
+  uint32_t F[3];
+  NormCodes7W(Q, A, CodeW, F, Lane);
+  uint16_t* Sc = SC[Wi];
+  uint32_t Run = 0;
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    int Tj;
+    const int Ej = WarpExcl(int(F[J]), &Tj);
+    if (S < A)
+    {
+      Sc[S] = uint16_t(Run + uint32_t(Ej));
+      Cum[CumOff + S] = uint16_t(Run + uint32_t(Ej));
+    }
+    Run += uint32_t(Tj);
+  }
+  if (Lane == 0)
+  {
+    Sc[A] = uint16_t(1u << RansQ);
+    Cum[CumOff + A] = uint16_t(1u << RansQ);
+  }
+  __syncwarp();
+  const int NB = 1 << Lb, Sh = RansQ - Lb;
+  for (int Bk = Lane; Bk < max(8, NB); Bk += 32)
+  {
+    uint32_t Cnt = 0;
+    if (Bk < NB)
+    { // the symbols Sy in [1, A) with Cum[Sy] <= Bk << Sh (Cum nondecreasing): the last such Sy
+      const uint32_t Th = uint32_t(Bk) << Sh;
+      int Lo = 1, Hi = A; // first Sy >= 1 with Cum[Sy] > Th
+      while (Lo < Hi)
+      {
+        const int M = (Lo + Hi) >> 1;
+        if (Sc[M] <= Th)
+          Lo = M + 1;
+        else
+          Hi = M;
+      }
+      Cnt = uint32_t(Lo - 1);
+    }
+    Lut[LutOff + Bk] = uint8_t(Cnt);
   }
 }

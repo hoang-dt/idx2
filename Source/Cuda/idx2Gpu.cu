@@ -7268,6 +7268,7 @@ struct codec_impl
 
   /* ---------------- stream v7 (decoder) ---------------- */
   int* DOrd7 = nullptr;           // v7 unit -> plan unit (per plan)
+  uint64_t* DCodeW7D = nullptr; // decoder: the code weights (NormCodes)
   uint32_t *DNEFlag7 = nullptr, *DNEPre7 = nullptr; // decoder: the non-empty units (flags, prefix, list)
   int* DNEList7 = nullptr;
   void* DCubD7 = nullptr;
@@ -7618,6 +7619,11 @@ struct codec_impl
     }
     size_t TmpBytes = CubTmpBytes;
     cub::DeviceScan::ExclusiveScan(DCubTmp, TmpBytes, DSegLen, DSegOff, cuda::std::plus<>{}, uint64_t(0), NSeg, S);
+    if (!DCodeW7D)
+    {
+      CK(cudaMalloc(&DCodeW7D, 128 * 8));
+      CK(cudaMemcpy(DCodeW7D, idx2v7::CodeWeights(), 128 * 8, cudaMemcpyHostToDevice));
+    }
     if (!DNEFlag7)
     {
       CK(cudaMalloc(&DNEFlag7, (size_t(NU) + 1) * 4));
@@ -7654,8 +7660,8 @@ struct codec_impl
     upload of the used bytes) */
     const size_t OOff = 0, OWu = V6Pad16(size_t(NC) * 4), OSeg = OWu + V6Pad16(size_t(NW + 1) * 4);
     const size_t OPay = OSeg + V6Pad16(size_t(NW + 1) * 8), OTb = OPay + V6Pad16(size_t(NW) * 8);
-    const size_t OCum = OTb + V6Pad16(size_t(NW) * 4);
-    const size_t Need = OCum + V6Pad16(CumMax * 2) + V6Pad16(LutMax) + 16;
+    const size_t ODesc = OTb + V6Pad16(size_t(NW) * 4), OCodes = ODesc + V6Pad16(size_t(NC) * 16);
+    const size_t Need = OCodes + V6Pad16(size_t(NC) * 66) + V6Pad16(CumMax * 2) + V6Pad16(LutMax) + 64;
     if (EvPin7)
       CK(cudaEventSynchronize(EvPin7)); // (the previous upload from the staging area)
     if (Need > HPin7Cap)
@@ -7678,7 +7684,6 @@ struct codec_impl
       CK(cudaMalloc(&DTabs7, DTabs7Cap));
     }
     uint32_t* HOff = (uint32_t*)(HPin7 + OOff);
-    uint16_t* Cum = (uint16_t*)(HPin7 + OCum);
     int* Wu = (int*)(HPin7 + OWu);
     uint64_t* SegO = (uint64_t*)(HPin7 + OSeg);
     uint64_t* PayB = (uint64_t*)(HPin7 + OPay);
@@ -7705,90 +7710,162 @@ struct codec_impl
       Err = "v7 stream: bad warp directory";
       return false;
     }
-    /* the model: per used context its frequencies, cumulative table and LUT (the v6 decoder's table format) */
+    /* the model: the used contexts' codes (a fast reader), their places in the cumulative and LUT tables (the LUT
+    bits per context within the shared-memory budget); the frequencies, cumulative tables and LUTs by K7DTabs */
+    const double Ta = HostT ? NowS() : 0;
+    uint4* HDesc = (uint4*)(HPin7 + ODesc);
+    uint8_t* HCodes = HPin7 + OCodes;
+    int NUsed = 0;
+    uint32_t NCodes = 0;
+    static thread_local std::vector<int> UCx, UA, UBits;
     {
-      idx2v7::bit_in Br{ M + Pos, MB - Pos, 0 };
-      std::string E7;
-      if (!idx2v7::ParseModelCodes(Br, &Mc7, &E7))
+      static thread_local std::vector<uint8_t> MLoc; // (a copy: reads of the pinned buffer were slow)
+      MLoc.assign(M + Pos, M + MB);
+      MLoc.resize(MLoc.size() + 16, 0);
+      const uint8_t *Bp = MLoc.data(), *Be = MLoc.data() + (MB - Pos);
+      uint64_t Bf = 0;
+      int Nb = 0;
+      auto Fill = [&]() {
+        while (Nb <= 56)
+        {
+          Bf |= uint64_t(Bp < Be ? *Bp : 0) << Nb;
+          ++Bp;
+          Nb += 8;
+        }
+      };
+      auto Get = [&](int K) -> uint32_t {
+        if (Nb < K)
+          Fill();
+        const uint32_t V = uint32_t(Bf & ((uint64_t(1) << K) - 1u));
+        Bf >>= K;
+        Nb -= K;
+        return V;
+      };
+      auto Gamma = [&]() -> uint32_t {
+        if (Nb < 57)
+          Fill();
+        const int Z = int(__builtin_ctzll(Bf | (uint64_t(1) << 63)));
+        if (Z > 27)
+          return 0u; // (corrupt)
+        Bf >>= Z + 1;
+        Nb -= Z + 1;
+        return (1u << Z) | Get(Z);
+      };
+      const uint32_t Nu = Gamma() - 1u;
+      if (Nu > uint32_t(NC))
       {
-        Err = E7;
+        Err = "v7 model: bad context count";
+        return false;
+      }
+      NUsed = int(Nu);
+      UCx.resize(size_t(NUsed));
+      UA.resize(size_t(NUsed));
+      UBits.resize(size_t(NUsed));
+      int Prev = -1;
+      for (int I = 0; I < NUsed; ++I)
+      {
+        const int Cx = Prev + int(Gamma());
+        const int A = int(Gamma());
+        if (Cx <= Prev || Cx >= NC || A < 1 || A > idx2v7::Alphabet(Cx) || Bp > Be + 16)
+        {
+          Err = "v7 model: bad context";
+          return false;
+        }
+        Prev = Cx;
+        UCx[size_t(I)] = Cx;
+        UA[size_t(I)] = A;
+        int B = 0;
+        while ((1 << B) < A)
+          ++B;
+        UBits[size_t(I)] = B;
+        uint8_t* Q = HCodes + NCodes;
+        for (int Sy = 0; Sy < A;)
+        { // (a run of absent symbols is a run of zero bits: taken at once)
+          if (Nb < 16)
+            Fill();
+          int Z = Bf ? int(__builtin_ctzll(Bf)) : 64;
+          Z = std::min(std::min(Z, Nb - 8), A - Sy);
+          if (Z > 0)
+          {
+            memset(Q + Sy, 0, size_t(Z));
+            Sy += Z;
+            Bf >>= Z;
+            Nb -= Z;
+            continue;
+          }
+          Q[Sy++] = uint8_t((Bf >> 1) & 127u);
+          Bf >>= 8;
+          Nb -= 8;
+        }
+        NCodes += uint32_t(A);
+      }
+      if (Bp > Be + 8)
+      {
+        Err = "v7 model: truncated";
         return false;
       }
     }
-    static thread_local std::vector<int> COff, CN;
-    COff.assign(size_t(NC), -1);
-    CN.assign(size_t(NC), 0);
+    const double Tb2 = HostT ? NowS() : 0;
+    /* the cumulative tables: A + 1 entries per context (the last symbol has a code: the tables end there) */
     size_t NCumE = 0;
-    for (int Cx = 0; Cx < NC; ++Cx)
-    {
-      const int I = Mc7.CtxIx[size_t(Cx)];
-      if (I < 0)
-        continue;
-      const int A = Mc7.CodeA[size_t(I)];
-      uint16_t F[132];
-      idx2v7::NormCodes(Mc7.CodeQ.data() + size_t(I) * 128, A, F);
-      const int N = V6DTrunc(F, A);
-      Cum6(N, F, Cum + NCumE);
-      COff[size_t(Cx)] = int(NCumE);
-      CN[size_t(Cx)] = N;
-      NCumE += size_t(N + 1);
-    }
-    for (int K = 0; K < 8; ++K)
-      Cum[NCumE + size_t(K)] = 0xFFFF; // (the guess reads up to 3 entries past a table)
+    for (int I = 0; I < NUsed; ++I)
+      NCumE += size_t(UA[size_t(I)] + 1);
     if (NCumE + 8 > 65535)
     {
       Err = "v7 model: tables too large";
       return false;
     }
-    const size_t OLut = OCum + V6Pad16((NCumE + 8) * 2);
-    uint8_t* Lut = HPin7 + OLut;
     const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
     static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
     size_t NLutE = 0;
     {
       const long Fixed = long(V6Pad16(TS) + 16 * Ring7 * 2 + V6Pad16(size_t(NC) * 4) + V6Pad16((NCumE + 8 + 1) / 2 * 4)) + 64;
       const long Budget = std::min(long(SmMax) - Fixed, 65535L);
-      auto LbOf = [&](int Cx, int Ext) {
-        int B = 0;
-        while ((1 << B) < CN[size_t(Cx)])
-          ++B;
-        return std::max(1, std::min(B + Ext, 8));
-      };
       int Ext = -3;
       for (int K = 3; K >= -3; --K)
       {
         long Tot = 0;
-        for (int Cx = 0; Cx < NC; ++Cx)
-          if (CN[size_t(Cx)] > 0)
-            Tot += std::max(8L, 1L << LbOf(Cx, K));
+        for (int I = 0; I < NUsed; ++I)
+          Tot += std::max(8L, 1L << std::max(1, std::min(UBits[size_t(I)] + K, 8)));
         if (Tot <= Budget)
         {
           Ext = K;
           break;
         }
       }
-      for (int Cx = 0; Cx < NC; ++Cx)
+      memset(HOff, 0, size_t(NC) * 4);
+      uint32_t CumO = 0, CodeO = 0;
+      for (int I = 0; I < NUsed; ++I)
       {
-        HOff[Cx] = 0;
-        if (CN[size_t(Cx)] <= 0)
-          continue;
-        const int Lb2 = LbOf(Cx, Ext);
+        const int A = UA[size_t(I)], Lb2 = std::max(1, std::min(UBits[size_t(I)] + Ext, 8));
         if (NLutE / 8 > 8191)
         {
           Err = "v7 model: tables too large";
           return false;
         }
-        LutFromCum(Cum + COff[size_t(Cx)], CN[size_t(Cx)], Lb2, Lut + NLutE);
-        HOff[Cx] = uint32_t(COff[size_t(Cx)]) | uint32_t((NLutE / 8) << 16) | (uint32_t(Lb2 - 1) << 29);
+        HOff[UCx[size_t(I)]] = CumO | uint32_t((NLutE / 8) << 16) | (uint32_t(Lb2 - 1) << 29);
+        HDesc[I] = make_uint4(uint32_t(A), CumO, uint32_t(NLutE), uint32_t(Lb2) | (CodeO << 8));
+        CumO += uint32_t(A + 1);
+        CodeO += uint32_t(A);
         NLutE += size_t(std::max(8, 1 << Lb2));
       }
     }
-    CK(cudaMemcpyAsync(DTabs7, HPin7, OLut + V6Pad16(NLutE) + 16, cudaMemcpyHostToDevice, S));
+    const double Tc = HostT ? NowS() : 0;
+    const size_t OCumD = V6Pad16(OCodes + NCodes), OLut = OCumD + V6Pad16((NCumE + 8) * 2);
+    if (OLut + NLutE + 64 > DTabs7Cap)
+    {
+      Err = "v7 decoder: table buffer";
+      return false;
+    }
+    CK(cudaMemcpyAsync(DTabs7, HPin7, OCodes + NCodes, cudaMemcpyHostToDevice, S));
     if (!EvPin7)
       CK(cudaEventCreateWithFlags(&EvPin7, cudaEventDisableTiming));
     CK(cudaEventRecord(EvPin7, S));
+    if (NUsed)
+      K7DTabs<<<unsigned((NUsed + 7) / 8), 256, 0, S>>>((const uint4*)(DTabs7 + ODesc), NUsed, DTabs7 + OCodes, DCodeW7D,
+                                                         (uint16_t*)(DTabs7 + OCumD), DTabs7 + OLut, uint32_t(NCumE));
     DecTabs7.Off = (const uint32_t*)(DTabs7 + OOff);
-    DecTabs7.Cum = (const uint16_t*)(DTabs7 + OCum);
+    DecTabs7.Cum = (const uint16_t*)(DTabs7 + OCumD);
     DecTabs7.Lut = DTabs7 + OLut;
     DecTabs7.CumN = int((NCumE + 8 + 1) / 2 * 2);
     DecTabs7.LutN = int((NLutE + 3) / 4 * 4);
@@ -7811,10 +7888,11 @@ struct codec_impl
     SmBfs7 = int((DecTabs7.InShared ? SmTab : 0) + SmFix);
     if (getenv("IDX2GPU_V6DBG"))
       fprintf(stderr, "v7 decoder: %d warps, %u contexts, cum %d lut %d -> %zu bytes, shared %d (%d bytes)\n", NW,
-              Mc7.NUsed, DecTabs7.CumN, DecTabs7.LutN, SmTab, DecTabs7.InShared, SmBfs7);
+              unsigned(NUsed), DecTabs7.CumN, DecTabs7.LutN, SmTab, DecTabs7.InShared, SmBfs7);
     if (HostT)
-      fprintf(stderr, "v7 host: setup + table launch %.1f us, directory + model %.1f us\n", (T1 - T0) * 1e6,
-              (NowS() - T1) * 1e6);
+      fprintf(stderr, "v7 host: setup + table launch %.1f us, directory + model %.1f us (directory %.1f, codes %.1f, "
+                      "frequencies %.1f, LUTs %.1f)\n", (T1 - T0) * 1e6, (NowS() - T1) * 1e6, (Ta - T1) * 1e6,
+              (Tb2 - Ta) * 1e6, (Tc - Tb2) * 1e6, (NowS() - Tc) * 1e6);
     /* the symbols: node planes to DV, the units' first tail bits, the warps' carried tail bytes */
     if (!FrontAlloc())
       return false;
