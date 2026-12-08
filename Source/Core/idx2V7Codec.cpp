@@ -2612,6 +2612,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   std::atomic<int> Bad(0);
   /* profile totals (IDX2V7_PROF): per warp in locals, added once per warp (shared atomics per round made the
   16-thread decoder ~1.5x slower) */
+  std::atomic<uint64_t> ACyColZ(0), ACyColCp(0);
   std::atomic<uint64_t> ANVecAll(0), ANRowVecAll(0), ANRowScalAll(0), ACyLSetup(0), ACyLSteps(0), ACySym(0), ACyVal(0), ANSlowAll(0), ACyLeaf(0), ACyInner(0), ACyGen(0), ANLeafS(0), ANInnerS(0), ANGenS(0);
   static const bool ProfOn = getenv("IDX2V7_PROF") != nullptr;
   auto CyP = [&]() -> uint64_t { return ProfOn ? CyNow() : 0; };
@@ -2757,7 +2758,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       (void)LDN;
       const int U0 = WarpU[size_t(W)], U1 = WarpU[size_t(W) + 1], NWu = U1 - U0;
       const uint8_t* Sg = In + Hd.SymOffset + SegOff[size_t(W)];
-      uint64_t NVecAll = 0, NRowVecAll = 0, NRowScalAll = 0, CyLSetup = 0, CyLSteps = 0, CySym = 0, CyVal = 0, NSlowAll = 0, CyLeaf = 0, CyInner = 0, CyGen = 0, NLeafS = 0, NInnerS = 0, NGenS = 0;
+      uint64_t NVecAll = 0, NRowVecAll = 0, NRowScalAll = 0, CyLSetup = 0, CyLSteps = 0, CySym = 0, CyVal = 0, NSlowAll = 0, CyLeaf = 0, CyInner = 0, CyGen = 0, NLeafS = 0, NInnerS = 0, NGenS = 0, CyColZ = 0, CyColCp = 0;
       uint32_t X[NLanes];
       {
         uint8_t Sp[128 + 16] = {}; // (the packed states, with slack)
@@ -3717,10 +3718,26 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             }
             else
             {
+              const uint64_t CyZ0 = CyP();
               Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
+              const uint64_t CyZ1 = CyP();
+              CyColZ += CyZ1 - CyZ0;
               /* (IDX2V7_COLNT=1: full 32-float rows at 32-byte aligned places by streaming stores, no read for ownership) */
               static const bool ColNT = getenv("IDX2V7_COLNT") && atoi(getenv("IDX2V7_COLNT")) != 0;
+              /* (the rows of plane Z + ColPf prefetched for writing while plane Z is copied: their reads for ownership
+              overlap; IDX2V7_COLPF=0: off) */
+              static const int ColPf = getenv("IDX2V7_COLPF") ? atoi(getenv("IDX2V7_COLPF")) : 2;
               for (int Z = 0; Z < LD[2]; ++Z)
+              {
+                if (ColPf > 0 && Z + ColPf < LD[2])
+                  for (int Y = 0; Y < V0y; ++Y)
+                  {
+                    const char* Pq = (const char*)((float*)LA + int64_t(Z + ColPf) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0]);
+                    __builtin_prefetch(Pq, 1, 3);
+                    __builtin_prefetch(Pq + 64, 1, 3);
+                    if (V0x * 4 > 128 - ((uintptr_t)Pq & 63))
+                      __builtin_prefetch(Pq + 127, 1, 3);
+                  }
                 for (int Y = 0; Y < V0y; ++Y)
                 {
                   float* Dr = (float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0];
@@ -3730,11 +3747,18 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     for (int I = 0; I < 32; I += 8)
                       _mm256_stream_ps(Dr + I, _mm256_loadu_ps(Sr + I));
                   }
+                  else if (V0x == 32)
+                  {
+                    for (int I = 0; I < 32; I += 8)
+                      _mm256_storeu_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                  }
                   else
                     memcpy(Dr, Sr, size_t(V0x) * 4);
                 }
+              }
               if (ColNT)
                 _mm_sfence();
+              CyColCp += CyP() - CyZ1;
             }
           }
         }
@@ -3895,6 +3919,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         ANLeafS += NLeafS;
         ANInnerS += NInnerS;
         ANGenS += NGenS;
+        ACyColZ += CyColZ;
+        ACyColCp += CyColCp;
         ThrBusy += CySym + CyVal;
         ++ThrWarps;
         if (WStat.size())
@@ -4041,8 +4067,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             double(ACyInner) / 1e6, double(ANInnerS) / 1e6, double(ACyGen) / 1e6, double(ANGenS) / 1e6,
             double(ANSlowAll) / 1e6, double(ANVecAll) / 1e6);
   if (Pf.On)
-    fprintf(stderr, "v7 dec value rows: vector %.2f M scalar %.2f M; leaf rounds: setup %.1f steps %.1f Mcycles\n",
-            double(ANRowVecAll) / 1e6, double(ANRowScalAll) / 1e6, double(ACyLSetup) / 1e6, double(ACyLSteps) / 1e6);
+    fprintf(stderr, "v7 dec value rows: vector %.2f M scalar %.2f M; leaf rounds: setup %.1f steps %.1f Mcycles; column Z %.1f copy %.1f\n",
+            double(ANRowVecAll) / 1e6, double(ANRowScalAll) / 1e6, double(ACyLSetup) / 1e6, double(ACyLSteps) / 1e6,
+            double(ACyColZ) / 1e6, double(ACyColCp) / 1e6);
   /* the separable axes */
   idx2::volume Vol(idx2::buffer((const idx2::byte*)Ar, NV * int64_t(sizeof(Real))), v3i(N3[0], N3[1], N3[2]), Dt);
   const bool Direct = (sizeof(Real) == 8) == (Hd.F64Input != 0); // (the output is the transform's array)
