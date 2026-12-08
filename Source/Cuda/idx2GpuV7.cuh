@@ -370,3 +370,676 @@ KSegTablesDec7(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegO
   for (int I = 0; I < N; ++I)
     Exps[Ord[U0 + I]] = uint8_t(min(33u, T[N - 1 + I] - 1u));
 }
+
+/* ================================ encoder ================================
+After the transform and KEncode5<Real, 2> (per plan unit: the exponent, the node planes with the v7 leaf bytes in DV,
+the tails in raster order in the scratch, the frames per depth NFu, the lane steps CntW): K7Prep (v7 order: exponents,
+tail bits, costs) and their scans, K7Warps (the warps: ranges of v7 units at the allowed cuts, balanced on lane steps;
+their tail bytes and stored-payload offsets), K7Order (per warp its units with the full ones first; the frame counts in
+that order, scanned: GS7), KRecord7 (a 64-bit record per frame at GS7, the key histogram), the exponent table
+(KSegLen7, KTopTable, KSegTab7), KMove7 (the tails: a warp's first 992 bits to its carry words, the others to the
+payload), the model (host: idx2v7::BuildModel), KRansEnc7 (a warp's rounds backwards, bits-back from its carry words),
+K7Tail (sizes, offsets, the directory and the model, the header fields), KGather7 (the symbol segments).
+Stream: header, table (at 224), payload, model (directory + model bits), symbols. */
+
+/* the stream being written (device) */
+struct lay7
+{
+  uint64_t TableBits, TableOffset, PayloadOffset, PayBytes, ModelOffset, ModelBytes, SymOffset, SymBytes, TotalBytes;
+  int NW, Overflow;
+};
+
+constexpr int NKeys7 = 30720; // idx2v7::Keys().NKeys
+constexpr int Hist7Words = NKeys7 / 2;
+
+/* v7 position I: the plan unit's exponent, tail bits, lane steps (I = NU: zeros, the scans' totals) */
+__global__ void
+K7Prep(const int* Ord, const uint8_t* Exps, const uint32_t* Sizes, const uint32_t* CntW, int NU, uint8_t* E7,
+       uint32_t* Tot7, uint32_t* Cost7)
+{
+  const int I = blockIdx.x * blockDim.x + threadIdx.x;
+  if (I > NU)
+    return;
+  if (I == NU)
+  {
+    Tot7[NU] = 0;
+    Cost7[NU] = 0;
+    return;
+  }
+  const int P = Ord[I];
+  const uint8_t E = Exps[P];
+  E7[I] = E;
+  Tot7[I] = E ? Sizes[size_t(P) * MaxNP] : 0u;
+  Cost7[I] = E ? CntW[P] : 0u;
+}
+
+/* the warps (one block): per level its share of NWt = clamp(total cost / MinCost, 1, MaxW) warps (at most its cuts),
+warp j of a level starting at the first allowed cut whose cost prefix reaches j / n of the level's (the level start for
+j = 0), duplicates dropped; then the tails: per warp its tail bytes TB and the stored payload offsets */
+__global__ void __launch_bounds__(1024)
+K7Warps(const uint64_t* CostPre, const uint64_t* TailPre, const int* LvStart, const int* LvCut, int NLv, const int* Cuts,
+        int NU, int MaxW, uint64_t MinCost, int* WarpU, uint32_t* TBw, uint64_t* PayOff, lay7* Lay)
+{
+  __shared__ int SNl[MaxLevels + 1], SWb[MaxLevels + 1];
+  __shared__ int Sc[32];
+  extern __shared__ int Cand[]; // [MaxW + NLv]
+  const uint64_t Tot = CostPre[NU];
+  if (threadIdx.x == 0)
+  {
+    const uint64_t Mc = MinCost ? MinCost : 1, Nw0 = (Tot + Mc - 1) / Mc;
+    const int NWt = int(Nw0 < 1 ? 1 : Nw0 > uint64_t(MaxW) ? uint64_t(MaxW) : Nw0);
+    int Wb = 0;
+    for (int L = 0; L < NLv; ++L)
+    {
+      const int U0 = LvStart[L], U1 = LvStart[L + 1];
+      int N = 0;
+      if (U0 < U1)
+      {
+        const uint64_t Cl = CostPre[U1] - CostPre[U0];
+        N = Tot ? int((double(NWt) * double(Cl)) / double(Tot) + 0.5) : 0;
+        N = max(1, min(N, LvCut[L + 1] - LvCut[L]));
+      }
+      SNl[L] = N;
+      SWb[L] = Wb;
+      Wb += N;
+    }
+    SWb[NLv] = Wb;
+  }
+  __syncthreads();
+  const int NC = SWb[NLv];
+  for (int K = threadIdx.x; K < NC; K += blockDim.x)
+  {
+    int L = 0;
+    while (SWb[L + 1] <= K)
+      ++L;
+    const int J = K - SWb[L], N = SNl[L], U0 = LvStart[L], U1 = LvStart[L + 1];
+    int C = U0;
+    if (J > 0)
+    {
+      const uint64_t Tg = CostPre[U0] + uint64_t((double(CostPre[U1] - CostPre[U0]) * J) / N);
+      int Lo = LvCut[L] + 1, Hi = LvCut[L + 1]; // (the cuts after the level start; the first whose prefix reaches Tg)
+      while (Lo < Hi)
+      {
+        const int M = (Lo + Hi) >> 1;
+        if (CostPre[Cuts[M]] < Tg)
+          Lo = M + 1;
+        else
+          Hi = M;
+      }
+      C = Cuts[min(Lo, LvCut[L + 1] - 1)]; // (none: the level's last cut, a duplicate)
+    }
+    Cand[K] = C;
+  }
+  __syncthreads();
+  /* the distinct cuts, in order (Cand is nondecreasing) */
+  const int Per = (NC + blockDim.x - 1) / blockDim.x, K0 = min(NC, int(threadIdx.x) * Per), K1 = min(NC, K0 + Per);
+  int Keep = 0;
+  for (int K = K0; K < K1; ++K)
+    Keep += (K == 0 || Cand[K] != Cand[K - 1]) ? 1 : 0;
+  int NW;
+  int O = BlockExcl(Keep, &NW, Sc);
+  for (int K = K0; K < K1; ++K)
+    if (K == 0 || Cand[K] != Cand[K - 1])
+      WarpU[O++] = Cand[K];
+  if (threadIdx.x == 0)
+    WarpU[NW] = NU;
+  __syncthreads();
+  /* the tails: per warp its bytes, the stored ones (all but the first 124) at PayOff */
+  const int Pw = (NW + blockDim.x - 1) / blockDim.x, W0 = min(NW, int(threadIdx.x) * Pw), W1 = min(NW, W0 + Pw);
+  uint64_t St = 0;
+  for (int W = W0; W < W1; ++W)
+  {
+    const uint64_t Tb = (TailPre[WarpU[W + 1]] - TailPre[WarpU[W]] + 7) / 8;
+    TBw[W] = uint32_t(Tb);
+    St += Tb - min(uint64_t(Tb), uint64_t(uint64_t(idx2v7::CarryBytes)));
+  }
+  /* block scan of 64-bit sums (two 32-bit halves would overflow nothing here: per thread < 2^40) */
+  __shared__ uint64_t S64[32];
+  uint64_t X = St;
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
+#pragma unroll
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    const uint64_t Y = __shfl_up_sync(0xFFFFFFFFu, X, D);
+    if (Lane >= D)
+      X += Y;
+  }
+  if (Lane == 31)
+    S64[Wi] = X;
+  __syncthreads();
+  uint64_t Pre = 0, All = 0;
+  for (int K = 0; K < int(blockDim.x >> 5); ++K)
+  {
+    Pre += K < Wi ? S64[K] : 0;
+    All += S64[K];
+  }
+  uint64_t Run = Pre + X - St;
+  for (int W = W0; W < W1; ++W)
+  {
+    PayOff[W] = Run;
+    const uint64_t Tb = TBw[W];
+    Run += Tb - min(uint64_t(Tb), uint64_t(uint64_t(idx2v7::CarryBytes)));
+  }
+  if (threadIdx.x == 0)
+  {
+    Lay->NW = NW;
+    Lay->PayBytes = All;
+    Lay->Overflow = 0;
+  }
+}
+
+/* per warp its units with the full ones first (FullFirst), EncPos (plan unit -> its place), the frame counts per depth
+in that order (depth-major, for the scan GS7) */
+__global__ void
+K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const uint8_t* Full7, int NU, int ND, const uint32_t* NFu,
+        int FullFirst, int* EncPos, uint32_t* NFuE)
+{
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int W = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (W >= Lay->NW)
+    return;
+  const int U0 = WarpU[W], U1 = WarpU[W + 1];
+  int J = U0;
+  for (int Pass = FullFirst ? 0 : 1; Pass < 2; ++Pass)
+    for (int R = U0; R < U1; R += 32)
+    {
+      const int I = R + Lane;
+      bool Take = false;
+      if (I < U1)
+        Take = !FullFirst || (Full7[I] != 0) == (Pass == 0);
+      const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Take);
+      if (Take)
+      {
+        const int Pj = J + __popc(Bm & LtM), P = Ord[I];
+        EncPos[P] = Pj;
+        for (int D = 0; D < ND; ++D)
+          NFuE[int64_t(D) * NU + Pj] = NFu[int64_t(D) * NU + P];
+      }
+      J += __popc(Bm);
+    }
+}
+
+/* the record of a frame (Hc, Ps << 2, per child c its symbol in bits 7 + 7c, 127: absent) and its keys to the
+histogram (Add); Kd: the children's bytes, Ex: the existing children */
+template <typename AddF> __device__ __forceinline__ uint64_t
+Rec7Frame(uint64_t Kd, uint32_t Ex, int Ps, int Hc, int Nc, const int* KBase, const AddF& Add)
+{
+  const int Psc = idx2v7::PsClass(Ps);
+  const bool Leaf = Hc == 0;
+  uint64_t R = uint64_t(Hc) | (uint64_t(Ps) << 2);
+  const int Last = 31 - __clz(Ex | 1u);
+  int Pv = 0, Cn = 0;
+  const int Cb = idx2v7::CtxOf(Hc, Psc, 0);
+#pragma unroll
+  for (int C = 0; C < 8; ++C)
+  {
+    uint32_t Sym = 127;
+    if (C < Nc && ((Ex >> C) & 1u))
+    {
+      const uint32_t By = uint32_t(Kd >> (8 * C)) & 0xFFu;
+      const int Pc = By == 0xFFu ? -1 : int(By & 31u), Sv = Ps - Pc;
+      const int Sy = Leaf ? 2 * Sv + (Pc >= 1 ? int((By >> 5) & 1u) : 0) : Sv;
+      Add(KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy);
+      Pv = idx2v7::PrevState(Sv, Pc);
+      Cn += Sv == 0;
+      Sym = uint32_t(Sy);
+    }
+    R |= uint64_t(Sym) << (7 + 7 * C);
+  }
+  return R;
+}
+
+/* the frame records (a warp per unit, the significant nodes of a depth queued 32 at a time, the record of the f-th
+frame of depth D of the unit at GS7[D NU + its place] + f) and the key histogram (16-bit counters in shared memory) */
+__global__ void __launch_bounds__(1024)
+KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, unsigned* Hist, uint64_t* Rec, int* Ctr)
+{
+  __shared__ int WQ[32][64];
+  extern __shared__ unsigned Sm7[];
+  uint32_t* Hw = (uint32_t*)Sm7;
+  int* KBase = (int*)(Hw + Hist7Words);
+  tree_desc* Trees = (tree_desc*)(KBase + V6Pad16(size_t(idx2v7::NCtx) * 4) / 4);
+  for (int I = threadIdx.x; I < Hist7Words; I += blockDim.x)
+    Hw[I] = 0;
+  for (int I = threadIdx.x; I < idx2v7::NCtx; I += blockDim.x)
+    KBase[I] = KBaseG[I];
+  for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
+    ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
+  __syncthreads();
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
+  const unsigned LtM = (1u << Lane) - 1u;
+  auto Add = [&](int K) { VDHistAdd(Hw, Hist, K); };
+  for (;;)
+  {
+    int Ub = 0;
+    if (Lane == 0)
+      Ub = atomicAdd(Ctr, 1);
+    const int U = __shfl_sync(0xFFFFFFFFu, Ub, 0);
+    if (U >= B.NU)
+      break;
+    const int E = B.Exps[U];
+    if (!E)
+      continue;
+    const uinfo Ui = B.UI[U];
+    const tree_desc& T = Trees[Ui.Tree];
+    const int H = T.Height;
+    const int J = EncPos[U];
+    for (int D = 0; D < H; ++D)
+    {
+      const uint64_t Base = GS7[int64_t(D) * B.NU + J];
+      const int ND = T.NLeaves / T.NodeLeaves[D], Nc = T.NChildren[D];
+      const int8_t* Vd = B.V + Ui.NodeOff + T.VBase[D];
+      const int Hc = min(H - D - 1, 3);
+      int Run = 0;
+      int* Qw = WQ[Wi];
+      int Qn = 0;
+      auto Frame = [&](int Cnt) {
+        if (Lane < Cnt)
+        {
+          const int Pk = Qw[Lane];
+          uint32_t Ex;
+          const uint64_t Kd = VDKids(B, T, Ui, D, Pk >> 8, &Ex);
+          Rec[Base + Run + Lane] = Rec7Frame(Kd, Ex, Pk & 0xFF, Hc, Nc, KBase, Add);
+        }
+        Run += Cnt;
+      };
+      for (int N0 = 0; N0 < ND; N0 += 32)
+      {
+        const int N = N0 + Lane;
+        const int Ep = N < ND ? (D == 0 ? E - 1 : int(Vd[N])) : -1;
+        const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Ep >= 0);
+        if (Ep >= 0)
+          Qw[Qn + __popc(Bm & LtM)] = (N << 8) | Ep;
+        Qn += __popc(Bm);
+        __syncwarp();
+        if (Qn >= 32)
+        {
+          Frame(32);
+          const int Rest = Lane < Qn - 32 ? Qw[32 + Lane] : 0;
+          __syncwarp();
+          if (Lane < Qn - 32)
+            Qw[Lane] = Rest;
+          Qn -= 32;
+          __syncwarp();
+        }
+      }
+      if (Qn)
+        Frame(Qn);
+      __syncwarp();
+    }
+  }
+  __syncthreads();
+  for (int I = threadIdx.x; I < Hist7Words; I += blockDim.x)
+  {
+    const uint32_t W = Hw[I];
+    if (W & 0xFFFFu)
+      atomicAdd(&Hist[2 * I], W & 0xFFFFu);
+    if (W >> 16)
+      atomicAdd(&Hist[2 * I + 1], W >> 16);
+  }
+}
+
+/* the exponent table: a warp per segment of 64 v7 units (BIC of E + 1); Out == nullptr: the bit counts to SegLen */
+__global__ void __launch_bounds__(128)
+KSegTab7(const uint8_t* E7, int NU, int NSeg, uint32_t* Out, const uint64_t* TopBits, const uint64_t* SegOff,
+         uint32_t* SegLen)
+{
+  __shared__ uint32_t TAll[4][2 * SegUnits];
+  const int Lane = threadIdx.x & 31;
+  const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (Sg >= NSeg)
+    return;
+  uint32_t* T = TAll[threadIdx.x >> 5];
+  const int U0 = Sg * SegUnits, N = min(SegUnits, NU - U0);
+  for (int J = 0; J < 2; ++J)
+  {
+    const int I = Lane + 32 * J;
+    if (I < N)
+      T[N - 1 + I] = uint32_t(E7[U0 + I]) + 1u;
+  }
+  const int Bt = WarpBicPut(T, N, Out, Out ? *TopBits + SegOff[Sg] : 0);
+  if (!Out && Lane == 0)
+    SegLen[Sg] = uint32_t(Bt);
+}
+
+/* the table's size, the payload's place (one thread) */
+__global__ void
+K7Lay1(lay7* Lay, const uint64_t* TopBits, const uint64_t* SegOff, int NSeg, uint64_t TableOffset)
+{
+  Lay->TableBits = *TopBits + SegOff[NSeg];
+  Lay->TableOffset = TableOffset;
+  Lay->PayloadOffset = (TableOffset + (Lay->TableBits + 7) / 8 + 15) / 16 * 16;
+}
+
+/* zeroes bytes [Lay offset + Off0, + Bytes) of Out (Which: 0 the table region, 1 the payload region); also the carry
+words */
+__global__ void
+K7Zero(uint8_t* Out, const lay7* Lay, int Which, uint64_t Cap, uint32_t* Carry, int NCarryW)
+{
+  const uint64_t B0 = Which == 0 ? Lay->TableOffset : Lay->PayloadOffset;
+  const uint64_t N = Which == 0 ? (Lay->TableBits + 7) / 8 + 16 : Lay->PayBytes + 16;
+  const uint64_t Nw = (N + 3) / 4;
+  uint32_t* W = (uint32_t*)(Out + B0);
+  const uint64_t Lim = (Cap - B0) / 4;
+  for (uint64_t I = blockIdx.x * uint64_t(blockDim.x) + threadIdx.x; I < Nw && I < Lim; I += uint64_t(gridDim.x) * blockDim.x)
+    W[I] = 0u;
+  if (Carry)
+    for (int I = blockIdx.x * blockDim.x + threadIdx.x; I < NCarryW; I += gridDim.x * blockDim.x)
+      Carry[I] = 0u;
+}
+
+/* bits [S0, S0 + N) of Src to bit D0 of Dst (words inside the range stored, the end words ORed; Dst zeroed) by a warp */
+__device__ __forceinline__ void
+CopyBits7(const uint32_t* Src, uint64_t S0, uint32_t* Dst, uint64_t D0, uint64_t N, int Lane)
+{
+  if (!N)
+    return;
+  const uint64_t D1 = D0 + N;
+  for (uint64_t W = (D0 >> 5) + uint64_t(Lane); W < ((D1 + 31) >> 5); W += 32)
+  {
+    const uint64_t B0 = W << 5;
+    if (B0 >= D0 && B0 + 32 <= D1)
+      Dst[W] = GetRun(Src, S0 + (B0 - D0), 32);
+    else
+    {
+      const uint64_t Lo = max(B0, D0), Hi = min(B0 + 32, D1);
+      atomicOr(&Dst[W], GetRun(Src, S0 + (Lo - D0), int(Hi - Lo)) << int(Lo - B0));
+    }
+  }
+}
+
+/* the tails (a warp per v7 unit): bit b of warp w's tails (the units in v7 order) to its carry words (b < 992: bit
+992 w + b) or to the payload (bit 8 PayOff[w] + b - 992) */
+__global__ void
+KMove7(const uint32_t* Scratch, const uint64_t* UnitBase, const int* Ord, const uint32_t* Tot7, const uint64_t* TailPre,
+       const int* WarpU, const uint64_t* PayOff, const lay7* Lay, uint32_t* Carry, uint8_t* Out, int NU)
+{
+  const int Lane = threadIdx.x & 31;
+  const int NW = Lay->NW;
+  uint32_t* Pay = (uint32_t*)(Out + Lay->PayloadOffset);
+  for (int I = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); I < NU; I += gridDim.x * (blockDim.x >> 5))
+  {
+    const uint32_t N = Tot7[I];
+    if (!N)
+      continue;
+    int Lo = 0, Hi = NW; // the warp: the last with WarpU <= I
+    while (Hi - Lo > 1)
+    {
+      const int M = (Lo + Hi) >> 1;
+      if (WarpU[M] <= I)
+        Lo = M;
+      else
+        Hi = M;
+    }
+    const int W = Lo;
+    const uint64_t O = TailPre[I] - TailPre[WarpU[W]], Src = UnitBase[Ord[I]];
+    const uint64_t E1 = min(uint64_t(O + N), uint64_t(992));
+    if (O < E1)
+      CopyBits7(Scratch, Src, Carry, uint64_t(W) * 992 + O, E1 - O, Lane);
+    const uint64_t S2 = max(uint64_t(O), uint64_t(992));
+    if (S2 < O + N)
+      CopyBits7(Scratch, Src + (S2 - O), Pay, PayOff[W] * 8 + (S2 - 992), O + N - S2, Lane);
+  }
+}
+
+/* the encoder's table entries from the model (frequency | cumulative << 16 per key): magic, cumulative | (4096 - f)
+<< 12 | shifts (as KNormFreq6's) */
+__global__ void
+K7ETab(const uint32_t* FC, int NK, uint2* ETab)
+{
+  const int K = blockIdx.x * blockDim.x + threadIdx.x;
+  if (K >= NK)
+    return;
+  const uint32_t Fu = FC[K] & 0xFFFFu, Cm = FC[K] >> 16;
+  if (!Fu)
+  {
+    ETab[K] = make_uint2(0u, 0u);
+    return;
+  }
+  const int L = Fu > 1 ? 32 - __clz(Fu - 1) : 0;
+  const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fu)) / Fu + 1);
+  ETab[K] = make_uint2(Mg, Cm | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 25) | (uint32_t(max(L - 1, 0)) << 26));
+}
+
+/* rANS encoder (one CUDA warp per v7 warp): the warp's rounds from the deepest depth and its last round backwards, a
+round's children from the highest, the lanes' words of a step in lane order (written backwards from the end of the
+warp's region); the states start from the warp's carry words (bits-back) */
+__global__ void __launch_bounds__(128)
+KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7* Lay, int NU, int NDepth,
+          const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* Words,
+          uint32_t* NWords, uint32_t* States)
+{
+  __shared__ int KBase[idx2v7::NCtx];
+  for (int I = threadIdx.x; I < idx2v7::NCtx; I += blockDim.x)
+    KBase[I] = KBaseG[I];
+  __syncthreads();
+  const int Lane = threadIdx.x & 31;
+  const unsigned LtM = (1u << Lane) - 1u;
+  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wp >= Lay->NW)
+    return;
+  const int U0 = WarpU[Wp], U1 = WarpU[Wp + 1];
+  uint16_t* const WEnd = Words + CostPre[U1];
+  uint16_t* WP = WEnd;
+  uint32_t X = 0x80000000u | GetRun(Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
+  for (int D = NDepth - 1; D >= 0; --D)
+  {
+    const uint32_t R0 = GS7[int64_t(D) * NU + U0], R1 = GS7[int64_t(D) * NU + U1];
+    if (R1 <= R0)
+      continue;
+    for (int R = int((R1 - R0 - 1) / 32); R >= 0; --R)
+    {
+      const uint32_t I = R0 + uint32_t(R) * 32 + uint32_t(Lane);
+      uint64_t Rc = ~uint64_t(0); // (all absent)
+      if (I < R1)
+        Rc = Rec[I];
+      /* the keys' entries, children in order (a child's context depends on the ones before it) */
+      const int Hc = int(Rc & 3), Ps = int((Rc >> 2) & 31);
+      const bool Leaf = Hc == 0;
+      uint32_t Ex = 0;
+#pragma unroll
+      for (int C = 0; C < 8; ++C)
+        Ex |= uint32_t(((Rc >> (7 + 7 * C)) & 127u) != 127u) << C;
+      if (I >= R1)
+        Ex = 0;
+      const int Last = 31 - __clz(Ex | 1u);
+      const int Cb = idx2v7::CtxOf(Hc, idx2v7::PsClass(Ps), 0);
+      uint2 E[8];
+      int Pv = 0, Cn = 0;
+#pragma unroll
+      for (int C = 0; C < 8; ++C)
+      {
+        E[C] = make_uint2(0u, 0u);
+        if ((Ex >> C) & 1u)
+        {
+          const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
+          const int Sv = Leaf ? Sy >> 1 : Sy;
+          E[C] = __ldg(&ETab[KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy]);
+          Pv = idx2v7::PrevState(Sv, Ps - Sv);
+          Cn += Sv == 0;
+        }
+      }
+      const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ex);
+      for (int C = 31 - __clz(AllEx | 1u); C >= 0; --C)
+      {
+        const bool Act = (Ex >> C) & 1u;
+        uint2 Ec = E[0];
+#pragma unroll
+        for (int K = 1; K < 8; ++K)
+          if (K == C)
+            Ec = E[K];
+        const uint32_t Fm = (Ec.y >> 12) & 0x1FFFu, Fu = (1u << RansQ) - Fm;
+        const bool Emit = Act && X > (Fu << (32 - RansQ)) - 1u;
+        const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+        WP -= __popc(Bm);
+        if (Emit)
+          WP[__popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+        const uint32_t Xs = Emit ? X >> 16 : X;
+        const uint32_t T = __umulhi(Ec.x, Xs);
+        const uint32_t Q = (T + ((Xs - T) >> ((Ec.y >> 25) & 1u))) >> ((Ec.y >> 26) & 31u);
+        const uint32_t Xn = Xs + (Ec.y & 0xFFFu) + Q * Fm;
+        X = Act ? Xn : Xs;
+      }
+    }
+  }
+  States[int64_t(Wp) * 32 + Lane] = X;
+  if (Lane == 0)
+    NWords[Wp] = uint32_t(WEnd - WP);
+}
+
+/* the end of a Compress (one block): per warp its state words and segment bytes (their offsets SegOff), the model
+region at ModelOffset (varint NW, per warp varint units, words, tail bytes, state words; then the model bits), the
+paddings zeroed, the sizes and offsets patched into the header (Out) and copied to TailH (mapped pinned) */
+__global__ void __launch_bounds__(1024)
+K7Tail(const uint32_t* NWords, const uint32_t* States, const int* WarpU, const uint32_t* TBw, lay7* Lay,
+       const uint8_t* MBits, uint32_t MBytes, uint8_t* Out, uint64_t OutCap, uint64_t* SegOff, uint32_t* SWords,
+       int HTot, int HTabOff, int HTabBits, int HPayOff, int HPayBits, int HModOff, int HModB, int HSymOff, int HSymB,
+       volatile uint64_t* TailH)
+{
+  __shared__ int Sc[32];
+  __shared__ uint64_t S64[32];
+  __shared__ uint64_t SMo, SDir0;
+  const int NW = Lay->NW;
+  const int Tid = threadIdx.x, NT = blockDim.x;
+  const int Per = (NW + NT - 1) / NT, K0 = min(NW, Tid * Per), K1 = min(NW, K0 + Per);
+  auto VarLen = [](uint32_t V) { int L = 1; while (V >= 128) { V >>= 7; ++L; } return L; };
+  auto PutVar = [](uint8_t* P, uint32_t V) {
+    while (V >= 128)
+    {
+      *P++ = uint8_t(V | 128);
+      V >>= 7;
+    }
+    *P = uint8_t(V);
+    return P + 1;
+  };
+  uint64_t SegB = 0;
+  int DirB = 0;
+  for (int K = K0; K < K1; ++K)
+  {
+    uint32_t Sb = 0;
+    for (int L = 0; L < 32; ++L)
+      Sb += uint32_t(31 - __clz(States[int64_t(K) * 32 + L]));
+    const uint32_t Sw = (Sb + 31) / 32;
+    SWords[K] = Sw;
+    SegB += 16 + uint64_t(Sw) * 4 + uint64_t((NWords[K] + 1) / 2) * 4;
+    DirB += VarLen(uint32_t(WarpU[K + 1] - WarpU[K])) + VarLen(NWords[K]) + VarLen(TBw[K]) + VarLen(Sw);
+  }
+  /* 64-bit block scan of the segment bytes */
+  const int Lane = Tid & 31, Wi = Tid >> 5;
+  uint64_t X = SegB;
+#pragma unroll
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    const uint64_t Y = __shfl_up_sync(0xFFFFFFFFu, X, D);
+    if (Lane >= D)
+      X += Y;
+  }
+  if (Lane == 31)
+    S64[Wi] = X;
+  __syncthreads();
+  uint64_t Pre = 0, SymB = 0;
+  for (int K = 0; K < NT / 32; ++K)
+  {
+    Pre += K < Wi ? S64[K] : 0;
+    SymB += S64[K];
+  }
+  int DirTot;
+  const int DirO = BlockExcl(DirB, &DirTot, Sc);
+  uint64_t Run = Pre + X - SegB;
+  for (int K = K0; K < K1; ++K)
+  {
+    SegOff[K] = Run;
+    Run += 16 + uint64_t(SWords[K]) * 4 + uint64_t((NWords[K] + 1) / 2) * 4;
+  }
+  if (Tid == 0)
+  {
+    const uint64_t Mo = (Lay->PayloadOffset + Lay->PayBytes + 15) / 16 * 16;
+    const uint64_t Dir0 = uint64_t(VarLen(uint32_t(NW)));
+    const uint64_t MB = Dir0 + uint64_t(DirTot) + MBytes;
+    const uint64_t So = (Mo + MB + 15) / 16 * 16;
+    const uint64_t Tot = So + SymB;
+    Lay->ModelOffset = Mo;
+    Lay->ModelBytes = MB;
+    Lay->SymOffset = So;
+    Lay->SymBytes = SymB;
+    Lay->TotalBytes = Tot;
+    Lay->Overflow = Tot + 64 > OutCap ? 1 : 0;
+    SMo = Mo;
+    SDir0 = Dir0;
+    if (!Lay->Overflow)
+    {
+      *(uint64_t*)(Out + HTot) = Tot;
+      *(uint64_t*)(Out + HTabOff) = Lay->TableOffset;
+      *(uint64_t*)(Out + HTabBits) = Lay->TableBits;
+      *(uint64_t*)(Out + HPayOff) = Lay->PayloadOffset;
+      *(uint64_t*)(Out + HPayBits) = Lay->PayBytes * 8;
+      *(uint64_t*)(Out + HModOff) = Mo;
+      *(uint64_t*)(Out + HModB) = MB;
+      *(uint64_t*)(Out + HSymOff) = So;
+      *(uint64_t*)(Out + HSymB) = SymB;
+      PutVar(Out + Mo, uint32_t(NW));
+    }
+    if (TailH)
+    {
+      TailH[0] = Tot;
+      TailH[1] = MB;
+      TailH[2] = So;
+      TailH[3] = SymB;
+      TailH[4] = uint64_t(Lay->Overflow);
+      TailH[5] = uint64_t(NW);
+      TailH[6] = Lay->PayloadOffset;
+      TailH[7] = Lay->PayBytes;
+      TailH[8] = Lay->TableBits;
+      TailH[9] = Mo;
+    }
+  }
+  __syncthreads();
+  if (Lay->Overflow)
+    return;
+  const uint64_t Mo = SMo, Dir0 = SDir0;
+  uint8_t* P = Out + Mo + Dir0 + DirO;
+  for (int K = K0; K < K1; ++K)
+  {
+    P = PutVar(P, uint32_t(WarpU[K + 1] - WarpU[K]));
+    P = PutVar(P, NWords[K]);
+    P = PutVar(P, TBw[K]);
+    P = PutVar(P, SWords[K]);
+  }
+  for (uint32_t I = Tid; I < MBytes; I += NT)
+    Out[Mo + Dir0 + DirTot + I] = MBits[I];
+  /* the paddings */
+  for (uint64_t I = Lay->PayloadOffset + Lay->PayBytes + Tid; I < Mo; I += NT)
+    Out[I] = 0;
+  for (uint64_t I = Mo + Lay->ModelBytes + Tid; I < Lay->SymOffset; I += NT)
+    Out[I] = 0;
+}
+
+/* the symbol segments (a warp per v7 warp): 16 bytes of nibbles (state bits - 17), the states without their top bit
+(packed), the words (16-bit, 32-bit padded) */
+__global__ void
+KGather7(const uint32_t* States, const uint32_t* NWords, const uint32_t* SWords, const uint64_t* SegOff,
+         const int* WarpU, const uint64_t* CostPre, const uint16_t* Words, const lay7* Lay, uint8_t* Out)
+{
+  const int Lane = threadIdx.x & 31;
+  const int W = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (W >= Lay->NW || Lay->Overflow)
+    return;
+  uint8_t* Sg = Out + Lay->SymOffset + SegOff[W];
+  const uint32_t X = States[int64_t(W) * 32 + Lane];
+  const int Lb = 32 - __clz(X);
+  const uint32_t Sw = SWords[W], Nw = NWords[W];
+  for (uint32_t I = Lane; I < 4 + Sw; I += 32)
+    ((uint32_t*)Sg)[I] = 0u;
+  __syncwarp();
+  atomicOr((uint32_t*)Sg + (Lane >> 3), uint32_t(Lb - 17) << (8 * ((Lane >> 1) & 3) + 4 * (Lane & 1)));
+  int SbT;
+  const int SbO = WarpExcl(Lb - 1, &SbT);
+  PutRun((uint32_t*)(Sg + 16), uint64_t(SbO), X & ((1u << (Lb - 1)) - 1u), Lb - 1);
+  uint16_t* Wd = (uint16_t*)(Sg + 16 + uint64_t(Sw) * 4);
+  const uint16_t* Src = Words + CostPre[WarpU[W + 1]] - Nw;
+  for (uint32_t I = Lane; I < Nw; I += 32)
+    Wd[I] = Src[I];
+  if ((Nw & 1) && Lane == 0)
+    Wd[Nw] = 0;
+}
