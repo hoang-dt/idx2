@@ -47,7 +47,8 @@ CPU and GPU. Timing without file I/O (master's idx2Bench does it), every codec t
 - [x] F10. User request: the library sets OMP_WAIT_POLICY=passive itself (branch omp-passive, 01cf17d; skill
       idx2-omp-wait-policy). Pushed, PR #7.
 - [x] F11. Speed ratio table idx2 / other codec at equal PSNR, now and in PR #2's data (make_figures.py's rule
-      applied to PR #2's speed.csv); PR #6's table caption says which side of 1 is faster.
+      applied to PR #2's speed.csv: bench/figures/speed_ratios.py); PR #6's table caption says which side of 1 is
+      faster, and PR #6 has a "Compared with PR #2" section (both ratio tables + per-codec change).
 
 ## Log
 - F3: progressive off fails at the tightest 2-4 tolerances of the k = 5..32 sweep on every field ("more than 32 bit
