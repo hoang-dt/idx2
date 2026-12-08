@@ -7564,7 +7564,12 @@ struct codec_impl
       const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
       const size_t SmR = size_t(Hist7Words) * 4 + V6Pad16(size_t(idx2v7::NCtx) * 4) + TS;
       CK(cudaFuncSetAttribute(KRecord7, cudaFuncAttributeMaxDynamicSharedMemorySize, int(SmR)));
-      KRecord7<<<unsigned(NSMr), 1024, SmR, S>>>(BfsArgs(), DEncPos7, DGS7, DKBase7, DHist7, DRec7, DRecCtr);
+      /* 16-byte records of keys (KRansEnc7 skips the contexts) up to 4M frames (IDX2GPU_V7KEYREC: the most; beyond, the
+      records' traffic costs KRecord7 more than KRansEnc7 saves: Scale 1e-4, 9.4M frames: +61 us) */
+      static const long long KeyRecEnv = getenv("IDX2GPU_V7KEYREC") ? atoll(getenv("IDX2GPU_V7KEYREC")) : 4000000LL;
+      KRecord7<<<unsigned(NSMr), 1024, SmR, S>>>(BfsArgs(), DEncPos7, DGS7, DKBase7, DHist7, DRec7, DRecCtr, ND,
+                                                  std::min<uint64_t>(FramesMax7 / 2, uint64_t(std::max(0LL, KeyRecEnv))),
+                                                  DLay7);
       CK(cudaGetLastError());
     }
     /* the carried tails */

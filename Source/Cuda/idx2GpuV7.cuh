@@ -407,6 +407,7 @@ struct lay7
 {
   uint64_t TableBits, TableOffset, PayloadOffset, PayBytes, ModelOffset, ModelBytes, SymOffset, SymBytes, TotalBytes;
   int NW, Overflow;
+  int KeyRec; // KRecord7 wrote 16-byte records of keys (few frames) instead of 8-byte records of symbols
 };
 
 constexpr int NKeys7 = 30720; // idx2v7::Keys().NKeys
@@ -634,8 +635,9 @@ K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const int* FullPre, c
 /* the record of a frame (Hc, Ps << 2, per child c its symbol in bits 7 + 7c, 127: absent) and its keys to the
 histogram (Add); Kd: the children's bytes, Ex: the existing children */
 template <typename AddF> __device__ __forceinline__ uint64_t
-Rec7Frame(uint64_t Kd, uint32_t Ex, int Ps, int Hc, int Nc, const int* KBase, const AddF& Add)
-{
+Rec7Frame(uint64_t Kd, uint32_t Ex, int Ps, int Hc, int Nc, const int* KBase, const AddF& Add, uint4* Keys)
+{ // Keys: the children's keys (15 bits each, 0x7FFF: absent; children 0-3 in .x / .y, 4-7 in .z / .w)
+  uint64_t Kk[2] = { 0, 0 };
   const int Psc = idx2v7::PsClass(Ps);
   const bool Leaf = Hc == 0;
   uint64_t R = uint64_t(Hc) | (uint64_t(Ps) << 2);
@@ -651,21 +653,30 @@ Rec7Frame(uint64_t Kd, uint32_t Ex, int Ps, int Hc, int Nc, const int* KBase, co
       const uint32_t By = uint32_t(Kd >> (8 * C)) & 0xFFu;
       const int Pc = By == 0xFFu ? -1 : int(By & 31u), Sv = Ps - Pc;
       const int Sy = Leaf ? 2 * Sv + (Pc >= 1 ? int((By >> 5) & 1u) : 0) : Sv;
-      Add(KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy);
+      const int Key = KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy;
+      Add(Key);
+      Kk[C >> 2] |= uint64_t(Key) << (15 * (C & 3));
       Pv = idx2v7::PrevState(Sv, Pc);
       Cn += Sv == 0;
       Sym = uint32_t(Sy);
     }
+    else
+      Kk[C >> 2] |= uint64_t(0x7FFFu) << (15 * (C & 3));
     R |= uint64_t(Sym) << (7 + 7 * C);
   }
+  *Keys = make_uint4(uint32_t(Kk[0]), uint32_t(Kk[0] >> 32), uint32_t(Kk[1]), uint32_t(Kk[1] >> 32));
   return R;
 }
 
 /* the frame records (a warp per unit, the significant nodes of a depth queued 32 at a time, the record of the f-th
 frame of depth D of the unit at GS7[D NU + its place] + f) and the key histogram (16-bit counters in shared memory) */
 __global__ void __launch_bounds__(1024)
-KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, unsigned* Hist, uint64_t* Rec, int* Ctr)
-{
+KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, unsigned* Hist, uint64_t* Rec, int* Ctr,
+         int NDepth, uint64_t KeyMax, lay7* Lay)
+{ // (KeyMax: the most frames of 16-byte key records the buffer holds; more: 8-byte symbol records)
+  const bool KeyRec = uint64_t(GS7[int64_t(NDepth) * B.NU]) <= KeyMax;
+  if (blockIdx.x == 0 && threadIdx.x == 0)
+    Lay->KeyRec = KeyRec ? 1 : 0;
   __shared__ int WQ[32][64];
   extern __shared__ unsigned Sm7[];
   uint32_t* Hw = (uint32_t*)Sm7;
@@ -711,7 +722,12 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
           const int Pk = Qw[Lane];
           uint32_t Ex;
           const uint64_t Kd = VDKids(B, T, Ui, D, Pk >> 8, &Ex);
-          Rec[Base + Run + Lane] = Rec7Frame(Kd, Ex, Pk & 0xFF, Hc, Nc, KBase, Add);
+          uint4 Kq;
+          const uint64_t Rs = Rec7Frame(Kd, Ex, Pk & 0xFF, Hc, Nc, KBase, Add, &Kq);
+          if (KeyRec)
+            ((uint4*)Rec)[Base + Run + Lane] = Kq;
+          else
+            Rec[Base + Run + Lane] = Rs;
         }
         Run += Cnt;
       };
@@ -973,6 +989,33 @@ struct re7_ctx
   }
 };
 
+/* the same from a 16-byte record of keys (0x7FFF: absent) */
+struct re7_kctx
+{
+  uint4 Rc;
+  uint32_t Ex;
+  __device__ __forceinline__ void Init(uint4 R, bool Has)
+  {
+    Rc = R;
+    Ex = 0;
+#pragma unroll
+    for (int C = 0; C < 8; ++C)
+      Ex |= uint32_t(Key(C) != 0x7FFFu) << C;
+    if (!Has)
+      Ex = 0;
+  }
+  __device__ __forceinline__ uint32_t Key(int C) const
+  {
+    const uint64_t W = C < 4 ? (uint64_t(Rc.y) << 32 | Rc.x) : (uint64_t(Rc.w) << 32 | Rc.z);
+    return uint32_t(W >> (15 * (C & 3))) & 0x7FFFu;
+  }
+  __device__ __forceinline__ uint2 Child(int C, const uint2* ETab)
+  {
+    const uint32_t K = Key(C);
+    return __ldg(&ETab[K == 0x7FFFu || !((Ex >> C) & 1u) ? 0u : K]);
+  }
+};
+
 __device__ __forceinline__ void
 Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
 {
@@ -1006,11 +1049,13 @@ Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t* __restrict__ WB, int& W
 /* rANS encoder (one CUDA warp per v7 warp): the warp's rounds from the deepest depth and its last round backwards
 (records loaded two rounds ahead, their entries one round ahead), a round's children from the highest; the states
 start from the warp's carry words (bits-back); at the end: the states, the words, the state words */
-__global__ void __launch_bounds__(128)
-KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7* Lay, int NU, int NDepth,
-          const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* __restrict__ Words,
-          uint32_t* NWords, uint32_t* States, uint32_t* SWords)
-{
+template <bool KR> __device__ __forceinline__ void
+RansEnc7Body(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7* Lay, int NU, int NDepth,
+             const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre,
+             uint16_t* __restrict__ Words, uint32_t* NWords, uint32_t* States, uint32_t* SWords)
+{ // KR: 16-byte records of keys (re7_kctx), else 8-byte records of symbols (re7_ctx)
+  using rec_t = typename std::conditional<KR, uint4, uint64_t>::type;
+  using ctx_t = typename std::conditional<KR, re7_kctx, re7_ctx>::type;
   const int* KBase = KBaseG; // (one entry per round: read through the cache)
   const int Lane = threadIdx.x & 31;
   unsigned LtM;
@@ -1042,14 +1087,29 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
       }
     }
   };
-  auto Load = [&](int D, int R, bool& Has) -> uint64_t {
+  auto Load = [&](int D, int R, bool& Has) -> rec_t {
     Has = false;
+    rec_t V;
+    if constexpr (KR)
+      V = make_uint4(~0u, ~0u, ~0u, ~0u);
+    else
+      V = ~uint64_t(0);
     if (D < 0)
-      return ~uint64_t(0);
+      return V;
     const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, D);
     const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, R0L, D);
     Has = 32 * R + Lane < Nf;
-    return Has ? __ldg(&Rec[uint64_t(Bs) + 32 * R + Lane]) : ~uint64_t(0);
+    if (Has)
+      V = __ldg(&((const rec_t*)Rec)[uint64_t(Bs) + 32 * R + Lane]);
+    return V;
+  };
+  auto Tab = [&](const rec_t& R, bool Has, re7_tab& T) {
+    ctx_t Cx;
+    Cx.Init(R, Has);
+#pragma unroll
+    for (int C = 0; C < 8; ++C)
+      T.E[C] = Cx.Child(C, ETab);
+    T.Ex = Cx.Ex;
   };
   /* rounds a (now), b, c (entries two rounds ahead), d (record three rounds ahead) */
   int Da = NDepth, Ra = 0;
@@ -1059,12 +1119,13 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
   int Dc = Db, Rc = Rb;
   Prev(Dc, Rc);
   bool HasA, HasB, HasC;
-  const uint64_t RcA = Load(Da, Ra, HasA);
-  const uint64_t RcB = Load(Db, Rb, HasB);
-  uint64_t RcC = Load(Dc, Rc, HasC);
+  const rec_t RcA = Load(Da, Ra, HasA);
+  const rec_t RcB = Load(Db, Rb, HasB);
+  rec_t RcC = Load(Dc, Rc, HasC);
   re7_tab T0, T1, T2;
-  Re7Tab(RcA, HasA, ETab, KBase, T0);
-  Re7Tab(RcB, HasB, ETab, KBase, T1);
+  Tab(RcA, HasA, T0);
+  Tab(RcB, HasB, T1);
+  (void)KBase;
   /* a round: its steps with Ta, the entries of the round two ahead into Tc (three buffers in rotation: no copies) */
   auto Round = [&](const re7_tab& Ta, re7_tab& Tc) -> bool {
     if (Da < 0)
@@ -1072,8 +1133,8 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
     int Dd = Dc, Rd = Rc;
     Prev(Dd, Rd);
     bool HasD;
-    const uint64_t RcD = Load(Dd, Rd, HasD); // three rounds ahead
-    re7_ctx Cx; // (the keys of the round two ahead)
+    const rec_t RcD = Load(Dd, Rd, HasD); // three rounds ahead
+    ctx_t Cx; // (the keys of the round two ahead)
     Cx.Init(RcC, HasC);
     const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ta.Ex);
     if (__all_sync(0xFFFFFFFFu, Ta.Ex == 0xFFu))
@@ -1116,6 +1177,17 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
     NWords[Wp] = uint32_t(int(WEnd - WS) - Wi);
     SWords[Wp] = (Sb + 31) / 32;
   }
+}
+
+__global__ void __launch_bounds__(128)
+KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7* Lay, int NU, int NDepth,
+          const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* __restrict__ Words,
+          uint32_t* NWords, uint32_t* States, uint32_t* SWords)
+{
+  if (Lay->KeyRec)
+    RansEnc7Body<true>(Rec, GS7, WarpU, Lay, NU, NDepth, ETab, KBaseG, Carry, CostPre, Words, NWords, States, SWords);
+  else
+    RansEnc7Body<false>(Rec, GS7, WarpU, Lay, NU, NDepth, ETab, KBaseG, Carry, CostPre, Words, NWords, States, SWords);
 }
 
 /* ---------------- the model on the device (as idx2v7::BuildModel; the frequencies by NormCodes' integer arithmetic,
