@@ -54,7 +54,7 @@ constexpr int Ring7 = 256; // a warp's ring of 16-bit words in shared memory: 4 
 /* one CUDA warp per v7 warp. A round = 32 frames of a depth (lane l: frame 32 r + l); its steps are the children c
 present in any lane (ascending), each decoding one symbol in every lane whose frame has child c (renormalizations in
 lane order). The words come from a ring in shared memory, 3 chunks ahead. Dbg: per-warp statistics (B.Dbg). */
-template <bool Sh, bool Dbg> __global__ void __launch_bounds__(512)
+template <bool Sh, bool Dbg> __global__ void __launch_bounds__(1024)
 KBfs7(bfs7_args B, v6_dec_tabs Tb)
 {
   extern __shared__ uint32_t SmW7[];
@@ -152,7 +152,8 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   for (int D = 0; NF > 0; ++D)
   {
     int NN = 0;
-    uint64_t Fn = Lane < NF ? FA[Lane] : 0;
+    /* the frames two rounds ahead, their unit info one round ahead (from a frame already loaded) */
+    uint64_t Fn = Lane < NF ? FA[Lane] : 0, Fn2 = 32 + Lane < NF ? FA[32 + Lane] : 0;
     uinfo Un = {};
     if (Lane < NF)
       Un = B.UI[int(Fn >> 32)];
@@ -162,8 +163,11 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
       const bool Has = I < NF;
       const uint64_t F = Fn;
       const uinfo Ui = Un;
+      Fn = Fn2;
       if (I + 32 < NF)
-        Fn = FA[I + 32];
+        Un = B.UI[int(Fn >> 32)];
+      if (I + 64 < NF)
+        Fn2 = FA[I + 64];
       if (Dbg)
       {
         ++NRounds;
@@ -195,8 +199,6 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
           }
         }
       }
-      if (I + 32 < NF)
-        Un = B.UI[int(Fn >> 32)];
       /* the context of the next child: CtxB + previous-sibling state x 4 + count state (0, or 1 when it is the last
       existing child; 2: one sibling at Ps so far; 3: more) */
       const uint32_t Hi = Ex ? 31u - __clz(Ex) : 0u;

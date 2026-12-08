@@ -7837,7 +7837,7 @@ struct codec_impl
     static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
     size_t NLutE = 0;
     {
-      const long Fixed = long(V6Pad16(TS) + 16 * Ring7 * 2 + V6Pad16(size_t(NC) * 4) + V6Pad16((NCumE + 8 + 1) / 2 * 4)) + 64;
+      const long Fixed = long(V6Pad16(TS) + 32 * Ring7 * 2 + V6Pad16(size_t(NC) * 4) + V6Pad16((NCumE + 8 + 1) / 2 * 4)) + 64;
       const long Budget = std::min(long(SmMax) - Fixed, 65535L);
       int Ext = -3;
       for (int K = 3; K >= -3; --K)
@@ -7898,7 +7898,9 @@ struct codec_impl
       NSM = std::max(NSM, 1);
     }
     static const int WPBEnv = getenv("IDX2GPU_BFS_WPB") ? atoi(getenv("IDX2GPU_BFS_WPB")) : 0;
-    const int WPB = std::min(16, WPBEnv ? WPBEnv : std::max(4, (NW + NSM - 1) / NSM));
+    /* one block per SM (the tables in shared memory): every warp in one wave (a 143rd block of 2273 warps ran alone,
+    doubling the kernel) */
+    const int WPB = std::min(32, WPBEnv ? WPBEnv : std::max(4, (NW + NSM - 1) / NSM));
     const size_t SmTab = V6Pad16(size_t(NC) * 4) + V6Pad16(size_t((DecTabs7.CumN + 1) / 2) * 4) +
                          V6Pad16(size_t((DecTabs7.LutN + 3) / 4) * 4);
     const size_t SmFix = V6Pad16(TS) + size_t(WPB) * Ring7 * 2;
