@@ -413,9 +413,16 @@ constexpr int Hist7Words = NKeys7 / 2;
 /* v7 position I: the plan unit's exponent, tail bits, lane steps (I = NU: zeros, the scans' totals) */
 __global__ void
 K7Prep(const int* Ord, const uint8_t* Exps, const uint32_t* Sizes, const uint32_t* CntW, int NU, uint8_t* E7,
-       uint32_t* Tot7, uint32_t* Cost7)
-{
+       uint32_t* Tot7, uint32_t* Cost7, unsigned* Hist, int* RecCtr, uint32_t* SegLenEnd)
+{ // (also zeroes the key histogram, KRecord7's counter, the sentinel after the segment lengths)
   const int I = blockIdx.x * blockDim.x + threadIdx.x;
+  if (I < NKeys7)
+    Hist[I] = 0u;
+  if (I == 0)
+  {
+    *RecCtr = 0;
+    *SegLenEnd = 0u;
+  }
   if (I > NU)
     return;
   if (I == NU)
@@ -431,64 +438,107 @@ K7Prep(const int* Ord, const uint8_t* Exps, const uint32_t* Sizes, const uint32_
   Cost7[I] = E ? CntW[P] : 0u;
 }
 
-/* the warps (one block): per level its share of NWt = clamp(total cost / MinCost, 1, MaxW) warps (at most its cuts),
-warp j of a level starting at the first allowed cut whose cost prefix reaches j / n of the level's (the level start for
-j = 0), duplicates dropped; then the tails: per warp its tail bytes TB and the stored payload offsets */
-__global__ void __launch_bounds__(1024)
-K7Warps(const uint64_t* CostPre, const uint64_t* TailPre, const int* LvStart, const int* LvCut, int NLv, const int* Cuts,
-        int NU, int MaxW, uint64_t MinCost, int* WarpU, uint32_t* TBw, uint64_t* PayOff, lay7* Lay)
+/* the warps' per-level counts (every warp computes them: lane L for level L, NLv <= 32): NWt = clamp(total cost /
+MinCost, 1, MaxW) warps shared by the levels by cost, each at least one and at most its cuts; *Wb: the exclusive
+prefix of the counts (lane L: level L's first warp), returns lane L's count */
+__device__ __forceinline__ int
+K7LevelWarps(const uint64_t* CostPre, const int* LvStart, const int* LvCut, int NLv, int NU, int MaxW, uint64_t MinCost,
+             int* Wb, int* NCt)
 {
-  __shared__ int SNl[MaxLevels + 1], SWb[MaxLevels + 1];
-  __shared__ int Sc[32];
-  extern __shared__ int Cand[]; // [MaxW + NLv]
+  const int Lane = threadIdx.x & 31;
   const uint64_t Tot = CostPre[NU];
-  if (threadIdx.x == 0)
+  const uint64_t Mc = MinCost ? MinCost : 1, Nw0 = (Tot + Mc - 1) / Mc;
+  const int NWt = int(Nw0 < 1 ? 1 : Nw0 > uint64_t(MaxW) ? uint64_t(MaxW) : Nw0);
+  int N = 0;
+  if (Lane < NLv)
   {
-    const uint64_t Mc = MinCost ? MinCost : 1, Nw0 = (Tot + Mc - 1) / Mc;
-    const int NWt = int(Nw0 < 1 ? 1 : Nw0 > uint64_t(MaxW) ? uint64_t(MaxW) : Nw0);
-    int Wb = 0;
-    for (int L = 0; L < NLv; ++L)
+    const int U0 = LvStart[Lane], U1 = LvStart[Lane + 1];
+    if (U0 < U1)
     {
-      const int U0 = LvStart[L], U1 = LvStart[L + 1];
-      int N = 0;
-      if (U0 < U1)
-      {
-        const uint64_t Cl = CostPre[U1] - CostPre[U0];
-        N = Tot ? int((double(NWt) * double(Cl)) / double(Tot) + 0.5) : 0;
-        N = max(1, min(N, LvCut[L + 1] - LvCut[L]));
-      }
-      SNl[L] = N;
-      SWb[L] = Wb;
-      Wb += N;
+      const uint64_t Cl = CostPre[U1] - CostPre[U0];
+      N = Tot ? int((double(NWt) * double(Cl)) / double(Tot) + 0.5) : 0;
+      N = max(1, min(N, LvCut[Lane + 1] - LvCut[Lane]));
     }
-    SWb[NLv] = Wb;
   }
-  __syncthreads();
-  const int NC = SWb[NLv];
-  for (int K = threadIdx.x; K < NC; K += blockDim.x)
+  *Wb = WarpExcl(N, NCt);
+  return N;
+}
+
+/* the warps' candidate starts (a warp per candidate k: level L, its j-th warp): the level start for j = 0, else the
+first allowed cut whose cost prefix reaches j / n of the level's (a 32-ary search: a few rounds of loads by the lanes;
+none: the level's last cut, a duplicate); k >= the count: none (INT_MAX) */
+__global__ void __launch_bounds__(256)
+K7Cand(const uint64_t* CostPre, const int* LvStart, const int* LvCut, int NLv, const int* Cuts, int NCuts, int NU, int MaxW,
+       uint64_t MinCost, int NKm, int* Cand)
+{
+  const int Lane = threadIdx.x & 31;
+  const int K = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (K >= NKm)
+    return;
+  int WbL, NC;
+  const int NL = K7LevelWarps(CostPre, LvStart, LvCut, NLv, NU, MaxW, MinCost, &WbL, &NC);
+  if (K >= NC)
   {
-    int L = 0;
-    while (SWb[L + 1] <= K)
-      ++L;
-    const int J = K - SWb[L], N = SNl[L], U0 = LvStart[L], U1 = LvStart[L + 1];
-    int C = U0;
-    if (J > 0)
-    {
-      const uint64_t Tg = CostPre[U0] + uint64_t((double(CostPre[U1] - CostPre[U0]) * J) / N);
-      int Lo = LvCut[L] + 1, Hi = LvCut[L + 1]; // (the cuts after the level start; the first whose prefix reaches Tg)
-      while (Lo < Hi)
-      {
-        const int M = (Lo + Hi) >> 1;
-        if (CostPre[Cuts[M]] < Tg)
-          Lo = M + 1;
-        else
-          Hi = M;
-      }
-      C = Cuts[min(Lo, LvCut[L + 1] - 1)]; // (none: the level's last cut, a duplicate)
+    if (Lane == 0)
+      Cand[K] = 0x7FFFFFFF;
+    return;
+  }
+  /* the level: the last with its first warp <= K */
+  const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Lane < NLv && NL > 0 && WbL <= K);
+  const int L = 31 - __clz(Bm);
+  const int J = K - __shfl_sync(0xFFFFFFFFu, WbL, L), N = __shfl_sync(0xFFFFFFFFu, NL, L);
+  const int U0 = LvStart[L], U1 = LvStart[L + 1];
+  int C = U0;
+  if (J > 0)
+  {
+    const uint64_t P0 = CostPre[U0];
+    const uint64_t Tg = P0 + uint64_t((double(CostPre[U1] - P0) * J) / N);
+    const bool Ident = NCuts == NU; // (every unit a cut)
+    int Lo = LvCut[L] + 1, Hi = LvCut[L + 1]; // the first cut index in [Lo, Hi) whose prefix reaches Tg (Hi: none)
+    while (Hi - Lo > 32)
+    { // 32 probes: Lo + (Hi - Lo) (i + 1) / 32 for lane i
+      const int Pi = Lo + int((int64_t(Hi - Lo) * (Lane + 1)) / 32) - 1;
+      const uint64_t V = CostPre[Ident ? Pi : Cuts[Pi]];
+      const unsigned Ge = __ballot_sync(0xFFFFFFFFu, V >= Tg);
+      const int F = Ge ? __ffs(Ge) - 1 : 32; // the first probe reaching Tg
+      const int NLo = F == 0 ? Lo : Lo + int((int64_t(Hi - Lo) * F) / 32);
+      const int NHi = F == 32 ? Hi : Lo + int((int64_t(Hi - Lo) * (F + 1)) / 32) - 1 + 1;
+      Lo = NLo;
+      Hi = NHi;
     }
+    { // the last <= 32 cuts
+      const int Pi = Lo + Lane;
+      const bool Ge = Pi < Hi && CostPre[Ident ? Pi : Cuts[Pi]] >= Tg;
+      const unsigned Gm = __ballot_sync(0xFFFFFFFFu, Ge);
+      const int Fi = Gm ? Lo + __ffs(Gm) - 1 : Hi;
+      const int Ci = min(Fi, LvCut[L + 1] - 1);
+      C = Ident ? Ci : Cuts[Ci];
+    }
+  }
+  if (Lane == 0)
     Cand[K] = C;
+}
+
+/* the warps (one block): the distinct candidates (K7Cand, nondecreasing) in order; then the tails: per warp its tail
+bytes TB and the stored payload offsets */
+__global__ void __launch_bounds__(1024)
+K7Warps(const uint64_t* CostPre, const uint64_t* TailPre, const int* LvStart, const int* LvCut, int NLv, const int* Cand,
+        int NKm, int NU, int MaxW, uint64_t MinCost, int* WarpU, uint32_t* TBw, uint64_t* PayOff, lay7* Lay,
+        uint64_t PayloadOffset, uint32_t* Carry, int NCarryW)
+{ // (also: the payload's place, the carry words zeroed)
+  for (int I = threadIdx.x; I < NCarryW; I += blockDim.x)
+    Carry[I] = 0u;
+  __shared__ int Sc[32];
+  __shared__ int SNC;
+  if (threadIdx.x < 32)
+  {
+    int Wb, NCt;
+    K7LevelWarps(CostPre, LvStart, LvCut, NLv, NU, MaxW, MinCost, &Wb, &NCt);
+    if (threadIdx.x == 0)
+      SNC = min(NCt, NKm);
   }
   __syncthreads();
+  const int NC = SNC;
   /* the distinct cuts, in order (Cand is nondecreasing) */
   const int Per = (NC + blockDim.x - 1) / blockDim.x, K0 = min(NC, int(threadIdx.x) * Per), K1 = min(NC, K0 + Per);
   int Keep = 0;
@@ -543,6 +593,7 @@ K7Warps(const uint64_t* CostPre, const uint64_t* TailPre, const int* LvStart, co
     Lay->NW = NW;
     Lay->PayBytes = All;
     Lay->Overflow = 0;
+    Lay->PayloadOffset = PayloadOffset;
   }
 }
 
@@ -700,9 +751,10 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
 
 /* the exponent table: a warp per segment of 64 v7 units (BIC of E + 1); Out == nullptr: the bit counts to SegLen */
 __global__ void __launch_bounds__(128)
-KSegTab7(const uint8_t* E7, int NU, int NSeg, uint32_t* Out, const uint64_t* TopBits, const uint64_t* SegOff,
-         uint32_t* SegLen)
-{
+KSegTab7(const uint8_t* E7, int NU, int NSeg, uint8_t* OutB, const lay7* Lay, const uint64_t* TopBits,
+         const uint64_t* SegOff, uint32_t* SegLen)
+{ // OutB: the stream (the table at Lay->TableOffset)
+  uint32_t* Out = OutB ? (uint32_t*)(OutB + Lay->TableOffset) : nullptr;
   __shared__ uint32_t TAll[4][2 * SegUnits];
   const int Lane = threadIdx.x & 31;
   const int Sg = blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -723,11 +775,19 @@ KSegTab7(const uint8_t* E7, int NU, int NSeg, uint32_t* Out, const uint64_t* Top
 
 /* the table's size, the payload's place (one thread) */
 __global__ void
-K7Lay1(lay7* Lay, const uint64_t* TopBits, const uint64_t* SegOff, int NSeg, uint64_t TableOffset)
-{
+K7Lay1(lay7* Lay, const uint64_t* TopBits, const uint64_t* SegOff, int NSeg)
+{ // (the table after the payload)
   Lay->TableBits = *TopBits + SegOff[NSeg];
-  Lay->TableOffset = TableOffset;
-  Lay->PayloadOffset = (TableOffset + (Lay->TableBits + 7) / 8 + 15) / 16 * 16;
+  Lay->TableOffset = (Lay->PayloadOffset + Lay->PayBytes + 15) / 16 * 16;
+}
+
+/* the top table (KTopTable) at the layout's table offset */
+__global__ void __launch_bounds__(1024)
+K7TopTable(const uint32_t* SegLen, int NSeg, uint32_t* Tree, uint8_t* OutB, const lay7* Lay, uint64_t* TopBits)
+{
+  extern __shared__ uint32_t TSm7[];
+  __shared__ int Sc[32];
+  TopTableBody(SegLen, NSeg, Tree ? Tree : TSm7, (uint32_t*)(OutB + Lay->TableOffset), TopBits, Sc);
 }
 
 /* zeroes bytes [Lay offset + Off0, + Bytes) of Out (Which: 0 the table region, 1 the payload region); also the carry
@@ -771,8 +831,8 @@ CopyBits7(const uint32_t* Src, uint64_t S0, uint32_t* Dst, uint64_t D0, uint64_t
 992 w + b) or to the payload (bit 8 PayOff[w] + b - 992) */
 __global__ void
 KMove7(const uint32_t* Scratch, const uint64_t* UnitBase, const int* Ord, const uint32_t* Tot7, const uint64_t* TailPre,
-       const int* WarpU, const uint64_t* PayOff, const lay7* Lay, uint32_t* Carry, uint8_t* Out, int NU)
-{
+       const int* WarpU, const uint64_t* PayOff, const lay7* Lay, uint32_t* Carry, uint8_t* Out, int NU, int Part)
+{ // Part 1: the carried bits only (b < 992), 2: the stored ones only, 0: both
   const int Lane = threadIdx.x & 31;
   const int NW = Lay->NW;
   uint32_t* Pay = (uint32_t*)(Out + Lay->PayloadOffset);
@@ -792,11 +852,13 @@ KMove7(const uint32_t* Scratch, const uint64_t* UnitBase, const int* Ord, const 
     }
     const int W = Lo;
     const uint64_t O = TailPre[I] - TailPre[WarpU[W]], Src = UnitBase[Ord[I]];
+    if (Part == 1 && O >= 992)
+      continue;
     const uint64_t E1 = min(uint64_t(O + N), uint64_t(992));
-    if (O < E1)
+    if (O < E1 && Part != 2)
       CopyBits7(Scratch, Src, Carry, uint64_t(W) * 992 + O, E1 - O, Lane);
     const uint64_t S2 = max(uint64_t(O), uint64_t(992));
-    if (S2 < O + N)
+    if (S2 < O + N && Part != 1)
       CopyBits7(Scratch, Src + (S2 - O), Pay, PayOff[W] * 8 + (S2 - 992), O + N - S2, Lane);
   }
 }
@@ -839,7 +901,11 @@ Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
   if (!Has)
     Ex = 0;
   const int Last = 31 - __clz(Ex | 1u);
-  const int Cb = idx2v7::CtxOf(Hc, idx2v7::PsClass(Ps), 0);
+  /* the keys: the contexts of (Hc, class of Ps) are consecutive with equal alphabets: the key of state St is
+  KBase[Cb] + St x alphabet + symbol */
+  const int Psc = idx2v7::PsClass(Ps), Cb = idx2v7::CtxOf(Hc, Psc, 0);
+  const int Mp = idx2v7::PsClassMax(Psc), Al = Leaf ? 2 * Mp + 3 : Mp + 2;
+  const int Kb = KBase[Cb];
   int Pv = 0, Cn = 0;
 #pragma unroll
   for (int C = 0; C < 8; ++C)
@@ -849,9 +915,10 @@ Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
     {
       const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
       const int Sv = Leaf ? Sy >> 1 : Sy;
-      T.E[C] = __ldg(&ETab[KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy]);
-      Pv = idx2v7::PrevState(Sv, Ps - Sv);
-      Cn += Sv == 0;
+      const int Cs = Cn ? Cn + 1 : (C == Last ? 1 : 0);
+      T.E[C] = __ldg(&ETab[Kb + (Pv * 4 + Cs) * Al + Sy]);
+      Pv = Sv > Ps ? 5 : 1 + min(Sv, 3);
+      Cn = min(2, Cn + (Sv == 0 ? 1 : 0));
     }
   }
   T.Ex = Ex;
@@ -859,14 +926,14 @@ Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
 
 /* one encoder step (the lanes with the child): the words of the step in lane order, written backwards from WP */
 __device__ __forceinline__ void
-Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t*& WP, unsigned LtM)
-{
+Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t* __restrict__ Words, int64_t& Wi, unsigned LtM)
+{ // (the words by index into the global array: explicit global stores)
   const uint32_t Fm = (Ec.y >> 12) & 0x1FFFu, Fu = (1u << RansQ) - Fm;
-  const bool Emit = Act && X > (Fu << (32 - RansQ)) - 1u;
+  const bool Emit = Act && (X >> (32 - RansQ)) >= Fu; // (x >= f << 20)
   const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
-  WP -= __popc(Bm);
+  Wi -= __popc(Bm);
   if (Emit)
-    WP[__popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+    Words[Wi + __popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
   const uint32_t Xs = Emit ? X >> 16 : X;
   const uint32_t T = __umulhi(Ec.x, Xs);
   const uint32_t Q = (T + ((Xs - T) >> ((Ec.y >> 25) & 1u))) >> ((Ec.y >> 26) & 31u);
@@ -879,7 +946,7 @@ Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t*& WP, unsigned LtM)
 start from the warp's carry words (bits-back); at the end: the states, the words, the state words */
 __global__ void __launch_bounds__(128)
 KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7* Lay, int NU, int NDepth,
-          const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* Words,
+          const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* __restrict__ Words,
           uint32_t* NWords, uint32_t* States, uint32_t* SWords)
 {
   __shared__ int KBase[idx2v7::NCtx];
@@ -892,8 +959,8 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
   if (Wp >= Lay->NW)
     return;
   const int U0 = WarpU[Wp], U1 = WarpU[Wp + 1];
-  uint16_t* const WEnd = Words + CostPre[U1] + 2 * uint64_t(Wp) + 2;
-  uint16_t* WP = WEnd;
+  const int64_t WEnd = int64_t(CostPre[U1]) + 2 * int64_t(Wp) + 2;
+  int64_t Wi = WEnd;
   uint32_t X = 0x80000000u | GetRun(Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
   /* lane d: depth d's records of the warp */
   const uint32_t R0L = Lane < NDepth ? GS7[int64_t(Lane) * NU + U0] : 0u;
@@ -923,41 +990,47 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
     Has = 32 * R + Lane < Nf;
     return Has ? __ldg(&Rec[uint64_t(Bs) + 32 * R + Lane]) : ~uint64_t(0);
   };
+  /* rounds a (now), b, c (entries two rounds ahead), d (record three rounds ahead) */
   int Da = NDepth, Ra = 0;
   Prev(Da, Ra);
   int Db = Da, Rb = Ra;
   Prev(Db, Rb);
-  bool HasA, HasB;
+  int Dc = Db, Rc = Rb;
+  Prev(Dc, Rc);
+  bool HasA, HasB, HasC;
   const uint64_t RcA = Load(Da, Ra, HasA);
-  uint64_t RcB = Load(Db, Rb, HasB);
-  re7_tab Ta;
+  const uint64_t RcB = Load(Db, Rb, HasB);
+  uint64_t RcC = Load(Dc, Rc, HasC);
+  re7_tab Ta, Tb;
   Re7Tab(RcA, HasA, ETab, KBase, Ta);
+  Re7Tab(RcB, HasB, ETab, KBase, Tb);
   while (Da >= 0)
   {
-    int Dc = Db, Rc = Rb;
-    Prev(Dc, Rc);
-    bool HasC;
-    const uint64_t RcC = Load(Dc, Rc, HasC); // two rounds ahead
-    re7_tab Tn;
-    Re7Tab(RcB, HasB, ETab, KBase, Tn); // one round ahead
+    int Dd = Dc, Rd = Rc;
+    Prev(Dd, Rd);
+    bool HasD;
+    const uint64_t RcD = Load(Dd, Rd, HasD); // three rounds ahead
+    re7_tab Tc;
+    Re7Tab(RcC, HasC, ETab, KBase, Tc); // two rounds ahead
     const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ta.Ex);
 #pragma unroll
     for (int C = 7; C >= 0; --C)
       if ((AllEx >> C) & 1u)
-        Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, WP, LtM);
+        Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, Words, Wi, LtM);
     Da = Db;
-    Ra = Rb;
-    Ta = Tn;
+    Ta = Tb;
     Db = Dc;
-    Rb = Rc;
-    HasB = HasC;
-    RcB = RcC;
+    Tb = Tc;
+    Dc = Dd;
+    Rc = Rd;
+    HasC = HasD;
+    RcC = RcD;
   }
   States[int64_t(Wp) * 32 + Lane] = X;
   const unsigned Sb = __reduce_add_sync(0xFFFFFFFFu, unsigned(31 - __clz(X)));
   if (Lane == 0)
   {
-    NWords[Wp] = uint32_t(WEnd - WP);
+    NWords[Wp] = uint32_t(WEnd - Wi);
     SWords[Wp] = (Sb + 31) / 32;
   }
 }
@@ -1226,8 +1299,7 @@ paddings zeroed, the sizes and offsets patched into the header (Out) and copied 
 __global__ void __launch_bounds__(1024)
 K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const uint32_t* TBw, lay7* Lay,
        const uint8_t* MBits, const uint32_t* MBytesD, uint8_t* Out, uint64_t OutCap, uint64_t* SegOff,
-       int HTot, int HTabOff, int HTabBits, int HPayOff, int HPayBits, int HModOff, int HModB, int HSymOff, int HSymB,
-       volatile uint64_t* TailH)
+       stream_header Hh, volatile uint64_t* TailH)
 {
   __shared__ int Sc[32];
   __shared__ uint64_t S64[32];
@@ -1283,7 +1355,7 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
   }
   if (Tid == 0)
   {
-    const uint64_t Mo = (Lay->PayloadOffset + Lay->PayBytes + 15) / 16 * 16;
+    const uint64_t Mo = (Lay->TableOffset + (Lay->TableBits + 7) / 8 + 15) / 16 * 16;
     const uint64_t Dir0 = uint64_t(VarLen(uint32_t(NW)));
     const uint64_t MB = Dir0 + uint64_t(DirTot) + MBytes;
     const uint64_t So = (Mo + MB + 15) / 16 * 16;
@@ -1298,15 +1370,16 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
     SDir0 = Dir0;
     if (!Lay->Overflow)
     {
-      *(uint64_t*)(Out + HTot) = Tot;
-      *(uint64_t*)(Out + HTabOff) = Lay->TableOffset;
-      *(uint64_t*)(Out + HTabBits) = Lay->TableBits;
-      *(uint64_t*)(Out + HPayOff) = Lay->PayloadOffset;
-      *(uint64_t*)(Out + HPayBits) = Lay->PayBytes * 8;
-      *(uint64_t*)(Out + HModOff) = Mo;
-      *(uint64_t*)(Out + HModB) = MB;
-      *(uint64_t*)(Out + HSymOff) = So;
-      *(uint64_t*)(Out + HSymB) = SymB;
+      Hh.TotalBytes = Tot;
+      Hh.TableOffset = Lay->TableOffset;
+      Hh.TableBits = Lay->TableBits;
+      Hh.PayloadOffset = Lay->PayloadOffset;
+      Hh.PayloadBits = Lay->PayBytes * 8;
+      Hh.ModelOffset = Mo;
+      Hh.ModelBytes = MB;
+      Hh.SymOffset = So;
+      Hh.SymBytes = SymB;
+      memcpy(Out, &Hh, sizeof(stream_header));
       PutVar(Out + Mo, uint32_t(NW));
     }
     if (TailH)
@@ -1321,6 +1394,7 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
       TailH[7] = Lay->PayBytes;
       TailH[8] = Lay->TableBits;
       TailH[9] = Mo;
+      TailH[10] = Lay->TableOffset;
     }
   }
   __syncthreads();
@@ -1337,8 +1411,8 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
   }
   for (uint32_t I = Tid; I < MBytes; I += NT)
     Out[Mo + Dir0 + DirTot + I] = MBits[I];
-  /* the paddings */
-  for (uint64_t I = Lay->PayloadOffset + Lay->PayBytes + Tid; I < Mo; I += NT)
+  /* the paddings (the payload's and the table's: zeroed with them) */
+  for (uint64_t I = Lay->TableOffset + (Lay->TableBits + 7) / 8 + Tid; I < Mo; I += NT)
     Out[I] = 0;
   for (uint64_t I = Mo + Lay->ModelBytes + Tid; I < Lay->SymOffset; I += NT)
     Out[I] = 0;

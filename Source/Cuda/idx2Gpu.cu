@@ -7365,7 +7365,7 @@ struct codec_impl
   int* DPrevC7 = nullptr;
   uint64_t* DOffC7 = nullptr;
   static constexpr int MCapW7 = 40960; // (model words: <= 1920 contexts x ~560 bits)
-  int *DWarpU7 = nullptr, *DEncPos7 = nullptr;
+  int *DWarpU7 = nullptr, *DEncPos7 = nullptr, *DCand7 = nullptr;
   lay7* DLay7 = nullptr;
   uint2* DETab7 = nullptr;
   uint8_t* DMBits7 = nullptr;
@@ -7373,6 +7373,8 @@ struct codec_impl
   size_t Words7Cap = 0;
   void* DCub7 = nullptr;
   size_t Cub7Bytes = 0;
+  void* DCub7b = nullptr; // (the side stream's scans)
+  size_t Cub7bBytes = 0;
   uint8_t* HPinE7 = nullptr; // the histogram (D2H), the frequencies and the model bits (H2D), scalars
   int MaxW7 = 0;
   bool EncV7 = getenv("IDX2GPU_V7") && atoi(getenv("IDX2GPU_V7")) != 0; // (encode stream v7)
@@ -7380,8 +7382,8 @@ struct codec_impl
   {
     cudaFree(DE7); cudaFree(DTot7); cudaFree(DCost7); cudaFree(DTBw7); cudaFree(DNFuE7); cudaFree(DGS7);
     cudaFree(DFC7); cudaFree(DNWords7); cudaFree(DStates7); cudaFree(DSWords7); cudaFree(DTailPre7); cudaFree(DCostPre7);
-    cudaFree(DPayOff7); cudaFree(DRec7); cudaFree(DSegOff7); cudaFree(DWarpU7); cudaFree(DEncPos7); cudaFree(DLay7);
-    cudaFree(DETab7); cudaFree(DMBits7); cudaFree(DWords7); cudaFree(DCub7); cudaFree(DHist7);
+    cudaFree(DPayOff7); cudaFree(DRec7); cudaFree(DSegOff7); cudaFree(DWarpU7); cudaFree(DEncPos7); cudaFree(DCand7); DCand7 = nullptr; cudaFree(DLay7);
+    cudaFree(DETab7); cudaFree(DMBits7); cudaFree(DWords7); cudaFree(DCub7); cudaFree(DCub7b); DCub7b = nullptr; cudaFree(DHist7);
     cudaFree(DTSegLen7); cudaFree(DTSegOff7); DTSegLen7 = nullptr; DTSegOff7 = nullptr;
     cudaFree(DCodeW7); cudaFree(DCodes7); cudaFree(DAu7); cudaFree(DLen07); cudaFree(DMBytes7); cudaFree(DPrevC7); cudaFree(DOffC7);
     DCodeW7 = nullptr; DCodes7 = DAu7 = nullptr; DLen07 = DMBytes7 = nullptr; DPrevC7 = nullptr; DOffC7 = nullptr;
@@ -7411,6 +7413,7 @@ struct codec_impl
     CK(cudaMalloc(&DTailPre7, (size_t(NU) + 1) * 8));
     CK(cudaMalloc(&DCostPre7, (size_t(NU) + 1) * 8));
     CK(cudaMalloc(&DWarpU7, size_t(NWm) * 4));
+    CK(cudaMalloc(&DCand7, size_t(NWm) * 4));
     CK(cudaMalloc(&DTBw7, size_t(NWm) * 4));
     CK(cudaMalloc(&DPayOff7, size_t(NWm) * 8));
     CK(cudaMalloc(&DLay7, sizeof(lay7)));
@@ -7459,6 +7462,9 @@ struct codec_impl
     cub::DeviceScan::ExclusiveScan(nullptr, T3, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), NSeg + 1);
     Cub7Bytes = std::max(T1, std::max(T2, T3));
     CK(cudaMalloc(&DCub7, Cub7Bytes));
+    Cub7bBytes = T3;
+    CK(cudaMalloc(&DCub7b, std::max<size_t>(Cub7bBytes, 16)));
+    CK(cudaMemset(DGS7, 0, 4));
     if (!HPinE7 && cudaMallocHost(&HPinE7, size_t(NKeys7) * 8 + (2 << 20)) != cudaSuccess)
     {
       HPinE7 = nullptr;
@@ -7484,20 +7490,21 @@ struct codec_impl
     const int NWm = MaxW7 + NLv7;
     static const int MinCostEnv = getenv("IDX2GPU_V7WCOST") ? atoi(getenv("IDX2GPU_V7WCOST")) : 7200;
     /* v7 order, scans */
-    K7Prep<<<unsigned((NU + 256) / 256), 256, 0, S>>>(DOrd7, DExps, DSizes, DCnt + NU, NU, DE7, DTot7, DCost7);
+    if (!DRecCtr)
+      CK(cudaMalloc(&DRecCtr, 4));
+    K7Prep<<<unsigned((std::max(NU + 1, NKeys7) + 255) / 256), 256, 0, S>>>(DOrd7, DExps, DSizes, DCnt + NU, NU, DE7, DTot7,
+                                                                            DCost7, DHist7, DRecCtr, DTSegLen7 + NSeg);
     size_t Tb = Cub7Bytes;
     CK(cub::DeviceScan::ExclusiveScan(DCub7, Tb, DTot7, DTailPre7, cuda::std::plus<>{}, uint64_t(0), NU + 1, S));
     Tb = Cub7Bytes;
     CK(cub::DeviceScan::ExclusiveScan(DCub7, Tb, DCost7, DCostPre7, cuda::std::plus<>{}, uint64_t(0), NU + 1, S));
-    /* the warps */
-    K7Warps<<<1, 1024, size_t(NWm + 1) * 4, S>>>(DCostPre7, DTailPre7, DLvStart7, DLvCut7, NLv7, DCuts7, NU, MaxW7,
-                                                 uint64_t(std::max(MinCostEnv, 1)), DWarpU7, DTBw7, DPayOff7, DLay7);
-    K7Order<<<unsigned((NU + 255) / 256), 256, 0, S>>>(DWarpU7, DLay7, DOrd7, DFullPre7, DFull7, NU, ND, DNFu, 1, DEncPos7,
-                                                        DNFuE7);
-    CK(cudaMemsetAsync(DGS7, 0, 4, S));
-    Tb = Cub7Bytes;
-    CK(cub::DeviceScan::InclusiveSum(DCub7, Tb, DNFuE7, DGS7 + 1, NU * ND, S));
-    /* the frame records and the histogram */
+    /* the warps (the payload at 224, then the exponent table, the model, the symbols) */
+    K7Cand<<<unsigned((NWm + 7) / 8), 256, 0, S>>>(DCostPre7, DLvStart7, DLvCut7, NLv7, DCuts7, NCuts7, NU, MaxW7,
+                                                   uint64_t(std::max(MinCostEnv, 1)), NWm, DCand7);
+    const uint64_t PayOff0 = (sizeof(stream_header) + 15) / 16 * 16;
+    K7Warps<<<1, 1024, 0, S>>>(DCostPre7, DTailPre7, DLvStart7, DLvCut7, NLv7, DCand7, NWm, NU, MaxW7,
+                               uint64_t(std::max(MinCostEnv, 1)), DWarpU7, DTBw7, DPayOff7, DLay7, PayOff0, (uint32_t*)DRaw,
+                               NWm * 31 + 16);
     static int NSMr = 0;
     if (!NSMr)
     {
@@ -7505,10 +7512,36 @@ struct codec_impl
       cudaGetDevice(&Dev);
       cudaDeviceGetAttribute(&NSMr, cudaDevAttrMultiProcessorCount, Dev);
     }
-    if (!DRecCtr)
-      CK(cudaMalloc(&DRecCtr, 4));
-    CK(cudaMemsetAsync(DRecCtr, 0, 4, S));
-    CK(cudaMemsetAsync(DHist7, 0, size_t(NKeys7) * 4, S));
+    /* the side stream: the exponent table (sizes, place, zeroed region, codes) and the stored tails (KMove7 part 2:
+    memory bound) while the records and the symbols are coded; S takes the carried tails (part 1) before the rANS pass */
+    const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0;
+    uint32_t* TopTree = TopSm ? nullptr : DTopTree;
+    const bool Side = MoveInit();
+    cudaStream_t SS = Side ? SMove : S;
+    if (Side)
+    {
+      CK(cudaEventRecord(EvMove, S));
+      CK(cudaStreamWaitEvent(SMove, EvMove, 0));
+    }
+    KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, SS>>>(DE7, NU, NSeg, nullptr, DLay7, nullptr, nullptr, DTSegLen7);
+    Tb = Cub7bBytes;
+    CK(cub::DeviceScan::ExclusiveScan(DCub7b, Tb, DTSegLen7, DTSegOff7, cuda::std::plus<>{}, uint64_t(0), NSeg + 1, SS));
+    KTopTable<<<1, 1024, TopSm, SS>>>(DTSegLen7, NSeg, TopTree, nullptr, DTopBits);
+    K7Lay1<<<1, 1, 0, SS>>>(DLay7, DTopBits, DTSegOff7, NSeg);
+    K7Zero<<<256, 256, 0, SS>>>(DOut, DLay7, 0, OutCap, nullptr, 0);
+    K7Zero<<<1024, 256, 0, SS>>>(DOut, DLay7, 1, OutCap, nullptr, 0);
+    K7TopTable<<<1, 1024, TopSm, SS>>>(DTSegLen7, NSeg, TopTree, DOut, DLay7, DTopBits);
+    KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, SS>>>(DE7, NU, NSeg, DOut, DLay7, DTopBits, DTSegOff7, nullptr);
+    KMove7<<<unsigned(std::max(1, NSMr) * 8), 256, 0, SS>>>(DScratch, DUnitBase, DOrd7, DTot7, DTailPre7, DWarpU7, DPayOff7,
+                                                            DLay7, (uint32_t*)DRaw, DOut, NU, 2);
+    if (Side)
+      CK(cudaEventRecord(EvMove, SMove));
+    /* the full-first order, the record offsets */
+    K7Order<<<unsigned((NU + 255) / 256), 256, 0, S>>>(DWarpU7, DLay7, DOrd7, DFullPre7, DFull7, NU, ND, DNFu, 1, DEncPos7,
+                                                        DNFuE7);
+    Tb = Cub7Bytes;
+    CK(cub::DeviceScan::InclusiveSum(DCub7, Tb, DNFuE7, DGS7 + 1, NU * ND, S)); // (GS7[0] = 0 from the start)
+    /* the frame records and the histogram */
     {
       const size_t TS = Plan.Trees.size() * sizeof(tree_desc);
       const size_t SmR = size_t(Hist7Words) * 4 + V6Pad16(size_t(idx2v7::NCtx) * 4) + TS;
@@ -7516,22 +7549,9 @@ struct codec_impl
       KRecord7<<<unsigned(NSMr), 1024, SmR, S>>>(BfsArgs(), DEncPos7, DGS7, DKBase7, DHist7, DRec7, DRecCtr);
       CK(cudaGetLastError());
     }
-    /* the exponent table at 224, the payload after it */
-    const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0;
-    uint32_t* TopTree = TopSm ? nullptr : DTopTree;
-    KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(DE7, NU, NSeg, nullptr, nullptr, nullptr, DTSegLen7);
-    CK(cudaMemsetAsync(DTSegLen7 + NSeg, 0, 4, S));
-    Tb = Cub7Bytes;
-    CK(cub::DeviceScan::ExclusiveScan(DCub7, Tb, DTSegLen7, DTSegOff7, cuda::std::plus<>{}, uint64_t(0), NSeg + 1, S));
-    KTopTable<<<1, 1024, TopSm, S>>>(DTSegLen7, NSeg, TopTree, nullptr, DTopBits);
-    const uint64_t TabOff = (sizeof(stream_header) + 15) / 16 * 16;
-    K7Lay1<<<1, 1, 0, S>>>(DLay7, DTopBits, DTSegOff7, NSeg, TabOff);
-    K7Zero<<<256, 256, 0, S>>>(DOut, DLay7, 0, OutCap, nullptr, 0);
-    K7Zero<<<1024, 256, 0, S>>>(DOut, DLay7, 1, OutCap, (uint32_t*)DRaw, NWm * 31 + 16);
-    KTopTable<<<1, 1024, TopSm, S>>>(DTSegLen7, NSeg, TopTree, (uint32_t*)(DOut + TabOff), DTopBits);
-    KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(DE7, NU, NSeg, (uint32_t*)(DOut + TabOff), DTopBits, DTSegOff7, nullptr);
+    /* the carried tails */
     KMove7<<<unsigned(std::max(1, NSMr) * 16), 256, 0, S>>>(DScratch, DUnitBase, DOrd7, DTot7, DTailPre7, DWarpU7, DPayOff7,
-                                                            DLay7, (uint32_t*)DRaw, DOut, NU);
+                                                            DLay7, (uint32_t*)DRaw, DOut, NU, 1);
     /* the model (codes, frequencies, entries, bits) */
     K7Model1<<<unsigned((idx2v7::NCtx + 7) / 8), 256, 0, S>>>(DHist7, DKBase7, DCodeW7, DCodes7, DETab7, DLen07, DAu7);
     K7Model2<<<1, 1024, 0, S>>>(DLen07, DPrevC7, DOffC7, (uint32_t*)DMBits7, MCapW7, DMBytes7);
@@ -7543,19 +7563,13 @@ struct codec_impl
     KRansEnc7<<<unsigned((NWm + 3) / 4), 128, 0, S>>>(DRec7, DGS7, DWarpU7, DLay7, NU, ND, DETab7, DKBase7, (const uint32_t*)DRaw,
                                                       DCostPre7, DWords7, DNWords7, DStates7, DSWords7);
     CK(cudaGetLastError());
-    /* the header, the model region, the segments */
-    uint8_t* Hp = HPinE7 + size_t(NKeys7) * 8 + (1 << 20) + 256;
-    memcpy(Hp, &Hd, sizeof(stream_header));
-    CK(cudaMemcpyAsync(DOut, Hp, sizeof(stream_header), cudaMemcpyHostToDevice, S));
+    /* the model region, the segments, the header */
     uint64_t* Tl = (uint64_t*)Pin(256);
     if (!Tl)
       return 0;
-    K7Tail<<<1, 1024, 0, S>>>(DNWords7, DSWords7, DWarpU7, DTBw7, DLay7, DMBits7, DMBytes7, DOut, OutCap, DSegOff7,
-                              int(offsetof(stream_header, TotalBytes)), int(offsetof(stream_header, TableOffset)),
-                              int(offsetof(stream_header, TableBits)), int(offsetof(stream_header, PayloadOffset)),
-                              int(offsetof(stream_header, PayloadBits)), int(offsetof(stream_header, ModelOffset)),
-                              int(offsetof(stream_header, ModelBytes)), int(offsetof(stream_header, SymOffset)),
-                              int(offsetof(stream_header, SymBytes)), Tl);
+    if (Side)
+      CK(cudaStreamWaitEvent(S, EvMove, 0)); // (the table, the stored tails)
+    K7Tail<<<1, 1024, 0, S>>>(DNWords7, DSWords7, DWarpU7, DTBw7, DLay7, DMBits7, DMBytes7, DOut, OutCap, DSegOff7, Hd, Tl);
     KGather7<<<unsigned(NWm), 128, 0, S>>>(DStates7, DNWords7, DSWords7, DSegOff7, DWarpU7, DCostPre7, DWords7, DLay7, DOut);
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(S));
@@ -7571,7 +7585,7 @@ struct codec_impl
     Hd.PayloadOffset = Tl[6];
     Hd.PayloadBits = Tl[7] * 8;
     Hd.TableBits = Tl[8];
-    Hd.TableOffset = TabOff;
+    Hd.TableOffset = Tl[10];
     Hd.ModelOffset = Tl[9];
     NChains = int(Tl[5]);
     if (HostT)
