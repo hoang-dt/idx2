@@ -407,15 +407,15 @@ NormCodes(const uint8_t* Q, int A, uint16_t* F)
   }
 }
 
-constexpr int TabStride = 256; // (decoder) uint32 per context table
 
 struct model
 {
   std::vector<uint16_t> F, Cum; // per key (the encoder)
-  /* (decoder) per context at E32 + context x TabStride: 128 entries, one per 32 slots: the symbol | frequency << 7 |
+  /* (decoder) per context at E32 + context x Stride: NBk entries, one per 2^BS slots: the symbol | frequency << 7 |
   cumulative << 20 when the 32 slots belong to one symbol, else the symbol of the first slot with frequency 0 (search
   the cumulative table that follows: A + 2 uint16); a context without a table decodes symbol 127 (invalid) */
   std::vector<uint32_t> E32;
+  int BS = 5, NBk = 128, Stride = 192; // (decoder) slots per bucket 2^BS, buckets, uint32 per context table
 };
 
 /* the encoder's model from the histogram; writes it */
@@ -480,11 +480,15 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
 bool
 ParseModel(bit_in& Br, model* M, std::string* Err)
 {
-  M->E32.resize(size_t(NCtx + 1) * TabStride);
+  static const int BsEnv = getenv("IDX2V7_BS") ? std::max(2, std::min(7, atoi(getenv("IDX2V7_BS")))) : 4;
+  M->BS = BsEnv;
+  M->NBk = 4096 >> BsEnv;
+  M->Stride = M->NBk + 64;
+  M->E32.resize(size_t(NCtx + 1) * size_t(M->Stride));
   for (int C = 0; C <= NCtx; ++C)
   {
-    uint32_t* Tb = M->E32.data() + size_t(C) * TabStride;
-    for (int K = 0; K < 128; ++K)
+    uint32_t* Tb = M->E32.data() + size_t(C) * size_t(M->Stride);
+    for (int K = 0; K < M->NBk; ++K)
       Tb[K] = 127u | (4096u << 7);
   }
   const uint32_t NU = Br.Gamma() - 1;
@@ -517,17 +521,17 @@ ParseModel(bit_in& Br, model* M, std::string* Err)
     }
     Cum[size_t(A)] = 4096;
     Cum[size_t(A) + 1] = 0xFFFF;
-    uint32_t* Tb = M->E32.data() + size_t(C) * TabStride;
+    uint32_t* Tb = M->E32.data() + size_t(C) * size_t(M->Stride);
     int S = 0;
-    for (int Bk = 0; Bk < 128; ++Bk)
+    for (int Bk = 0; Bk < M->NBk; ++Bk)
     {
-      const uint32_t S0 = uint32_t(Bk) * 32, S1 = S0 + 31;
+      const uint32_t S0 = uint32_t(Bk) << M->BS, S1 = S0 + (1u << M->BS) - 1u;
       while (Cum[size_t(S) + 1] <= S0)
         ++S;
       Tb[Bk] = Cum[size_t(S) + 1] > S1 ? uint32_t(S) | (uint32_t(F[size_t(S)]) << 7) | (uint32_t(Cum[size_t(S)]) << 20)
                                        : uint32_t(S);
     }
-    memcpy(Tb + 128, Cum.data(), size_t(A + 2) * 2);
+    memcpy(Tb + M->NBk, Cum.data(), size_t(A + 2) * 2);
   }
   return true;
 }
@@ -1568,7 +1572,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   const Real Bias = Real(Hd.RecOffset - Rounding), ScaleC = Real(std::ldexp(1.0, Cut));
   static const uint8_t CsT[3][2] = { { 0, 1 }, { 2, 2 }, { 3, 3 } }; // (count state by min(count, 2), last child)
   std::atomic<int> Bad(0);
-  std::atomic<uint64_t> NVecAll(0), NRowVecAll(0), NRowScalAll(0);
+  std::atomic<uint64_t> NVecAll(0), NRowVecAll(0), NRowScalAll(0), CyLSetup(0), CyLSteps(0);
   std::atomic<uint64_t> CySym(0), CyVal(0), NSlowAll(0), CyLeaf(0), CyInner(0), CyGen(0), NLeafS(0), NInnerS(0), NGenS(0);
   idx2::SetLiftThreads(NT);
   const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
@@ -1667,14 +1671,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       memset(Wpad.data() + NWd, 0, 64 * 2);
       const uint16_t* Wp = Wpad.data();
       /* one symbol of context Ctx (no renormalization): the symbol, the next state */
-      auto DecSym = [E32](int Ctx, uint32_t Xs, uint32_t* Xn) -> uint32_t {
-        const uint32_t* Tb = E32 + size_t(Ctx) * TabStride;
+      const int TbS = Mo.Stride, TbB = Mo.BS, TbN = Mo.NBk;
+      auto DecSym = [E32, TbS, TbB, TbN](int Ctx, uint32_t Xs, uint32_t* Xn) -> uint32_t {
+        const uint32_t* Tb = E32 + size_t(Ctx) * size_t(TbS);
         const uint32_t Slot = Xs & ((1u << RansQ) - 1u);
-        const uint32_t E = Tb[Slot >> 5];
+        const uint32_t E = Tb[Slot >> TbB];
         uint32_t Sy = E & 127u, Fq = (E >> 7) & 0x1FFFu, Cm0 = E >> 20;
         if (Fq == 0)
-        { // (the 32 slots hold several symbols)
-          const uint16_t* Cm = (const uint16_t*)(Tb + 128);
+        { // (the bucket's slots hold several symbols)
+          const uint16_t* Cm = (const uint16_t*)(Tb + TbN);
           while (Cm[Sy + 1] <= Slot)
             ++Sy;
           Cm0 = Cm[Sy];
@@ -1732,6 +1737,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               CnV[L] = 0;
             }
             const int NV = (NLn + 7) >> 3;
+            const uint64_t CyS0 = CyNow();
             const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K4095 = _mm256_set1_epi32(4095),
                           K127 = _mm256_set1_epi32(127), K1FFF = _mm256_set1_epi32(0x1FFF), K2 = _mm256_set1_epi32(2),
                           K3 = _mm256_set1_epi32(3), K5 = _mm256_set1_epi32(5), KFF = _mm256_set1_epi32(0xFF),
@@ -1747,8 +1753,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 const __m256i Ctx = _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
                                                      _mm256_load_si256((const __m256i*)(StV + L0)));
                 const __m256i Ix = _mm256_add_epi32(
-                  _mm256_slli_epi32(Ctx, 8),
-                  _mm256_srli_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + L0)), K4095), 5));
+                  _mm256_mullo_epi32(Ctx, _mm256_set1_epi32(TbS)),
+                  _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + L0)), K4095), _mm_cvtsi32_si128(TbB)));
                 if (GatherMode == 0)
                   Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
                 else
@@ -1787,7 +1793,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   for (uint32_t M = Slow; M; M &= M - 1)
                   {
                     const int J = __builtin_ctz(M);
-                    const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * TabStride + 128);
+                    const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * size_t(TbS) + TbN);
                     uint32_t Sj = SyT[J];
                     while (Cm[Sj + 1] <= SlT[J])
                       ++Sj;
@@ -1858,6 +1864,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               }
             }
             WBad |= uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(Bad8)) != 0);
+            const uint64_t CyS1 = CyNow();
+            if (Leaf)
+            {
+              CyLSetup += CyS0 - CyR;
+              CyLSteps += CyS1 - CyS0;
+            }
             if (Leaf)
               for (int L = 0; L < NLn; ++L)
               { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
@@ -2307,7 +2319,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             double(CyInner) / 1e6, double(NInnerS) / 1e6, double(CyGen) / 1e6, double(NGenS) / 1e6,
             double(NSlowAll) / 1e6, double(NVecAll) / 1e6);
   if (Pf.On)
-    fprintf(stderr, "v7 dec value rows: vector %.2f M scalar %.2f M\n", double(NRowVecAll) / 1e6, double(NRowScalAll) / 1e6);
+    fprintf(stderr, "v7 dec value rows: vector %.2f M scalar %.2f M; leaf rounds: setup %.1f steps %.1f Mcycles\n",
+            double(NRowVecAll) / 1e6, double(NRowScalAll) / 1e6, double(CyLSetup) / 1e6, double(CyLSteps) / 1e6);
   /* the separable axes */
   idx2::volume Vol(idx2::buffer((const idx2::byte*)Ar, NV * int64_t(sizeof(Real))), v3i(N3[0], N3[1], N3[2]), Dt);
   for (int Ax = 2; Ax >= 0; --Ax)
