@@ -7279,13 +7279,13 @@ struct codec_impl
   /* per plan (with DOrd7): per v7 position its Full flag, the allowed warp starts (brick starts; column starts in
   column order), the levels' first positions and their first cut, the key bases (constant); a bound on the frames */
   uint8_t* DFull7 = nullptr;
-  int *DCuts7 = nullptr, *DLvStart7 = nullptr, *DLvCut7 = nullptr, *DKBase7 = nullptr;
+  int *DCuts7 = nullptr, *DLvStart7 = nullptr, *DLvCut7 = nullptr, *DKBase7 = nullptr, *DFullPre7 = nullptr;
   int NLv7 = 0, NCuts7 = 0;
   uint64_t FramesMax7 = 0;
   void FreeV7Plan()
   {
-    cudaFree(DOrd7); cudaFree(DFull7); cudaFree(DCuts7); cudaFree(DLvStart7); cudaFree(DLvCut7);
-    DOrd7 = nullptr; DFull7 = nullptr; DCuts7 = nullptr; DLvStart7 = nullptr; DLvCut7 = nullptr;
+    cudaFree(DOrd7); cudaFree(DFull7); cudaFree(DCuts7); cudaFree(DLvStart7); cudaFree(DLvCut7); cudaFree(DFullPre7);
+    DOrd7 = nullptr; DFull7 = nullptr; DCuts7 = nullptr; DLvStart7 = nullptr; DLvCut7 = nullptr; DFullPre7 = nullptr;
     FreeEnc7();
   }
   bool SetupV7Plan(const stream_header& Hd)
@@ -7302,14 +7302,14 @@ struct codec_impl
     }
     std::vector<uint8_t> Full(static_cast<size_t>(NU));
     std::vector<int> Cuts;
-    /* warps start at bricks (the CPU decoder then decodes a column-order level split between warps by its generic path,
-    the separable Z apart: a little slower; the GPU gets ~7x more warps on Hurricane); IDX2GPU_V7COLCUTS=1: at
-    columns of bricks in column order (as the CPU encoder) */
-    static const bool ColCuts = getenv("IDX2GPU_V7COLCUTS") && atoi(getenv("IDX2GPU_V7COLCUTS")) != 0;
+    /* warps start at any unit (IDX2GPU_V7CUTS=0; a dense brick of a coarse level holds ~1000 steps: the warps must
+    split bricks to balance), at bricks (1) or at columns of bricks in column order (2, as the CPU encoder). The CPU
+    decoder takes a level whose warps do not start at its columns by its generic path (slower; the separable Z apart) */
+    static const int CutMode = getenv("IDX2GPU_V7CUTS") ? atoi(getenv("IDX2GPU_V7CUTS")) : 0;
     for (int I = 0; I < NU; ++I)
     {
       Full[size_t(I)] = Ly.U[size_t(Ly.Ord[size_t(I)])].Full ? 1 : 0;
-      if (ColCuts ? Ly.CStart[size_t(I)] : Ly.BStart[size_t(I)])
+      if (CutMode == 0 || (CutMode == 1 ? Ly.BStart[size_t(I)] : Ly.CStart[size_t(I)]))
         Cuts.push_back(I);
     }
     const std::vector<int> Ls = idx2v7::LevelStarts(Ly);
@@ -7324,8 +7324,11 @@ struct codec_impl
       const tree_desc& T = Plan.Trees[size_t(Plan.Subbands[size_t(Cd.Sub)].Tree)];
       FramesMax7 += uint64_t(Cd.NUnits) * uint64_t(T.NodeBase[T.Height]);
     }
+    std::vector<int> FullPre(size_t(NU) + 1, 0);
+    for (int I = 0; I < NU; ++I)
+      FullPre[size_t(I) + 1] = FullPre[size_t(I)] + Full[size_t(I)];
     if (!Upload(&DOrd7, Ly.Ord) || !Upload(&DFull7, Full) || !Upload(&DCuts7, Cuts) || !Upload(&DLvStart7, Ls) ||
-        !Upload(&DLvCut7, Lc))
+        !Upload(&DLvCut7, Lc) || !Upload(&DFullPre7, FullPre))
       return false;
     if (!DKBase7)
     {
@@ -7482,8 +7485,8 @@ struct codec_impl
     /* the warps */
     K7Warps<<<1, 1024, size_t(NWm + 1) * 4, S>>>(DCostPre7, DTailPre7, DLvStart7, DLvCut7, NLv7, DCuts7, NU, MaxW7,
                                                  uint64_t(std::max(MinCostEnv, 1)), DWarpU7, DTBw7, DPayOff7, DLay7);
-    K7Order<<<unsigned((int64_t(NWm) * 32 + 255) / 256), 256, 0, S>>>(DWarpU7, DLay7, DOrd7, DFull7, NU, ND, DNFu, 1,
-                                                                       DEncPos7, DNFuE7);
+    K7Order<<<unsigned((NU + 255) / 256), 256, 0, S>>>(DWarpU7, DLay7, DOrd7, DFullPre7, DFull7, NU, ND, DNFu, 1, DEncPos7,
+                                                        DNFuE7);
     CK(cudaMemsetAsync(DGS7, 0, 4, S));
     Tb = Cub7Bytes;
     CK(cub::DeviceScan::InclusiveSum(DCub7, Tb, DNFuE7, DGS7 + 1, NU * ND, S));

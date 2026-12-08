@@ -528,36 +528,36 @@ K7Warps(const uint64_t* CostPre, const uint64_t* TailPre, const int* LvStart, co
   }
 }
 
-/* per warp its units with the full ones first (FullFirst), EncPos (plan unit -> its place), the frame counts per depth
-in that order (depth-major, for the scan GS7) */
+/* per v7 unit (a thread each): its place in its warp's units with the full ones first (FullFirst; FullPre: the full
+units before each v7 position) to EncPos (by plan unit), its frame counts per depth to that place (depth-major, for
+the scan GS7) */
 __global__ void
-K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const uint8_t* Full7, int NU, int ND, const uint32_t* NFu,
-        int FullFirst, int* EncPos, uint32_t* NFuE)
+K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const int* FullPre, const uint8_t* Full7, int NU, int ND,
+        const uint32_t* NFu, int FullFirst, int* EncPos, uint32_t* NFuE)
 {
-  const int Lane = threadIdx.x & 31;
-  const unsigned LtM = (1u << Lane) - 1u;
-  const int W = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (W >= Lay->NW)
+  const int I = blockIdx.x * blockDim.x + threadIdx.x;
+  if (I >= NU)
     return;
-  const int U0 = WarpU[W], U1 = WarpU[W + 1];
-  int J = U0;
-  for (int Pass = FullFirst ? 0 : 1; Pass < 2; ++Pass)
-    for (int R = U0; R < U1; R += 32)
+  int Pj = I;
+  if (FullFirst)
+  {
+    int Lo = 0, Hi = Lay->NW; // the warp: the last with WarpU <= I
+    while (Hi - Lo > 1)
     {
-      const int I = R + Lane;
-      bool Take = false;
-      if (I < U1)
-        Take = !FullFirst || (Full7[I] != 0) == (Pass == 0);
-      const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Take);
-      if (Take)
-      {
-        const int Pj = J + __popc(Bm & LtM), P = Ord[I];
-        EncPos[P] = Pj;
-        for (int D = 0; D < ND; ++D)
-          NFuE[int64_t(D) * NU + Pj] = NFu[int64_t(D) * NU + P];
-      }
-      J += __popc(Bm);
+      const int M = (Lo + Hi) >> 1;
+      if (WarpU[M] <= I)
+        Lo = M;
+      else
+        Hi = M;
     }
+    const int U0 = WarpU[Lo], U1 = WarpU[Lo + 1];
+    const int F0 = FullPre[U0], Fi = FullPre[I];
+    Pj = Full7[I] ? U0 + (Fi - F0) : U0 + (FullPre[U1] - F0) + (I - U0) - (Fi - F0);
+  }
+  const int P = Ord[I];
+  EncPos[P] = Pj;
+  for (int D = 0; D < ND; ++D)
+    NFuE[int64_t(D) * NU + Pj] = NFu[int64_t(D) * NU + P];
 }
 
 /* the record of a frame (Hc, Ps << 2, per child c its symbol in bits 7 + 7c, 127: absent) and its keys to the
