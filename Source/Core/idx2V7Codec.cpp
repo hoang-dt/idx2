@@ -43,7 +43,9 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <type_traits>
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -643,6 +645,7 @@ struct layout
   host_plan Plan;
   std::vector<unit_geo> U;                    // by plan unit
   std::vector<int> Ord;                       // v7 order -> plan unit
+  std::vector<uint8_t> BStart;                // per v7 unit: it starts a brick (its level's first subband)
   std::vector<std::vector<uint32_t>> InvLeaf; // per tree: raster (x fastest over the tree dims) -> leaf
   std::vector<std::vector<uint16_t>> LeafR;   // per tree: leaf -> raster
   int St[MaxLevels][3];                       // per level: the stride of a level coordinate in the full array
@@ -679,6 +682,7 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
   }
   /* v7 order: levels finest first, bricks x fastest, the subbands of a brick together */
   Ly->Ord.clear();
+  Ly->BStart.clear();
   for (int L = 0; L < D.NLevels; ++L)
   {
     std::vector<const chunk_desc*> Cs;
@@ -688,8 +692,11 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
     const level_desc& Lv = D.Levels[L];
     const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2];
     for (int Bk = 0; Bk < NB; ++Bk)
-      for (const chunk_desc* Cd : Cs)
-        Ly->Ord.push_back(Cd->UnitBase + Bk);
+      for (size_t I = 0; I < Cs.size(); ++I)
+      {
+        Ly->Ord.push_back(Cs[I]->UnitBase + Bk);
+        Ly->BStart.push_back(I == 0);
+      }
     for (int A = 0; A < 3; ++A)
       Ly->St[L][A] = (D.Axes & (1 << A)) ? (1 << L) : 1;
   }
@@ -734,6 +741,121 @@ ExistMask(const layout& Ly, const unit_geo& G, const tree_desc& T, int D, int No
       E |= 1u << C;
   }
   return E;
+}
+
+/* ---------------- scratch memory ---------------- */
+
+/* Large buffers (the encoder's working copy, the coarse level arrays) are kept across calls: a fresh allocation of
+the volume's size faults its pages at every call (marie under memory pressure: ~4.5 GB/s at 1 thread). A buffer
+goes back to the pool when its scratch dies; the pool keeps up to 8 (the smallest are freed). */
+struct scratch_pool
+{
+  std::mutex M;
+  std::vector<std::pair<void*, size_t>> Free;
+  ~scratch_pool()
+  {
+    for (auto& F : Free)
+      free(F.first);
+  }
+};
+
+scratch_pool&
+Pool()
+{
+  static scratch_pool* P = new scratch_pool; // (never destroyed: other statics may release into it at exit)
+  return *P;
+}
+
+struct scratch
+{
+  void* P = nullptr;
+  size_t Cap = 0;
+  explicit scratch(size_t Bytes)
+  {
+    if (!Bytes)
+      return;
+    scratch_pool& Sp = Pool();
+    {
+      std::lock_guard<std::mutex> G(Sp.M);
+      int Best = -1;
+      for (int I = 0; I < int(Sp.Free.size()); ++I)
+        if (Sp.Free[size_t(I)].second >= Bytes && (Best < 0 || Sp.Free[size_t(I)].second < Sp.Free[size_t(Best)].second))
+          Best = I;
+      if (Best >= 0)
+      {
+        P = Sp.Free[size_t(Best)].first;
+        Cap = Sp.Free[size_t(Best)].second;
+        Sp.Free.erase(Sp.Free.begin() + Best);
+        return;
+      }
+    }
+    Cap = (Bytes + 63) / 64 * 64;
+    P = aligned_alloc(64, Cap);
+  }
+  ~scratch()
+  {
+    if (!P)
+      return;
+    scratch_pool& Sp = Pool();
+    std::lock_guard<std::mutex> G(Sp.M);
+    Sp.Free.push_back({ P, Cap });
+    if (Sp.Free.size() > 8)
+    {
+      size_t Mi = 0;
+      for (size_t I = 1; I < Sp.Free.size(); ++I)
+        if (Sp.Free[I].second < Sp.Free[Mi].second)
+          Mi = I;
+      free(Sp.Free[Mi].first);
+      Sp.Free.erase(Sp.Free.begin() + int64_t(Mi));
+    }
+  }
+  scratch(const scratch&) = delete;
+  scratch& operator=(const scratch&) = delete;
+  template <typename T> T* As() const { return (T*)P; }
+};
+
+/* the low pass of a level (its even positions along the transformed axes) to / from the next level's array (v6) */
+template <typename Real> void
+ExtractLow(const Real* A, const int D[3], Real* B, const int Dn[3], int Axes, int NT)
+{
+  const int S0 = (Axes & 1) ? 2 : 1, S1 = (Axes & 2) ? 2 : 1, S2 = (Axes & 4) ? 2 : 1;
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+  for (int Z = 0; Z < Dn[2]; ++Z)
+    for (int Y = 0; Y < Dn[1]; ++Y)
+    {
+      const Real* Src = A + (int64_t(Z * S2) * D[1] + Y * S1) * D[0];
+      Real* Dst = B + (int64_t(Z) * Dn[1] + Y) * Dn[0];
+      for (int X = 0; X < Dn[0]; ++X)
+        Dst[X] = Src[X * S0];
+    }
+}
+
+template <typename Real> void
+InsertLow(Real* A, const int D[3], const Real* B, const int Dn[3], int Axes, int NT)
+{
+  const int S0 = (Axes & 1) ? 2 : 1, S1 = (Axes & 2) ? 2 : 1, S2 = (Axes & 4) ? 2 : 1;
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+  for (int Z = 0; Z < Dn[2]; ++Z)
+    for (int Y = 0; Y < Dn[1]; ++Y)
+    {
+      Real* Dst = A + (int64_t(Z * S2) * D[1] + Y * S1) * D[0];
+      const Real* Src = B + (int64_t(Z) * Dn[1] + Y) * Dn[0];
+      for (int X = 0; X < Dn[0]; ++X)
+        Dst[X * S0] = Src[X];
+    }
+}
+
+/* the first v7 unit of each level (units are level-major), and the level of a v7 unit */
+inline std::vector<int>
+LevelStarts(const layout& Ly)
+{
+  const int NL = Ly.Plan.Desc.NLevels, NU = Ly.Plan.Desc.NUnits;
+  std::vector<int> S(size_t(NL) + 1, NU);
+  for (int I = NU - 1; I >= 0; --I)
+    S[size_t(Ly.U[size_t(Ly.Ord[size_t(I)])].Level)] = I;
+  for (int L = NL - 1; L >= 0; --L)
+    S[size_t(L)] = std::min(S[size_t(L)], S[size_t(L) + 1]);
+  return S;
 }
 
 /* ---------------- the encoder's units ---------------- */
@@ -783,7 +905,7 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int N[3], int Cut, doub
   const tree_desc& T = Ly.Plan.Trees[size_t(G.Tree)];
   const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
   const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
-  const int* St = Ly.St[G.Level];
+  constexpr int St[3] = { 1, 1, 1 }; // (the level array)
   const int NL = T.NLeaves, H = T.Height;
   Out->E = 0;
   Out->Err = false;
@@ -997,9 +1119,12 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   const int64_t NV = int64_t(Dims[0]) * Dims[1] * Dims[2];
   const key_tab& Kt = Keys();
   prof Pf;
-  /* the working array: the data minus the center, lifted in place (all levels) */
-  std::unique_ptr<Real[]> Work(new Real[size_t(NV)]);
-  Real* A = Work.get();
+  /* the working array: the data minus the center; level 0 lifted in place, the coarser levels in two scratch arrays
+  (as v6: the same coefficients) */
+  const int NLv = D.NLevels;
+  auto LevelN = [&](int L) { return L < NLv ? size_t(D.Levels[L].D[0]) * D.Levels[L].D[1] * D.Levels[L].D[2] : size_t(0); };
+  scratch WorkS(size_t(NV) * sizeof(Real)), SA(LevelN(1) * sizeof(Real)), SB(LevelN(2) * sizeof(Real));
+  Real* A = WorkS.As<Real>();
   {
     const Real C = Real(Hd->Center);
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
@@ -1008,51 +1133,63 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
   }
   Pf.Mark("center");
   idx2::SetLiftThreads(NT);
-  idx2::volume Vol(idx2::buffer((const idx2::byte*)A, NV * int64_t(sizeof(Real))), v3i(Dims[0], Dims[1], Dims[2]),
-                   sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64);
-  for (int Ax = 0; Ax < 3; ++Ax)
-    if (D.SepAxes & (1 << Ax))
-      idx2::SeparableLift(true, &Vol, Ax, D.SepPasses);
-  for (int K = 0; K < Ly.TotPasses; ++K)
+  const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
   {
-    v3i C3, S3;
-    int Dm = 0;
-    PassGeometry(D, K, &C3, &S3, &Dm);
-    idx2::LiftPass(true, &Vol, C3, S3, Dm);
+    idx2::volume Vol(idx2::buffer((const idx2::byte*)A, NV * int64_t(sizeof(Real))), v3i(Dims[0], Dims[1], Dims[2]), Dt);
+    for (int Ax = 0; Ax < 3; ++Ax)
+      if (D.SepAxes & (1 << Ax))
+        idx2::SeparableLift(true, &Vol, Ax, D.SepPasses);
   }
-  Pf.Mark("lift");
-  /* the units */
+  Pf.Mark("sep");
+  /* the levels: lift, code the units, extract the low pass */
   const int NU = D.NUnits;
   const int Cut = Hd->Cut;
   const double Rounding = D.Rounding64 / 64.0;
+  const std::vector<int> ULo = LevelStarts(Ly);
   std::vector<unit_out> Uo(static_cast<size_t>(NU)); // (v7 order)
   std::vector<std::vector<uint32_t>> HistT(static_cast<size_t>(NT));
-  std::atomic<int> Bad(0);
-#pragma omp parallel num_threads(NT) if (NT > 1)
-  {
-    unit_ws Ws;
-#ifdef _OPENMP
-    const int Tid = omp_get_thread_num();
-#else
-    const int Tid = 0;
-#endif
-    std::vector<uint32_t>& Hi = HistT[size_t(Tid)];
+  for (auto& Hi : HistT)
     Hi.assign(size_t(Kt.NKeys), 0);
-#pragma omp for schedule(dynamic, 8)
-    for (int I = 0; I < NU; ++I)
+  std::atomic<int> Bad(0);
+  Real* Cur = A;
+  for (int L = 0; L < NLv; ++L)
+  {
+    const level_desc& Lv = D.Levels[L];
     {
-      EncodeUnit<Real>(Ly, Ly.Ord[size_t(I)], A, Dims, Cut, Rounding, &Uo[size_t(I)], Hi.data(), Ws);
-      if (Uo[size_t(I)].Err)
-        ++Bad;
+      idx2::volume Vl(idx2::buffer((const idx2::byte*)Cur, int64_t(LevelN(L) * sizeof(Real))), v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Dt);
+      idx2::ForwardBrickLift(&Vl, v3i(Lv.D[0], Lv.D[1], Lv.D[2]), Lv.Passes, D.Axes);
+    }
+    Pf.Mark("lift");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+    {
+      unit_ws Ws;
+#ifdef _OPENMP
+      const int Tid = omp_get_thread_num();
+#else
+      const int Tid = 0;
+#endif
+      uint32_t* Hi = HistT[size_t(Tid)].data();
+#pragma omp for schedule(dynamic, 8)
+      for (int I = ULo[size_t(L)]; I < ULo[size_t(L) + 1]; ++I)
+      {
+        EncodeUnit<Real>(Ly, Ly.Ord[size_t(I)], Cur, Lv.D, Cut, Rounding, &Uo[size_t(I)], Hi, Ws);
+        if (Uo[size_t(I)].Err)
+          ++Bad;
+      }
+    }
+    Pf.Mark("units");
+    if (L + 1 < NLv)
+    {
+      Real* Nx = (L % 2 == 0) ? SA.As<Real>() : SB.As<Real>();
+      ExtractLow<Real>(Cur, Lv.D, Nx, D.Levels[L + 1].D, D.Axes, NT);
+      Cur = Nx;
     }
   }
-  Work.reset();
   if (Bad)
   {
     *Err = "more than 32 bit planes in a unit (not supported)";
     return false;
   }
-  Pf.Mark("units");
   std::vector<uint32_t> Hist(size_t(Kt.NKeys), 0);
   for (int T = 0; T < NT; ++T)
     for (int K = 0; K < Kt.NKeys; ++K)
@@ -1076,17 +1213,36 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     TotSym += Uu.NSym;
     NNe += Uu.E != 0;
   }
-  int NW = int(std::max<uint64_t>(1, (TotSym + 32767) / 32768));
-  NW = std::max(NW, std::min(64, std::max(1, NNe)));
-  NW = std::min(NW, NU);
-  std::vector<int> WarpU(size_t(NW) + 1, 0);
-  for (int K = 1; K < NW; ++K)
+  /* per level: its share of the warps (at least one), each a range of units of about equal decoding work */
+  int NWt = int(std::max<uint64_t>(1, (TotSym + 32767) / 32768));
+  NWt = std::max(NWt, std::min(64, std::max(1, NNe)));
+  std::vector<int> WarpU;
+  for (int L = 0; L < NLv; ++L)
   {
-    const uint64_t Tg = uint64_t((double(Cost[size_t(NU)]) * K) / NW);
-    int U = int(std::lower_bound(Cost.begin(), Cost.begin() + NU, Tg) - Cost.begin());
-    WarpU[size_t(K)] = std::min(std::max(U, WarpU[size_t(K) - 1] + 1), NU - (NW - K));
+    const int U0 = ULo[size_t(L)], U1 = ULo[size_t(L) + 1];
+    if (U0 >= U1)
+      continue;
+    /* warps start at bricks (the decoder writes a brick's rows with vector blends: one thread per brick) */
+    std::vector<int> Bs;
+    for (int U = U0; U < U1; ++U)
+      if (Ly.BStart[size_t(U)])
+        Bs.push_back(U);
+    const uint64_t C0 = Cost[size_t(U0)], C1 = Cost[size_t(U1)];
+    int Nl = int(std::llround(double(NWt) * double(C1 - C0) / double(std::max<uint64_t>(1, Cost[size_t(NU)]))));
+    Nl = std::min(std::max(Nl, 1), int(Bs.size()));
+    WarpU.push_back(U0);
+    for (int K = 1; K < Nl; ++K)
+    {
+      const uint64_t Tg = C0 + uint64_t((double(C1 - C0) * K) / Nl);
+      int J = int(std::lower_bound(Bs.begin(), Bs.end(), Tg, [&](int U, uint64_t V) { return Cost[size_t(U)] < V; }) -
+                  Bs.begin());
+      J = std::min(std::max(J, 1), int(Bs.size()) - 1);
+      if (Bs[size_t(J)] > WarpU.back())
+        WarpU.push_back(Bs[size_t(J)]);
+    }
   }
-  WarpU[size_t(NW)] = NU;
+  const int NW = int(WarpU.size());
+  WarpU.push_back(NU);
   Pf.Mark("model");
   /* per warp: the tails (carried + stored), the rANS states and words */
   struct warp_out
@@ -1380,16 +1536,29 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     return false;
   }
   Pf.Mark("tables");
-  /* the output array as the transform's array */
-  std::unique_ptr<Real[]> Tmp;
-  Real* Ar = nullptr;
-  if (sizeof(Real) == 8 && !Hd.F64Input)
+  /* the arrays: level 0 is the output array (a scratch one for a double transform of float32 data; a float
+  transform of float64 data uses the output's first half), the coarser levels two scratch arrays */
+  const int NLv = D.NLevels;
+  auto LevelN = [&](int L) { return L < NLv ? size_t(D.Levels[L].D[0]) * D.Levels[L].D[1] * D.Levels[L].D[2] : size_t(0); };
+  scratch TmpS(sizeof(Real) == 8 && !Hd.F64Input ? size_t(NV) * sizeof(Real) : 0);
+  scratch SA(LevelN(1) * sizeof(Real)), SB(LevelN(2) * sizeof(Real));
+  Real* Ar = TmpS.P ? TmpS.As<Real>() : (Real*)OutV;
+  /* the warps of each level (a warp never straddles levels) */
+  const std::vector<int> ULo = LevelStarts(Ly);
+  std::vector<int> WLo(size_t(NLv) + 1, NW);
+  for (int W = NW - 1; W >= 0; --W)
   {
-    Tmp.reset(new Real[size_t(NV)]);
-    Ar = Tmp.get();
+    const int L0 = Ly.U[size_t(Ly.Ord[size_t(WarpU[size_t(W)])])].Level,
+              L1 = Ly.U[size_t(Ly.Ord[size_t(WarpU[size_t(W) + 1] - 1)])].Level;
+    if (L0 != L1)
+    {
+      *Err = "v7 stream: a warp straddles two levels";
+      return false;
+    }
+    WLo[size_t(L0)] = W;
   }
-  else
-    Ar = (Real*)OutV; // (float transform of float64 data: the first half of the output)
+  for (int L = NLv - 1; L >= 0; --L)
+    WLo[size_t(L)] = std::min(WLo[size_t(L)], WLo[size_t(L) + 1]);
   /* reciprocal weights (Real), the reconstruction offset */
   std::vector<Real> RW(Ly.Plan.Weights.size());
   for (size_t K = 0; K < RW.size(); ++K)
@@ -1399,7 +1568,37 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   const Real Bias = Real(Hd.RecOffset - Rounding), ScaleC = Real(std::ldexp(1.0, Cut));
   static const uint8_t CsT[3][2] = { { 0, 1 }, { 2, 2 }, { 3, 3 } }; // (count state by min(count, 2), last child)
   std::atomic<int> Bad(0);
+  std::atomic<uint64_t> NVecAll(0), NRowVecAll(0), NRowScalAll(0);
   std::atomic<uint64_t> CySym(0), CyVal(0), NSlowAll(0), CyLeaf(0), CyInner(0), CyGen(0), NLeafS(0), NInnerS(0), NGenS(0);
+  idx2::SetLiftThreads(NT);
+  const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
+  for (int Lev = NLv - 1; Lev >= 0 && !Bad; --Lev)
+  {
+  Real* LA = Lev == 0 ? Ar : (Lev % 2 == 1 ? SA.As<Real>() : SB.As<Real>());
+  const int* LD = D.Levels[Lev].D;
+  /* bricks assembled in a buffer: the subband units of a brick decoded into blocks (contiguous rows), the low pass
+  copied from the next level's array, the brick interleaved into the level array row by row (no read-modify-write,
+  no InsertLow). For float arrays, single-pass levels whose subbands sit at strides 1 / 2 with offsets 0 / 1, every
+  warp made of whole bricks. */
+  const Real* LN = Lev + 1 < NLv ? ((Lev + 1) % 2 == 1 ? SA.As<Real>() : SB.As<Real>()) : nullptr;
+  const int* LDN = Lev + 1 < NLv ? D.Levels[Lev + 1].D : nullptr;
+  int NSubL = 0;
+  bool BrickPath = std::is_same<Real, float>::value && D.Levels[Lev].Passes == 1;
+  for (const chunk_desc& Cd : Ly.Plan.Chunks)
+    if (Cd.Level == Lev)
+    {
+      ++NSubL;
+      const subband_desc& Sd = Ly.Plan.Subbands[size_t(Cd.Sub)];
+      for (int A = 0; A < 3; ++A)
+      {
+        const bool Tr = (D.Axes >> A) & 1;
+        BrickPath = BrickPath && Sd.Strd[A] == (Tr ? 2 : 1) && Sd.From[A] >= 0 && Sd.From[A] <= (Tr ? 1 : 0) &&
+                    Sd.Dims[A] * Sd.Strd[A] == D.BrickD[A];
+      }
+    }
+  for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1] && BrickPath; ++W)
+    BrickPath = Ly.BStart[size_t(WarpU[size_t(W)])] && (WarpU[size_t(W) + 1] >= NU || Ly.BStart[size_t(WarpU[size_t(W) + 1])]) &&
+                (WarpU[size_t(W) + 1] - WarpU[size_t(W)]) % NSubL == 0;
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
     struct uinfo
@@ -1413,8 +1612,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     std::vector<dframe> FA, FB;
     std::vector<uint8_t> LeafB, Tails;
     std::vector<uint16_t> Wpad;
+    std::vector<float> BrickBuf;
 #pragma omp for schedule(dynamic, 1)
-    for (int W = 0; W < NW; ++W)
+    for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1]; ++W)
     {
       const int U0 = WarpU[size_t(W)], U1 = WarpU[size_t(W) + 1], NWu = U1 - U0;
       const uint8_t* Sg = In + Hd.SymOffset + SegOff[size_t(W)];
@@ -1456,6 +1656,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       LeafB.resize(size_t(LeafN) + 8);
       memset(LeafB.data(), 0xFF, LeafB.size());
       const uint32_t* E32 = Mo.E32.data();
+      static const int GatherMode = getenv("IDX2V7_GATHER") ? atoi(getenv("IDX2V7_GATHER")) : 0;
+      uint64_t NVecSteps = 0, NSlowVec = 0;
       const effect_tabs& Ef = Effects();
       uint32_t WBad = 0;
       /* the words with padding (the vector loads read up to 64 past the pointer) */
@@ -1537,35 +1739,44 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             __m256i Bad8 = Zero;
             for (int C = 0; C < Nc; ++C)
             {
-              __m256i Ev[4], Sl[4], Xo[4], Av[4];
-              uint32_t Am[4];
-              /* (A) the lookups of the 4 vectors */
+              __m256i Ev[4];
+              /* (A) the lookups of the 4 vectors (only their results stay live: the rest is recomputed below) */
               for (int V = 0; V < NV; ++V)
               {
                 const int L0 = V * 8;
-                const __m256i Exv = _mm256_load_si256((const __m256i*)(ExV + L0));
-                Av[V] = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_srli_epi32(Exv, C), One), One);
-                Am[V] = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(Av[V])));
-                Xo[V] = _mm256_loadu_si256((const __m256i*)(X + L0));
                 const __m256i Ctx = _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
                                                      _mm256_load_si256((const __m256i*)(StV + L0)));
-                Sl[V] = _mm256_and_si256(Xo[V], K4095);
-                Ev[V] = _mm256_i32gather_epi32((const int*)E32,
-                                               _mm256_add_epi32(_mm256_slli_epi32(Ctx, 8), _mm256_srli_epi32(Sl[V], 5)), 4);
+                const __m256i Ix = _mm256_add_epi32(
+                  _mm256_slli_epi32(Ctx, 8),
+                  _mm256_srli_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + L0)), K4095), 5));
+                if (GatherMode == 0)
+                  Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                else
+                { // (8 scalar loads: Zen 2's gather is microcoded)
+                  alignas(32) uint32_t Ia[8];
+                  _mm256_store_si256((__m256i*)Ia, Ix);
+                  Ev[V] = _mm256_setr_epi32(int(E32[Ia[0]]), int(E32[Ia[1]]), int(E32[Ia[2]]), int(E32[Ia[3]]),
+                                            int(E32[Ia[4]]), int(E32[Ia[5]]), int(E32[Ia[6]]), int(E32[Ia[7]]));
+                }
               }
               /* (B) per vector in lane order: the next states with their renormalization, then (C) the effects */
               for (int V = 0; V < NV; ++V)
               {
                 const int L0 = V * 8;
-                const __m256i E = Ev[V], Slot = Sl[V], Xv = Xo[V], ActV = Av[V];
-                const uint32_t ActM = Am[V];
+                const __m256i E = Ev[V], Xv = _mm256_loadu_si256((const __m256i*)(X + L0)),
+                              Slot = _mm256_and_si256(Xv, K4095);
+                const __m256i ActV = _mm256_cmpeq_epi32(
+                  _mm256_and_si256(_mm256_srli_epi32(_mm256_load_si256((const __m256i*)(ExV + L0)), C), One), One);
+                const uint32_t ActM = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(ActV)));
                 __m256i Sy = _mm256_and_si256(E, K127);
                 __m256i Fq = _mm256_and_si256(_mm256_srli_epi32(E, 7), K1FFF);
                 __m256i Cm0 = _mm256_srli_epi32(E, 20);
                 const uint32_t Slow =
                   uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(Fq, Zero)))) & ActM;
+                ++NVecSteps;
                 if (Slow)
                 { // (lanes whose 32 slots hold several symbols)
+                  ++NSlowVec;
                   alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
                   _mm256_store_si256((__m256i*)SyT, Sy);
                   _mm256_store_si256((__m256i*)FqT, Fq);
@@ -1756,9 +1967,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       }
       const uint64_t Cy1 = CyNow();
       CySym += Cy1 - Cy0;
+      NSlowAll += NSlowVec;
+      NGenS += NVecSteps * 0; // (kept)
+      NVecAll += NVecSteps;
       /* the tails: the carried bytes from the final states, then the stored ones */
       const uint32_t TB = TailB[size_t(W)], Cb = std::min<uint32_t>(TB, CarryBytes);
-      Tails.resize(size_t(std::max<uint32_t>(TB, CarryBytes)) + 16);
+      Tails.resize(size_t(std::max<uint32_t>(TB, CarryBytes)) + 64);
       memset(Tails.data(), 0, Tails.size());
       for (int L = 0; L < NLanes; ++L)
         PutRun(Tails.data(), uint64_t(L) * 31, X[L] & 0x7FFFFFFFu, 31);
@@ -1768,10 +1982,166 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       /* the units, in raster order: values to their places */
       const uint8_t* Tp = Tails.data();
       const leaf_tab& Lt = LeafTab();
-      Real Wr[1024];
-      static const int Exp = getenv("IDX2V7_EXP") ? atoi(getenv("IDX2V7_EXP")) : 0;
-      Real Dummy[2048];
+      uint64_t NRowVec = 0, NRowScal = 0;
+      const bool WarpSafe = Ly.BStart[size_t(U0)] && (U1 >= NU || Ly.BStart[size_t(U1)]); // (its bricks whole)
+      alignas(32) Real Wr[1024];
       uint64_t Pr = 0;
+#if defined(__AVX2__)
+      if (BrickPath)
+      {
+        const int* BD = Ly.Plan.Desc.BrickD;
+        const int Tx = D.Axes & 1, Ty = (D.Axes >> 1) & 1, Tz = (D.Axes >> 2) & 1;
+        const int SB0 = BD[0] >> Tx, SB1 = BD[1] >> Ty, SB2 = BD[2] >> Tz;
+        const int64_t BlkN = int64_t(SB0) * SB1 * SB2;
+        BrickBuf.resize(size_t(BlkN) * 8 + 16);
+        float* Blk = (float*)(((uintptr_t)BrickBuf.data() + 31) & ~uintptr_t(31));
+        const int64_t RowY = LD[0], RowZ = int64_t(LD[0]) * LD[1];
+        const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
+                      KFF = _mm256_set1_epi32(0xFF);
+        const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f);
+        for (int Ub = 0; Ub < NWu; Ub += NSubL)
+        {
+          const unit_geo& Gb = *Ui[size_t(Ub)].G;
+          const int V0x = std::min(BD[0], LD[0] - Gb.O[0]), V0y = std::min(BD[1], LD[1] - Gb.O[1]),
+                    V0z = std::min(BD[2], LD[2] - Gb.O[2]);
+          for (int U = Ub; U < Ub + NSubL; ++U)
+          {
+            const uinfo& I = Ui[size_t(U)];
+            const unit_geo& G = *I.G;
+            const tree_desc& T = *I.T;
+            const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
+            const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
+            const int Sb = (S.From[0] & Tx) | ((S.From[1] & Ty) << 1) | ((S.From[2] & Tz) << 2);
+            float* B = Blk + Sb * BlkN;
+            const int E = Exps[size_t(U0 + U)];
+            const int Nx = G.SbV[0];
+            if (!E)
+            {
+              for (int Z = 0; Z < G.SbV[2]; ++Z)
+                for (int Y = 0; Y < G.SbV[1]; ++Y)
+                  memset(B + (int64_t(Z) * SB1 + Y) * SB0, 0, size_t(Nx) * 4);
+              continue;
+            }
+            const Real* RWx = RW.data() + Cd.WBase[0];
+            const Real* RWy = RW.data() + Cd.WBase[1];
+            const Real* RWz = RW.data() + Cd.WBase[2];
+            const int Px0 = G.O[0] + S.From[0];
+            if (T.Height == 0)
+            {
+              const int Pl = E - 1;
+              const uint32_t Rr = GetRun(Tp, Pr, 1 + Pl);
+              Pr += uint64_t(1 + Pl);
+              const uint32_t Mg = (1u << Pl) | ((Rr >> 1) & ((1u << Pl) - 1u));
+              const float Vv = (float(Mg) + float(Bias)) *
+                               float(RWx[Px0] * RWy[G.O[1] + S.From[1]] * RWz[G.O[2] + S.From[2]] * ScaleC);
+              B[0] = (Rr & 1u) ? -Vv : Vv;
+              continue;
+            }
+            for (int Xx = 0; Xx < Nx; ++Xx)
+              Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
+            const bool Vec = (Nx & 7) == 0;
+            for (int Z = 0; Z < G.SbV[2]; ++Z)
+            {
+              const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
+              for (int Y = 0; Y < G.SbV[1]; ++Y)
+              {
+                const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
+                float* Row = B + (int64_t(Z) * SB1 + Y) * SB0;
+                const float Fyz = float(RWy[Py] * RWz[Pz]);
+                const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
+                if (Vec)
+                {
+                  ++NRowVec;
+                  const __m256 FyzV = _mm256_set1_ps(Fyz);
+                  for (int X0 = 0; X0 < Nx; X0 += 8)
+                  {
+                    const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
+                    const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
+                    const __m256i Pl = _mm256_and_si256(Bb, K31);
+                    const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
+                    const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
+                    const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
+                    const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                    __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+                    Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+                    Sm = _mm256_add_epi32(
+                      Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+                    const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+                    const uint8_t* Wb = Tp + (Pr >> 3);
+                    const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+                    const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+                    __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
+                                                  _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw),
+                                                                    _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
+                    Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+                    Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+                    const __m256i Mg = _mm256_or_si256(
+                      _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
+                      _mm256_srli_epi32(Val, 1));
+                    __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
+                    F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
+                    F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
+                    F = _mm256_castsi256_ps(_mm256_and_si256(
+                      _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+                    _mm256_storeu_ps(Row + X0, F);
+                  }
+                }
+                else
+                {
+                  ++NRowScal;
+                  for (int Xx = 0; Xx < Nx; ++Xx)
+                  {
+                    const uint32_t Bb = Lb[Xx];
+                    uint64_t Wv;
+                    memcpy(&Wv, Tp + (Pr >> 3), 8);
+                    const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
+                    Pr += Lt.Nb[Bb];
+                    const uint32_t Mg = Lt.Mg[Bb] | ((Rr >> 1) & Lt.Mk[Bb]);
+                    Row[Xx] = SignKeep((float(int64_t(Mg)) + float(Bias)) * (float(Wr[Xx]) * Fyz), Rr, Lt.Sg[Bb]);
+                  }
+                }
+              }
+            }
+          }
+          /* the low pass from the next level */
+          const int NLx = (V0x + Tx) >> Tx, NLy = (V0y + Ty) >> Ty, NLz = (V0z + Tz) >> Tz;
+          if (LN)
+            for (int Z = 0; Z < NLz; ++Z)
+              for (int Y = 0; Y < NLy; ++Y)
+                memcpy(Blk + (int64_t(Z) * SB1 + Y) * SB0,
+                       LN + ((int64_t(Gb.O[2] >> Tz) + Z) * LDN[1] + (Gb.O[1] >> Ty) + Y) * LDN[0] + (Gb.O[0] >> Tx),
+                       size_t(NLx) * 4);
+          /* the brick, interleaved into the level array */
+          for (int Z = 0; Z < V0z; ++Z)
+          {
+            const int Zb = Tz ? Z >> 1 : Z, Sz = Tz ? (Z & 1) << 2 : 0;
+            for (int Y = 0; Y < V0y; ++Y)
+            {
+              const int Yb = Ty ? Y >> 1 : Y, Sy = Ty ? (Y & 1) << 1 : 0;
+              float* Dst = (float*)LA + (int64_t(Gb.O[2]) + Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0];
+              const float* Ev = Blk + (Sy | Sz) * BlkN + (int64_t(Zb) * SB1 + Yb) * SB0;
+              if (!Tx)
+              {
+                memcpy(Dst, Ev, size_t(V0x) * 4);
+                continue;
+              }
+              const float* Od = Blk + (1 | Sy | Sz) * BlkN + (int64_t(Zb) * SB1 + Yb) * SB0;
+              int X = 0;
+              for (; X + 16 <= V0x; X += 16)
+              {
+                const __m256 E0 = _mm256_loadu_ps(Ev + X / 2), O0 = _mm256_loadu_ps(Od + X / 2);
+                const __m256 Lo = _mm256_unpacklo_ps(E0, O0), Hi = _mm256_unpackhi_ps(E0, O0);
+                _mm256_storeu_ps(Dst + X, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+                _mm256_storeu_ps(Dst + X + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+              }
+              for (; X < V0x; ++X)
+                Dst[X] = (X & 1) ? Od[X >> 1] : Ev[X >> 1];
+            }
+          }
+        }
+      }
+      else
+#endif
       for (int U = 0; U < NWu && Pr <= uint64_t(TB) * 8; ++U)
       {
         const uinfo& I = Ui[size_t(U)];
@@ -1779,45 +2149,116 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         const tree_desc& T = *I.T;
         const chunk_desc& Cd = Ly.Plan.Chunks[size_t(G.Chunk)];
         const subband_desc& S = Ly.Plan.Subbands[size_t(Cd.Sub)];
-        const int* Sl = Ly.St[G.Level];
         const int E = Exps[size_t(U0 + U)];
         const Real* RWx = RW.data() + Cd.WBase[0];
         const Real* RWy = RW.data() + Cd.WBase[1];
         const Real* RWz = RW.data() + Cd.WBase[2];
-        const int64_t Sx = int64_t(S.Strd[0]) * Sl[0];
+        const int Sx = S.Strd[0], Nx = G.SbV[0], Px0 = G.O[0] + S.From[0];
+        const int64_t RowY = LD[0], RowZ = int64_t(LD[0]) * LD[1];
+        if (!E)
+        {
+          for (int Z = 0; Z < G.SbV[2]; ++Z)
+            for (int Y = 0; Y < G.SbV[1]; ++Y)
+            {
+              Real* Row = LA + int64_t(G.O[2] + S.From[2] + Z * S.Strd[2]) * RowZ +
+                          int64_t(G.O[1] + S.From[1] + Y * S.Strd[1]) * RowY + Px0;
+              for (int Xx = 0; Xx < Nx; ++Xx)
+                Row[Xx * Sx] = 0;
+            }
+          continue;
+        }
+        if (T.Height == 0)
+        { // a single coefficient (and nothing else in the unit)
+          const int Pz = G.O[2] + S.From[2], Py = G.O[1] + S.From[1];
+          const int Pl = E - 1;
+          const uint32_t Rr = GetRun(Tp, Pr, 1 + Pl);
+          Pr += uint64_t(1 + Pl);
+          const uint32_t Mg = (1u << Pl) | ((Rr >> 1) & ((1u << Pl) - 1u));
+          const Real Vv = (Real(Mg) + Bias) * (RWx[Px0] * RWy[Py] * RWz[Pz] * ScaleC);
+          LA[int64_t(Pz) * RowZ + int64_t(Py) * RowY + Px0] = (Rr & 1u) ? -Vv : Vv;
+          continue;
+        }
+        /* the x weights of the unit (with the scale), then per row times the y and z weights */
+        for (int Xx = 0; Xx < Nx; ++Xx)
+          Wr[Xx] = RWx[Px0 + Xx * Sx] * ScaleC;
+        const int ValidX = std::min(Ly.Plan.Desc.BrickD[0], LD[0] - G.O[0]);
+        const bool Vec = std::is_same<Real, float>::value && WarpSafe && (Nx & 7) == 0 &&
+                         (Sx == 1 || (Sx == 2 && 2 * Nx <= ValidX));
+        const int Par = Sx == 2 ? (Px0 - G.O[0]) & 1 : 0;
         for (int Z = 0; Z < G.SbV[2]; ++Z)
         {
           const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
           for (int Y = 0; Y < G.SbV[1]; ++Y)
           {
             const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
-            const int Px0 = G.O[0] + S.From[0];
-            Real* Row = Ar + (int64_t(Pz) * Sl[2] * N3[1] + int64_t(Py) * Sl[1]) * N3[0] + int64_t(Px0) * Sl[0];
-            if (Exp == 1)
-              Row = Dummy;
-            const int Nx = G.SbV[0];
-            if (!E)
-            {
-              for (int Xx = 0; Xx < Nx; ++Xx)
-                Row[Xx * Sx] = 0;
-              continue;
-            }
-            const Real Fyz = RWy[Py] * RWz[Pz] * ScaleC;
-            const Real* Rx = RWx + Px0;
-            const int Sxw = S.Strd[0];
-            if (T.Height == 0)
-            { // a single coefficient (and nothing else in the unit)
-              const int Pl = E - 1;
-              const uint32_t Rr = GetRun(Tp, Pr, 1 + Pl);
-              Pr += uint64_t(1 + Pl);
-              const uint32_t Mg = (1u << Pl) | ((Rr >> 1) & ((1u << Pl) - 1u));
-              const Real Vv = (Real(Mg) + Bias) * (Rx[0] * Fyz);
-              Row[0] = (Rr & 1u) ? -Vv : Vv;
-              continue;
-            }
+            Real* Row = LA + int64_t(Pz) * RowZ + int64_t(Py) * RowY + Px0;
+            const Real Fyz = RWy[Py] * RWz[Pz];
             const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
-            for (int Xx = 0; Xx < Nx; ++Xx)
-              Wr[Xx] = Rx[Xx * Sxw] * Fyz;
+#if defined(__AVX2__)
+            /* 8 leaves at a time: widths, their prefix sum, the fields from a 32-byte window of the tails (2
+            permutations + 2 shifts per lane), the values; stride-2 rows: blended into the brick's own span (one
+            thread per brick: the warp starts at a brick) */
+            if (Vec)
+            {
+              ++NRowVec;
+              const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
+                            KFF = _mm256_set1_epi32(0xFF);
+              const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f),
+                           FyzV = _mm256_set1_ps(float(Fyz));
+              float* Span = (float*)Row - Par;
+              for (int X0 = 0; X0 < Nx; X0 += 8)
+              {
+                const __m256i B = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
+                const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(B, KFF), _mm256_set1_epi32(-1));
+                const __m256i Pl = _mm256_and_si256(B, K31);
+                const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(B, 6), One);
+                const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(B, 5), One);
+                const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
+                const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+                Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+                Sm = _mm256_add_epi32(
+                  Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+                const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+                const uint8_t* Wb = Tp + (Pr >> 3);
+                const __m256i V0 = _mm256_loadu_si256((const __m256i*)Wb), V1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+                const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+                __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(V0, Dw), Sh),
+                                              _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(V1, Dw),
+                                                                _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
+                Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+                Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+                const __m256i Mg = _mm256_or_si256(
+                  _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
+                  _mm256_srli_epi32(Val, 1));
+                __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
+                F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
+                F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
+                F = _mm256_castsi256_ps(_mm256_and_si256(
+                  _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+                if (Sx == 1)
+                  _mm256_storeu_ps(Span + X0, F);
+                else
+                {
+                  float* Dp = Span + 2 * X0;
+                  const __m256 P0 = _mm256_permutevar8x32_ps(F, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+                  const __m256 P1 = _mm256_permutevar8x32_ps(F, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7));
+                  if (Par == 0)
+                  {
+                    _mm256_storeu_ps(Dp, _mm256_blend_ps(_mm256_loadu_ps(Dp), P0, 0x55));
+                    _mm256_storeu_ps(Dp + 8, _mm256_blend_ps(_mm256_loadu_ps(Dp + 8), P1, 0x55));
+                  }
+                  else
+                  {
+                    _mm256_storeu_ps(Dp, _mm256_blend_ps(_mm256_loadu_ps(Dp), P0, 0xAA));
+                    _mm256_storeu_ps(Dp + 8, _mm256_blend_ps(_mm256_loadu_ps(Dp + 8), P1, 0xAA));
+                  }
+                }
+              }
+              continue;
+            }
+#endif
+            ++NRowScal;
             for (int Xx = 0; Xx < Nx; ++Xx)
             {
               const uint32_t B = Lb[Xx];
@@ -1826,7 +2267,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
               Pr += Lt.Nb[B];
               const uint32_t Mg = Lt.Mg[B] | ((Rr >> 1) & Lt.Mk[B]);
-              Row[Xx * Sx] = SignKeep((Real(int64_t(Mg)) + Bias) * Wr[Xx], Rr, Lt.Sg[B]);
+              Row[Xx * Sx] = SignKeep((Real(int64_t(Mg)) + Bias) * (Wr[Xx] * Fyz), Rr, Lt.Sg[B]);
             }
           }
         }
@@ -1834,7 +2275,25 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       if (Pr > uint64_t(TB) * 8)
         Bad = 1;
       CyVal += CyNow() - Cy1;
+      NRowVecAll += NRowVec;
+      NRowScalAll += NRowScal;
     }
+  }
+  if (Bad)
+    break;
+  if (Lev + 1 < NLv && !BrickPath)
+    InsertLow<Real>(LA, LD, Lev + 1 == 0 ? Ar : ((Lev + 1) % 2 == 1 ? SA.As<Real>() : SB.As<Real>()), D.Levels[Lev + 1].D,
+                    D.Axes, NT);
+  {
+    idx2::volume Vl(idx2::buffer((const idx2::byte*)LA, int64_t(LevelN(Lev) * sizeof(Real))), v3i(LD[0], LD[1], LD[2]), Dt);
+    idx2::InverseBrickLift(&Vl, v3i(LD[0], LD[1], LD[2]), D.Levels[Lev].Passes, D.Axes);
+  }
+  if (Pf.On)
+  {
+    char Nm[16];
+    snprintf(Nm, sizeof(Nm), "L%d", Lev);
+    Pf.Mark(Nm);
+  }
   }
   if (Bad)
   {
@@ -1843,21 +2302,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   if (Pf.On)
     fprintf(stderr, "v7 dec units Mcycles (all threads): symbols %.1f values %.1f; rounds: leaf %.1f (%.1f M sym) inner "
-                    "%.1f (%.1f M) general %.1f (%.1f M lane-steps)\n",
+                    "%.1f (%.1f M) general %.1f (%.1f M lane-steps); slow vectors %.2f M of %.2f M\n",
             double(CySym) / 1e6, double(CyVal) / 1e6, double(CyLeaf) / 1e6, double(NLeafS) / 1e6,
-            double(CyInner) / 1e6, double(NInnerS) / 1e6, double(CyGen) / 1e6, double(NGenS) / 1e6);
-  Pf.Mark("units");
-  /* the inverse transform in place */
-  idx2::SetLiftThreads(NT);
-  idx2::volume Vol(idx2::buffer((const idx2::byte*)Ar, NV * int64_t(sizeof(Real))), v3i(N3[0], N3[1], N3[2]),
-                   sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64);
-  for (int K = Ly.TotPasses - 1; K >= 0; --K)
-  {
-    v3i C3, S3;
-    int Dm = 0;
-    PassGeometry(D, K, &C3, &S3, &Dm);
-    idx2::LiftPass(false, &Vol, C3, S3, Dm);
-  }
+            double(CyInner) / 1e6, double(NInnerS) / 1e6, double(CyGen) / 1e6, double(NGenS) / 1e6,
+            double(NSlowAll) / 1e6, double(NVecAll) / 1e6);
+  if (Pf.On)
+    fprintf(stderr, "v7 dec value rows: vector %.2f M scalar %.2f M\n", double(NRowVecAll) / 1e6, double(NRowScalAll) / 1e6);
+  /* the separable axes */
+  idx2::volume Vol(idx2::buffer((const idx2::byte*)Ar, NV * int64_t(sizeof(Real))), v3i(N3[0], N3[1], N3[2]), Dt);
   for (int Ax = 2; Ax >= 0; --Ax)
     if (D.SepAxes & (1 << Ax))
       idx2::SeparableLift(false, &Vol, Ax, D.SepPasses);
