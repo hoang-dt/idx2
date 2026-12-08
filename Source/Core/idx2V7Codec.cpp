@@ -3520,7 +3520,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             }
             for (int Xx = 0; Xx < Nx; ++Xx)
               Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
-            const bool Vec = (Nx & 7) == 0;
+            /* (IDX2V7_VECPART=1: rows of any width in vectors of 8, a partial last vector with 0xFF (no bits) past the
+            row and a masked store: 5% slower on Hurricane's 10-wide edge rows than one value at a time) */
+            static const bool VecPart = getenv("IDX2V7_VECPART") && atoi(getenv("IDX2V7_VECPART")) != 0;
+            const bool Vec = (Nx & 7) == 0 || VecPart;
             if (Nx == 16 && T.D[0] == 16 && E <= 31 && !Rows16Off)
             { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
               const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
@@ -3584,7 +3587,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   const __m256 FyzV = _mm256_set1_ps(Fyz);
                   for (int X0 = 0; X0 < Nx; X0 += 8)
                   {
-                    const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
+                    const int Rn = std::min(8, Nx - X0);
+                    const __m256i InRow = _mm256_cmpgt_epi32(_mm256_set1_epi32(Rn), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+                    const __m256i Bb = _mm256_blendv_epi8(KFF, _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0))), InRow);
                     const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
                     const __m256i Pl = _mm256_and_si256(Bb, K31);
                     const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
@@ -3612,7 +3617,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
                     F = _mm256_castsi256_ps(_mm256_and_si256(
                       _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
-                    _mm256_storeu_ps(Row + X0, F);
+                    if (Rn == 8)
+                      _mm256_storeu_ps(Row + X0, F);
+                    else
+                      _mm256_maskstore_ps(Row + X0, InRow, F);
                   }
                 }
                 else

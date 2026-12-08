@@ -74,11 +74,39 @@ template <> struct vt<double>
 };
 #endif
 
+/* (IDX2V7_FMA=1: the vector steps by fused multiply-adds: other rounding, same PSNR; needs -mfma for this file) */
+#if defined(__FMA__)
+static const bool UseFma = getenv("IDX2V7_FMA") && atoi(getenv("IDX2V7_FMA")) != 0;
+#else
+static const bool UseFma = false;
+#endif
+
 /* X[a] += C (L[a] + R[a]), a < Na */
 template <typename Real> inline void
 StepRowV(Real* X, const Real* L, const Real* R, int Na, Real C)
 {
   int A = 0;
+#if defined(__FMA__)
+  if (UseFma && sizeof(Real) == 4)
+  {
+    float* Xf = (float*)X;
+    const float *Lf = (const float*)L, *Rf = (const float*)R;
+    const __m256 Cv = _mm256_set1_ps(float(C));
+    for (; A + 16 <= Na; A += 16)
+    {
+      const __m256 X0 = _mm256_fmadd_ps(Cv, _mm256_add_ps(_mm256_loadu_ps(Lf + A), _mm256_loadu_ps(Rf + A)), _mm256_loadu_ps(Xf + A));
+      const __m256 X1 =
+        _mm256_fmadd_ps(Cv, _mm256_add_ps(_mm256_loadu_ps(Lf + A + 8), _mm256_loadu_ps(Rf + A + 8)), _mm256_loadu_ps(Xf + A + 8));
+      _mm256_storeu_ps(Xf + A, X0);
+      _mm256_storeu_ps(Xf + A + 8, X1);
+    }
+    for (; A + 8 <= Na; A += 8)
+      _mm256_storeu_ps(Xf + A, _mm256_fmadd_ps(Cv, _mm256_add_ps(_mm256_loadu_ps(Lf + A), _mm256_loadu_ps(Rf + A)), _mm256_loadu_ps(Xf + A)));
+    for (; A < Na; ++A)
+      X[A] = FmaS(C, L[A] + R[A], X[A]);
+    return;
+  }
+#endif
 #if defined(__AVX2__)
   using T = vt<Real>;
   const typename T::V Cv = T::Set(C);

@@ -135,6 +135,8 @@ if (MSVC)
   target_link_options(idx2Core PUBLIC dbghelp.lib)
 elseif (UNIX)
   target_compile_options(idx2Core PUBLIC -Wno-format-zero-length -mavx2 -mbmi2 -mlzcnt -mprfchw)
+  # the v7 lifting: FMA available to explicit intrinsics only (no contraction of mul + add: same bits by default)
+  set_source_files_properties(idx2V7Lift.cpp PROPERTIES COMPILE_OPTIONS "-mfma;-ffp-contract=off")
 endif()
 
 #export(TARGETS faster idx2Core NAMESPACE idx2CoreConfig:: FILE idx2CoreConfig.cmake)
