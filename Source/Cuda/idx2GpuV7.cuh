@@ -932,38 +932,57 @@ struct re7_tab
   uint32_t Ex;
 };
 
-__device__ __forceinline__ void
-Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
+/* a record's keys, child by child (the context of a child depends on the ones before it): Init, then Child(C) for
+C = 0 .. 7 in order (each loads child C's entry) */
+struct re7_ctx
 {
-  const int Hc = int(Rc & 3), Ps = int((Rc >> 2) & 31);
-  const bool Leaf = Hc == 0;
-  uint32_t Ex = 0;
-#pragma unroll
-  for (int C = 0; C < 8; ++C)
-    Ex |= uint32_t(((Rc >> (7 + 7 * C)) & 127u) != 127u) << C;
-  if (!Has)
+  uint64_t Rc;
+  uint32_t Ex;
+  int Ps, Leaf, Last, Kb, Al, Pv, Cn;
+  __device__ __forceinline__ void Init(uint64_t R, bool Has)
+  {
+    Rc = R;
+    const int Hc = int(Rc & 3);
+    Ps = int((Rc >> 2) & 31);
+    Leaf = Hc == 0 ? 1 : 0;
     Ex = 0;
-  const int Last = 31 - __clz(Ex | 1u);
-  /* the keys: the contexts of (Hc, class of Ps) are consecutive with equal alphabets: the key of state St is
-  KBase[Cb] + St x alphabet + symbol */
-  const int Psc = idx2v7::PsClass(Ps), Cb = idx2v7::CtxOf(Hc, Psc, 0);
-  const int Mp = idx2v7::PsClassMax(Psc), Al = Leaf ? 2 * Mp + 3 : Mp + 2;
-  const int Kb = KeyBase7(Hc, Psc);
-  (void)KBase;
-  (void)Cb;
-  int Pv = 0, Cn = 0;
 #pragma unroll
-  for (int C = 0; C < 8; ++C)
-  { /* branch-free: an absent child loads entry 0 (its steps are inactive) and keeps the state */
+    for (int C = 0; C < 8; ++C)
+      Ex |= uint32_t(((Rc >> (7 + 7 * C)) & 127u) != 127u) << C;
+    if (!Has)
+      Ex = 0;
+    Last = 31 - __clz(Ex | 1u);
+    /* the contexts of (Hc, class of Ps) are consecutive with equal alphabets: key = KeyBase7 + state x alphabet + symbol */
+    const int Psc = idx2v7::PsClass(Ps), Mp = idx2v7::PsClassMax(Psc);
+    Al = Leaf ? 2 * Mp + 3 : Mp + 2;
+    Kb = KeyBase7(Hc, Psc);
+    Pv = 0;
+    Cn = 0;
+  }
+  /* child C's entry (branch-free: an absent child loads entry 0 and keeps the state) */
+  __device__ __forceinline__ uint2 Child(int C, const uint2* ETab)
+  {
     const bool Has = (Ex >> C) & 1u;
     const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
     const int Sv = Leaf ? Sy >> 1 : Sy;
     const int Cs = Cn ? Cn + 1 : (C == Last ? 1 : 0);
-    T.E[C] = __ldg(&ETab[Has ? Kb + (Pv * 4 + Cs) * Al + Sy : 0]);
+    const uint2 E = __ldg(&ETab[Has ? Kb + (Pv * 4 + Cs) * Al + Sy : 0]);
     Pv = Has ? (Sv > Ps ? 5 : 1 + min(Sv, 3)) : Pv;
     Cn = Has ? min(2, Cn + (Sv == 0 ? 1 : 0)) : Cn;
+    return E;
   }
-  T.Ex = Ex;
+};
+
+__device__ __forceinline__ void
+Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
+{
+  (void)KBase;
+  re7_ctx Cx;
+  Cx.Init(Rc, Has);
+#pragma unroll
+  for (int C = 0; C < 8; ++C)
+    T.E[C] = Cx.Child(C, ETab);
+  T.Ex = Cx.Ex;
 }
 
 /* one encoder step (the lanes with the child): the words of the step in lane order, written backwards from WP */
@@ -1054,19 +1073,29 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
     Prev(Dd, Rd);
     bool HasD;
     const uint64_t RcD = Load(Dd, Rd, HasD); // three rounds ahead
-    Re7Tab(RcC, HasC, ETab, KBase, Tc);      // two rounds ahead
+    re7_ctx Cx; // (the keys of the round two ahead)
+    Cx.Init(RcC, HasC);
     const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ta.Ex);
     if (__all_sync(0xFFFFFFFFu, Ta.Ex == 0xFFu))
-    { // (every lane: 8 children)
+    { // (every lane: 8 children; step 7 - k beside key k: the two dependency chains interleave)
 #pragma unroll
-      for (int C = 7; C >= 0; --C)
-        Re7Step(true, Ta.E[C], X, WB, Wi, LtM);
+      for (int K = 0; K < 8; ++K)
+      {
+        Re7Step(true, Ta.E[7 - K], X, WB, Wi, LtM);
+        Tc.E[K] = Cx.Child(K, ETab);
+      }
     }
     else
+    {
+#pragma unroll
+      for (int C = 0; C < 8; ++C)
+        Tc.E[C] = Cx.Child(C, ETab);
 #pragma unroll
       for (int C = 7; C >= 0; --C)
         if ((AllEx >> C) & 1u)
           Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, WB, Wi, LtM);
+    }
+    Tc.Ex = Cx.Ex;
     Da = Db;
     Db = Dc;
     Dc = Dd;
