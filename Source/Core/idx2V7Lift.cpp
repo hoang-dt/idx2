@@ -602,9 +602,10 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
 
 template <typename Real> void
 Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, const void* Src,
-           bool SrcF64, double Center, double AddC)
+           bool SrcF64, double Center, double AddC, int ChunkLanes)
 {
-  static const int Chunk = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 1024;
+  static const int ChunkEnv = getenv("IDX2V7_SEPLANES") ? std::max(8, atoi(getenv("IDX2V7_SEPLANES"))) : 1024;
+  const int Chunk = ChunkLanes > 0 ? ChunkLanes : ChunkEnv;
   static const int SepPf = getenv("IDX2V7_SEPPF") ? atoi(getenv("IDX2V7_SEPPF")) : 0; // (prefetch the next chunk)
   static const int SepMinPipe = getenv("IDX2V7_SEPPIPE") ? atoi(getenv("IDX2V7_SEPPIPE")) : 1 << 30; // (the chunk is in L2)
   int Nk[32], NP = 0;
@@ -713,7 +714,7 @@ template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, i
                                const low_pass<double>*);
 template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
 template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
-template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double);
-template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double);
+template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
+template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 
 } // namespace idx2v7

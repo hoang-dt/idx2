@@ -41,6 +41,6 @@ read and one write of the array). Forward: the input read from Src (same layout,
 minus Center when Src is not null. Inverse: AddC (when not 0) added to the final values. */
 template <typename Real>
 void Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1,
-                const void* Src, bool SrcF64, double Center, double AddC);
+                const void* Src, bool SrcF64, double Center, double AddC, int ChunkLanes = 0);
 
 } // namespace idx2v7

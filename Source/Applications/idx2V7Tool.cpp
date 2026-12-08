@@ -138,6 +138,101 @@ LiftBench(int NX, int NY, int NZ, int Reps, int NT)
 int
 main(int Argc, char** Argv)
 {
+  if (Argc >= 5 && !strcmp(Argv[1], "comm"))
+  { // comm nx ny nz [passes]: forward XY then separable Z vs separable Z then XY (max abs difference)
+    const int NX = atoi(Argv[2]), NY = atoi(Argv[3]), NZ = atoi(Argv[4]), NP = Argc > 5 ? atoi(Argv[5]) : 4;
+    const int64_t NV = int64_t(NX) * NY * NZ, PS = int64_t(NX) * NY;
+    std::vector<float> A(static_cast<size_t>(NV)), B(static_cast<size_t>(NV));
+    uint32_t R = 7;
+    for (int64_t I = 0; I < NV; ++I)
+    {
+      R = R * 1664525u + 1013904223u;
+      A[size_t(I)] = float(double(R >> 8) / 16777216.0 * 2.0 - 1.0);
+    }
+    B = A;
+    for (int Z = 0; Z < NZ; ++Z)
+      idx2v7::Lift97XY<float>(true, A.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+    idx2v7::Lift97ZSep<float>(true, A.data(), NZ, PS, NP, 0, PS, nullptr, false, 0, 0);
+    idx2v7::Lift97ZSep<float>(true, B.data(), NZ, PS, NP, 0, PS, nullptr, false, 0, 0);
+    for (int Z = 0; Z < NZ; ++Z)
+      idx2v7::Lift97XY<float>(true, B.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+    double Me = 0, Mx = 0;
+    for (int64_t I = 0; I < NV; ++I)
+    {
+      Me = std::max(Me, std::fabs(double(A[size_t(I)]) - double(B[size_t(I)])));
+      Mx = std::max(Mx, std::fabs(double(A[size_t(I)])));
+    }
+    printf("comm %dx%dx%d passes %d: max |XY.Z - Z.XY| %.3g (max |value| %.3g)\n", NX, NY, NZ, NP, Me, Mx);
+    /* the inverse: per-level style (Z inverse then XY inverse) on A must give the input back */
+    idx2v7::Lift97ZSep<float>(false, A.data(), NZ, PS, NP, 0, PS, nullptr, false, 0, 0);
+    for (int Z = 0; Z < NZ; ++Z)
+      idx2v7::Lift97XY<float>(false, A.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+    uint32_t R2 = 7;
+    double Me2 = 0;
+    for (int64_t I = 0; I < NV; ++I)
+    {
+      R2 = R2 * 1664525u + 1013904223u;
+      Me2 = std::max(Me2, std::fabs(double(A[size_t(I)]) - double(float(double(R2 >> 8) / 16777216.0 * 2.0 - 1.0))));
+    }
+    printf("inverse Z then XY: max error %.3g\n", Me2);
+    /* two levels: forward Z (whole), XY level 0, low pass (even x, y) -> level 1 array, XY level 1; inverse (a) old:
+    XY1, insert, XY0, Z; (b) per level: Z of level 1, XY1, Z of level 0's array, insert, XY0 */
+    {
+      const int NX1 = (NX + 1) / 2, NY1 = (NY + 1) / 2;
+      const int64_t PS1 = int64_t(NX1) * NY1, NV1 = PS1 * NZ;
+      std::vector<float> V(static_cast<size_t>(NV)), L0(static_cast<size_t>(NV)), L1(static_cast<size_t>(NV1));
+      uint32_t R3 = 11;
+      for (int64_t I = 0; I < NV; ++I)
+      {
+        R3 = R3 * 1664525u + 1013904223u;
+        V[size_t(I)] = float(double(R3 >> 8) / 16777216.0 * 2.0 - 1.0);
+      }
+      L0 = V;
+      idx2v7::Lift97ZSep<float>(true, L0.data(), NZ, PS, NP, 0, PS, nullptr, false, 0, 0);
+      for (int Z = 0; Z < NZ; ++Z)
+        idx2v7::Lift97XY<float>(true, L0.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+      for (int Z = 0; Z < NZ; ++Z)
+        for (int Y = 0; Y < NY1; ++Y)
+          for (int X = 0; X < NX1; ++X)
+            L1[size_t((int64_t(Z) * NY1 + Y) * NX1 + X)] = L0[size_t(int64_t(Z) * PS + int64_t(2 * Y) * NX + 2 * X)];
+      for (int Z = 0; Z < NZ; ++Z)
+        idx2v7::Lift97XY<float>(true, L1.data(), NX1, NY1, NX1, PS1, Z, Z + 1, nullptr, false, 0, 0);
+      auto Insert = [&](std::vector<float>& D0, const std::vector<float>& D1) {
+        for (int Z = 0; Z < NZ; ++Z)
+          for (int Y = 0; Y < NY1; ++Y)
+            for (int X = 0; X < NX1; ++X)
+              D0[size_t(int64_t(Z) * PS + int64_t(2 * Y) * NX + 2 * X)] = D1[size_t((int64_t(Z) * NY1 + Y) * NX1 + X)];
+      };
+      auto Err = [&](const std::vector<float>& O) {
+        double E = 0;
+        for (int64_t I = 0; I < NV; ++I)
+          E = std::max(E, std::fabs(double(O[size_t(I)]) - double(V[size_t(I)])));
+        return E;
+      };
+      { // (a)
+        std::vector<float> A0 = L0, A1 = L1;
+        for (int Z = 0; Z < NZ; ++Z)
+          idx2v7::Lift97XY<float>(false, A1.data(), NX1, NY1, NX1, PS1, Z, Z + 1, nullptr, false, 0, 0);
+        Insert(A0, A1);
+        for (int Z = 0; Z < NZ; ++Z)
+          idx2v7::Lift97XY<float>(false, A0.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+        idx2v7::Lift97ZSep<float>(false, A0.data(), NZ, PS, NP, 0, PS, nullptr, false, 0, 0);
+        printf("2 levels (a) XY1 insert XY0 Z: max error %.3g\n", Err(A0));
+      }
+      { // (b)
+        std::vector<float> A0 = L0, A1 = L1;
+        idx2v7::Lift97ZSep<float>(false, A1.data(), NZ, PS1, NP, 0, PS1, nullptr, false, 0, 0);
+        for (int Z = 0; Z < NZ; ++Z)
+          idx2v7::Lift97XY<float>(false, A1.data(), NX1, NY1, NX1, PS1, Z, Z + 1, nullptr, false, 0, 0);
+        idx2v7::Lift97ZSep<float>(false, A0.data(), NZ, PS, NP, 0, PS, nullptr, false, 0, 0);
+        Insert(A0, A1);
+        for (int Z = 0; Z < NZ; ++Z)
+          idx2v7::Lift97XY<float>(false, A0.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
+        printf("2 levels (b) per-level Z: max error %.3g\n", Err(A0));
+      }
+    }
+    return 0;
+  }
   if (Argc >= 6 && !strcmp(Argv[1], "lift"))
   {
     const int NX = atoi(Argv[2]), NY = atoi(Argv[3]), NZ = atoi(Argv[4]);
