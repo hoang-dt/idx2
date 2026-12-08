@@ -7351,7 +7351,7 @@ struct codec_impl
     static const int SmMax = getenv("IDX2GPU_V6SM") ? atoi(getenv("IDX2GPU_V6SM")) : 99 * 1024;
     size_t NLutE = 0;
     {
-      const long Fixed = long(TS + V6Pad16(size_t(NC) * 4) + V6Pad16((NCumE + 8 + 1) / 2 * 4)) + 64;
+      const long Fixed = long(V6Pad16(TS) + 16 * Ring7 * 2 + V6Pad16(size_t(NC) * 4) + V6Pad16((NCumE + 8 + 1) / 2 * 4)) + 64;
       const long Budget = std::min(long(SmMax) - Fixed, 65535L);
       auto LbOf = [&](int Cx, int Ext) {
         int B = 0;
@@ -7399,10 +7399,21 @@ struct codec_impl
     DecTabs7.LutN = int((NLutE + 3) / 4 * 4);
     DecTabs7.NCtx = NC;
     DecTabs7.LB = nullptr;
+    static int NSM = 0;
+    if (!NSM)
+    {
+      int Dev = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
+      NSM = std::max(NSM, 1);
+    }
+    static const int WPBEnv = getenv("IDX2GPU_BFS_WPB") ? atoi(getenv("IDX2GPU_BFS_WPB")) : 0;
+    const int WPB = std::min(16, WPBEnv ? WPBEnv : std::max(4, (NW + NSM - 1) / NSM));
     const size_t SmTab = V6Pad16(size_t(NC) * 4) + V6Pad16(size_t((DecTabs7.CumN + 1) / 2) * 4) +
                          V6Pad16(size_t((DecTabs7.LutN + 3) / 4) * 4);
-    DecTabs7.InShared = SmTab + TS <= size_t(SmMax) ? 1 : 0;
-    SmBfs7 = int((DecTabs7.InShared ? SmTab : 0) + TS);
+    const size_t SmFix = V6Pad16(TS) + size_t(WPB) * Ring7 * 2;
+    DecTabs7.InShared = SmTab + SmFix <= size_t(SmMax) ? 1 : 0;
+    SmBfs7 = int((DecTabs7.InShared ? SmTab : 0) + SmFix);
     if (getenv("IDX2GPU_V6DBG"))
       fprintf(stderr, "v7 decoder: %d warps, %u contexts, cum %d lut %d -> %zu bytes, shared %d (%d bytes)\n", NW,
               Mc7.NUsed, DecTabs7.CumN, DecTabs7.LutN, SmTab, DecTabs7.InShared, SmBfs7);
@@ -7441,20 +7452,34 @@ struct codec_impl
     B7.UBits = DTot;
     B7.UnitOff = DUnitOff;
     B7.Error = DError;
-    static int NSM = 0;
-    if (!NSM)
+    static const char* StatF = getenv("IDX2GPU_V7STAT");
+    unsigned long long* DStat = nullptr;
+    if (StatF)
     {
-      int Dev = 0;
-      cudaGetDevice(&Dev);
-      cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
-      NSM = std::max(NSM, 1);
+      CK(cudaMalloc(&DStat, size_t(NW) * 64));
+      CK(cudaMemsetAsync(DStat, 0, size_t(NW) * 64, S));
+      B7.Dbg = DStat;
     }
-    static const int WPBEnv = getenv("IDX2GPU_BFS_WPB") ? atoi(getenv("IDX2GPU_BFS_WPB")) : 0;
-    const int WPB = WPBEnv ? WPBEnv : std::min(32, std::max(4, (NW + NSM - 1) / NSM));
-    auto* KB = DecTabs7.InShared ? KBfs7<true> : KBfs7<false>;
+    auto* KB = DStat ? (DecTabs7.InShared ? KBfs7<true, true> : KBfs7<false, true>)
+                     : (DecTabs7.InShared ? KBfs7<true, false> : KBfs7<false, false>);
     CK(cudaFuncSetAttribute(KB, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs7));
     KB<<<unsigned((NW + WPB - 1) / WPB), 32 * WPB, SmBfs7, S>>>(B7, DecTabs7);
     CK(cudaGetLastError());
+    if (DStat)
+    { /* debug: per warp rounds, steps, active lane steps, searches, clocks, units, frames */
+      std::vector<unsigned long long> H(size_t(NW) * 8);
+      CK(cudaMemcpyAsync(H.data(), DStat, H.size() * 8, cudaMemcpyDeviceToHost, S));
+      CK(cudaStreamSynchronize(S));
+      cudaFree(DStat);
+      if (FILE* Fo = fopen(StatF, "w"))
+      {
+        fprintf(Fo, "warp,rounds,steps,act,search,clk,units,frames\n");
+        for (int W = 0; W < NW; ++W)
+          fprintf(Fo, "%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", W, H[W * 8], H[W * 8 + 1], H[W * 8 + 2], H[W * 8 + 3],
+                  H[W * 8 + 4], H[W * 8 + 5], H[W * 8 + 6]);
+        fclose(Fo);
+      }
+    }
     if (Check)
     {
       int E = 0;

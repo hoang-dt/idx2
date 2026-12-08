@@ -27,9 +27,32 @@ struct bfs7_args
   uint32_t* UBits;        // by plan unit: its tail bits
   uint64_t* UnitOff;      // by plan unit: warp << 32 | its first bit in the warp's tails
   int* Error;
+  unsigned long long* Dbg; // (IDX2GPU_V7STAT) per warp: rounds, steps, active lane steps, searches, clocks, units, frames
 };
 
-template <bool Sh> __global__ void __launch_bounds__(1024)
+/* cp.async (sm_80+): 4 bytes global -> shared (Bytes 0: zero fill), groups */
+__device__ __forceinline__ void
+CpAsync4(uint32_t SmAddr, const void* G, int Bytes)
+{
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(SmAddr), "l"(G), "r"(Bytes) : "memory");
+}
+__device__ __forceinline__ void
+CpCommit()
+{
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+template <int N> __device__ __forceinline__ void
+CpWait()
+{
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+
+constexpr int Ring7 = 256; // a warp's ring of 16-bit words in shared memory: 4 chunks of 64, filled by cp.async
+
+/* one CUDA warp per v7 warp. A round = 32 frames of a depth (lane l: frame 32 r + l); its steps are the children c
+present in any lane (ascending), each decoding one symbol in every lane whose frame has child c (renormalizations in
+lane order). The words come from a ring in shared memory, 3 chunks ahead. Dbg: per-warp statistics (B.Dbg). */
+template <bool Sh, bool Dbg> __global__ void __launch_bounds__(512)
 KBfs7(bfs7_args B, v6_dec_tabs Tb)
 {
   extern __shared__ uint32_t SmW7[];
@@ -58,6 +81,8 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   tree_desc* Trees = (tree_desc*)Sp;
   for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
     ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
+  Sp += V6Pad16(size_t(B.NTrees) * sizeof(tree_desc));
+  uint16_t* Rg = (uint16_t*)Sp + (threadIdx.x >> 5) * Ring7;
   __syncthreads();
   const int Lane = threadIdx.x & 31;
   const unsigned LtM = (1u << Lane) - 1u;
@@ -65,11 +90,13 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   if (Wp >= B.NW)
     return;
   const int U0 = B.WarpU[Wp], U1 = B.WarpU[Wp + 1];
+  const long long Clk0 = Dbg ? clock64() : 0;
+  unsigned long long NRounds = 0, NSteps = 0, NAct = 0, NSearch = 0, NFrames = 0;
   uint64_t* FA = B.Front + int64_t(U0) * B.MaxFr;
   uint64_t* FB = B.Front + int64_t(B.NU) * B.MaxFr + int64_t(U0) * B.MaxFr;
-  uint32_t X = 0, W0 = 0, W1 = 0, W2 = 0;
-  int Ptr = 0, WB = 0, NWd = 0;
-  const uint16_t* Wd16 = nullptr;
+  uint32_t X = 0;
+  const uint32_t* Wd32 = nullptr;
+  int NWd32 = 0;
   {
     const uint8_t* Sg = B.Region + B.SegOff[Wp];
     const int Lb = 17 + ((Sg[Lane >> 1] >> (4 * (Lane & 1))) & 15);
@@ -77,57 +104,23 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
     const int SbO = WarpExcl(Lb - 1, &SbT);
     X = (1u << (Lb - 1)) | GetRun((const uint32_t*)(Sg + 16), uint64_t(SbO), Lb - 1);
     const int Hb = 16 + (SbT + 31) / 32 * 4;
-    Wd16 = (const uint16_t*)(Sg + Hb);
-    NWd = int((B.SegOff[Wp + 1] - B.SegOff[Wp] - Hb) / 2);
-    W0 = Lane < NWd ? Wd16[Lane] : 0u;
-    W1 = 32 + Lane < NWd ? Wd16[32 + Lane] : 0u;
-    W2 = 64 + Lane < NWd ? Wd16[64 + Lane] : 0u;
+    Wd32 = (const uint32_t*)(Sg + Hb);
+    NWd32 = int((B.SegOff[Wp + 1] - B.SegOff[Wp] - Hb) / 4);
   }
-  /* one warp step in two parts (as KBfsD): the active lanes decode a symbol of the table O, then the renormalization
-  (the words in lane order) */
-  auto Dec = [&](bool Act, uint32_t O) -> uint32_t {
-    uint32_t S = 0;
-    if (Act)
-    {
-      const uint32_t Slot = X & ((1u << RansQ) - 1u);
-      const uint16_t* Cc = Cm + (O & 0xFFFFu);
-      S = Lut[((O >> 13) & 0xFFF8u) + (Slot >> (RansQ - 1 - int(O >> 29)))];
-      const uint32_t C0 = Cc[S], C1 = Cc[S + 1], C2 = Cc[S + 2], C3 = Cc[S + 3];
-      const bool G1 = C1 <= Slot, G2 = G1 && C2 <= Slot, G3 = G2 && C3 <= Slot;
-      const uint32_t N = uint32_t(G1) + uint32_t(G2) + uint32_t(G3);
-      S += N;
-      uint32_t Ca = N == 0 ? C0 : N == 1 ? C1 : N == 2 ? C2 : C3;
-      uint32_t Cb = N == 0 ? C1 : N == 1 ? C2 : C3;
-      if (N == 3)
-      {
-        Cb = Cc[S + 1];
-        while (Cb <= Slot)
-        {
-          ++S;
-          Ca = Cb;
-          Cb = Cc[S + 1];
-        }
-      }
-      X = (Cb - Ca) * (X >> RansQ) + Slot - Ca;
-    }
-    return S;
+  /* the word ring: chunk K (32 x 4 bytes) in slot K & 3 */
+  const uint32_t RgS = uint32_t(__cvta_generic_to_shared(Rg));
+  auto Fetch = [&](int K) {
+    const int I = K * 32 + Lane;
+    CpAsync4(RgS + uint32_t(((K & 3) * 64 + 2 * Lane) * 2), Wd32 + (I < NWd32 ? I : 0), I < NWd32 ? 4 : 0);
+    CpCommit();
   };
-  auto Ren = [&](bool Act) {
-    const bool Need = Act && X < uint32_t(RansL);
-    const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Need);
-    const int Idx = Ptr - WB + __popc(Bm & LtM);
-    const uint32_t V0 = __shfl_sync(0xFFFFFFFFu, W0, Idx & 31), V1 = __shfl_sync(0xFFFFFFFFu, W1, Idx & 31);
-    if (Need)
-      X = (X << 16) | (Idx < 32 ? V0 : V1);
-    Ptr += __popc(Bm);
-    if (Ptr - WB >= 32)
-    {
-      W0 = W1;
-      W1 = W2;
-      W2 = WB + 96 + Lane < NWd ? Wd16[WB + 96 + Lane] : 0u;
-      WB += 32;
-    }
-  };
+  Fetch(0);
+  Fetch(1);
+  Fetch(2);
+  Fetch(3);
+  CpWait<2>();
+  __syncwarp();
+  int Ptr = 0, Chunk = 0;
   /* the roots (full units first when FullFirst); the unit tail bits start at 0 (a single coefficient: its E bits) */
   int NF = 0;
   for (int Pass = 0; Pass < (B.FullFirst ? 2 : 1); ++Pass)
@@ -168,18 +161,22 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
       const uinfo Ui = Un;
       if (I + 32 < NF)
         Fn = FA[I + 32];
+      if (Dbg)
+      {
+        ++NRounds;
+        NFrames += uint64_t(min(32, NF - R));
+      }
       const int P = int(F >> 32), Node = int((F >> 8) & 0xFFFFFu), Ps = int(F & 0xFF);
-      int Nc = 0, H = 0;
-      uint32_t Ex = 0, Cb = 0;
-      bool Leaf = false;
+      int Nc = 0, H = 0, Leaf = 0;
+      uint32_t Ex = 0, CtxB = 0;
       int8_t* Pk = nullptr;
       if (Has)
       {
         const tree_desc& T = Trees[Ui.Tree];
         H = T.Height;
         Nc = T.NChildren[D];
-        Leaf = D + 1 == H;
-        Cb = uint32_t(idx2v7::CtxOf(min(H - D - 1, 3), idx2v7::PsClass(Ps), 0));
+        Leaf = D + 1 == H ? 1 : 0;
+        CtxB = uint32_t(idx2v7::CtxOf(min(H - D - 1, 3), idx2v7::PsClass(Ps), 0));
         Pk = B.V + Ui.NodeOff + T.VBase[D + 1] + Node * Nc;
         Ex = (1u << Nc) - 1u;
         if (!(Ui.Sb >> 30))
@@ -197,46 +194,89 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
       }
       if (I + 32 < NF)
         Un = B.UI[int(Fn >> 32)];
+      /* the context of the next child: CtxB + previous-sibling state x 4 + count state (0, or 1 when it is the last
+      existing child; 2: one sibling at Ps so far; 3: more) */
+      const uint32_t Hi = Ex ? 31u - __clz(Ex) : 0u;
+      const uint32_t Ex2 = Ex & ~(1u << Hi);
+      const int SL = Ex2 ? int(31u - __clz(Ex2)) : -1; // (the next existing child after SL is the last one)
+      uint32_t Ctx = CtxB + ((Ex & (Ex - 1u)) == 0 ? 1u : 0u);
       uint32_t KLo = 0xFFFFFFFFu, KHi = 0xFFFFFFFFu; // the children's bytes (0xFF: insignificant or absent)
-      uint32_t St = (Ex & (Ex - 1u)) == 0 ? 1u : 0u;  // (no previous sibling; the first existing child the only one)
       uint32_t Cn = 0, TBits = 0;
-      const int NcW = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(32 - __clz(Ex))));
-      for (int C = 0; C < NcW; ++C)
-      {
+      const uint32_t LeafM = Leaf ? 0xFFFFFFFFu : 0u;
+      const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ex);
+      for (uint32_t M = AllEx; M; M &= M - 1u)
+      { /* straight-line for every lane (the inactive ones keep their state) */
+        const int C = __ffs(M) - 1;
         const bool Act = (Ex >> C) & 1u;
-        if (!__any_sync(0xFFFFFFFFu, Act))
-          continue;
-        const uint32_t Sy = Dec(Act, Off[Cb + St]);
-        Ren(Act);
-        if (Act)
+        if (Dbg)
         {
-          const int Sv = Leaf ? int(Sy >> 1) : int(Sy);
-          const int Pc = Ps - Sv;
-          Bad |= uint32_t(Sv > Ps + 1);
-          uint32_t Bv;
-          if (Leaf)
-          {
-            Bv = Pc < 0 ? 0xFFu : (uint32_t(Pc) | (Pc >= 1 ? 0x40u | ((Sy & 1u) << 5) : 0u));
-            TBits += Pc < 0 ? 0u : uint32_t(max(Pc, 1));
-          }
-          else
-            Bv = uint32_t(uint8_t(int8_t(max(Pc, -1))));
-          const uint32_t Sh8 = 8u * uint32_t(C & 3), Mb = ~(0xFFu << Sh8), Vb = Bv << Sh8;
-          if (C < 4)
-            KLo = (KLo & Mb) | Vb;
-          else
-            KHi = (KHi & Mb) | Vb;
-          Cn = min(2u, Cn + uint32_t(Sv == 0));
-          const uint32_t Rem = Ex >> (C + 1);
-          const uint32_t Last = (Rem && !(Rem & (Rem - 1u))) ? 1u : 0u;
-          const uint32_t Pv = Pc < 0 ? 5u : 1u + uint32_t(min(Sv, 3));
-          St = Pv * 4u + (Cn ? Cn + 1u : Last);
+          ++NSteps;
+          NAct += __popc(__ballot_sync(0xFFFFFFFFu, Act));
         }
+        /* the symbol: the LUT's guess and the 3 boundaries after it (a boundary counts only after the ones before it:
+        the loads past a table's end read the next table), further only rarely */
+        const uint32_t O = Off[Ctx];
+        const uint32_t Slot = X & ((1u << RansQ) - 1u);
+        uint32_t Sy = Lut[((O >> 13) & 0xFFF8u) + (Slot >> (RansQ - 1 - int(O >> 29)))];
+        const uint16_t* Cc = Cm + (O & 0xFFFFu) + Sy;
+        const uint32_t C0 = Cc[0], C1 = Cc[1], C2 = Cc[2], C3 = Cc[3];
+        const bool G1 = C1 <= Slot, G2 = G1 & (C2 <= Slot), G3 = G2 & (C3 <= Slot);
+        Sy += uint32_t(G1) + uint32_t(G2) + uint32_t(G3);
+        uint32_t Ca = G2 ? (G3 ? C3 : C2) : (G1 ? C1 : C0);
+        uint32_t Cz = G2 ? C3 : (G1 ? C2 : C1);
+        if (G3 && Act)
+        {
+          const uint16_t* Ct = Cm + (O & 0xFFFFu);
+          Cz = Ct[Sy + 1];
+          while (Cz <= Slot)
+          {
+            ++Sy;
+            Ca = Cz;
+            Cz = Ct[Sy + 1];
+            if (Dbg)
+              ++NSearch;
+          }
+        }
+        const uint32_t Xn = (Cz - Ca) * (X >> RansQ) + Slot - Ca;
+        X = Act ? Xn : X;
+        /* the renormalization: the lanes that need a word take the next ones in lane order */
+        const bool Need = Act && X < uint32_t(RansL);
+        const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Need);
+        const uint32_t Wv = Rg[(Ptr + __popc(Bm & LtM)) & (Ring7 - 1)];
+        X = Need ? (X << 16) | Wv : X;
+        Ptr += __popc(Bm);
+        if ((Ptr >> 6) != Chunk) // (warp-uniform) the chunk before is consumed: its slot takes chunk + 4
+        {
+          __syncwarp();
+          Fetch(Chunk + 4);
+          ++Chunk;
+          CpWait<2>();
+          __syncwarp();
+        }
+        /* the effects: the child's byte, the context of the next child */
+        const int Sv = int(Sy >> Leaf);
+        const int Pc = Ps - Sv;
+        const uint32_t Rf = Pc > 0 ? (0x40u | ((Sy & 1u) << 5)) & LeafM : 0u;
+        const uint32_t Bv = Pc < 0 ? 0xFFu : (uint32_t(Pc) | Rf);
+        const uint32_t Pv = Pc < 0 ? 5u : 1u + uint32_t(min(Sv, 3));
+        const uint32_t Cq = min(2u, Cn + uint32_t(Sv == 0));
+        const uint32_t Ctn = CtxB + Pv * 4u + (Cq ? Cq + 1u : uint32_t(C == SL));
+        Ctx = Act ? Ctn : Ctx;
+        Cn = Act ? Cq : Cn;
+        TBits += (Act && Pc >= 0) ? uint32_t(max(Pc, 1)) & LeafM : 0u;
+        Bad |= uint32_t(Act && Sv > Ps + 1);
+        const uint32_t Sh8 = 8u * uint32_t(C & 3), Mk = Act ? 0xFFu << Sh8 : 0u;
+        if (C < 4)
+          KLo = (KLo & ~Mk) | ((Bv << Sh8) & Mk);
+        else
+          KHi = (KHi & ~Mk) | ((Bv << Sh8) & Mk);
       }
       if (Has)
       {
         if (Nc == 8)
           *(uint2*)Pk = make_uint2(KLo, KHi);
+        else if (Nc == 4)
+          *(uint32_t*)Pk = KLo;
         else
           for (int C = 0; C < Nc; ++C)
             Pk[C] = int8_t((C < 4 ? KLo >> (8 * C) : KHi >> (8 * (C - 4))) & 0xFFu);
@@ -250,14 +290,13 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
         if (Lf && Lane == __ffs(Gm) - 1 && Sum)
           atomicAdd(&B.UBits[P], Sum);
       }
-      /* the next depth's frames: the significant internal children */
-      uint32_t Push = 0;
-      if (Has && !Leaf)
-        for (int C = 0; C < Nc; ++C)
-        {
-          const uint32_t Pl = (C < 4 ? KLo >> (8 * C) : KHi >> (8 * (C - 4))) & 0xFFu;
-          Push |= uint32_t(Pl != 0xFFu) << C;
-        }
+      /* the next depth's frames: the significant internal children (bytes != 0xFF, 4 at a time) */
+      auto NotFF = [](uint32_t K) -> uint32_t {
+        const uint32_t T = ~K;
+        const uint32_t Nz = (((T & 0x7F7F7F7Fu) + 0x7F7F7F7Fu) | T) & 0x80808080u;
+        return (Nz * 0x00204081u) >> 28;
+      };
+      const uint32_t Push = (Has && !Leaf) ? (NotFF(KLo) | (NotFF(KHi) << 4)) & ((1u << Nc) - 1u) : 0u;
       int Tn;
       int O = NN + WarpExcl(__popc(Push), &Tn);
       for (uint32_t M = Push; M; M &= M - 1)
@@ -274,6 +313,7 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
     NF = NN;
     __syncwarp();
   }
+  CpWait<0>();
   PutRun(B.Carry, uint64_t(Wp * 32 + Lane) * 31, X & 0x7FFFFFFFu, 31);
   /* the units' first bits in the warp's tails (v7 order) */
   __threadfence();
@@ -295,9 +335,24 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
       B.UnitOff[P] = (uint64_t(uint32_t(Wp)) << 32) | uint64_t(Run + uint32_t(Ex));
     Run += uint32_t(Tot);
   }
-  Bad |= uint32_t(Ptr > NWd) | uint32_t(Run > 8 * B.TailB[Wp]);
+  Bad |= uint32_t(Ptr > 2 * NWd32) | uint32_t(Run > 8 * B.TailB[Wp]);
   if (__any_sync(0xFFFFFFFFu, Bad) && Lane == 0)
     atomicOr(B.Error, 1);
+  if (Dbg)
+  {
+    const unsigned long long Ns = __reduce_add_sync(0xFFFFFFFFu, unsigned(NSearch));
+    if (Lane == 0)
+    {
+      unsigned long long* Q = B.Dbg + int64_t(Wp) * 8;
+      Q[0] = NRounds;
+      Q[1] = NSteps;
+      Q[2] = NAct;
+      Q[3] = Ns;
+      Q[4] = (unsigned long long)(clock64() - Clk0);
+      Q[5] = (unsigned long long)(U1 - U0);
+      Q[6] = NFrames;
+    }
+  }
 }
 
 /* the exponents of a segment of 64 v7 units (the v6 table without the tail totals), to plan order */
