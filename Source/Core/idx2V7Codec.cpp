@@ -3600,6 +3600,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         if (Cols && ColBuf.size() < size_t(CPl) * size_t(LD[2]) + 16)
           ColBuf.resize(size_t(CPl) * size_t(LD[2]) + 16);
         float* CB = Cols ? ColBuf.data() : nullptr;
+        /* split column layout (separable Z in columns, 32 x 32 bricks, the column full in x and y): a plane of the column
+        buffer = per row pair 2j, 2j + 1: the even row's odd-x values (16), the odd row (32), at 48 j; then the even rows'
+        even-x values (the LL positions: zeros, replaced by the next level during the XY lifting) at 768 + 16 j: the
+        column's Z skips them (IDX2V7_SPLITCOL=0: off) */
+        static const bool SplitOff = getenv("IDX2V7_SPLITCOL") && atoi(getenv("IDX2V7_SPLITCOL")) == 0;
+        const bool SplitOK = Cols && !Cols3 && !SplitOff && Tx && Ty && BD[0] == 32 && BD[1] == 32;
         const uint8_t* EmL = EmptyM[size_t(Lev)].empty() || Cols3 || (Cols && !PerLevelZ) ? nullptr : EmptyM[size_t(Lev)].data();
         const std::array<int, 3>& NbL = NBv[size_t(Lev)];
         for (int Ub = 0; Ub < NWu; Ub += NSubL)
@@ -3618,6 +3624,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           }
           const int V0x = std::min(BD[0], LD[0] - Gb.O[0]), V0y = std::min(BD[1], LD[1] - Gb.O[1]),
                     V0z = std::min(BD[2], LD[2] - Gb.O[2]);
+          const bool Split = SplitOK && V0x == 32 && V0y == 32;
           /* (the brick's rows of the level array prefetched for writing before its values are computed: their reads for
           ownership overlap; from IDX2V7_DSTPF threads, 4: +5% at 16 threads, -2% at 1) */
           static const int DstPf = getenv("IDX2V7_DSTPF") ? atoi(getenv("IDX2V7_DSTPF")) : 4;
@@ -3756,7 +3763,17 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       B0 = Vals8(Lr, _mm256_mul_ps(Bq.W0, Fv), Bq.Pr, Tp, BiasV);
                       B1 = Vals8(Lr + 8, _mm256_mul_ps(Bq.W1, Fv), Bq.Pr, Tp, BiasV);
                     }
-                    float* Dst = DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
+                    if (Split && !Sy)
+                    { // (an even row of a split column: the odd-x values (B), the even-x ones (A) to the LL block)
+                      float* Pl = CB + (int64_t(Gb.O[2]) + Zb) * CPl;
+                      _mm256_storeu_ps(Pl + 48 * (Yb >> 1), B0);
+                      _mm256_storeu_ps(Pl + 48 * (Yb >> 1) + 8, B1);
+                      _mm256_storeu_ps(Pl + 768 + 16 * (Yb >> 1), A0);
+                      _mm256_storeu_ps(Pl + 768 + 16 * (Yb >> 1) + 8, A1);
+                      continue;
+                    }
+                    float* Dst = Split ? CB + (int64_t(Gb.O[2]) + Zb) * CPl + 48 * (Yb >> 1) + 16
+                                       : DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
                     const __m256 L0 = _mm256_unpacklo_ps(A0, B0), H0 = _mm256_unpackhi_ps(A0, B0);
                     const __m256 L1 = _mm256_unpacklo_ps(A1, B1), H1 = _mm256_unpackhi_ps(A1, B1);
                     if (ValNT)
@@ -3967,6 +3984,17 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 continue;
               }
               const float* Od = Blk + (1 | Sy | Sz) * BlkN + (int64_t(Zb) * SB1 + Yb) * SB0;
+              if (Split)
+              { // (split column: see above)
+                float* Pl = CB + (int64_t(Gb.O[2]) + Z) * CPl;
+                if (!(Y & 1))
+                {
+                  memcpy(Pl + 48 * (Y >> 1), Od, 64);
+                  memcpy(Pl + 768 + 16 * (Y >> 1), Ev, 64);
+                  continue;
+                }
+                Dst = Pl + 48 * (Y >> 1) + 16;
+              }
               int X = 0;
               if (NtStore && ((uintptr_t)Dst & 31) == 0)
                 for (; X + 16 <= V0x; X += 16)
@@ -4019,7 +4047,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             else
             {
               const uint64_t CyZ0 = CyP();
-              Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, CPl, nullptr, false, 0, 0, ColLanes);
+              Lift97ZSep<float>(false, CB, LD[2], CPl, D.SepPasses, 0, Split ? 768 : CPl, nullptr, false, 0, 0, ColLanes);
               const uint64_t CyZ1 = CyP();
               CyColZ += CyZ1 - CyZ0;
               /* (IDX2V7_COLNT=1: full 32-float rows at 32-byte aligned places by streaming stores, no read for ownership) */
@@ -4041,6 +4069,28 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 for (int Y = 0; Y < V0y; ++Y)
                 {
                   float* Dr = (float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0];
+                  if (Split)
+                  { // (split column: an even row interleaved from its LL block and odd-x values, an odd row as is)
+                    const float* Pl = CB + Z * CPl;
+                    if (Y & 1)
+                    {
+                      const float* Sr = Pl + 48 * (Y >> 1) + 16;
+                      for (int I = 0; I < 32; I += 8)
+                        _mm256_storeu_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                    }
+                    else
+                    {
+                      const float *Ev = Pl + 768 + 16 * (Y >> 1), *Od = Pl + 48 * (Y >> 1);
+                      for (int I = 0; I < 16; I += 8)
+                      {
+                        const __m256 E0 = _mm256_loadu_ps(Ev + I), O0 = _mm256_loadu_ps(Od + I);
+                        const __m256 Lo = _mm256_unpacklo_ps(E0, O0), Hi = _mm256_unpackhi_ps(E0, O0);
+                        _mm256_storeu_ps(Dr + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+                        _mm256_storeu_ps(Dr + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+                      }
+                    }
+                    continue;
+                  }
                   const float* Sr = CB + Z * CPl + Y * CRow;
                   if (ColNT && V0x == 32 && !((uintptr_t)Dr & 31))
                   {
