@@ -36,9 +36,31 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
   - [x] G4d. Low rates: K7Order per unit, KNEList7 (warps of empty units), K7Cand (32-ary searches), side-stream
         table, device decoding tables (host 184 -> 78 us; v6's host parse 145 us).
   - [~] G4e. KBfs7: deeper frame prefetch, one-wave launch (up to 32 warps per block): Scale 1e-4 810 -> 622 us.
-  - [~] G4g. KRansEnc7: entries two rounds ahead, 32-bit word index, branch-free entries, full-round path, closed
-        form key base: Nyx 1e-6 909 -> ~650 us (v6 KRansEncD ~600).
+  - [x] G4g. KRansEnc7: entries two rounds ahead, 32-bit word index, branch-free entries, full-round path, closed
+        form key base: Nyx 1e-6 909 -> ~650 us (v6 KRansEncD ~600); key records (16-byte records of keys).
   - [x] G4h. K7Ends instead of zeroing the payload (77 us at Scale 1e-6).
+  - [x] G4i. KRansEnc7 steps at low rates (1 warp per scheduler: time = instructions x ~4 clk): Robison division
+        (q = hi(x M + A) >> s, exact for all 32-bit x), zero entry at key 0x7FFF for absent children (no Act select),
+        coded-children mask in the key records' spare bits, a round's words stored after its steps (the stores had
+        sat on the states' chain: VOTE -> POPC -> address -> STG before the state update). Miranda 1e-2 slowest
+        warp 98.7K -> 61.8K clk (KRansEnc7 40 -> 26 us).
+  - [x] G4j. Prep chain: one CUB scan of (tail, cost) pairs (transform iterator + zip output) instead of K7Prep + 2
+        scans; K7Cand zeroes the carried words and records candidate tail prefixes + count (K7Warps 9.5 -> 5.1 us);
+        KMove7 part 1 on the side stream (EvCarry7); S's order / scan / records issued before the side stream's
+        table. Coding phase at Miranda 1e-2: 130 -> 120 us (v6 129).
+  - [x] G4k. KBfs7 table copy (offsets / cum / LUT to shared memory) by 16-byte cp.async: at low rates (4 warps per
+        block) the dependent 4-byte copy loop was a third of the stall samples. Miranda 1e-2 KBfs7 93.8 -> 76.3 us.
+        Full-frame fast path (8 unrolled steps): ~5%.
+  - [ ] G4l. KBfs7 per step (~680 clk at 1 warp / scheduler; chain Off -> LUT -> Cum -> ring ~215 clk; ~70
+        instructions per step).
+  - [ ] G4m. KRecon<Real, true> (raster tails): Miranda 1e-2 96.6 us vs v6 85.8.
+  - [x] G4n. KRecord7 at 1e-2: its time was the slowest unit (one warp, ~350-570 frames 32 at a time: Miranda 23 us
+        of 27; rstat.sh). Rejected first: 32 units per atomic (one warp got runs of dense units: 383 us), a block-wide
+        pass for big units (barriers: slower), a list of the non-empty units (list order: +10-30% at 1e-4; the
+        atomics were not the cost). Kept: on sparse data the big units as 64-node chunks of a depth (each chunk's
+        first record by ballots over the nodes before it), chunks first, the other units in plan order: Miranda
+        27.6 -> 21.6, Nyx 45.3 -> 33.9, Scale 54.7 -> 47.6, Hurricane 40.3 -> 28.3 us; 1e-4 / 1e-6 +0..2.3%.
+  - [ ] G4o. K7Order + GS7 scan (13 us on S at 1e-2); K7Model1 (FP64 log2, 7 us); K7Tail (7.5 us).
   - [ ] G4f. KRecon / transforms: shared with v6 (no gap).
 - [x] G5. Sizes: 7200 lane steps per warp: 1e-2 +1.0..1.8% vs v6 (3600: up to +6.4%).
 
@@ -60,8 +82,22 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
   A/B enc 0.998, dec 1.028.
 - KBfs7 one-wave launch: A/B enc 1.003, dec 1.031 (Scale 1e-6 dec swings 0.96-1.11 between runs: noise; the
   shared kernels differ up to 8% between runs).
+- Key records (3a0ad44): Miranda 5-round A/B enc 0.974 / 1.001 / 1.000 (1e-2 / 1e-4 / 1e-6).
+- Smaller warps (IDX2GPU_V7WCOST=3600 / 5000) speed 1e-2 up but sizes +2.4..6.4% / +1.7..3.4% vs v6: rejected (7200
+  stays: +1.0..1.8%). At 1e-2 Miranda has 104 warps (v6 202): each warp's chain is the time.
+- Per-warp encoder statistics (estat.sh, IDX2GPU_V7ESTAT): a full round 2366 clk for ~470 instructions: issue
+  bound at 1 warp per scheduler. ncu with default cache flush / clock lock showed long_sb (misleading: hotn.sh).
+- G4i + G4j (2edd14c): streams byte-identical (same.sh); full A/B (5 rounds): enc 1.022 geomean (min 1.003 Miranda
+  1e-2), dec 1.032 (min 1.005 Miranda 1e-2).
+- G4k (98b75f2): KBfs7 76.3 us at Miranda 1e-2 (v6 KBfsD 91.8). Full A/B (5 rounds): enc 1.024 geomean (min 1.006
+  Miranda 1e-2), dec 1.042 (min 1.012 Scale 1e-4).
+- Debug code in a hot kernel (a runtime `if (Dbg)` branch, a NoHist flag) cost KRecord7 2-5% (registers 62 -> 64):
+  statistics as a template instance only.
+- G4n (86da21c). GPU spans (span.sh, nsys, median of 10) at Miranda 1e-2: encode v6 1160 / v7 1138 us; the bench's
+  wall-clock minimum of 3 reps hides ~0.5% changes (v7 vs v7 A/B: ab77.sh).
 
 ## Summary (kept up to date)
 GPU v7 encoder and decoder work (all 12 cases, CPU <-> GPU cross-decoding, PSNR equal to the CPU codec's). Speed
-vs GPU v6 (3 rounds): encode geomean 1.003 (min ~0.98: Nyx / Scale 1e-6), decode 1.031. Sizes vs GPU v6:
-+0.2..1.8%. Remaining: KRansEnc7 at high rates (~650 vs 600 us at Nyx 1e-6), the encoder's prep chain at low rates.
+vs GPU v6 (5 rounds, 2edd14c): encode geomean 1.022 (min 1.003 Miranda 1e-2), decode 1.032 (min 1.005 Miranda
+1e-2); every case >= 1. Sizes vs GPU v6: +0.2..1.8%. Since then: KBfs7 table copy (Miranda 1e-2 decode -17 us).
+Remaining ideas: KBfs7 per-step cost, KRecon raster tails, KRecord7 / K7Order at low rates.

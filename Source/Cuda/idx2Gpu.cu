@@ -7550,7 +7550,7 @@ struct codec_impl
     K7Cand<<<unsigned((NWm + 7) / 8), 256, 0, S>>>(DCostPre7, DLvStart7, DLvCut7, NLv7, DCuts7, NCuts7, NU, MaxW7,
                                                    uint64_t(std::max(MinCostEnv, 1)), NWm, DCand7, DHist7, DRecCtr,
                                                    DTSegLen7 + NSeg, DTailPre7, DCandT7, DNC7, (uint32_t*)DRaw, NWm * 31 + 16,
-                                                   DBigCnt7);
+                                                   DBigCnt7, (uint32_t*)DMBits7, MCapW7);
     const uint64_t PayOff0 = (sizeof(stream_header) + 15) / 16 * 16;
     K7Warps<<<1, 1024, size_t(NWm + 1) * 8, S>>>(DTailPre7, DCand7, DCandT7, DNC7, NWm, NU, DWarpU7, DTBw7, DPayOff7, DLay7,
                                                  PayOff0);
@@ -7682,7 +7682,8 @@ struct codec_impl
     if (Side)
       CK(cudaStreamWaitEvent(S, EvMove, 0)); // (the table, the stored tails)
     K7Tail<<<1, 1024, 0, S>>>(DNWords7, DSWords7, DWarpU7, DTBw7, DLay7, DMBits7, DMBytes7, DOut, OutCap, DSegOff7, Hd, Tl);
-    KGather7<<<unsigned(NWm), 128, 0, S>>>(DStates7, DNWords7, DSWords7, DSegOff7, DWarpU7, DCostPre7, DWords7, DLay7, DOut);
+    KGather7<<<unsigned(NWm), 128, 0, S>>>(DStates7, DNWords7, DSWords7, DSegOff7, DWarpU7, DCostPre7, DWords7, DLay7, DOut,
+                                           DMBits7);
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(S));
     if (Tl[4])

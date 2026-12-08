@@ -17,17 +17,23 @@ Format = the CPU codec's (Source/Core/idx2V7Codec.cpp; shared pieces in idx2V7Fo
   `g7/abenv.sh VAR=V,... rounds fields tols` (extra env for v7). Marie is noisy: identical kernels vary up to 8%
   between runs; use >= 3 rounds, 5 for final numbers.
 - Profiles: `g7/gk7.sh <f> <tol> [V7] [bin]` (kernel sums; the decode part holds 2 decodes), `g7/tl7.sh <f> <tol>
-  enc|dec` (timeline with gaps), `g7/tl6.sh` (same for v6 master), `g7/hotb.sh <kernel> <f> <tol>` (ncu stall samples
-  per source line), `g7/ncub.sh <kernel> <f> <tol>` (occupancy, stalls), `g7/wstatg.sh <f> <tol> [VAR=V]` (per-warp
-  KBfs7 steps / clocks of a GPU stream), `g7/res.sh <kernel>` (registers / stack), `g7/fn.sh` + `g7/sass.sh`.
+  enc|dec` (timeline with gaps), `g7/tl6.sh` (same for v6 master), `g7/hotbn.sh <kernel> <f> <tol>` (ncu stall samples
+  per source line, no cache flush / clock lock: use this one; hotb.sh flushes L2 and locks clocks, which inflates
+  long_sb), `python3 g7/sassx.py /tmp/idx2bench/ncu7/src.csv` after it (executed instructions per SASS opcode),
+  `g7/ncub.sh <kernel> <f> <tol>` (occupancy, stalls), `g7/wstatg.sh <f> <tol> [VAR=V]` (per-warp KBfs7 steps / clocks
+  of a GPU stream), `g7/estat.sh <f> <tol>` (per-warp KRansEnc7 rounds / steps / clocks + per-round phase split,
+  IDX2GPU_V7ESTAT), `g7/res.sh <kernel>` (registers / stack), `g7/fn.sh` + `g7/sass.sh <mangled> [out]`.
+- Speed-only encoder change: `g7/same.sh <old bin> <new bin>` (12 streams byte-identical). Save the old binary first:
+  `cp srcg7/build-gpucheck/Source/Cuda/idx2GpuBench g7/bin/idx2GpuBench.<tag>`.
 - csh on marie: no env prefixes or redirects inside the ssh string: use the wrapper scripts (one6.sh, tl7e.sh...).
 
 ## Pipeline
-Encoder (Compress7): KEncode5<Real, 2> (leaves in raster order per thread) -> K7Prep + scans -> K7Cand (a warp per
-candidate, 32-ary search) + K7Warps (warps at any unit by default, IDX2GPU_V7CUTS=1 bricks / 2 columns; 7200 lane
-steps per warp, IDX2GPU_V7WCOST; at most 16 x SMs, IDX2GPU_V7MAXW) -> side stream: table sizes, K7Lay1, zeroing,
-K7Ends, table codes, KMove7 part 2 | S: K7Order + GS7 scan -> KRecord7 (64-bit frame records, histogram) -> KMove7
-part 1 (carry words) -> K7Model1-3 (model on the device) -> KRansEnc7 -> K7Tail -> KGather7.
+Encoder (Compress7): KEncode5<Real, 2> (leaves in raster order per thread) -> one CUB scan of (tail bits, lane steps)
+pairs in v7 order -> K7Cand (a warp per candidate, 32-ary search; zeroes histogram / carry words) + K7Warps (warps
+at any unit by default, IDX2GPU_V7CUTS=1 bricks / 2 columns; 7200 lane steps per warp, IDX2GPU_V7WCOST; at most 16 x
+SMs, IDX2GPU_V7MAXW) -> side stream: KMove7 part 1 (carry words, EvCarry7), table sizes, K7Lay1, zeroing, K7Ends,
+table codes, KMove7 part 2 | S: K7Order + GS7 scan -> KRecord7 (16-byte key records up to 4M frames, else 8-byte
+symbol records; histogram) -> K7Model1-3 (model on the device) -> KRansEnc7 -> K7Tail -> KGather7.
 Stream: header | payload (224) | exponent table | model (directory + model bits) | symbols.
 Decoder (Decompress7): KTopTableDec + KSegTablesDec7 (+ non-empty flags) -> scan + KNEList7 -> host: directory +
 model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KClearLP -> KBfs7 -> KRecon<Real, true>.
@@ -45,3 +51,18 @@ model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KC
   global pointer with a 32-bit offset.
 - Python patch scripts through Git Bash heredocs turn "\\n" in C strings into newlines: write them with the Write
   tool and raw strings.
+- At 1e-2 there are ~100-160 warps for 568 schedulers: one warp per scheduler, no latency hiding; KRansEnc7 /
+  KBfs7 time = the slowest warp's instructions x ~4 clk. Count SASS per round/step and remove instructions; the
+  per-warp clocks (estat.sh / wstatg.sh) exclude the kernel's block prologue, compare with the timeline.
+- Blocks with few warps that copy tables to shared memory: issue 16-byte cp.async for everything, then one wait
+  (CpBlock16); a plain copy loop is one dependent global load per iteration (KBfs7 lost ~17 us at Miranda 1e-2).
+- Encoder entries (Re7Entry / K7FTab): x = Robison magic M, y = cum | s << 12 | round-down << 17 | (4096 - f) << 20;
+  the zero entry (keys >= NKeys7, key 0x7FFF = absent child) is the identity. A store whose address needs
+  POPC(ballot) placed before the state update stalls the state chain (in-order issue): defer stores to round end.
+- Smaller warps (IDX2GPU_V7WCOST < 7200) speed 1e-2 up but cost +2..6% size vs v6: keep 7200.
+- KRecord7: at 1e-2 the slowest unit is the time (rstat.sh); big units of sparse data go as 64-node chunks
+  (IDX2GPU_V7BIG); keep the other units in plan order (a list order cost 10-30% at 1e-4). Debug statistics only as a
+  template instance (a runtime `if (Dbg)` cost 2-5% via registers).
+- Small changes (< 1%): compare v7 builds directly (`g7/ab77.sh <old bin> rounds fields tols`), kernel durations
+  (`g7/krec.sh` / `krecv.sh`), or GPU spans (`g7/span.sh`); the bench takes the wall-clock minimum of 3 reps.
+- A csh `sed -i s/\\r//g` through ssh strips every `r` from the file: write scripts with LF from Windows instead.

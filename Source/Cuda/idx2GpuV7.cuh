@@ -434,6 +434,8 @@ struct lay7
   uint64_t TableBits, TableOffset, PayloadOffset, PayBytes, ModelOffset, ModelBytes, SymOffset, SymBytes, TotalBytes;
   int NW, Overflow;
   int KeyRec; // KRecord7 wrote 16-byte records of keys (few frames) instead of 8-byte records of symbols
+  uint64_t MBitsOff; // (K7Tail) the model bits' place in the stream (KGather7 copies them)
+  uint32_t MBitsBytes;
 };
 
 constexpr int NKeys7 = 30720; // idx2v7::Keys().NKeys
@@ -532,8 +534,8 @@ none: the level's last cut, a duplicate); k >= the count: none (INT_MAX) */
 __global__ void __launch_bounds__(256)
 K7Cand(const uint64_t* CostPre, const int* LvStart, const int* LvCut, int NLv, const int* Cuts, int NCuts, int NU, int MaxW,
        uint64_t MinCost, int NKm, int* Cand, unsigned* Hist, int* RecCtr, uint32_t* SegLenEnd, const uint64_t* TailPre,
-       uint64_t* CandT, int* NCOut, uint32_t* Carry, int NCarryW, int* BigCnts)
-{ // (BigCnts[0 .. 1]: K7Order's chunk count, KRecord7's chunk counter: zeroed) // (also: the key histogram, KRecord7's counter, the sentinel after the segment lengths, the carried words zeroed;
+       uint64_t* CandT, int* NCOut, uint32_t* Carry, int NCarryW, int* BigCnts, uint32_t* MWords, int MCapWords)
+{ // (MWords: the model bits (K7Model2 / 3), zeroed here) // (BigCnts[0 .. 1]: K7Order's chunk count, KRecord7's chunk counter: zeroed) // (also: the key histogram, KRecord7's counter, the sentinel after the segment lengths, the carried words zeroed;
   // CandT: the tail prefix at each candidate; NCOut: the count)
   {
     const int G = blockIdx.x * blockDim.x + threadIdx.x, NT = gridDim.x * blockDim.x;
@@ -541,6 +543,8 @@ K7Cand(const uint64_t* CostPre, const int* LvStart, const int* LvCut, int NLv, c
       Hist[I] = 0u;
     for (int I = G; I < NCarryW; I += NT)
       Carry[I] = 0u;
+    for (int I = G; I < MCapWords; I += NT)
+      MWords[I] = 0u;
     if (G == 0)
     {
       *RecCtr = 0;
@@ -1625,9 +1629,15 @@ K7Model1(const unsigned* Hist, const int* KBase, const uint64_t* CodeW, uint8_t*
   {
     Q[J] = 0;
     if (H[J])
-    {
-      const double L = 127.0 + rint(8.0 * log2(double(H[J]) / double(Mx)));
-      Q[J] = uint32_t(L < 1.0 ? 1.0 : L > 127.0 ? 127.0 : L);
+    { /* 127 + rint(8 log2(h / max)) as the host's double formula: in float (|error| < 2e-5: the inputs to 2^-24, log2f
+      1 ulp), in double only within 1e-3 of a rounding boundary (FP64 is 1/64 rate: K7Model1 is on the critical path) */
+      const float Lf = 8.0f * log2f(float(H[J]) / float(Mx));
+      float L;
+      if (fabsf(Lf - floorf(Lf) - 0.5f) < 1e-3f)
+        L = float(127.0 + rint(8.0 * log2(double(H[J]) / double(Mx))));
+      else
+        L = 127.0f + rintf(Lf);
+      Q[J] = uint32_t(L < 1.0f ? 1.0f : L > 127.0f ? 127.0f : L);
     }
   }
   uint32_t F[3];
@@ -1669,8 +1679,7 @@ K7Model2(const uint32_t* Len0, int* PrevC, uint64_t* OffC, uint32_t* MWords, int
   __shared__ int Sc[32];
   __shared__ uint64_t S64[32];
   __shared__ int SMax[32];
-  for (int I = threadIdx.x; I < MCapWords; I += blockDim.x)
-    MWords[I] = 0u;
+  (void)MCapWords; // (MWords zeroed by K7Cand)
   const int C0 = threadIdx.x * Per;
   /* the previous used context: an exclusive max-scan of (used ? index : -1) */
   int Mloc = -1, Nu = 0;
@@ -1837,6 +1846,8 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
     const uint64_t Tot = So + SymB;
     Lay->ModelOffset = Mo;
     Lay->ModelBytes = MB;
+    Lay->MBitsOff = Mo + Dir0 + uint64_t(DirTot);
+    Lay->MBitsBytes = MBytes;
     Lay->SymOffset = So;
     Lay->SymBytes = SymB;
     Lay->TotalBytes = Tot;
@@ -1884,8 +1895,7 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
     P = PutVar(P, TBw[K]);
     P = PutVar(P, SWords[K]);
   }
-  for (uint32_t I = Tid; I < MBytes; I += NT)
-    Out[Mo + Dir0 + DirTot + I] = MBits[I];
+  (void)MBits; // (copied by KGather7)
   /* the paddings (after the payload's last word, after the table) */
   for (uint64_t I = (Lay->PayloadOffset + Lay->PayBytes + 3) / 4 * 4 + Tid; I < Lay->TableOffset; I += NT)
     Out[I] = 0;
@@ -1899,10 +1909,19 @@ K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const u
 (packed), the words (16-bit, 32-bit padded) */
 __global__ void __launch_bounds__(128)
 KGather7(const uint32_t* States, const uint32_t* NWords, const uint32_t* SWords, const uint64_t* SegOff,
-         const int* WarpU, const uint64_t* CostPre, const uint16_t* Words, const lay7* Lay, uint8_t* Out)
-{
+         const int* WarpU, const uint64_t* CostPre, const uint16_t* Words, const lay7* Lay, uint8_t* Out,
+         const uint8_t* MBits)
+{ // (also the model bits: a slice per block)
   const int W = blockIdx.x;
-  if (W >= Lay->NW || Lay->Overflow)
+  if (Lay->Overflow)
+    return;
+  {
+    const uint32_t MB = Lay->MBitsBytes, Sl = (MB + gridDim.x - 1) / gridDim.x;
+    uint8_t* Mo = Out + Lay->MBitsOff;
+    for (uint32_t I = uint32_t(W) * Sl + threadIdx.x; I < min(MB, uint32_t(W + 1) * Sl); I += blockDim.x)
+      Mo[I] = MBits[I];
+  }
+  if (W >= Lay->NW)
     return;
   uint8_t* Sg = Out + Lay->SymOffset + SegOff[W];
   const uint32_t Sw = SWords[W], Nw = NWords[W];
