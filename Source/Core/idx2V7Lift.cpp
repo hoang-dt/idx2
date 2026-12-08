@@ -509,6 +509,114 @@ Inter(const double* E, const double* O, int N, double* X)
     X[N - 1] = E[NO];
 }
 
+#if defined(__AVX2__)
+/* [P7, C0 .. C6] and [C1 .. C7, Nx0] (floats across the two 128-bit halves) */
+inline __m256
+ShR(__m256 P, __m256 C)
+{
+  const __m256 T = _mm256_permute2f128_ps(P, C, 0x21); // [P hi, C lo]
+  return _mm256_castsi256_ps(_mm256_alignr_epi8(_mm256_castps_si256(C), _mm256_castps_si256(T), 12));
+}
+inline __m256
+ShL(__m256 C, __m256 Nx)
+{
+  const __m256 T = _mm256_permute2f128_ps(C, Nx, 0x21); // [C hi, Nx lo]
+  return _mm256_castsi256_ps(_mm256_alignr_epi8(_mm256_castps_si256(T), _mm256_castps_si256(C), 4));
+}
+inline float
+Lane(__m256 V, int I)
+{
+  alignas(32) float T[8];
+  _mm256_store_ps(T, V);
+  return T[I];
+}
+
+/* The inverse X lifting of a row of N floats (N a multiple of 16, >= 64) in registers: chunk t (8 even, 8 odd
+samples) scaled and step a (even), steps b (odd) and c (even) on chunk t - 1, step d (odd) on chunk t - 2, then it is
+interleaved and stored (+ Add when not 0): one load and one store per value, the arithmetic of LiftRowX element by
+element (the end extrapolations from the same samples, in scalar). */
+inline void
+LiftRowXInvReg(float* X, int N, float Add)
+{
+  const int NC = N / 16, NE = N / 2;
+  const __m256 Se = _mm256_set1_ps(float(K97)), So = _mm256_set1_ps(float(1.0 / K97));
+  const float Ca = float(-Delta97), Cb = float(-Gamma97), Cc = float(-Beta97), Cd = float(-Alpha97);
+  const __m256 CaV = _mm256_set1_ps(Ca), CbV = _mm256_set1_ps(Cb), CcV = _mm256_set1_ps(Cc), CdV = _mm256_set1_ps(Cd);
+  const __m256 AddV = _mm256_set1_ps(Add);
+  auto Load = [&](int T, __m256& E, __m256& O) {
+    const __m256 A = _mm256_loadu_ps(X + 16 * T), B = _mm256_loadu_ps(X + 16 * T + 8);
+    E = _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0))), 0xD8)), Se);
+    O = _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8)), So);
+  };
+  auto Store = [&](int T, __m256 E, __m256 O) {
+    const __m256 Lo = _mm256_unpacklo_ps(E, O), Hi = _mm256_unpackhi_ps(E, O);
+    __m256 V0 = _mm256_permute2f128_ps(Lo, Hi, 0x20), V1 = _mm256_permute2f128_ps(Lo, Hi, 0x31);
+    if (Add != 0)
+    {
+      V0 = _mm256_add_ps(V0, AddV);
+      V1 = _mm256_add_ps(V1, AddV);
+    }
+    _mm256_storeu_ps(X + 16 * T, V0);
+    _mm256_storeu_ps(X + 16 * T + 8, V1);
+  };
+  /* x + c (l + r) */
+  auto Step = [](__m256 Xv, __m256 Cv, __m256 L, __m256 R) { return _mm256_add_ps(Xv, _mm256_mul_ps(Cv, _mm256_add_ps(L, R))); };
+  /* the left extrapolation from the first three samples of the other parity (ExtLeftH, N >= 6) */
+  auto ExtL = [](__m256 H) {
+    alignas(32) float T[8];
+    _mm256_store_ps(T, H);
+    return _mm256_set1_ps(3 * T[0] - 3 * T[1] + T[2]);
+  };
+  /* the right extrapolation from the last three (ExtRightH) */
+  auto ExtR = [](__m256 H) {
+    alignas(32) float T[8];
+    _mm256_store_ps(T, H);
+    return _mm256_set1_ps(3 * T[7] - 3 * T[6] + T[5]);
+  };
+  (void)NE;
+  __m256 E0p, O0p;      // chunk t - 1 scaled (O0p: no step yet)
+  __m256 Eap, Ebp;      // E of chunk t - 1 after step a; E of chunk t - 2 after step c
+  __m256 Obp, Obpp;     // O of chunk t - 1 after step b; O of chunk t - 2 after step b
+  /* t = 0 */
+  __m256 E0, O0;
+  Load(0, E0, O0);
+  __m256 Ea = Step(E0, CaV, ShR(ExtL(O0), O0), O0); // (E[0]: the left extrapolation of O)
+  O0p = O0;
+  Eap = Ea;
+  /* t = 1: a on 1, b and c on 0 */
+  Load(1, E0, O0);
+  Ea = Step(E0, CaV, ShR(O0p, O0), O0);
+  __m256 Ob = Step(O0p, CbV, Eap, ShL(Eap, Ea)); // (chunk 0)
+  __m256 Ec = Step(Eap, CcV, ShR(ExtL(Ob), Ob), Ob); // (chunk 0, E[0] again from the left extrapolation)
+  Obp = Ob;
+  Ebp = Ec;
+  O0p = O0;
+  Eap = Ea;
+  for (int T = 2; T < NC; ++T)
+  {
+    Load(T, E0, O0);
+    Ea = Step(E0, CaV, ShR(O0p, O0), O0);                 // a: chunk t
+    Ob = Step(O0p, CbV, Eap, ShL(Eap, Ea));               // b: chunk t - 1
+    Ec = Step(Eap, CcV, ShR(Obp, Ob), Ob);                // c: chunk t - 1
+    const __m256 Od = Step(Obp, CdV, Ebp, ShL(Ebp, Ec));  // d: chunk t - 2
+    Store(T - 2, Ebp, Od);
+    Obpp = Obp;
+    Obp = Ob;
+    Ebp = Ec;
+    O0p = O0;
+    Eap = Ea;
+  }
+  (void)Obpp;
+  /* the end: b and c on the last chunk (b: E[NE] from the right extrapolation of E), d on the last two */
+  Ob = Step(O0p, CbV, Eap, ShL(Eap, ExtR(Eap)));
+  Ec = Step(Eap, CcV, ShR(Obp, Ob), Ob);
+  const __m256 Od2 = Step(Obp, CdV, Ebp, ShL(Ebp, Ec));
+  Store(NC - 2, Ebp, Od2);
+  const __m256 Od1 = Step(Ob, CdV, Ec, ShL(Ec, ExtR(Ec)));
+  Store(NC - 1, Ec, Od1);
+}
+#endif
+
 template <typename Real> void
 LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O)
 {
@@ -667,6 +775,10 @@ template <typename Real> void
 Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, const void* Src,
          bool SrcF64, double Center, double AddC, const low_pass<Real>* LL)
 {
+  /* (IDX2V7_REGX=1: the inverse X lifting in registers (LiftRowXInvReg): same bits, 5% slower on Zen 2: the
+  cross-lane neighbor shifts load the two shuffle pipes, while the passes over even / odd halves are cheap L1 loads) */
+  static const bool RegX = getenv("IDX2V7_REGX") && atoi(getenv("IDX2V7_REGX")) != 0;
+  static const bool AddInDoubleX = getenv("IDX2V7_ADDD") && atoi(getenv("IDX2V7_ADDD")) != 0;
   thread_local std::vector<Real> EO;
   const size_t Half = size_t(NX + 1) / 2 + 16;
   if (EO.size() < 2 * Half)
@@ -717,6 +829,13 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
       if (Forward)
         return;
       Real* Row = P + int64_t(R) * RowStride;
+#if defined(__AVX2__)
+      if (RegX && sizeof(Real) == 4 && NX % 16 == 0 && NX >= 64 && (AddC == 0 || !AddInDoubleX))
+      {
+        LiftRowXInvReg((float*)Row, NX, float(AddC));
+        return;
+      }
+#endif
       LiftRowX(false, Row, NX, E, O);
       if (AddC != 0)
         AddRowD(Row, NX, AddC);

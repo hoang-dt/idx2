@@ -45,8 +45,14 @@ IDX2V7_COLTHREADS (4: per-level Z in the warps' columns from this many threads),
 when that fraction of level 0's units is non-empty, else the final sweep), IDX2V7_NT, IDX2V7_DSTPF,
 IDX2V7_SEPV2 / PIPE2 / SEPPF2 (separable Z version 2, Pipe without end windows, its prefetch distance 2),
 IDX2V7_SKIPEMPTY (empty bricks not written, zero-filled by the XY lifting), IDX2V7_HUGESCR (scratch on 2 MB pages),
-IDX2V7_WUNI, IDX2V7_ENCPF, IDX2V7_RCPENC, IDX2V7_PAIRTAILS (all default on; =0 for A/B), opt-in: IDX2V7_COLOUT,
-IDX2V7_COLNT, IDX2V7_VALNT (streaming stores: no gain), IDX2V7_ZTASK, IDX2V7_WARPSTAT=<file> (per-warp dump).
+IDX2V7_WUNI, IDX2V7_ENCPF, IDX2V7_RCPENC, IDX2V7_PAIRTAILS, IDX2V7_FULLFIRST (stream flag 2: a warp's full units'
+frames first), IDX2V7_LPT (warps by decreasing estimated work), IDX2V7_VPUSH (vector push of inner children),
+IDX2V7_SPLITCOL (column buffer with the LL lanes apart), IDX2V7_COLPF (column copy prefetchw, 2 planes) (all default
+on; =0 for A/B), IDX2V7_DSTPF (brick rows prefetched for writing from this many threads, 4), opt-in: IDX2V7_COLOUT,
+IDX2V7_COLNT, IDX2V7_VALNT (streaming stores: no gain), IDX2V7_VALPF (rolling prefetch), IDX2V7_ZTASK, IDX2V7_FMA
+(no gain: load/store bound), IDX2V7_VECPART, IDX2V7_OVL=<threads> (L0 XY overlapped with its warps: no gain),
+IDX2V7_WARPSTAT=<file> (per-warp dump).
+Stream flags: 1 (unit order of frames) or 3 (full units first, default); both decode.
 
 ## Pitfalls
 - thread_local buffers read inside an OpenMP region are the WORKER's (empty) copies: pass raw pointers in.

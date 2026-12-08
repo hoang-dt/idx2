@@ -142,6 +142,12 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
   [-] FMA in the lifting steps (load/store bound); [-] vector partial-width value rows (slower); [-] streaming stores
   (values, column copy): no clear gain; [x] column copy with prefetchw two planes ahead (copy -10%).
 
+- v7j (+ brick-row prefetchw from 4 threads, split column layout): 1t enc 1.14 / dec 1.06, 16t enc 3.77 / dec 1.06
+  (6/11): every median above 1 in two sessions in a row.
+- [-] S4.3 inverse X lifting in registers (one row, 16 values per step, the 4 steps lagged by chunks, neighbors by
+  permute2f128 + alignr): same bits, 5% slower (XY 112 -> 118 ms on 512^3): the shuffle pipes, not the L1 loads, are
+  the limit on Zen 2 (IDX2V7_REGX=1).
+
 ## Summary (kept up to date)
 - v7 stream (same PSNR as v6, sizes -0.4 .. +1.6% vs v6). vs SZx on marie (session v7i): 1 thread compress median
   1.17 (7/11 wins), decompress 1.07 (6/11); 16 threads compress 3.51 (11/11), decompress 1.03 (7/11). Still losing:
