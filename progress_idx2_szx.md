@@ -98,7 +98,20 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
   3.54 / dec 0.96 (min 0.64). Then: lean leaf step (steps -13%), 8-slot buckets (symbols -5..8%), separable Z with
   the lag-1 kernels (small gain), AVX2 input rows.
 
+- Sessions (marie): v7d (22:10, lean step + BS=3 + sep Z kernel + parallel model): 1t enc 1.13 / dec 0.87, 16t enc
+  3.44 / dec 1.04. v7e (22:45, + rows16 values, column order for separable-Z plans): 1t enc 1.14 / dec 0.93, 16t enc
+  3.59 / dec 0.95 (SZx 20-35% faster than in v7d at 16 threads: session noise of the reference).
+- S6 column order (9df1418, d6c223b): plans with a separable Z and XY levels order each level's bricks column by column
+  (streams 0.07-0.4% smaller); from 4 threads the decoder lifts each column's separable Z in cache in the warps
+  (single-pass levels commute with it; the multi-pass coarsest level lifts a lattice strided along z: its Z after
+  its lifting): +4..15% at 16 threads on the same stream; 1 thread keeps the final sweep (the in-cache column with
+  its copies was slower). 3D plans: column order -11% decode at 1 thread (brick writes lose locality): off; the 3D
+  streaming column Z (lift_stream) no gain (per-level barriers, few warps at low rates): off.
+- S7 decoder values: [x] rows of 16 leaves in one loop with a signed conversion (values -12%); [x] x-pair units
+  written straight to the level array / column buffer (no brick buffer, no interleave pass: +1..6%); [-] prefetch
+  for write of a brick's rows, streaming stores (no gain: the level array's DRAM write bandwidth at 1 thread).
+
 ## Summary (kept up to date)
-- v7 stream works (same PSNR as v6, sizes within +1.65%). Speed vs SZx (latest, homer session; marie will be lower):
-  1 thread enc median 1.24 (min 0.72) / dec 1.01 (min 0.70); 16 threads enc 4.99 / dec 0.85 (min 0.56). High rates
-  (2^-16) and 16-thread decode remain behind.
+- v7 stream (same PSNR as v6, sizes -0.4 .. +1.6% vs v6). vs SZx on marie (v7e): 1 thread compress median 1.14
+  (6/11 wins), decompress 0.93 (5/11); 16 threads compress 3.59 (11/11), decompress 0.95-1.04 (session noise). The
+  weak points are the high rates (2^-16, Hurricane 2^-12): decode 0.62-0.78, encode 0.57-0.88 at 1 thread.
