@@ -802,13 +802,67 @@ K7ETab(const uint32_t* FC, int NK, uint2* ETab)
   ETab[K] = make_uint2(Mg, Cm | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 25) | (uint32_t(max(L - 1, 0)) << 26));
 }
 
-/* rANS encoder (one CUDA warp per v7 warp): the warp's rounds from the deepest depth and its last round backwards, a
-round's children from the highest, the lanes' words of a step in lane order (written backwards from the end of the
-warp's region); the states start from the warp's carry words (bits-back) */
+/* a lane's round for KRansEnc7: its existing children and their entries (contexts from the previous siblings) */
+struct re7_tab
+{
+  uint2 E[8];
+  uint32_t Ex;
+};
+
+__device__ __forceinline__ void
+Re7Tab(uint64_t Rc, bool Has, const uint2* ETab, const int* KBase, re7_tab& T)
+{
+  const int Hc = int(Rc & 3), Ps = int((Rc >> 2) & 31);
+  const bool Leaf = Hc == 0;
+  uint32_t Ex = 0;
+#pragma unroll
+  for (int C = 0; C < 8; ++C)
+    Ex |= uint32_t(((Rc >> (7 + 7 * C)) & 127u) != 127u) << C;
+  if (!Has)
+    Ex = 0;
+  const int Last = 31 - __clz(Ex | 1u);
+  const int Cb = idx2v7::CtxOf(Hc, idx2v7::PsClass(Ps), 0);
+  int Pv = 0, Cn = 0;
+#pragma unroll
+  for (int C = 0; C < 8; ++C)
+  {
+    T.E[C] = make_uint2(0u, 0u);
+    if ((Ex >> C) & 1u)
+    {
+      const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
+      const int Sv = Leaf ? Sy >> 1 : Sy;
+      T.E[C] = __ldg(&ETab[KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy]);
+      Pv = idx2v7::PrevState(Sv, Ps - Sv);
+      Cn += Sv == 0;
+    }
+  }
+  T.Ex = Ex;
+}
+
+/* one encoder step (the lanes with the child): the words of the step in lane order, written backwards from WP */
+__device__ __forceinline__ void
+Re7Step(bool Act, const uint2 Ec, uint32_t& X, uint16_t*& WP, unsigned LtM)
+{
+  const uint32_t Fm = (Ec.y >> 12) & 0x1FFFu, Fu = (1u << RansQ) - Fm;
+  const bool Emit = Act && X > (Fu << (32 - RansQ)) - 1u;
+  const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
+  WP -= __popc(Bm);
+  if (Emit)
+    WP[__popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
+  const uint32_t Xs = Emit ? X >> 16 : X;
+  const uint32_t T = __umulhi(Ec.x, Xs);
+  const uint32_t Q = (T + ((Xs - T) >> ((Ec.y >> 25) & 1u))) >> ((Ec.y >> 26) & 31u);
+  const uint32_t Xn = Xs + (Ec.y & 0xFFFu) + Q * Fm;
+  X = Act ? Xn : Xs;
+}
+
+/* rANS encoder (one CUDA warp per v7 warp): the warp's rounds from the deepest depth and its last round backwards
+(records loaded two rounds ahead, their entries one round ahead), a round's children from the highest; the states
+start from the warp's carry words (bits-back); at the end: the states, the words, the state words */
 __global__ void __launch_bounds__(128)
 KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7* Lay, int NU, int NDepth,
           const uint2* ETab, const int* KBaseG, const uint32_t* Carry, const uint64_t* CostPre, uint16_t* Words,
-          uint32_t* NWords, uint32_t* States)
+          uint32_t* NWords, uint32_t* States, uint32_t* SWords)
 {
   __shared__ int KBase[idx2v7::NCtx];
   for (int I = threadIdx.x; I < idx2v7::NCtx; I += blockDim.x)
@@ -820,80 +874,331 @@ KRansEnc7(const uint64_t* Rec, const uint32_t* GS7, const int* WarpU, const lay7
   if (Wp >= Lay->NW)
     return;
   const int U0 = WarpU[Wp], U1 = WarpU[Wp + 1];
-  uint16_t* const WEnd = Words + CostPre[U1];
+  uint16_t* const WEnd = Words + CostPre[U1] + 2 * uint64_t(Wp) + 2;
   uint16_t* WP = WEnd;
   uint32_t X = 0x80000000u | GetRun(Carry, uint64_t(Wp * 32 + Lane) * 31, 31);
-  for (int D = NDepth - 1; D >= 0; --D)
-  {
-    const uint32_t R0 = GS7[int64_t(D) * NU + U0], R1 = GS7[int64_t(D) * NU + U1];
-    if (R1 <= R0)
-      continue;
-    for (int R = int((R1 - R0 - 1) / 32); R >= 0; --R)
+  /* lane d: depth d's records of the warp */
+  const uint32_t R0L = Lane < NDepth ? GS7[int64_t(Lane) * NU + U0] : 0u;
+  const int NfL = Lane < NDepth ? int(GS7[int64_t(Lane) * NU + U1] - R0L) : 0;
+  auto Prev = [&](int& D, int& R) {
+    if (R > 0)
     {
-      const uint32_t I = R0 + uint32_t(R) * 32 + uint32_t(Lane);
-      uint64_t Rc = ~uint64_t(0); // (all absent)
-      if (I < R1)
-        Rc = Rec[I];
-      /* the keys' entries, children in order (a child's context depends on the ones before it) */
-      const int Hc = int(Rc & 3), Ps = int((Rc >> 2) & 31);
-      const bool Leaf = Hc == 0;
-      uint32_t Ex = 0;
-#pragma unroll
-      for (int C = 0; C < 8; ++C)
-        Ex |= uint32_t(((Rc >> (7 + 7 * C)) & 127u) != 127u) << C;
-      if (I >= R1)
-        Ex = 0;
-      const int Last = 31 - __clz(Ex | 1u);
-      const int Cb = idx2v7::CtxOf(Hc, idx2v7::PsClass(Ps), 0);
-      uint2 E[8];
-      int Pv = 0, Cn = 0;
-#pragma unroll
-      for (int C = 0; C < 8; ++C)
+      --R;
+      return;
+    }
+    for (--D; D >= 0; --D)
+    {
+      const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, D);
+      if (Nf)
       {
-        E[C] = make_uint2(0u, 0u);
-        if ((Ex >> C) & 1u)
-        {
-          const int Sy = int((Rc >> (7 + 7 * C)) & 127u);
-          const int Sv = Leaf ? Sy >> 1 : Sy;
-          E[C] = __ldg(&ETab[KBase[Cb + Pv * 4 + idx2v7::CountState(Cn, C == Last)] + Sy]);
-          Pv = idx2v7::PrevState(Sv, Ps - Sv);
-          Cn += Sv == 0;
-        }
-      }
-      const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ex);
-      for (int C = 31 - __clz(AllEx | 1u); C >= 0; --C)
-      {
-        const bool Act = (Ex >> C) & 1u;
-        uint2 Ec = E[0];
-#pragma unroll
-        for (int K = 1; K < 8; ++K)
-          if (K == C)
-            Ec = E[K];
-        const uint32_t Fm = (Ec.y >> 12) & 0x1FFFu, Fu = (1u << RansQ) - Fm;
-        const bool Emit = Act && X > (Fu << (32 - RansQ)) - 1u;
-        const unsigned Bm = __ballot_sync(0xFFFFFFFFu, Emit);
-        WP -= __popc(Bm);
-        if (Emit)
-          WP[__popc(Bm & LtM)] = uint16_t(X & 0xFFFFu);
-        const uint32_t Xs = Emit ? X >> 16 : X;
-        const uint32_t T = __umulhi(Ec.x, Xs);
-        const uint32_t Q = (T + ((Xs - T) >> ((Ec.y >> 25) & 1u))) >> ((Ec.y >> 26) & 31u);
-        const uint32_t Xn = Xs + (Ec.y & 0xFFFu) + Q * Fm;
-        X = Act ? Xn : Xs;
+        R = (Nf - 1) >> 5;
+        return;
       }
     }
+  };
+  auto Load = [&](int D, int R, bool& Has) -> uint64_t {
+    Has = false;
+    if (D < 0)
+      return ~uint64_t(0);
+    const int Nf = __shfl_sync(0xFFFFFFFFu, NfL, D);
+    const uint32_t Bs = __shfl_sync(0xFFFFFFFFu, R0L, D);
+    Has = 32 * R + Lane < Nf;
+    return Has ? __ldg(&Rec[uint64_t(Bs) + 32 * R + Lane]) : ~uint64_t(0);
+  };
+  int Da = NDepth, Ra = 0;
+  Prev(Da, Ra);
+  int Db = Da, Rb = Ra;
+  Prev(Db, Rb);
+  bool HasA, HasB;
+  const uint64_t RcA = Load(Da, Ra, HasA);
+  uint64_t RcB = Load(Db, Rb, HasB);
+  re7_tab Ta;
+  Re7Tab(RcA, HasA, ETab, KBase, Ta);
+  while (Da >= 0)
+  {
+    int Dc = Db, Rc = Rb;
+    Prev(Dc, Rc);
+    bool HasC;
+    const uint64_t RcC = Load(Dc, Rc, HasC); // two rounds ahead
+    re7_tab Tn;
+    Re7Tab(RcB, HasB, ETab, KBase, Tn); // one round ahead
+    const uint32_t AllEx = __reduce_or_sync(0xFFFFFFFFu, Ta.Ex);
+#pragma unroll
+    for (int C = 7; C >= 0; --C)
+      if ((AllEx >> C) & 1u)
+        Re7Step((Ta.Ex >> C) & 1u, Ta.E[C], X, WP, LtM);
+    Da = Db;
+    Ra = Rb;
+    Ta = Tn;
+    Db = Dc;
+    Rb = Rc;
+    HasB = HasC;
+    RcB = RcC;
   }
   States[int64_t(Wp) * 32 + Lane] = X;
+  const unsigned Sb = __reduce_add_sync(0xFFFFFFFFu, unsigned(31 - __clz(X)));
   if (Lane == 0)
+  {
     NWords[Wp] = uint32_t(WEnd - WP);
+    SWords[Wp] = (Sb + 31) / 32;
+  }
+}
+
+/* ---------------- the model on the device (as idx2v7::BuildModel; the frequencies by NormCodes' integer arithmetic,
+bit-exact with the decoder's) ---------------- */
+
+/* a warp per context: its codes (7-bit log scale of the counts relative to the largest), frequencies (12 bits, sum 4096),
+cumulative, the encoder's entries (as K7ETab), its model entry's length without the context gap (0: unused) */
+__global__ void __launch_bounds__(256)
+K7Model1(const unsigned* Hist, const int* KBase, const uint64_t* CodeW, uint8_t* Codes, uint2* ETab, uint32_t* Len0,
+         uint8_t* AuO)
+{
+  const int Lane = threadIdx.x & 31;
+  const int C = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (C >= idx2v7::NCtx)
+    return;
+  const int A = idx2v7::Alphabet(C), B = KBase[C];
+  uint32_t H[3];
+  uint32_t Mx = 0;
+  int Last = -1;
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    H[J] = S < A ? Hist[B + S] : 0u;
+    Mx = max(Mx, H[J]);
+    if (H[J])
+      Last = S;
+  }
+  Mx = __reduce_max_sync(0xFFFFFFFFu, Mx);
+  Last = int(__reduce_max_sync(0xFFFFFFFFu, unsigned(Last + 1))) - 1;
+  const int Au = Last + 1;
+  /* the codes */
+  uint32_t Q[3];
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    Q[J] = 0;
+    if (H[J])
+    {
+      const double L = 127.0 + rint(8.0 * log2(double(H[J]) / double(Mx)));
+      Q[J] = uint32_t(L < 1.0 ? 1.0 : L > 127.0 ? 127.0 : L);
+    }
+  }
+  /* NormCodes: S = sum of the weights, Big = the first symbol with the largest code */
+  uint64_t Sw = 0;
+  uint32_t BigK = 0xFFFFFFFFu; // (code << 8 | 255 - symbol: the max picks the largest code, then the first symbol)
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    Sw += CodeW[Q[J]];
+    if (Q[J])
+    {
+      const uint32_t Kq = (Q[J] << 8) | uint32_t(255 - S);
+      BigK = BigK == 0xFFFFFFFFu ? Kq : max(BigK, Kq);
+    }
+  }
+#pragma unroll
+  for (int D = 16; D > 0; D >>= 1)
+  {
+    Sw += __shfl_xor_sync(0xFFFFFFFFu, Sw, D);
+    const uint32_t O = __shfl_xor_sync(0xFFFFFFFFu, BigK, D);
+    BigK = BigK == 0xFFFFFFFFu ? O : O == 0xFFFFFFFFu ? BigK : max(BigK, O);
+  }
+  uint32_t F[3] = { 0, 0, 0 };
+  int Tot = 0;
+  if (BigK != 0xFFFFFFFFu)
+  {
+    const int Big = 255 - int(BigK & 255u);
+#pragma unroll
+    for (int J = 0; J < 3; ++J)
+      if (Q[J])
+      {
+        const uint64_t V = (CodeW[Q[J]] * 4096 + Sw / 2) / Sw;
+        F[J] = uint32_t(V < 1 ? 1 : V);
+        Tot += int(F[J]);
+      }
+    Tot = int(__reduce_add_sync(0xFFFFFFFFu, unsigned(Tot)));
+    int Ex = Tot - 4096;
+    if (Ex < 0)
+    {
+#pragma unroll
+      for (int J = 0; J < 3; ++J)
+        if (Lane + 32 * J == Big)
+          F[J] = uint32_t(int(F[J]) - Ex);
+    }
+    while (Ex > 0)
+    { // (take from the largest, the first if tied)
+      uint32_t Bk = 0;
+#pragma unroll
+      for (int J = 0; J < 3; ++J)
+      {
+        const int S = Lane + 32 * J;
+        if (S < A)
+          Bk = max(Bk, (F[J] << 8) | uint32_t(255 - S));
+      }
+      Bk = __reduce_max_sync(0xFFFFFFFFu, Bk);
+      const int Bs = 255 - int(Bk & 255u), Fb = int(Bk >> 8);
+      const int T = min(Ex, Fb - 1);
+#pragma unroll
+      for (int J = 0; J < 3; ++J)
+        if (Lane + 32 * J == Bs)
+          F[J] = uint32_t(int(F[J]) - T);
+      Ex -= T;
+      if (T == 0)
+        break;
+    }
+  }
+  /* the cumulative, the entries, the codes; the entry's length: gamma(alphabet), per symbol 1 + 7 if coded */
+  uint32_t Run = 0, Lb = 0;
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    int Tj;
+    const int Ej = WarpExcl(int(F[J]), &Tj);
+    const uint32_t Cm = Run + uint32_t(Ej);
+    Run += uint32_t(Tj);
+    if (S < A)
+    {
+      Codes[B + S] = uint8_t(Q[J]);
+      const uint32_t Fu = F[J];
+      if (Fu)
+      {
+        const int L = Fu > 1 ? 32 - __clz(Fu - 1) : 0;
+        const uint32_t Mg = uint32_t(((uint64_t(1) << 32) * ((uint64_t(1) << L) - Fu)) / Fu + 1);
+        ETab[B + S] = make_uint2(Mg, Cm | (((1u << RansQ) - Fu) << 12) | (uint32_t(min(L, 1)) << 25) | (uint32_t(max(L - 1, 0)) << 26));
+      }
+      else
+        ETab[B + S] = make_uint2(0u, 0u);
+      if (S < Au)
+        Lb += Q[J] ? 8u : 1u;
+    }
+  }
+  Lb = __reduce_add_sync(0xFFFFFFFFu, Lb);
+  if (Lane == 0)
+  {
+    Len0[C] = Au ? uint32_t(GammaLen(uint32_t(Au))) + Lb : 0u;
+    AuO[C] = uint8_t(Au);
+  }
+}
+
+/* one block: per used context its previous used one and its bit offset (after gamma(NUsed + 1)); the model's bytes to
+Lay; the model words zeroed */
+__global__ void __launch_bounds__(1024)
+K7Model2(const uint32_t* Len0, int* PrevC, uint64_t* OffC, uint32_t* MWords, int MCapWords, uint32_t* MBytes)
+{
+  constexpr int NC = idx2v7::NCtx;
+  constexpr int Per = (NC + 1023) / 1024;
+  __shared__ int Sc[32];
+  __shared__ uint64_t S64[32];
+  __shared__ int SMax[32];
+  for (int I = threadIdx.x; I < MCapWords; I += blockDim.x)
+    MWords[I] = 0u;
+  const int C0 = threadIdx.x * Per;
+  /* the previous used context: an exclusive max-scan of (used ? index : -1) */
+  int Mloc = -1, Nu = 0;
+  uint64_t Lloc = 0;
+  for (int K = 0; K < Per; ++K)
+    if (C0 + K < NC && Len0[C0 + K])
+    {
+      Mloc = C0 + K;
+      ++Nu;
+    }
+  const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
+  int X = Mloc;
+#pragma unroll
+  for (int D = 1; D < 32; D <<= 1)
+  {
+    const int Y = __shfl_up_sync(0xFFFFFFFFu, X, D);
+    if (Lane >= D)
+      X = max(X, Y);
+  }
+  if (Lane == 31)
+    SMax[Wi] = X;
+  __syncthreads();
+  int Pm = -1;
+  for (int K = 0; K < Wi; ++K)
+    Pm = max(Pm, SMax[K]);
+  const int Xp = __shfl_up_sync(0xFFFFFFFFu, X, 1);
+  int Prev = Lane ? max(Pm, Xp) : Pm;
+  int PrevL[Per];
+  for (int K = 0; K < Per; ++K)
+  {
+    PrevL[K] = Prev;
+    if (C0 + K < NC && Len0[C0 + K])
+    {
+      Lloc += uint64_t(GammaLen(uint32_t(C0 + K - Prev))) + Len0[C0 + K];
+      Prev = C0 + K;
+    }
+  }
+  int NUsed;
+  BlockExcl(Nu, &NUsed, Sc);
+  uint64_t Tot;
+  uint64_t O = BlockExcl64(Lloc, &Tot, S64);
+  const uint64_t Start = uint64_t(GammaLen(uint32_t(NUsed) + 1u));
+  for (int K = 0; K < Per; ++K)
+    if (C0 + K < NC && Len0[C0 + K])
+    {
+      PrevC[C0 + K] = PrevL[K];
+      OffC[C0 + K] = Start + O;
+      O += uint64_t(GammaLen(uint32_t(C0 + K - PrevL[K]))) + Len0[C0 + K];
+    }
+  __syncthreads();
+  if (threadIdx.x == 0)
+  {
+    const uint32_t V = uint32_t(NUsed) + 1u;
+    const int N = 31 - __clz(V);
+    PutRun(MWords, 0, 1u << N, N + 1);
+    PutRun(MWords, uint64_t(N + 1), V & ((1u << N) - 1u), N);
+    *MBytes = uint32_t((Start + Tot + 7) / 8);
+  }
+}
+
+/* a warp per used context: gamma(C - previous), gamma(alphabet), per symbol a presence bit and its 7-bit code */
+__global__ void __launch_bounds__(256)
+K7Model3(const uint32_t* Len0, const int* PrevC, const uint64_t* OffC, const uint8_t* AuA, const uint8_t* Codes,
+         const int* KBase, uint32_t* MWords)
+{
+  const int Lane = threadIdx.x & 31;
+  const int C = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (C >= idx2v7::NCtx || !Len0[C])
+    return;
+  uint64_t P = OffC[C];
+  auto Gamma = [&](uint64_t Pos, uint32_t V) -> int {
+    const int N = 31 - __clz(V);
+    PutRun(MWords, Pos, 1u << N, N + 1);
+    PutRun(MWords, Pos + uint64_t(N + 1), V & ((1u << N) - 1u), N);
+    return 2 * N + 1;
+  };
+  const int Au = AuA[C], B = KBase[C];
+  if (Lane == 0)
+  {
+    const int G1 = Gamma(P, uint32_t(C - PrevC[C]));
+    Gamma(P + uint64_t(G1), uint32_t(Au));
+  }
+  P += uint64_t(GammaLen(uint32_t(C - PrevC[C]))) + uint64_t(GammaLen(uint32_t(Au)));
+#pragma unroll
+  for (int J = 0; J < 3; ++J)
+  {
+    const int S = Lane + 32 * J;
+    const uint32_t Q = S < Au ? Codes[B + S] : 0u;
+    const int L = S < Au ? (Q ? 8 : 1) : 0;
+    int Tl;
+    const int E = WarpExcl(L, &Tl);
+    if (L)
+      PutRun(MWords, P + uint64_t(E), Q ? (1u | (Q << 1)) : 0u, L);
+    P += uint64_t(Tl);
+  }
 }
 
 /* the end of a Compress (one block): per warp its state words and segment bytes (their offsets SegOff), the model
 region at ModelOffset (varint NW, per warp varint units, words, tail bytes, state words; then the model bits), the
 paddings zeroed, the sizes and offsets patched into the header (Out) and copied to TailH (mapped pinned) */
 __global__ void __launch_bounds__(1024)
-K7Tail(const uint32_t* NWords, const uint32_t* States, const int* WarpU, const uint32_t* TBw, lay7* Lay,
-       const uint8_t* MBits, uint32_t MBytes, uint8_t* Out, uint64_t OutCap, uint64_t* SegOff, uint32_t* SWords,
+K7Tail(const uint32_t* NWords, const uint32_t* SWords, const int* WarpU, const uint32_t* TBw, lay7* Lay,
+       const uint8_t* MBits, const uint32_t* MBytesD, uint8_t* Out, uint64_t OutCap, uint64_t* SegOff,
        int HTot, int HTabOff, int HTabBits, int HPayOff, int HPayBits, int HModOff, int HModB, int HSymOff, int HSymB,
        volatile uint64_t* TailH)
 {
@@ -901,6 +1206,7 @@ K7Tail(const uint32_t* NWords, const uint32_t* States, const int* WarpU, const u
   __shared__ uint64_t S64[32];
   __shared__ uint64_t SMo, SDir0;
   const int NW = Lay->NW;
+  const uint32_t MBytes = *MBytesD;
   const int Tid = threadIdx.x, NT = blockDim.x;
   const int Per = (NW + NT - 1) / NT, K0 = min(NW, Tid * Per), K1 = min(NW, K0 + Per);
   auto VarLen = [](uint32_t V) { int L = 1; while (V >= 128) { V >>= 7; ++L; } return L; };
@@ -917,11 +1223,7 @@ K7Tail(const uint32_t* NWords, const uint32_t* States, const int* WarpU, const u
   int DirB = 0;
   for (int K = K0; K < K1; ++K)
   {
-    uint32_t Sb = 0;
-    for (int L = 0; L < 32; ++L)
-      Sb += uint32_t(31 - __clz(States[int64_t(K) * 32 + L]));
-    const uint32_t Sw = (Sb + 31) / 32;
-    SWords[K] = Sw;
+    const uint32_t Sw = SWords[K];
     SegB += 16 + uint64_t(Sw) * 4 + uint64_t((NWords[K] + 1) / 2) * 4;
     DirB += VarLen(uint32_t(WarpU[K + 1] - WarpU[K])) + VarLen(NWords[K]) + VarLen(TBw[K]) + VarLen(Sw);
   }
@@ -1015,31 +1317,36 @@ K7Tail(const uint32_t* NWords, const uint32_t* States, const int* WarpU, const u
     Out[I] = 0;
 }
 
-/* the symbol segments (a warp per v7 warp): 16 bytes of nibbles (state bits - 17), the states without their top bit
+/* the symbol segments (a block per v7 warp): 16 bytes of nibbles (state bits - 17), the states without their top bit
 (packed), the words (16-bit, 32-bit padded) */
-__global__ void
+__global__ void __launch_bounds__(128)
 KGather7(const uint32_t* States, const uint32_t* NWords, const uint32_t* SWords, const uint64_t* SegOff,
          const int* WarpU, const uint64_t* CostPre, const uint16_t* Words, const lay7* Lay, uint8_t* Out)
 {
-  const int Lane = threadIdx.x & 31;
-  const int W = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  const int W = blockIdx.x;
   if (W >= Lay->NW || Lay->Overflow)
     return;
   uint8_t* Sg = Out + Lay->SymOffset + SegOff[W];
-  const uint32_t X = States[int64_t(W) * 32 + Lane];
-  const int Lb = 32 - __clz(X);
   const uint32_t Sw = SWords[W], Nw = NWords[W];
-  for (uint32_t I = Lane; I < 4 + Sw; I += 32)
-    ((uint32_t*)Sg)[I] = 0u;
-  __syncwarp();
-  atomicOr((uint32_t*)Sg + (Lane >> 3), uint32_t(Lb - 17) << (8 * ((Lane >> 1) & 3) + 4 * (Lane & 1)));
-  int SbT;
-  const int SbO = WarpExcl(Lb - 1, &SbT);
-  PutRun((uint32_t*)(Sg + 16), uint64_t(SbO), X & ((1u << (Lb - 1)) - 1u), Lb - 1);
-  uint16_t* Wd = (uint16_t*)(Sg + 16 + uint64_t(Sw) * 4);
-  const uint16_t* Src = Words + CostPre[WarpU[W + 1]] - Nw;
-  for (uint32_t I = Lane; I < Nw; I += 32)
-    Wd[I] = Src[I];
-  if ((Nw & 1) && Lane == 0)
-    Wd[Nw] = 0;
+  if (threadIdx.x < 32)
+  {
+    const int Lane = threadIdx.x;
+    const uint32_t X = States[int64_t(W) * 32 + Lane];
+    const int Lb = 32 - __clz(X);
+    for (uint32_t I = Lane; I < 4 + Sw; I += 32)
+      ((uint32_t*)Sg)[I] = 0u;
+    __syncwarp();
+    atomicOr((uint32_t*)Sg + (Lane >> 3), uint32_t(Lb - 17) << (8 * ((Lane >> 1) & 3) + 4 * (Lane & 1)));
+    int SbT;
+    const int SbO = WarpExcl(Lb - 1, &SbT);
+    PutRun((uint32_t*)(Sg + 16), uint64_t(SbO), X & ((1u << (Lb - 1)) - 1u), Lb - 1);
+  }
+  uint32_t* Wd = (uint32_t*)(Sg + 16 + uint64_t(Sw) * 4);
+  const uint16_t* Src = Words + CostPre[WarpU[W + 1]] + 2 * uint64_t(W) + 2 - Nw;
+  const uint32_t N2 = (Nw + 1) / 2;
+  for (uint32_t J = threadIdx.x; J < N2; J += blockDim.x)
+  {
+    const uint32_t A = __ldg(&Src[2 * J]), B = 2 * J + 1 < Nw ? uint32_t(__ldg(&Src[2 * J + 1])) : 0u;
+    Wd[J] = A | (B << 16);
+  }
 }

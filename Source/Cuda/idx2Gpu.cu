@@ -7302,10 +7302,14 @@ struct codec_impl
     }
     std::vector<uint8_t> Full(static_cast<size_t>(NU));
     std::vector<int> Cuts;
+    /* warps start at bricks (the CPU decoder then decodes a column-order level split between warps by its generic path,
+    the separable Z apart: a little slower; the GPU gets ~7x more warps on Hurricane); IDX2GPU_V7COLCUTS=1: at
+    columns of bricks in column order (as the CPU encoder) */
+    static const bool ColCuts = getenv("IDX2GPU_V7COLCUTS") && atoi(getenv("IDX2GPU_V7COLCUTS")) != 0;
     for (int I = 0; I < NU; ++I)
     {
       Full[size_t(I)] = Ly.U[size_t(Ly.Ord[size_t(I)])].Full ? 1 : 0;
-      if (Ly.CStart[size_t(I)])
+      if (ColCuts ? Ly.CStart[size_t(I)] : Ly.BStart[size_t(I)])
         Cuts.push_back(I);
     }
     const std::vector<int> Ls = idx2v7::LevelStarts(Ly);
@@ -7343,6 +7347,14 @@ struct codec_impl
   uint64_t *DTailPre7 = nullptr, *DCostPre7 = nullptr, *DPayOff7 = nullptr, *DRec7 = nullptr, *DSegOff7 = nullptr;
   uint32_t* DTSegLen7 = nullptr; // the exponent table: per segment its bits (NSeg + 1)
   uint64_t* DTSegOff7 = nullptr;
+  /* the model on the device: code weights, per key its code, per context its entry length / alphabet / previous used
+  context / bit offset, the model's bytes */
+  uint64_t* DCodeW7 = nullptr;
+  uint8_t *DCodes7 = nullptr, *DAu7 = nullptr;
+  uint32_t *DLen07 = nullptr, *DMBytes7 = nullptr;
+  int* DPrevC7 = nullptr;
+  uint64_t* DOffC7 = nullptr;
+  static constexpr int MCapW7 = 40960; // (model words: <= 1920 contexts x ~560 bits)
   int *DWarpU7 = nullptr, *DEncPos7 = nullptr;
   lay7* DLay7 = nullptr;
   uint2* DETab7 = nullptr;
@@ -7361,6 +7373,8 @@ struct codec_impl
     cudaFree(DPayOff7); cudaFree(DRec7); cudaFree(DSegOff7); cudaFree(DWarpU7); cudaFree(DEncPos7); cudaFree(DLay7);
     cudaFree(DETab7); cudaFree(DMBits7); cudaFree(DWords7); cudaFree(DCub7); cudaFree(DHist7);
     cudaFree(DTSegLen7); cudaFree(DTSegOff7); DTSegLen7 = nullptr; DTSegOff7 = nullptr;
+    cudaFree(DCodeW7); cudaFree(DCodes7); cudaFree(DAu7); cudaFree(DLen07); cudaFree(DMBytes7); cudaFree(DPrevC7); cudaFree(DOffC7);
+    DCodeW7 = nullptr; DCodes7 = DAu7 = nullptr; DLen07 = DMBytes7 = nullptr; DPrevC7 = nullptr; DOffC7 = nullptr;
     DE7 = nullptr; DTot7 = DCost7 = DTBw7 = DNFuE7 = DGS7 = DFC7 = DNWords7 = DStates7 = DSWords7 = DHist7 = nullptr;
     DTailPre7 = DCostPre7 = DPayOff7 = DRec7 = DSegOff7 = nullptr; DWarpU7 = DEncPos7 = nullptr; DLay7 = nullptr;
     DETab7 = nullptr; DMBits7 = nullptr; DWords7 = nullptr; Words7Cap = 0; DCub7 = nullptr; Cub7Bytes = 0;
@@ -7406,6 +7420,27 @@ struct codec_impl
       const int NSeg = (NU + SegUnits - 1) / SegUnits;
       CK(cudaMalloc(&DTSegLen7, (size_t(NSeg) + 1) * 4));
       CK(cudaMalloc(&DTSegOff7, (size_t(NSeg) + 1) * 8));
+    }
+    {
+      const uint64_t* Cw = idx2v7::CodeWeights();
+      CK(cudaMalloc(&DCodeW7, 128 * 8));
+      CK(cudaMemcpy(DCodeW7, Cw, 128 * 8, cudaMemcpyHostToDevice));
+      CK(cudaMalloc(&DCodes7, size_t(NKeys7)));
+      CK(cudaMalloc(&DAu7, size_t(idx2v7::NCtx)));
+      CK(cudaMalloc(&DLen07, size_t(idx2v7::NCtx) * 4));
+      CK(cudaMalloc(&DPrevC7, size_t(idx2v7::NCtx) * 4));
+      CK(cudaMalloc(&DOffC7, size_t(idx2v7::NCtx) * 8));
+      CK(cudaMalloc(&DMBytes7, 4));
+    }
+    { /* the words: at most one per lane step (<= the children of the internal nodes), 2 per warp of slack */
+      uint64_t Ls = 0;
+      for (const chunk_desc& Cd : Plan.Chunks)
+      {
+        const tree_desc& T = Plan.Trees[size_t(Plan.Subbands[size_t(Cd.Sub)].Tree)];
+        Ls += uint64_t(Cd.NUnits) * uint64_t(std::max(T.NNodes - 1, 0));
+      }
+      Words7Cap = Ls + 2 * uint64_t(NWm) + 64;
+      CK(cudaMalloc(&DWords7, Words7Cap * 2));
     }
     size_t T1 = 0, T2 = 0, T3 = 0;
     cub::DeviceScan::ExclusiveScan(nullptr, T1, (uint32_t*)nullptr, (uint64_t*)nullptr, cuda::std::plus<>{}, uint64_t(0), NU + 1);
@@ -7471,14 +7506,6 @@ struct codec_impl
       KRecord7<<<unsigned(NSMr), 1024, SmR, S>>>(BfsArgs(), DEncPos7, DGS7, DKBase7, DHist7, DRec7, DRecCtr);
       CK(cudaGetLastError());
     }
-    /* the histogram and the totals to the host (the table and the tails meanwhile) */
-    uint32_t* HHist = (uint32_t*)HPinE7;
-    uint64_t* HScal = (uint64_t*)(HPinE7 + size_t(NKeys7) * 8 + (1 << 20));
-    CK(cudaMemcpyAsync(HHist, DHist7, size_t(NKeys7) * 4, cudaMemcpyDeviceToHost, S));
-    CK(cudaMemcpyAsync(HScal, DCostPre7 + NU, 8, cudaMemcpyDeviceToHost, S));
-    if (!EvScal)
-      cudaEventCreateWithFlags(&EvScal, cudaEventDisableTiming);
-    CK(cudaEventRecord(EvScal, S));
     /* the exponent table at 224, the payload after it */
     const size_t TopSm = size_t(2 * NSeg) * 4 <= 48 * 1024 ? size_t(2 * NSeg) * 4 : 0;
     uint32_t* TopTree = TopSm ? nullptr : DTopTree;
@@ -7495,39 +7522,16 @@ struct codec_impl
     KSegTab7<<<unsigned((NSeg + 3) / 4), 128, 0, S>>>(DE7, NU, NSeg, (uint32_t*)(DOut + TabOff), DTopBits, DTSegOff7, nullptr);
     KMove7<<<unsigned(std::max(1, NSMr) * 16), 256, 0, S>>>(DScratch, DUnitBase, DOrd7, DTot7, DTailPre7, DWarpU7, DPayOff7,
                                                             DLay7, (uint32_t*)DRaw, DOut, NU);
+    /* the model (codes, frequencies, entries, bits) */
+    K7Model1<<<unsigned((idx2v7::NCtx + 7) / 8), 256, 0, S>>>(DHist7, DKBase7, DCodeW7, DCodes7, DETab7, DLen07, DAu7);
+    K7Model2<<<1, 1024, 0, S>>>(DLen07, DPrevC7, DOffC7, (uint32_t*)DMBits7, MCapW7, DMBytes7);
+    K7Model3<<<unsigned((idx2v7::NCtx + 7) / 8), 256, 0, S>>>(DLen07, DPrevC7, DOffC7, DAu7, DCodes7, DKBase7,
+                                                               (uint32_t*)DMBits7);
     CK(cudaGetLastError());
-    /* the model (host: the CPU codec's) */
-    CK(cudaEventSynchronize(EvScal));
-    const double T1 = HostT ? NowS() : 0;
-    const uint64_t TotCost = HScal[0];
-    std::vector<uint32_t> Hist(HHist, HHist + NKeys7);
-    std::vector<uint16_t> F, Cm;
-    idx2v7::bit_out MBits;
-    idx2v7::BuildModel(Hist, &F, &Cm, &MBits);
-    const uint32_t MBytes = uint32_t(MBits.Bytes());
-    uint32_t* HFC = (uint32_t*)(HPinE7 + size_t(NKeys7) * 4);
-    for (int K = 0; K < NKeys7; ++K)
-      HFC[K] = uint32_t(F[size_t(K)]) | (uint32_t(Cm[size_t(K)]) << 16);
-    uint8_t* HMB = HPinE7 + size_t(NKeys7) * 8;
-    if (MBytes > (1u << 20) - 64)
-    {
-      Err = "v7 model too large";
-      return 0;
-    }
-    memcpy(HMB, MBits.Data(), MBytes);
-    CK(cudaMemcpyAsync(DFC7, HFC, size_t(NKeys7) * 4, cudaMemcpyHostToDevice, S));
-    CK(cudaMemcpyAsync(DMBits7, HMB, MBytes, cudaMemcpyHostToDevice, S));
-    if (TotCost + 64 > Words7Cap)
-    {
-      cudaFree(DWords7);
-      Words7Cap = TotCost + TotCost / 8 + (1 << 16);
-      CK(cudaMalloc(&DWords7, Words7Cap * 2));
-    }
-    const double T2 = HostT ? NowS() : 0;
+    const double T1 = HostT ? NowS() : 0, T2 = T1;
     /* the symbols */
-    K7ETab<<<unsigned((NKeys7 + 255) / 256), 256, 0, S>>>(DFC7, NKeys7, DETab7);
     KRansEnc7<<<unsigned((NWm + 3) / 4), 128, 0, S>>>(DRec7, DGS7, DWarpU7, DLay7, NU, ND, DETab7, DKBase7, (const uint32_t*)DRaw,
-                                                      DCostPre7, DWords7, DNWords7, DStates7);
+                                                      DCostPre7, DWords7, DNWords7, DStates7, DSWords7);
     CK(cudaGetLastError());
     /* the header, the model region, the segments */
     uint8_t* Hp = HPinE7 + size_t(NKeys7) * 8 + (1 << 20) + 256;
@@ -7536,14 +7540,13 @@ struct codec_impl
     uint64_t* Tl = (uint64_t*)Pin(256);
     if (!Tl)
       return 0;
-    K7Tail<<<1, 1024, 0, S>>>(DNWords7, DStates7, DWarpU7, DTBw7, DLay7, DMBits7, MBytes, DOut, OutCap, DSegOff7, DSWords7,
+    K7Tail<<<1, 1024, 0, S>>>(DNWords7, DSWords7, DWarpU7, DTBw7, DLay7, DMBits7, DMBytes7, DOut, OutCap, DSegOff7,
                               int(offsetof(stream_header, TotalBytes)), int(offsetof(stream_header, TableOffset)),
                               int(offsetof(stream_header, TableBits)), int(offsetof(stream_header, PayloadOffset)),
                               int(offsetof(stream_header, PayloadBits)), int(offsetof(stream_header, ModelOffset)),
                               int(offsetof(stream_header, ModelBytes)), int(offsetof(stream_header, SymOffset)),
                               int(offsetof(stream_header, SymBytes)), Tl);
-    KGather7<<<unsigned((int64_t(NWm) * 32 + 255) / 256), 256, 0, S>>>(DStates7, DNWords7, DSWords7, DSegOff7, DWarpU7,
-                                                                        DCostPre7, DWords7, DLay7, DOut);
+    KGather7<<<unsigned(NWm), 128, 0, S>>>(DStates7, DNWords7, DSWords7, DSegOff7, DWarpU7, DCostPre7, DWords7, DLay7, DOut);
     CK(cudaGetLastError());
     CK(cudaStreamSynchronize(S));
     if (Tl[4])
