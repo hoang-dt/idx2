@@ -3618,8 +3618,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           }
           const int V0x = std::min(BD[0], LD[0] - Gb.O[0]), V0y = std::min(BD[1], LD[1] - Gb.O[1]),
                     V0z = std::min(BD[2], LD[2] - Gb.O[2]);
-          static const int DstPf = getenv("IDX2V7_DSTPF") ? atoi(getenv("IDX2V7_DSTPF")) : 0;
-          if (DstPf && !Cols)
+          /* (the brick's rows of the level array prefetched for writing before its values are computed: their reads for
+          ownership overlap; from IDX2V7_DSTPF threads, 4: +5% at 16 threads, -2% at 1) */
+          static const int DstPf = getenv("IDX2V7_DSTPF") ? atoi(getenv("IDX2V7_DSTPF")) : 4;
+          if (DstPf > 0 && NT >= DstPf && !Cols)
           { // (the brick's rows of the level array, for writing: their lines arrive while its values are computed)
             for (int Z = 0; Z < V0z; ++Z)
               for (int Y = 0; Y < V0y; ++Y)
@@ -3707,9 +3709,28 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 Init(A, UA, Sp);
                 Init(Bq, UB, Sp | 1);
                 const bool LLA = UA < 0 && Sp == 0 && LN; // (the low pass: the next level's reconstruction)
+                /* (the level array's rows of the next plane of the pass prefetched for writing while this plane is
+                decoded: the writes' reads for ownership overlap; IDX2V7_VALPF=0: off) */
+                static const int ValPf = getenv("IDX2V7_VALPF") ? atoi(getenv("IDX2V7_VALPF")) : 0;
+                auto PfPlane = [&](int Zu2) {
+                  const int Zb2 = Tz ? 2 * Zu2 + Sz : Zu2;
+                  for (int Yu = 0; Yu < SB1; ++Yu)
+                  {
+                    const char* Q = (const char*)(DBaseP + (int64_t(Gb.O[2]) + Zb2) * PRowZ + int64_t(Ty ? 2 * Yu + Sy : Yu) * PRowY);
+                    __builtin_prefetch(Q, 1, 3);
+                    __builtin_prefetch(Q + 64, 1, 3);
+                    if ((uintptr_t)Q & 63)
+                      __builtin_prefetch(Q + 127, 1, 3);
+                  }
+                };
+                const bool DoPf = ValPf && !Cols;
+                if (DoPf)
+                  PfPlane(0);
                 for (int Zu = 0; Zu < SB2; ++Zu)
                 {
                   const int Zb = Tz ? 2 * Zu + Sz : Zu;
+                  if (DoPf && Zu + 1 < SB2)
+                    PfPlane(Zu + 1);
                   for (int Yu = 0; Yu < SB1; ++Yu)
                   {
                     const int Yb = Ty ? 2 * Yu + Sy : Yu;
