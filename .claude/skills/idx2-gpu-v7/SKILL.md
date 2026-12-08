@@ -64,5 +64,14 @@ model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KC
   (IDX2GPU_V7BIG); keep the other units in plan order (a list order cost 10-30% at 1e-4). Debug statistics only as a
   template instance (a runtime `if (Dbg)` cost 2-5% via registers).
 - Small changes (< 1%): compare v7 builds directly (`g7/ab77.sh <old bin> rounds fields tols`), kernel durations
-  (`g7/krec.sh` / `krecv.sh`), or GPU spans (`g7/span.sh`); the bench takes the wall-clock minimum of 3 reps.
+  (`g7/krec.sh` / `krecv.sh` encode, `g7/krecd.sh <kernel> <bin|cur|v6>` decode sums), coding-phase spans
+  (`g7/cphase.sh <f> <tol> [runs] [6|7]`) or GPU spans (`g7/span.sh`); the bench takes the wall-clock minimum of 3
+  reps (`g7/ab7r.sh 5 ...` for 5). Check `uptime` on marie first: at load average 30+ the A/B swings 1-2%.
+- Decoder host side: `g7/hostd.sh <f> <tol> [6|7]` (IDX2GPU_HOSTT parse timings), `g7/apid.sh` (API timeline of the
+  last Decompress). The model-code parse (~35 us) overlaps the exponent-table kernels; host stalls show up there.
+- FP64 on Ada is 1/64 rate: a per-symbol double log2 made K7Model1 7 us; float with a double fallback near rounding
+  boundaries gives identical codes in 3.5 us. Single-block kernels (K7Model2, K7Tail): move bulk zeroing / copies to
+  a wide kernel (K7Cand, KGather7).
+- Long remote jobs (enc.sh + xdec.sh ~15 min under load): run in the background; `| grep` buffers their output until
+  they end.
 - A csh `sed -i s/\\r//g` through ssh strips every `r` from the file: write scripts with LF from Windows instead.

@@ -53,7 +53,11 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
         Full-frame fast path (8 unrolled steps): ~5%.
   - [ ] G4l. KBfs7 per step (~680 clk at 1 warp / scheduler; chain Off -> LUT -> Cum -> ring ~215 clk; ~70
         instructions per step).
-  - [ ] G4m. KRecon<Real, true> (raster tails): Miranda 1e-2 96.6 us vs v6 85.8.
+  - [ ] G4m. KRecon<Real, true> (raster tails) vs v6's KRecon, summed per decode (krecd.sh): Miranda 1e-2 97 / 85
+        us, Nyx 1e-2 228 / 216, Nyx 1e-4 1167 / 1137, Hurricane 1e-4 305 / 284, Scale 1e-6 2214 / ~2250. The cost:
+        leaf bytes staged to raster order through shared memory (a barrier + 16 gathers per thread). Removing it needs
+        the leaf bytes in raster order from KBfs7 (leaf positions per child in its hot loop) and the ancestors'
+        significance per raster leaf: not done.
   - [x] G4n. KRecord7 at 1e-2: its time was the slowest unit (one warp, ~350-570 frames 32 at a time: Miranda 23 us
         of 27; rstat.sh). Rejected first: 32 units per atomic (one warp got runs of dense units: 383 us), a block-wide
         pass for big units (barriers: slower), a list of the non-empty units (list order: +10-30% at 1e-4; the
@@ -63,8 +67,11 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
   - [x] G4o. K7Model1 codes in float (double only within 1e-3 of a rounding boundary: identical codes): 7.3 -> 3.5
         us; K7Model2's zeroing of the model words moved to K7Cand: 5.3 -> 3.0 us; the model bits copied by
         KGather7's blocks: K7Tail 7.6 -> 6.4 us (beb40a7). Coding phase at Miranda 1e-2: v7 102-111 us, v6 117-150.
-  - [ ] G4p. K7Order + GS7 scan (~10 us on S at 1e-2: 3 kernels + 2 cub init kernels).
-  - [~] G4q. KRecon<Real, true>: the leaf-index (InvLeaf) loads before the block barrier (beside W's load).
+  - [ ] G4p. K7Order + GS7 scan (~10 us on S at 1e-2: 3 kernels + 2 cub init kernels). Idea: per-depth frame
+        prefixes (full / partial units apart) in the first (tail, cost) scan; K7Order then writes GS7 itself (full
+        first within a warp = prefix at the warp start + prefix among its full or partial units): ~7 us at 1e-2.
+  - [x] G4q. KRecon<Real, true>: the leaf-index (InvLeaf) loads before the block barrier: ~1% of KRecon (3c3eb7f).
+        KRansEnc7: the word base opaque in a register (no measurable change; same streams).
   - [ ] G4r. Decoder host parse (~35 us of codes, overlapped with KTopTableDec / KSegTablesDec7; under CPU load it
         can delay the table upload): a device-side model parse.
   - [ ] G4f. KRecon / transforms: shared with v6 (no gap).
@@ -101,9 +108,24 @@ KRansEncD + moves / gathers) 0.4 ms at 1e-2, 1.6 ms at 1e-4, 2.9 ms at 1e-6. Ben
   statistics as a template instance only.
 - G4n (86da21c). GPU spans (span.sh, nsys, median of 10) at Miranda 1e-2: encode v6 1160 / v7 1138 us; the bench's
   wall-clock minimum of 3 reps hides ~0.5% changes (v7 vs v7 A/B: ab77.sh).
+- Marie under CPU load (load average 30-45, 158 users) during G4n-G4q: the A/B swings by 1-2% between runs (a v6
+  run with a 125 us host gap between KLift3F and KLift2D; one Scale 1e-2 decode at 0.885, 1.044 when re-run). Nyx
+  1e-2 decode read 0.988-1.035 across runs with the same decoder: its GPU timeline has v7 ahead by ~70 us at the
+  shared KLift3J; the host parse (~35 us of model codes) ends just as the GPU's exponent table does, so host
+  stalls show up there. A/B with REPS=5 (ab7r.sh) for less noise.
+
+- Final A/B at 3c3eb7f (ab7r.sh 5 7: 7 rounds, the bench's minimum of 5 reps; load average ~20): encode geomean
+  1.024 (min 0.998 Miranda 1e-2), decode 1.044 (min 1.008 Scale 1e-6). Miranda / Nyx 1e-2 with 20 reps x 9 rounds:
+  encode 1.002 / 1.020, decode 1.027 / 1.019. GPU timelines at Miranda 1e-2 (kpre.sh, 5 runs): coding phase v7
+  112-114 us vs v6 127-129, whole encode span v7 ~10 us shorter; KMinMax (shared) is +3.5 us in v7 runs (likely
+  L2 write-back of the previous encode's buffers). v6 syncs the host mid-encode (an event, then ~60 us of host
+  work); v7 enqueues everything at once (apiev.sh).
 
 ## Summary (kept up to date)
-GPU v7 encoder and decoder work (all 12 cases, CPU <-> GPU cross-decoding, PSNR equal to the CPU codec's). Speed
-vs GPU v6 (5 rounds, 2edd14c): encode geomean 1.022 (min 1.003 Miranda 1e-2), decode 1.032 (min 1.005 Miranda
-1e-2); every case >= 1. Sizes vs GPU v6: +0.2..1.8%. Since then: KBfs7 table copy (Miranda 1e-2 decode -17 us).
-Remaining ideas: KBfs7 per-step cost, KRecon raster tails, KRecord7 / K7Order at low rates.
+GPU v7 encoder and decoder work (all 12 cases, CPU <-> GPU cross-decoding, PSNR equal to the CPU codec's; every
+encoder speed change since 2edd14c kept the streams byte-identical). Speed vs GPU v6 (final A/B, 7 rounds x 5
+reps, 3c3eb7f): encode geomean 1.024, decode 1.044; every case >= 1 except Miranda 1e-2 encode at 0.998 (1.002
+with 20 reps x 9 rounds; its GPU span is ~1% shorter than v6's). Sizes vs GPU v6: +0.2..1.8%. The work of this
+round: KRansEnc7 steps (Robison division, deferred stores), a shorter prep chain, KRecord7 chunks of big units,
+float model codes, KBfs7 table copy by cp.async. Remaining ideas: G4p (GS7 from the first scan), G4m (KRecon
+raster tails: 3-14% slower than v6's KRecon), G4l (KBfs7 per step), G4r (device model parse).
