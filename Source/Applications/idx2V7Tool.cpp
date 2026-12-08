@@ -205,6 +205,32 @@ main(int Argc, char** Argv)
            Rel, Tol, S.size(), 8.0 * S.size() / N, Ps, Me, O.NThreads, Te, Td, Mb / Te, Mb / Td);
     return 0;
   }
+  if (Argc >= 3 && !strcmp(Argv[1], "dr"))
+  { // dr <in.bin> [threads] [reps]: decode repeatedly into one buffer, best time
+    std::vector<uint8_t> S;
+    if (!ReadFile(Argv[2], &S))
+      return 1;
+    int Dims[3];
+    bool F64 = false;
+    if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+      return 1;
+    const int NT = Argc > 3 ? atoi(Argv[3]) : 1, Reps = Argc > 4 ? std::max(1, atoi(Argv[4])) : 5;
+    std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
+    std::string Err;
+    double Td = 1e30;
+    for (int R = 0; R < Reps; ++R)
+    {
+      const double T0 = NowS();
+      if (!idx2v7::Decompress(S.data(), S.size(), Out.data(), NT, &Err))
+      {
+        fprintf(stderr, "%s\n", Err.c_str());
+        return 1;
+      }
+      Td = std::min(Td, NowS() - T0);
+    }
+    printf("{\"dec_s\":%.6f,\"dec_mbs\":%.1f,\"threads\":%d}\n", Td, double(Out.size()) / 1e6 / Td, NT);
+    return 0;
+  }
   if (Argc >= 4 && !strcmp(Argv[1], "d"))
   {
     std::vector<uint8_t> S;

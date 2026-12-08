@@ -468,9 +468,36 @@ LoadRow(Real* Dst, const void* Src, bool F64, int64_t Off, int N, Real C)
 
 } // namespace
 
+/* Row[2 i] = L[i], i < N (the even samples of a row from the next level's low pass) */
+inline void
+PutEven(float* Row, const float* L, int N)
+{
+  int I = 0;
+#if defined(__AVX2__)
+  for (; I + 8 <= N && 2 * I + 16 <= 2 * N; I += 8)
+  {
+    const __m256 R0 = _mm256_loadu_ps(Row + 2 * I), R1 = _mm256_loadu_ps(Row + 2 * I + 8), Lv = _mm256_loadu_ps(L + I);
+    const __m256 Od = _mm256_castpd_ps(
+      _mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(R0, R1, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8));
+    const __m256 Lo = _mm256_unpacklo_ps(Lv, Od), Hi = _mm256_unpackhi_ps(Lv, Od);
+    _mm256_storeu_ps(Row + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(Row + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+#endif
+  for (; I < N; ++I)
+    Row[2 * I] = L[I];
+}
+
+inline void
+PutEven(double* Row, const double* L, int N)
+{
+  for (int I = 0; I < N; ++I)
+    Row[2 * I] = L[I];
+}
+
 template <typename Real> void
 Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, const void* Src,
-         bool SrcF64, double Center, double AddC)
+         bool SrcF64, double Center, double AddC, const low_pass<Real>* LL)
 {
   thread_local std::vector<Real> EO;
   const size_t Half = size_t(NX + 1) / 2 + 16;
@@ -483,9 +510,14 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
   {
     Real* P = A + int64_t(Z) * PlaneStride;
     const int64_t SrcOff = int64_t(Z) * PlaneStride;
+    const Real* Lp = LL && LL->P && !(LL->ZShift && (Z & 1)) ? LL->P + int64_t(Z >> LL->ZShift) * LL->PlaneStride : nullptr;
     auto Arrive = [&](int R) {
       if (!Forward)
+      { // (inverse: the low pass into the even samples of the even rows)
+        if (Lp && !(R & 1) && (R >> 1) < LL->NY)
+          PutEven(P + int64_t(R) * RowStride, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX);
         return;
+      }
       Real* Row = P + int64_t(R) * RowStride;
       if (Src)
         LoadRow(Row, Src, SrcF64, SrcOff + int64_t(R) * RowStride, NX, C);
@@ -528,8 +560,10 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
   }
 }
 
-template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double);
-template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double);
+template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
+                              const low_pass<float>*);
+template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
+                               const low_pass<double>*);
 template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
 template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
 

@@ -16,9 +16,18 @@ namespace idx2v7
 /* X and Y lifting of the planes [Z0, Z1) of an NX x NY x ... array (x fastest, rows RowStride elements apart, planes
 PlaneStride), in place. Forward: X then Y; when Src is not null, a row is first read from Src (same layout, float32 or
 float64 per SrcF64) minus Center. Inverse: Y then X; AddC (when not 0) added to the final values (in double). */
+/* the next level's low pass (inverse): put at the even samples of the even rows of the planes (of the even planes when
+ZShift = 1) as they enter the Y pipeline */
+template <typename Real> struct low_pass
+{
+  const Real* P = nullptr;
+  int64_t RowStride = 0, PlaneStride = 0;
+  int NX = 0, NY = 0, ZShift = 0;
+};
+
 template <typename Real>
 void Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1,
-              const void* Src, bool SrcF64, double Center, double AddC);
+              const void* Src, bool SrcF64, double Center, double AddC, const low_pass<Real>* LL = nullptr);
 
 /* Z lifting of the lanes [L0, L1) of each of the NZ planes (PlaneStride elements apart), in place, in chunks of
 lanes; AddC (when not 0, inverse) added to the final values. */

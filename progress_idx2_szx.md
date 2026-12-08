@@ -14,19 +14,42 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
 - `Z:/idx2bench/fast/vs.sh <out.jsonl> "<tag>:<idx2Bench>[:modes]" ...`: SZx (cb_szx, mode 2 at 1 thread, OpenMP
   mode 4 at 16 threads) and idx2 builds in one session, in memory, cores picked per invocation, rounds rotated;
   `vssum.py <out.jsonl> --points`: idx2 MB/s / SZx MB/s at idx2's PSNR, per point, medians and minima.
-- Stage profiles: `Z:/idx2bench/fast/prof.sh <idx2V6Tool> <threads> [ks] [fields]` (IDX2V6_PROF=1).
+  **Run sessions on marie** (the PR #6 host): on homer SZx is ~20% slower (memory bound), idx2 the same.
+- Stage profiles on marie: `IDX2V7_PROF=1` (fast/run1.sh, r2.sh, encst.sh, envsweep2/3.sh). perf on homer (same CPU):
+  skill idx2-v7-perf (hsrc.sh, hinline.py: samples by source line through inline chains, hann2.sh: asm).
+- Identity: `fast/refbuild.sh` (bin/idx2V7Tool-ref from a git archive in srcref) + `fast/refid.sh <tool>`: streams
+  byte-identical to the reference? (speed-only changes must keep them).
 
 ## Idea tree
 (status: [ ] todo, [~] in progress, [x] done, [-] rejected)
-- [~] S0. Baseline: v6 vs SZx today (marie has 8 GB free: fresh allocations fault slowly) + stage profiles.
-- [ ] S1. Cost floors: memory bandwidth 1 / 16 threads; in-cache SIMD 9/7 lifting per value; SIMD rANS decode per
-      symbol.
-- [ ] S2. Coding-efficiency study of SIMD-friendly symbol sets (dump of the quantized coefficients per unit): must stay
-      within ~1% of v6's bytes (leaving room for the 2% budget).
-- [ ] S3. New stream (v7, CPU first): same transform, weights and quantization as v6 (same PSNR), new entropy coding.
-- [ ] S4. Transform: no per-call large allocations (decode in place in the output), fused / cache-blocked passes,
-      quantize / dequantize fused into the passes, AVX2.
-- [ ] S5. Threading: persistent pool or OpenMP with few barriers; balanced tasks.
+- [x] S0. Baseline: v6 vs SZx today (marie has 8 GB free: fresh allocations fault slowly) + stage profiles.
+- [x] S1. Cost floors: memory bandwidth (1 thread: read 24, in-place r+w 37.5 GB/s; 16 threads: read 114, in-place
+      132, malloc + first touch 12.8 GB/s); Zen 2 gathers ~16 TSC per vpgatherdd ymm (scalar loads 1-1.7).
+- [x] S2. Coding-efficiency study (bench/fast/study.cpp on IDX2V6_DUMPQ dumps): one symbol per child of a significant
+      node (set T) with the previous sibling + siblings-at-Ps context is within +-1% of v6; contexts without sibling
+      information (children decodable in parallel lanes) cost +1..4.5%: rejected.
+- [~] S3. Stream v7 (idx2V7Codec.cpp): v6's transform / weights / quantization (same PSNR), brick-major units, set T,
+      32-lane warps with per-warp bits-back. Sizes -0.05 .. +1.65% vs v6.
+  - [x] S3.1 decoder: raster-order tails, table-driven branch-free values, AVX2 symbol rounds (one tree per round).
+  - [~] S3.2 decoder symbols (nyx 2^-16: 307 ms of 750): [x] no zero-fill of frame vectors (-55 ms); [-] exact
+        lookup tables (BS=0, 1087 contexts used: L2 misses, slower); BS=3 ~3% better (not default yet);
+        [-] scalar general path for all rounds (3x slower); [ ] lean AVX2 leaf step for full frames (~-15% steps);
+        [ ] leaf scatter / round setup (4% of profile).
+  - [ ] S3.3 decoder values (230 ms, 6 TSC / coefficient; values 7.5% + interleave 3% of the profile):
+        [-] streaming stores for the brick interleave (no gain).
+  - [~] S3.4 encoder: [x] SIMD rANS (two passes: frequency|cumulative per lane, then 4 x 8 lanes with an exact double
+        division): 1.8x (nyx 2^-16 367 -> 202 ms; pass 1's table lookup now the limit); [x] AVX2 statistics and
+        low-pass extraction; [x] one packing of the byte rows; [x] two tail writers (498 -> 430 Mcycles; still ~11
+        instructions per coefficient); [ ] 64-bit pair-combined tail fields; [ ] frames (686 Mcycles nyx 2^-16);
+        [ ] the 16^3 path for partial units (Hurricane: 1/3 of units take the generic path).
+  - [ ] S3.5 default (trained) model to cut the model bytes of small streams (Hurricane / SCALE 2^-8: +1.3%).
+- [~] S4. Transform: [x] idx2V7Lift: lag-1 pipeline (7-row window) with precomputed boundary extrapolations, X of a
+      row as it enters / leaves the Y pipeline, center fused (encoder input conversion, decoder float add), inverse XY
+      before Z (identical streams; decode identical with IDX2V7_INVZFIRST=1); per value: forward XY 8.6 instructions
+      3.9 cycles, inverse XY 7.6 / 3.3, Z 3.1-3.8 / 1.8-2.0. [ ] register-pipelined XY (column strips in bands, ~3x
+      fewer instructions); [ ] separable Z of Hurricane / SCALE with the new pipeline (old sweep: memcpy, 14 ms at 16
+      threads on SCALE); [-] software prefetch in Z (no gain).
+- [ ] S5. Threading / memory traffic at 16 threads (decode scales ~9x: memory-bound passes).
 
 ## Log
 - S0 (stage profile, 1 thread, Hurricane 2^-16, 431 ms decode): symbols 189 ms, recon (tails + dequantize + scatter
@@ -35,5 +58,34 @@ Starting point (PR #6 data, idx2 progressive off / SZx, median): 1 thread compre
   rANS 84. Nyx / SCALE: each level allocates a new array and memsets it (single thread): under today's memory
   pressure the finest level's recon takes 1-2 s (page faults), at 16 threads too.
 
+- S3 (v7 first working version, d81de5c): PSNR identical to v6 at 4 fields x 2^-8..2^-16; sizes -0.05 .. +1.65%.
+  1 thread decode Nyx 2^-16: symbols 48 TSC / symbol (32 lanes decoded and renormalized one after another),
+  values 15-18 TSC / coefficient (branches on the sign and the significance: mispredicted).
+- S3.1 (6b99466): decode 1 thread / 16 threads vs v6: Hurricane 2^-16 343 / 2911 MB/s (v6 226 / 1470), Nyx 2^-16
+  485 / 4272 (v6 248 / 580), SCALE 2^-16 396 / 4021 (v6 158 / 298). vs SZx (baseline session) at 16 threads:
+  decode 0.32-0.46x, encode 0.68-1.46x.
+
+- S3.2/3.3 (f03e42b, cf9784e): coarse levels back in compact arrays (strided in-place lifting of level 1 was as slow
+  as level 0), scratch pool, warps of whole bricks, AVX2 values (8 leaves: widths, prefix sum, fields by vpermd +
+  shifts from a 32-byte window), brick-assembled level arrays. Symbol step: 32-slot lookup buckets sent 19% of the
+  8-lane steps to a mispredicted slow path (~74 TSC each): 16-slot buckets (10%). Zen 2 gathers ~16 TSC each,
+  scalar loads instead: same speed (not the limit). Leaf rounds: steps ~8 TSC / symbol, setup + leaf-byte scatter
+  another ~3.
+- S3.4 encoder (~): per-thread arenas, AVX2 gather / quantize / planes; stage profile Nyx 2^-16 (Mcycles): frames
+  1800 (17 / symbol), tails 1250-1390 (a mispredicted branch per coefficient, then ~20 instructions per coefficient
+  even branch-free), gather + quantize 650, planes 185 (537 with the refinement-bit gather); rANS 405 ms. Next:
+  16^3 fast path (raster pyramid of plane maxima, frames by coordinates, 8 keys per SSE vector, tails over the
+  significant positions only).
+
+- 2026-12-07 session v7a (marie, 6b..cf9784e + arenas): 1t enc median 0.61 / dec 0.68, 16t enc 2.13 / dec 0.56.
+- ca15525..8c7c485: one-sweep separable lifting, 16^3 encoder path, new lifting kernels (S4), no frame zero-fill,
+  SIMD rANS encoder, AVX2 stats / low pass, packing + two tail writers. Nyx 2^-16 1 thread: decode 863 -> ~750 ms,
+  encode 1300 -> ~940 ms; Hurricane 2^-16 1 thread encode 347 -> ~265 ms. Session v7b ran on homer by mistake
+  (SZx 20% slower there): 1t enc 1.24 / dec 1.01, 16t enc 4.99 / dec 0.85 (homer numbers, optimistic).
+- Profile (nyx 2^-16, encode + decode, inline-attributed): decoder AVX2 steps 9.2%, values 7.5%, interleave 3%, leaf
+  scatter 2.3%, round setup 1.7%; encoder rANS 9%, tails 6.7%, frames 5.7%, quantize 5.6%; lifting 17.8%.
+
 ## Summary (kept up to date)
-- (in progress)
+- v7 stream works (same PSNR as v6, sizes within +1.65%). Speed vs SZx (latest, homer session; marie will be lower):
+  1 thread enc median 1.24 (min 0.72) / dec 1.01 (min 0.70); 16 threads enc 4.99 / dec 0.85 (min 0.56). High rates
+  (2^-16) and 16-thread decode remain behind.
