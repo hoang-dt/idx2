@@ -3,16 +3,16 @@ sections). The raw input is read into memory first (and copied to the GPU for th
 to memory (progressive on: the v1.2 files go to an in-memory file store, see FOpen in Core/InputOutput.h) and the
 decoders read from it and write the samples to memory.
 
-  idx2Bench <raw file named <name>-<field>-[nx-ny-nz]-Float32|Float64.raw> [--modes cpu12,cpu6,gpu12,gpu6]
+  idx2Bench <raw file named <name>-<field>-[nx-ny-nz]-Float32|Float64.raw> [--modes cpu12,cpu7,gpu12,gpu7]
             [--ks 4,6,...] (tolerance = value range x 2^-k) [--threads 1,16] [--reps 3] [--tag name]
 
-Modes (those of this build): cpu12 = CPU, progressive on (v1.2 files); cpu6 = CPU, progressive off (stream v6);
-gpu12 = GPU, progressive on (v1.2 files, coded on the GPU); gpu6 = GPU, progressive off (stream v6). Timing: a warm-up run, then <reps> runs (best and median reported).
+Modes (those of this build): cpu12 = CPU, progressive on (v1.2 files); cpu7 = CPU, progressive off (stream v7);
+gpu12 = GPU, progressive on (v1.2 files, coded on the GPU); gpu7 = GPU, progressive off (stream v7). Timing: a
+warm-up run, then <reps> runs (best and median reported).
 - cpu12 encode: idx2_file setup + Encode (files into the store); decode: Init (metadata from the store) + Decode
   into a host array (the significance model is read again for each decode).
-- cpu6: idx2v6::Compress into a host vector; Decompress into a host array.
-- cpu7: the same with stream v7 (idx2v7).
-- gpu6: codec::Compress (device input, the stream stays on the device); Decompress (device stream to a device
+- cpu7: idx2v7::Compress into a host vector; Decompress into a host array.
+- gpu7: codec::Compress (device input, the stream stays on the device); Decompress (device stream to a device
   array). The codec is set up once (Init, not timed).
 - gpu12 encode: idx2_file setup + the separable-axes trial (host, on a crop of the host copy) + EncodeV12 (device
   input; the records are written as v1.2 files into the store by the host); decode: Init + DecodeV12 (the chunks
@@ -22,7 +22,6 @@ Output: one line per (mode, threads, k): "@@ {json}". */
 
 #include "../idx2.h"
 #include "../Core/MemFiles.h"
-#include "../Core/idx2V6Codec.h"
 #include "../Core/idx2V7Codec.h"
 #if IDX2_HAVE_GPU
 #include "../Cuda/idx2Gpu.h"
@@ -248,47 +247,6 @@ RunCpu12(const field& F, double Tol, int Threads, int Reps, mem_files* Store)
   return R;
 }
 
-/* ---------------- CPU, progressive off (stream v6) ---------------- */
-
-static result
-RunCpu6(const field& F, double Tol, int Threads, int Reps)
-{
-  result R;
-  idx2v6::cpu_options O;
-  O.NThreads = Threads;
-  std::vector<uint8_t> S;
-  for (int I = 0; I <= Reps; ++I)
-  {
-    std::string Err;
-    const double T0 = NowMs();
-    const bool Ok = idx2v6::Compress(F.Host.data(), F.Dims, F.F64, Tol, O, &S, &Err);
-    const double T1 = NowMs();
-    if (!Ok)
-    {
-      R.Err = "compress: " + Err;
-      return R;
-    }
-    R.Enc.push_back(T1 - T0);
-  }
-  R.Bytes = S.size();
-  std::vector<uint8_t> Out(F.Host.size(), 0);
-  for (int I = 0; I <= Reps; ++I)
-  {
-    std::string Err;
-    const double T0 = NowMs();
-    const bool Ok = idx2v6::Decompress(S.data(), S.size(), Out.data(), Threads, &Err);
-    const double T1 = NowMs();
-    if (!Ok)
-    {
-      R.Err = "decompress: " + Err;
-      return R;
-    }
-    R.Dec.push_back(T1 - T0);
-  }
-  R.Psnr = Psnr(F, Out.data());
-  return R;
-}
-
 /* ---------------- CPU, progressive off (stream v7) ---------------- */
 
 static result
@@ -331,10 +289,10 @@ RunCpu7(const field& F, double Tol, int Threads, int Reps)
 }
 
 #if IDX2_HAVE_GPU
-/* ---------------- GPU, progressive off (the GPU codec's stream) ---------------- */
+/* ---------------- GPU, progressive off (stream v7) ---------------- */
 
 static result
-RunGpu6(const field& F, double Tol, int Reps, const void* DIn, void* DOut, idx2gpu::codec& C, cudaStream_t S)
+RunGpu7(const field& F, double Tol, int Reps, const void* DIn, void* DOut, idx2gpu::codec& C, cudaStream_t S)
 {
   result R;
   const uint8_t* DComp = nullptr;
@@ -487,11 +445,11 @@ main(int Argc, const char* Argv[])
 {
   if (Argc < 2)
   {
-    fprintf(stderr, "usage: idx2Bench <raw file> [--modes cpu12,cpu6,gpu12,gpu6] [--ks 4,6,...] [--threads 1,16] "
+    fprintf(stderr, "usage: idx2Bench <raw file> [--modes cpu12,cpu7,gpu12,gpu7] [--ks 4,6,...] [--threads 1,16] "
                     "[--reps 3] [--tag name]\n");
     return 1;
   }
-  std::string Modes = "cpu12,cpu6,gpu12,gpu6", Tag = "idx2";
+  std::string Modes = "cpu12,cpu7,gpu12,gpu7", Tag = "idx2";
   std::vector<int> Ks = { 4, 6, 8, 10, 12, 14, 16, 18, 20 }, Threads = { 1, 16 };
   int Reps = 3;
   for (int I = 2; I + 1 < Argc; I += 2)
@@ -549,7 +507,7 @@ main(int Argc, const char* Argv[])
   }
 
 #if IDX2_HAVE_GPU
-  const bool Gpu = Has("gpu6") || Has("gpu12");
+  const bool Gpu = Has("gpu7") || Has("gpu12");
   void* DIn = nullptr;
   void* DOut = nullptr;
   cudaStream_t S = nullptr;
@@ -567,8 +525,8 @@ main(int Argc, const char* Argv[])
     cudaStreamCreate(&S);
   }
   {
-  idx2gpu::codec C6; // (set up once: the plan is reused)
-  bool C6Init = false;
+  idx2gpu::codec C7; // (set up once: the plan is reused)
+  bool C7Init = false;
   idx2gpu::codec C12;
 #endif
 
@@ -579,21 +537,19 @@ main(int Argc, const char* Argv[])
     {
       if (Has("cpu12"))
         Print(Tag.c_str(), "cpu12", F, T, K, Tol, RunCpu12(F, Tol, T, Reps, &Store));
-      if (Has("cpu6"))
-        Print(Tag.c_str(), "cpu6", F, T, K, Tol, RunCpu6(F, Tol, T, Reps));
       if (Has("cpu7"))
         Print(Tag.c_str(), "cpu7", F, T, K, Tol, RunCpu7(F, Tol, T, Reps));
     }
     Store.Clear();
 #if IDX2_HAVE_GPU
-    if (Has("gpu6"))
+    if (Has("gpu7"))
     {
       result R;
-      if (!C6Init && !(C6Init = C6.Init(F.Dims, F.F64, -1, 0)))
-        R.Err = "init: " + C6.Error();
+      if (!C7Init && !(C7Init = C7.Init(F.Dims, F.F64, -1, 0)))
+        R.Err = "init: " + C7.Error();
       else
-        R = RunGpu6(F, Tol, Reps, DIn, DOut, C6, S);
-      Print(Tag.c_str(), "gpu6", F, 0, K, Tol, R);
+        R = RunGpu7(F, Tol, Reps, DIn, DOut, C7, S);
+      Print(Tag.c_str(), "gpu7", F, 0, K, Tol, R);
     }
     if (Has("gpu12"))
     {

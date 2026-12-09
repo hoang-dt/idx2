@@ -19,8 +19,7 @@ using namespace idx2;
 int
 DefaultSepBrick()
 {
-  static const int SepBrickEnv = getenv("IDX2GPU_SEPBRICK") ? atoi(getenv("IDX2GPU_SEPBRICK")) : 16;
-  return SepBrickEnv;
+  return 16;
 }
 
 int
@@ -44,8 +43,7 @@ BuildPlan(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pla
 {
   /* bricks along the separable axes: SepBrick samples (default 16: the units of level 0 are then 16^3 like the
   others, which suits the GPU coder; the CPU layout uses 32). SepBrickIn > 0: as given (a stream's header) */
-  static const int SepBrickEnv = getenv("IDX2GPU_SEPBRICK") ? atoi(getenv("IDX2GPU_SEPBRICK")) : 16;
-  return BuildPlanB(InDims, F64Input, SepAxes, NLevels, Plan, SepBrickIn > 0 ? SepBrickIn : SepBrickEnv);
+  return BuildPlanB(InDims, F64Input, SepAxes, NLevels, Plan, SepBrickIn > 0 ? SepBrickIn : DefaultSepBrick());
 }
 
 static bool

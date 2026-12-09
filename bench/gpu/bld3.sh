@@ -1,5 +1,5 @@
 #!/bin/bash
-# build-gpu (+nofmad) and report errors, binary time, KLift3F/other resource usage: bld3.sh [res pattern]
+# build-gpu and report errors, binary time, KLift3F/other resource usage: bld3.sh [res pattern]
 S=/home/scratch.duongh_ent/idx2bench
 bash $S/gpu_build.sh > /tmp/idx2bench/bld3.log 2>&1
 grep -E "error|Error" /tmp/idx2bench/bld3.log | head -20

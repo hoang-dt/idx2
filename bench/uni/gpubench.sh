@@ -1,5 +1,5 @@
 #!/bin/bash
-# GPU modes only of membench.sh (master gpu6 vs this branch's gpu6 + gpu12), interleaved rounds:
+# GPU modes only of membench.sh (master gpu6 vs this branch's gpu7 + gpu12), interleaved rounds:
 # gpubench.sh <idx2Bench master> <idx2Bench unified> <out.jsonl> (env FIELDS, KS, REPS16 (6), ROUNDS (5))
 D=/tmp/idx2bench/data; BM=$1; BU=$2; OUT=$3
 KS=${KS:-4,6,8,10,12,14,16,18,20}; R=${REPS16:-6}
@@ -13,7 +13,7 @@ for F in ${FIELDS:-h m n s}; do
   for r in $(seq ${ROUNDS:-5}); do
     echo "$(date +%T) $F round $r"
     taskset -c 32-47 $BM "$FILE" --ks $KS --threads 16 --reps $R --modes gpu6 --tag master 2>&1 | grep "^@@" | cut -c4- >> $OUT
-    taskset -c 32-47 $BU "$FILE" --ks $KS --threads 16 --reps $R --modes gpu12,gpu6 --tag unified 2>&1 | grep "^@@" | cut -c4- >> $OUT
+    taskset -c 32-47 $BU "$FILE" --ks $KS --threads 16 --reps $R --modes gpu12,gpu7 --tag unified 2>&1 | grep "^@@" | cut -c4- >> $OUT
   done
 done
 echo "$(date +%T) done"

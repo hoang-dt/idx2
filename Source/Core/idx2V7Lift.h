@@ -48,31 +48,7 @@ template <typename Real>
 void Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1,
                 const void* Src, bool SrcF64, double Center, double AddC, int ChunkLanes = 0);
 
-/* Lift97ZSep, inverse, float: the last pass hands each final row to Out(Ctx, plane, first lane, row, lanes) instead of
-writing it back */
-void Lift97ZSepInvOut(float* A, int NZ, int64_t PlaneStride, int NPasses, int64_t L0, int64_t L1, int ChunkLanes,
-                      void (*Out)(void*, int, int64_t, const float*, int), void* Ctx);
-
-/* the chunk of lanes of Lift97ZSep (version 2) for NZ planes (its buffers in about half of L2) */
+/* the chunk of lanes of Lift97ZSep for NZ planes (its buffers in about half of L2) */
 int SepChunk(int NZ, int RealBytes);
-
-/* The inverse lifting of N rows (St elements apart, Na contiguous lanes) that arrive in order: Begin once rows [0, 16)
-are there, Advance(rows there so far) runs the lag-1 pipeline as far as it can (it keeps the last 16 rows raw until all
-are there), Final(Ctx, r) once row r is final. Same arithmetic as Lift97Z. */
-template <typename Real> class lift_stream
-{
-public:
-  void Begin(Real* P, int N, int64_t St, int Na, void (*Final)(void*, int), void* Ctx);
-  void Advance(int Avail);
-
-private:
-  Real* P = nullptr;
-  int N = 0, Na = 0, W = 0;
-  int64_t St = 0;
-  void (*Final)(void*, int) = nullptr;
-  void* Ctx = nullptr;
-  bool HaveRE = false, Plain = false;
-  std::vector<Real> Buf;
-};
 
 } // namespace idx2v7

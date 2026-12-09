@@ -100,9 +100,7 @@ MapFile(mmap_file* MMap, i64 Bytes)
   int Flags = MAP_SHARED;
 #if defined(__linux__) && defined(MAP_POPULATE)
   /* fault the whole file in at once (one batch in the kernel instead of a fault per 4 KB page) */
-  static const bool Populate = []() { const char* E = getenv("IDX2_POPULATE"); return E ? atoi(E) != 0 : true; }();
-  if (Populate)
-    Flags |= MAP_POPULATE;
+  Flags |= MAP_POPULATE;
 #endif
   void* MapAddress = mmap(0,
                           FileSize,

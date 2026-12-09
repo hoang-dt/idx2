@@ -1,6 +1,6 @@
 #!/bin/bash
 # Mask counts for training the default significance model: every field of the full set except the evaluation
-# fields, k = 6..24 step 3, all bricks counted (IDX2_SIG_SAMPLE=0). Usage: sig_train.sh <idx2App> <out dir> [cores]
+# fields, k = 6..24 step 3, all bricks counted (IDX2_SIG_DUMP implies it). Usage: sig_train.sh <idx2App> <out dir> [cores]
 X=$1; O=$2; CORES=${3:-40-47}
 EVAL="miranda/velocityx hurricane/TC nyx/temperature scale/T"
 B=/home/scratch.duongh_ent/idx2bench
@@ -30,7 +30,7 @@ p, d, t = bench.stage('$F'); a = np.fromfile(p, dtype=t)
 print(p, repr(float(a.max()) - float(a.min())))")
   TOL=$(python3 -I -c "print(repr($R*2.0**-$K))")
   W=/tmp/idx2cpu/train/$N$K; rm -rf $W; mkdir -p $W
-  IDX2_SIG_DUMP=$O/${N}_$K.cnt IDX2_SIG_SAMPLE=0 taskset -c $C $X --encode "$P" --tolerance $TOL --out_dir $W --threads 1 > /dev/null 2>&1
+  IDX2_SIG_DUMP=$O/${N}_$K.cnt taskset -c $C $X --encode "$P" --tolerance $TOL --out_dir $W --threads 1 > /dev/null 2>&1
   rm -rf $W
 }
 export -f run_one; export O X B

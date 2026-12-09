@@ -16,14 +16,13 @@ description: Profile the idx2 v7 CPU codec (idx2V7Tool) with perf / hardware cou
   - `hperf.sh <tool> <field> <k> <threads> record|stat [env...]`: perf record (top symbols) / stat of a `c` run
     (encode + decode, REPS=2); `hannot.sh <symbol substring> [min %]` annotates the last record.
   - `lb.sh <tool> <threads>` (GEOMS=512x512x512 ...): the lifting microbenchmark `idx2V7Tool lift nx ny nz f32 reps
-    threads` (forward XY / Z, inverse XY / Z+center, ms); `lbsweep.sh <tool> <th> VAR v1 v2` per env value;
-    `lbperf.sh` / `lbstat.sh` = perf record / stat of it.
+    threads` (forward XY / Z, inverse XY / Z+center, ms); `lbperf.sh` / `lbstat.sh` = perf record / stat of it.
 - Useful Zen 2 events: cycles, instructions, ls_dc_accesses, l2_cache_accesses_from_dc_misses,
   l2_cache_misses_from_dc_misses, de_dis_dispatch_token_stalls1.{load,store}_queue_token_stall, ls_l1_d_tlb_miss.all
   (`perf list` on homer for more).
 - Stage timing without perf (marie is fine): `IDX2V7_PROF=1` prints "v7 enc ms", "v7 dec ms" (per level: decode,
-  then `i` = its inverse lifting), "v7 lift inv ... xy z" (new lifting), symbol / value Mcycles; `fast/run1.sh`,
-  `fast/envsweep2.sh` / `envsweep3.sh <tool> <field> <k> <th> VAR v1 v2` compare env knobs.
+  then `i` = its inverse lifting), "v7 lift inv ... xy z" (new lifting), symbol / value Mcycles; `fast/run1.sh`.
+  The codec has no tuning knobs any more: compare builds (an experiment branch vs the reference), not env values.
 - Pitfalls: the build has -mavx2 but not -mfma (FMA intrinsics fail to compile; keep mul + add, which also keeps
   the lifting bit-identical to idx2BrickCoder's). Power-of-two row/plane strides alias in L1: lifting windows of
   rows must stay small (the lag-1 pipeline keeps 7 rows). Software prefetch did not help the Z pass.

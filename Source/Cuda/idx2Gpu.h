@@ -1,9 +1,9 @@
 #pragma once
 
-/* The idx2 GPU codec. Progressive off: stream v6 (Source/Core/idx2Stream.h, idx2V6.h), the same stream the CPU codec
-(Source/Core/idx2V6Codec.h) writes and reads. Progressive on: the v1.2 files, coded and decoded on the GPU through the
-low-level calls below (idx2GpuV12.h drives them). The transform, weights and quantizer are the CPU's (the same plan:
-Source/Core/idx2Plan.h).
+/* The idx2 GPU codec. Progressive off: stream v7 (Source/Core/idx2Stream.h, idx2V7Format.h), the same stream the CPU
+codec (Source/Core/idx2V7Codec.h) writes and reads. Progressive on: the v1.2 files, coded and decoded on the GPU through
+the low-level calls below (idx2GpuV12.h drives them). The transform, weights and quantizer are the CPU's (the same
+plan: Source/Core/idx2Plan.h).
 
 Data stay on the GPU: Compress takes a device array (float or double) and produces a device buffer;
 Decompress the reverse. */

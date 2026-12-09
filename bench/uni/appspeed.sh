@@ -1,5 +1,5 @@
 #!/bin/bash
-# idx2App progressive on (v1.2) vs off (stream v6), whole-process wall times, same binary + I/O path:
+# idx2App progressive on (v1.2) vs off (stream v7), whole-process wall times, same binary + I/O path:
 # appspeed.sh <idx2App> [<idx2App for v1.2>] (env KS "6 12 20", FIELDS "h m n s", TH "1 16", REPS 3)
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; AP=$1; AP12=${2:-$1}; R=${REPS:-3}
 KS=${KS:-"6 12 20"}
@@ -21,7 +21,7 @@ run() { # <tag> <app> <extra enc args> -> globals E D B (best times, bytes)
     EE+=($(python3 -I -c "print($t1-$t0)")); DD+=($(python3 -I -c "print($t2-$t1)"))
   done
   E=$(best ${EE[@]}); D=$(best ${DD[@]}); B=$(du -sb $T/$TG/$N | cut -f1)
-  P=$($S/bin/idx2V6Tool-p10 cmp "$FILE" $T/$TG/d.raw $TY | awk '{print $(NF-1)}')
+  P=$(python3 $S/one/psnr.py "$FILE" $T/$TG/d.raw $TY | awk '{print $2}')
 }
 for TH in ${TH:-1 16}; do
   CS=$([ $TH = 1 ] && echo 33 || echo 32-$((32 + TH - 1)))

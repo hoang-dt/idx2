@@ -414,7 +414,7 @@ LiftPlaneX(bool Forward, Real* Plane, const v3i& n3, i64 Sx, i64 Sy)
 }
 
 
-static const int ZChunkBytes_ = getenv("IDX2_ZCHUNK") ? atoi(getenv("IDX2_ZCHUNK")) : 32768; // rows lifted together along Z
+static constexpr int ZChunkBytes_ = 32768; // rows lifted together along Z
 
 
 /* Lines along Y of one Z plane of the lattice, vector over X (tiles of X keep the working set in
@@ -536,25 +536,13 @@ InverseBrickLiftT(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 {
   v3i N3 = Dims(*Vol);
   Real* Base = (Real*)Vol->Buffer.Data;
-  static const int LiftProf = getenv("IDX2_LIFTPROF") ? atoi(getenv("IDX2_LIFTPROF")) : 0;
   for (int K = NPasses - 1; K >= 0; --K)
   {
     int S = 1 << K;
-    const u64 T0 = __rdtsc();
     if (N3.Z > 1 && (AxisMask & 4))
       LiftAxis(false, Base, N3, Valid3, S, 2);
-    const u64 T1 = __rdtsc();
     bool DoX = N3.X > 1 && (AxisMask & 1), DoY = N3.Y > 1 && (AxisMask & 2);
-    if (LiftProf && DoX && DoY)
-    {
-      LiftAxis(false, Base, N3, Valid3, S, 1);
-      const u64 T2 = __rdtsc();
-      LiftAxis(false, Base, N3, Valid3, S, 0);
-      const u64 T3 = __rdtsc();
-      fprintf(stderr, "lift inv %dx%dx%d S%d Mcycles: z %.1f y %.1f x %.1f\n", N3.X, N3.Y, N3.Z, S, (T1 - T0) / 1e6,
-              (T2 - T1) / 1e6, (T3 - T2) / 1e6);
-    }
-    else if (DoX && DoY)
+    if (DoX && DoY)
       LiftAxesXY(false, Base, N3, Valid3, S);
     else
     {

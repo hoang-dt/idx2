@@ -1,6 +1,6 @@
 # Benchmark: idx2 against other lossy compressors
 
-Rate-distortion and speed of idx2, both modes (progressive on = format 1.2, progressive off = stream v6) on the CPU
+Rate-distortion and speed of idx2, both modes (progressive on = format 1.2, progressive off = stream v7) on the CPU
 and on the GPU, against SPERR, tthresh, SZ3, MGARD, SZx, the original idx2 (v1.0) and the cuSZ 0.19 pipelines, on
 SDRBench fields. `bash bench/repro.sh <step>` runs every step; paths and settings are in `bench/env.sh` (each can be
 overridden in the environment).
@@ -61,7 +61,7 @@ bash bench/repro.sh figures                               # $IDX2BENCH/results/f
   the library's call from the in-memory input to a stream in memory, a timed decompress the library's call from
   that stream to the samples in memory (a caller array where the API takes one); a warm-up, then the best of 3; the
   same environment for every process. idx2: `idx2Bench` (`cpu12` = progressive on through an in-memory file store,
-  `cpu6` = progressive off); the original idx2: `idx2BenchV10`; the other codecs: one harness each (`cb_*.cpp`),
+  `cpu7` = progressive off; sessions before stream v7 named it `cpu6` (stream v6)); the original idx2: `idx2BenchV10`; the other codecs: one harness each (`cb_*.cpp`),
   linked to the library its tool uses, with the tool's settings and compile flags. Settings timed: idx2, SZ3, MGARD
   at 2⁻⁸, 2⁻¹², 2⁻¹⁶, 2⁻²⁰ of the value range; SZx at 10⁻² … 10⁻⁵ of the range; SPERR, tthresh at target PSNR 60,
   80, 100, 120.

@@ -9,7 +9,7 @@
 #endif
 
 #include "../idx2.h"
-#include "../Core/idx2V6Codec.h"
+#include "../Core/idx2V7Codec.h"
 #if IDX2_HAVE_GPU
 #include "../Cuda/idx2Gpu.h"
 #include "../Cuda/idx2GpuV12.h"
@@ -24,11 +24,11 @@
 using namespace idx2;
 
 
-/* ---------------- progressive off: stream v6 (Source/Core/idx2V6Codec.h) ---------------- */
+/* ---------------- progressive off: stream v7 (Source/Core/idx2V7Codec.h, the CPU and GPU codecs' format) ---------- */
 
 /* the whole stream in <out_dir>/<name>/<field>.idx2 */
 static int
-EncodeV6(const params& P)
+EncodeV7(const params& P)
 {
   mmap_volume Vol;
   if (ErrorExists(MapVolume(P.InputFile, P.Meta.Dims3, P.Meta.DType, &Vol, map_mode::Read)))
@@ -36,14 +36,14 @@ EncodeV6(const params& P)
     fprintf(stderr, "cannot map %s\n", P.InputFile);
     return 1;
   }
-  idx2v6::cpu_options O;
+  idx2v7::cpu_options O;
   O.NThreads = P.NThreads > 1 ? P.NThreads : 1;
   O.SepAxes = P.SeparableAxes;
   O.NLevels = P.NLevels;
   const int Dims[3] = { P.Meta.Dims3.X, P.Meta.Dims3.Y, P.Meta.Dims3.Z };
   std::vector<uint8_t> S;
   std::string Err;
-  const bool Ok = idx2v6::Compress(Vol.Vol.Buffer.Data, Dims, P.Meta.DType == dtype::float64, P.Tolerance, O, &S, &Err);
+  const bool Ok = idx2v7::Compress(Vol.Vol.Buffer.Data, Dims, P.Meta.DType == dtype::float64, P.Tolerance, O, &S, &Err);
   Unmap(&Vol);
   if (!Ok)
   {
@@ -61,7 +61,7 @@ EncodeV6(const params& P)
     fprintf(stderr, "cannot write %s\n", Fn);
     return 1;
   }
-  printf("progressive off (stream v6): %zu bytes -> %s\n", S.size(), Fn);
+  printf("progressive off (stream v7): %zu bytes -> %s\n", S.size(), Fn);
   return 0;
 }
 
@@ -82,9 +82,9 @@ GpuInput(const params& P, mmap_volume* Vol)
   return D;
 }
 
-/* --gpu, progressive off: the GPU codec's stream (v6) in <out_dir>/<name>/<field>.idx2 */
+/* --gpu, progressive off: the GPU codec's stream (v7) in <out_dir>/<name>/<field>.idx2 */
 static int
-EncodeGpuV6(const params& P)
+EncodeGpuV7(const params& P)
 {
   mmap_volume Vol;
   void* DIn = GpuInput(P, &Vol);
@@ -119,7 +119,7 @@ EncodeGpuV6(const params& P)
     fclose(F);
   if (!Wr)
     return 1;
-  printf("progressive off (stream v6, GPU): %zu bytes -> %s\n", Bytes, Fn);
+  printf("progressive off (stream v7, GPU): %zu bytes -> %s\n", Bytes, Fn);
   return 0;
 }
 
@@ -261,13 +261,17 @@ DecodeGpuV12(const idx2_file& Idx2, const params& P)
   return Rc;
 }
 
-/* --gpu --decode, progressive off: the stream v6 decoded on the GPU */
+/* --gpu --decode, progressive off: the stream v7 decoded on the GPU */
 static int
-DecodeGpuV6(const params& P, const std::vector<uint8_t>& Sb)
+DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
 {
   int Dims[3];
   bool F64;
-  idx2v6::Peek(Sb.data(), Sb.size(), Dims, &F64);
+  if (!idx2v7::Peek(Sb.data(), Sb.size(), Dims, &F64))
+  {
+    fprintf(stderr, "not a v7 stream\n");
+    return 1;
+  }
   const dtype DType = F64 ? dtype::float64 : dtype::float32;
   const size_t Bytes = size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4);
   uint8_t* DComp = nullptr;
@@ -302,9 +306,9 @@ DecodeGpuV6(const params& P, const std::vector<uint8_t>& Sb)
 }
 #endif
 
-/* whether a file is a stream v6 (its header) rather than v1 metadata (text) */
+/* whether a file is a stream (progressive off: the header's magic "IDX2") rather than v1.2 metadata (text); its bytes */
 static bool
-IsV6Stream(cstr File, std::vector<uint8_t>* Bytes)
+IsStream(cstr File, std::vector<uint8_t>* Bytes)
 {
   FILE* F = fopen(File, "rb");
   if (!F)
@@ -321,19 +325,21 @@ IsV6Stream(cstr File, std::vector<uint8_t>* Bytes)
       Bytes->clear();
   }
   fclose(F);
-  int Dims[3];
-  bool F64;
-  return Magic && idx2v6::Peek(Bytes->data(), Bytes->size(), Dims, &F64);
+  return Magic;
 }
 
 static int
-DecodeV6(const params& P, const std::vector<uint8_t>& S)
+DecodeV7(const params& P, const std::vector<uint8_t>& S)
 {
   int Dims[3];
   bool F64;
-  idx2v6::Peek(S.data(), S.size(), Dims, &F64);
+  if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+  {
+    fprintf(stderr, "not a v7 stream\n");
+    return 1;
+  }
   if (P.DecodeTolerance > 0 || P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
-    fprintf(stderr, "progressive off (stream v6): --tolerance / --first / --last / --downsampling are ignored\n");
+    fprintf(stderr, "progressive off (stream v7): --tolerance / --first / --last / --downsampling are ignored\n");
   const dtype DType = F64 ? dtype::float64 : dtype::float32;
   std::string Err;
   if (P.OutMode == params::out_mode::RegularGridFile)
@@ -351,7 +357,7 @@ DecodeV6(const params& P, const std::vector<uint8_t>& S)
       return 1;
     }
     printf("writing output volume to %s\n", OutFile);
-    const bool Ok = idx2v6::Decompress(S.data(), S.size(), OutVol.Vol.Buffer.Data, P.NThreads > 1 ? P.NThreads : 1, &Err);
+    const bool Ok = idx2v7::Decompress(S.data(), S.size(), OutVol.Vol.Buffer.Data, P.NThreads > 1 ? P.NThreads : 1, &Err);
     Unmap(&OutVol);
     if (!Ok)
     {
@@ -361,7 +367,7 @@ DecodeV6(const params& P, const std::vector<uint8_t>& S)
     return 0;
   }
   std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
-  if (!idx2v6::Decompress(S.data(), S.size(), Out.data(), P.NThreads > 1 ? P.NThreads : 1, &Err))
+  if (!idx2v7::Decompress(S.data(), S.size(), Out.data(), P.NThreads > 1 ? P.NThreads : 1, &Err))
   {
     fprintf(stderr, "decompress: %s\n", Err.c_str());
     return 1;
@@ -513,7 +519,7 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
   OptVal(Argc, Argv, "--chunks_per_file", &P->ChunksPerFile);
   OptVal(Argc, Argv, "--files_per_dir", &P->FilesPerDir);
 
-  // Bit-plane progressive files (1, default: format 1.2) or one stream file (0: stream v6, the GPU codec's format)
+  // Bit-plane progressive files (1, default: format 1.2) or one stream file (0: stream v7)
   OptVal(Argc, Argv, "--progressive", &P->Progressive);
   // --gpu: encode on the GPU (builds with the GPU codec)
   P->Gpu = OptExists(Argc, Argv, "--gpu") ? 1 : 0;
@@ -623,10 +629,10 @@ Idx2App(int Argc, const char* Argv[])
     RemoveDir(idx2_PrintScratch("%s/%s/%s", P.OutDir, P.Meta.Name, P.Meta.Field));
 #if IDX2_HAVE_GPU
     if (P.Gpu && P.Progressive == 0)
-      return EncodeGpuV6(P);
+      return EncodeGpuV7(P);
 #endif
     if (P.Progressive == 0)
-      return EncodeV6(P);
+      return EncodeV7(P);
     idx2_ExitIfError(SetParams(&Idx2, &P));
 #if IDX2_HAVE_GPU
     if (P.Gpu)
@@ -675,14 +681,14 @@ Idx2App(int Argc, const char* Argv[])
   }
   else if (P.Action == action::Decode)
   {
-    std::vector<uint8_t> V6Bytes;
-    if (IsV6Stream(P.InputFile, &V6Bytes))
-    {
+    std::vector<uint8_t> SBytes;
+    if (IsStream(P.InputFile, &SBytes))
+    { // progressive off
 #if IDX2_HAVE_GPU
       if (P.Gpu)
-        return DecodeGpuV6(P, V6Bytes);
+        return DecodeGpuV7(P, SBytes);
 #endif
-      return DecodeV6(P, V6Bytes);
+      return DecodeV7(P, SBytes);
     }
     idx2_ExitIfError(Init(&Idx2, P));
 #if IDX2_HAVE_GPU

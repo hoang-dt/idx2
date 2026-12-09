@@ -5,18 +5,18 @@ description: Build, verify and benchmark the idx2 GPU (CUDA) codec on marie and 
 
 # idx2 GPU codec (Source/Cuda)
 
-One format per mode (since the cleanup, branch `cleanup-formats`): progressive off = stream v6 with symbol set D
-(header Version 6, Flags 3; Source/Core/idx2Stream.h, idx2V6.h), progressive on = the v1.2 files. Streams v4 / v5,
-the v6 per-plane masks, the nvCOMP ANS stage and idx2GpuCheck (v0 layout) are gone; older notes below that name
-them (KRecordV, KRansEncR, KBfs, v5test.sh, IDX2GPU_V4 / V6 / ANS ...) are history.
-Files: `idx2Gpu.cu` (kernels + codec), `idx2GpuV6.cuh` (set D model kernels), `idx2GpuV6D.cuh` (KRecordD,
-KRansEncD, KBfsD), `idx2GpuV12.cuh` / `idx2GpuV12.cpp` (v1.2 on the GPU), `idx2Gpu.h` (API), `idx2GpuBench.cu`
-(RD + timing); the plan is Source/Core/idx2Plan.{h,cpp}.
+One format per mode (skill idx2-unified): progressive off = stream v7 (header Version 7, Flags 7;
+Source/Core/idx2Stream.h, idx2V7Format.h; skill idx2-gpu-v7), progressive on = the v1.2 files. Streams v4 / v5 / v6,
+the nvCOMP ANS stage, idx2GpuCheck (v0 layout) and the no-FMA build are gone; older notes below that name them
+(KRecordV, KRansEncR, KRecordD, KRansEncD, KBfsD, v5test.sh, IDX2GPU_V4 / V6 / V7 / ANS ...) are history.
+Files: `idx2Gpu.cu` (transform kernels + codec), `idx2GpuV7.cuh` (the v7 kernels), `idx2GpuBits.cuh` (Pad16, nibble
+pext tables), `idx2GpuV12.cuh` / `idx2GpuV12.cpp` (v1.2 on the GPU), `idx2Gpu.h` (API), `idx2GpuBench.cu` (RD +
+timing); the plan is Source/Core/idx2Plan.{h,cpp}.
 Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scratch.duongh_ent/idx2bench on marie).
 
 ## Build / run (marie, GPU 1 = RTX 6000 Ada)
 - `bash bench/sync.sh` (tars Source + bench to marie), then
-  `ssh marie "bash -c 'true; bash /home/scratch.duongh_ent/idx2bench/gpu_build.sh'"` -> build-gpu and build-gpu-nofmad
+  `ssh marie "bash -c 'true; bash /home/scratch.duongh_ent/idx2bench/gpu_build.sh'"` -> build-gpu
   (CUDA 13.1, arch 86;89; no nvCOMP any more). Master before the cleanup (27e766e) needs -DIDX2_NVCOMP_DIR: without it
   every v6 encode fails ("output overflow": the payload buffer DRaw was allocated only in the nvCOMP block).
 - Bench: `idx2GpuBench <file> nx ny nz f32|f64 <reps >= 1> <sep -1|mask> <rel tol...>` prints JSON per tolerance
@@ -53,29 +53,22 @@ Bench scripts live in `bench/gpu/` (copies) and `Z:\idx2bench\*.sh` (= /home/scr
   `sass.sh <mangled part> <OPS,comma>` (SASS op counts), `umaxstat.sh` (coded-unit fraction per field/tol).
   Arguments go through csh: no `|` or quotes in them (use commas).
 
-## Stream v6 on the GPU (Source/Cuda/idx2Gpu.cu, idx2GpuV6*.cuh)
+## The transform and the units (shared by v7 and v1.2)
 Encoder per level: Lift3F (KLift3F 3D / KLift2D(W) XY, the detail coefficients unit-major + a compact low pass, both
-record per-unit max |coefficient| into DUMax) -> KListEnc (units that may be non-empty) -> KEncode5<V6> on the list
-(second stream, overlapping the next level). SCALE-size separable-z volumes: EncodeBands (z forward of a band of rows
-into an L2-sized buffer, then KLift2D from it; level 0 coded per band on SEnc).
-Then: KSegCount -> KTailTop -> KUnitOffsets (unit tables, scalars straight to pinned memory), RecordPre (KRecordD:
-9-byte frame records + histogram by compact key; KNormFreq6: frequencies + KRansEncD's 16-byte entries; KTabScan6 /
-KTabWrite6 serialize the model on SEnc), KUnitEnds + KMoveUnits2 (stored tails in place, part 2 on SMove),
-EncodeSymbols (KChains cuts warps on the step-cost prefix, KRansEncD backwards), KTailModel (model region + sizes in
-the header on the device), KRansGather. Decoder: CopyModel6 -> unit tables (KTopTableDec, KSegTablesDec) while the
-host parses the model (ParseModel6: packed cumulative tables + LUTs, shared memory when they fit) -> KClearLP -> KBfsD
--> KRecon per level (dense unit-major output read by KLift3J / KLift2D). The v1.2 GPU encoder reuses the unit pipeline
-with KEncode5<false> (node planes + tails, no symbols; V12Units sets UnitsOnly).
+record per-unit max |coefficient| into DUMax) -> KListEnc (units that may be non-empty) -> KEncode5<Real, true> on the
+list (second stream, overlapping the next level). SCALE-size separable-z volumes: EncodeBands (z forward of a band of
+rows into an L2-sized buffer, then KLift2D from it; level 0 coded per band on SEnc). Then Compress7 (skill
+idx2-gpu-v7). Decoder: Decompress7 -> KRecon per level (dense unit-major output read by KLift3J / KLift2D). The v1.2
+GPU encoder reuses the unit pipeline with KEncode5<Real, false> (node planes + tails, no symbols; V12Units sets
+UnitsOnly).
 
-## Knobs (env)
-Tuning: IDX2GPU_RANS_WARPSYMS (1800) / WARPFILL (2272) / WARPBITS (131072) (rANS warps; the CPU encoder reads them too),
-IDX2GPU_BFS_WPB (decoder warps per block), IDX2GPU_V6SM (decoder table shared-memory budget), IDX2GPU_SEPBRICK (bricks
-along separable axes, 16; idx2Plan.cpp), IDX2GPU_SMALL / SMALLD (tile thresholds for the per-axis path, 100 / 256),
-IDX2GPU_UMAXGATE (0.9), IDX2GPU_EBANDMB (40) / EBANDL2X (3) / BANDMB (40) (band buffers), IDX2GPU_MOVEBLK (4),
-IDX2GPU_NLY / NLX (per-axis lifting block shape). Debug: IDX2GPU_TIMING (rANS steps / activity), IDX2GPU_WARPSTAT=<csv>,
-IDX2GPU_HOSTT (host phases), IDX2GPU_V6DBG (decoder tables), IDX2GPU_UMAXSTAT, IDX2GPU_PLANDUMP / PLAN_PRINT,
-IDX2GPU_V12PROF, IDX2GPU_V12REPS (idx2App), IDX2GPU_DUMP_LEVELS (v1.2 decode). The float transform is chosen when tol >=
-std 2^-17 (2^-14 for f64 input); df64 vs double by the device's FP32:FP64 ratio (> 4: df64; never in the nofmad build).
+## Knobs (env): diagnostics only
+No tuning or variant knobs (constants in the code: bricks along separable axes 16 (idx2Plan.cpp DefaultSepBrick),
+per-axis tile thresholds 100 / 256 (SmallLevel), band buffers 40 MB (EncBandRows, DecodeFused), per-axis block shape
+NLy 8 / NLx 2048 (LiftLines)). Debug: IDX2GPU_HOSTT (host phases), IDX2GPU_UMAXSTAT, IDX2GPU_PLANDUMP / PLAN_PRINT,
+IDX2GPU_V12PROF, IDX2GPU_V12REPS (idx2App), IDX2GPU_DUMP_LEVELS (v1.2 decode), IDX2GPU_V7STAT / V7ESTAT / V7RSTAT
+(skill idx2-gpu-v7); idx2GpuBench: IDX2GPU_DUMP, IDX2GPU_DUMP_STREAM. The float transform is chosen when tol >= std
+2^-17 (2^-14 for f64 input); df64 vs double by the device's FP32:FP64 ratio (> 4: df64).
 
 ## Pitfalls
 - Polynomial extension reads N - 2, N - 4, N - 6: a tile at the far end must start at <= N - 12.
@@ -105,7 +98,7 @@ std 2^-17 (2^-14 for f64 input); df64 vs double by the device's FP32:FP64 ratio 
   (cuobjdump -res-usage) after adding per-thread state, and cap with __launch_bounds__(threads, 2).
 - rANS decode cost is dominated by the slot -> symbol search: the lookup tables are decoder-only (no format change);
   more buckets are cheap. Blocks of KBfs hold up to 32 warps (launch_bounds 1024): keep the grid one wave.
-- IDX2GPU_BANDMB: the separable-z band buffer (40 MB; 0 = whole level).
+- The separable-z band buffer is 40 MB (BandMB in DecodeFused / EncBandRows; no knob since the one-codec cleanup).
 - Check launch geometry against the kernel: KMinMax was launched dim3(NB, 16) but never read blockIdx.y (16x work).
 - 64-bit div/mod per element (line index -> address) made KSepAll ALU-bound: precompute per-line bases.
 - Patching this file from Git Bash: python heredocs turn a backslash-n inside C strings into real newlines. Write patch
