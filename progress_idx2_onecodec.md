@@ -22,7 +22,7 @@ gpu-v7 0bf85f9 built on marie (tree srcg7, build-gpucheck): binaries copied to /
 
 ## Idea tree
 (status: [ ] todo, [~] in progress, [x] done, [-] rejected)
-- [~] O1. CPU v7 (idx2V7Codec.cpp, idx2V7Lift.cpp, idx2V7Tool.cpp): remove the knobs (keep defaults), Flags = 7
+- [x] O1. CPU v7 (idx2V7Codec.cpp, idx2V7Lift.cpp, idx2V7Tool.cpp): remove the knobs (keep defaults), Flags = 7
       always, the decoder refuses other flags and drops the non-full-first / no-state-words paths.
 - [x] O2. CPU v6 removal: idx2V6Codec.{h,cpp}, idx2V6.h, idx2V6PriorD.cpp, idx2V6Tool.cpp, CMake; idx2Stream.h
       comments (version 7).
@@ -33,9 +33,9 @@ gpu-v7 0bf85f9 built on marie (tree srcg7, build-gpucheck): binaries copied to /
       idx2GpuBench.
 - [x] O5. Progressive-on knobs: IDX2_BRICK_GROUP, IDX2_SIG_SAMPLE(_CAP), IDX2_ZCHUNK, IDX2GPU_SEPBRICK (idx2Plan),
       IDX2_THP / IDX2_POPULATE.
-- [~] O6. Verification on marie: byte-identical v7 streams (CPU 1/16 threads, GPU) and v1.2 files vs ref; decodes;
+- [x] O6. Verification on marie: byte-identical v7 streams (CPU 1/16 threads, GPU) and v1.2 files vs ref; decodes;
       cross decodes; idx2App matrix (progressive on/off x CPU/GPU encode x CPU/GPU decode); speed A/B vs ref.
-- [~] O7. Skills, README, bench scripts that set removed knobs.
+- [x] O7. Skills, README, bench scripts that set removed knobs.
 
 ## Log
 - 2026-12-08: O1 delegated to a parallel agent (worktree C:/Users/duongh/Desktop/idx2-onecpu, branch onecodec-cpu,
@@ -68,4 +68,43 @@ gpu-v7 0bf85f9 built on marie (tree srcg7, build-gpucheck): binaries copied to /
   IDX2_SIG_SAMPLE. Master's bench/cbench/speed.sh, bench/export_csv.py and bench/README.md (PR #6, not on this
   branch) still name the mode cpu6: update them to cpu7 when this branch meets master.
 
+- O1 (the parallel agent, onecodec-cpu 9e73386, cherry-picked as 15152a6): ~50 IDX2V7_* knobs removed from
+  idx2V7Codec.cpp / idx2V7Lift.cpp with their alternative paths (3D column order, overlapped level-0 lift, inverse Z
+  first, column-output callback, lift_stream, the old separable Z, register X lifting, scalar / division rANS
+  encoders); Flags = idx2v7::StreamFlags (7) always, Decompress / Peek accept only it; kept IDX2V7_PROF and
+  IDX2V7_WARPSTAT. idx2V7Tool: IDX2V7_HUGE / LB_ZCH / LB_PHASE replaced by their defaults, sepz / comm removed.
+  6598 -> 5488 lines. Its checks: 40 / 40 streams + decodes identical (one/cpuid.sh), speed within noise
+  (one/cpuspeed.sh, cpuspeed2.sh; the one low point, Miranda 1e-6 encode 0.98, matched a copy of the reference
+  binary in one/enc3.sh: noise).
+- GPU uses idx2v7::StreamFlags too (Compress7, Decompress).
+- Merged build (srcone, one/all.sh): CPU v7 40 / 40 streams + decodes identical (1 and 16 threads, 4 fields x
+  1e-2..1e-6), GPU v7 20 / 20, cross decodes 24 / 24 at equal PSNR (one/cross.sh = g7/enc.sh + g7/xdec.sh),
+  idx2App matrix 12 / 12 (+ 12 / 12 v6 files refused).
+- bench/fast: deleted the scripts that only A/B'd removed knobs or tool subcommands (bs16, col3, col3p, colcmp,
+  cold, colsab, colthr, encst2, ffrun, ident7, lbz, nt, rp, sepsweep, hugeab, lbphase, lbphase2, sepzb, sepzp,
+  sepzrec, sepzstat, lbsweep). The verification scripts are in bench/one (copies of Z:/idx2bench/one).
+
+- Speed, in-memory benchmark (one/mbab.sh: reference idx2Bench vs the merged build, 4 fields x k 6 / 12 / 18, 3
+  interleaved rounds; speed new / ref): gpu7 enc 1.001 dec 1.002; gpu12 0.997 / 1.002; cpu7 1 thread 1.021 / 1.044;
+  cpu12 1 thread 1.003 / 1.000; 16 threads noisy (load 7-15: per point 0.88-1.10). 16-thread rerun with 8 rounds
+  (one/mbab16.sh): cpu7 1.011 / 1.027, cpu12 0.992 / 0.996. The lowest point twice, cpu12 Miranda k12 16-thread
+  encode (0.89, 0.92), with a copy of the reference binary as a control (one/mb3.sh, 15 rotated rounds): copy 0.981,
+  new 0.964; 1 thread: copy 1.003, new 1.000. The v1.2 encode code did not change (constants only): noise.
+
 ## Summary
+Goal: one codec variant per mode, written and read by both the CPU and the GPU, no variant macros / env knobs, and a
+working idx2App. Done on gpu-v7 (36f18b0, 15152a6 + the follow-up commit):
+- progressive off = stream v7 only (Version 7, Flags 7 = idx2v7::StreamFlags): CPU and GPU encode only it and
+  decode only it; stream v6 removed everywhere (CPU codec + tool, GPU encoder + decoder, default model);
+- progressive on = v1.2 (unchanged; its remaining tuning knobs are constants);
+- every env knob / macro that chose a format, a flag, an alternative implementation or a tuning value is gone (~90
+  knobs, the IDX2_GPU_NOFMAD build); only diagnostics (profiles, statistics, dumps), the OpenMP re-exec and the
+  default-model training remain env-controlled;
+- idx2App: --progressive 0 writes v7 on the CPU or the GPU, --decode reads v7 on either (other stream versions are
+  refused cleanly instead of crashing the GPU path); idx2Bench modes cpu12 / cpu7 / gpu12 / gpu7;
+- the output is byte-identical to the previous build in both modes on both devices (CPU v7 40 / 40, GPU v7 20 / 20,
+  v1.2 CPU + GPU files and decodes 12 / 12), cross decodes at equal PSNR, no speed change (GPU v7 1.00, CPU v7 1
+  thread +2..4%, the rest within noise);
+- sources: idx2Gpu.cu 8.5k -> 6.6k lines, idx2V7Codec / Lift / Tool 6.6k -> 5.5k, idx2V6* (2.9k) deleted;
+- follow-up when this branch meets master: PR #6's bench/cbench/speed.sh, bench/export_csv.py and bench/README.md
+  still name the progressive-off mode cpu6 (now cpu7).

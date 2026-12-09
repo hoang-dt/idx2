@@ -15,18 +15,19 @@ raster order. Sizes vs v6: -0.4 .. +1.6% (Miranda 2^-8 the worst).
   `bash /home/scratch.duongh_ent/idx2bench/fast/build.sh idx2V7Tool idx2Bench` -> bin/idx2V7Tool-srcfast (built
   with -g; flags -mavx2 -mbmi2 -mlzcnt -mprfchw, no -mfma: FMA would change the lifting's rounding).
 - `idx2V7Tool c <raw> nx ny nz f32|f64 <rel tol> [out.bin] [threads] [reps]` (JSON: bytes, psnr, enc/dec MB/s),
-  `d <bin> <raw> [threads]`, `dr <bin> [threads] [reps]` (repeated decodes), `lift nx ny nz f32 [reps] [threads]`
-  (lifting kernels; LB_PHASE bits), `sepz nx ny nz passes [reps] [threads]` (separable multi-pass Z, forward /
-  inverse), `comm nx ny nz [passes]` (commutation / per-level Z test). IDX2V7_HUGE=1|2|3 (tool only): the decode
-  output / encode input on 2 MB pages.
+  `d <bin> <raw> [threads]`, `dr <bin> [threads] [reps]` (repeated decodes), `lift nx ny nz f32|f64 [reps] [threads]`
+  (lifting kernels, all phases). (The sepz / comm subcommands and the LB_PHASE / LB_ZCH / IDX2V7_HUGE tool knobs are
+  gone.)
 - homer has no cmake: build on marie only (wait for a running vs.sh session to finish first).
 - Comparison with SZx: `fast/vs.sh <out.jsonl> "v7:<bin/idx2Bench-snapshot>:cpu7"` ON MARIE (SZx is ~20% slower on
   homer), `python -I fast/vssum.py <out.jsonl> --points`. Snapshot the bench binary first (bin/idx2Bench-v7x).
 
 ## Checks (speed changes must not change bits)
 - `fast/refbuild.sh` (git archive of a commit in srcref -> bin/idx2V7Tool-ref), `fast/refid.sh <tool> [ks] [fields]
-  [threads]` (streams identical? sizes, PSNR, speeds), `fast/decid.sh` (decodes of a ref stream identical?),
-  `fast/encid.sh <tool> <VAR>` (VAR=0 vs default).
+  [threads]` (streams identical? sizes, PSNR, speeds), `fast/decid.sh` (decodes of a ref stream identical?).
+  Whole set vs a reference binary: Z:/idx2bench/one/csame.sh (40 streams + decodes, 1 and 16 threads), cpuid.sh,
+  cpuspeed.sh / cpuspeed2.sh (interleaved, pinned; 16-thread outliers need 8-12 rounds), enc3.sh (with a copy of
+  the reference binary as a noise control).
 - Stage profiles: IDX2V7_PROF=1 (`fast/run1.sh`, `prof2.sh <tool> f:k:th ...` all lines, `encprof.sh` encoder unit
   stages, `encstab.sh <tool> f k th "ENV=a" ...`, `sepab.sh` dec/enc ms per env set, `scal.sh <tool> f k 1 2 4 8 16`
   thread scaling). Decoder lines: "dec ms" (phases), "dec balance" (busiest vs average thread), "level 0: fill".
@@ -37,22 +38,13 @@ raster order. Sizes vs v6: -0.4 .. +1.6% (Miranda 2^-8 the worst).
   sessions (compare medians over sessions).
   perf: skill idx2-v7-perf (homer).
 
-## Knobs (env)
-IDX2V7_LIFT=0 (old idx2BrickCoder lifting), IDX2V7_INVZFIRST=1, IDX2V7_ADDD=1 (center add in double), IDX2V7_ZLANES,
-IDX2V7_SEPLANES (1024), IDX2V7_BS (decoder lookup buckets 2^BS slots, 3), IDX2V7_LEAN=0, IDX2V7_ROWS16=0,
-IDX2V7_VECENC=0 (scalar rANS encoder), IDX2V7_COLS=0 (no column order: a format change), IDX2V7_COLDBG=1/2,
-IDX2V7_COLTHREADS (4: per-level Z in the warps' columns from this many threads), IDX2V7_COLFILL (0.65: columns only
-when that fraction of level 0's units is non-empty, else the final sweep), IDX2V7_NT, IDX2V7_DSTPF,
-IDX2V7_SEPV2 / PIPE2 / SEPPF2 (separable Z version 2, Pipe without end windows, its prefetch distance 2),
-IDX2V7_SKIPEMPTY (empty bricks not written, zero-filled by the XY lifting), IDX2V7_HUGESCR (scratch on 2 MB pages),
-IDX2V7_WUNI, IDX2V7_ENCPF, IDX2V7_RCPENC, IDX2V7_PAIRTAILS, IDX2V7_FULLFIRST (stream flag 2: a warp's full units'
-frames first), IDX2V7_LPT (warps by decreasing estimated work), IDX2V7_VPUSH (vector push of inner children),
-IDX2V7_SPLITCOL (column buffer with the LL lanes apart), IDX2V7_COLPF (column copy prefetchw, 2 planes) (all default
-on; =0 for A/B), IDX2V7_DSTPF (brick rows prefetched for writing from this many threads, 4), opt-in: IDX2V7_COLOUT,
-IDX2V7_COLNT, IDX2V7_VALNT (streaming stores: no gain), IDX2V7_VALPF (rolling prefetch), IDX2V7_ZTASK, IDX2V7_FMA
-(no gain: load/store bound), IDX2V7_VECPART, IDX2V7_OVL=<threads> (L0 XY overlapped with its warps: no gain),
-IDX2V7_WARPSTAT=<file> (per-warp dump).
-Stream flags: 1 (unit order of frames) or 3 (full units first, default); both decode.
+## Knobs (env): diagnostics only
+IDX2V7_PROF=1 (stage times), IDX2V7_WARPSTAT=<file> (per-warp dump). Everything else is constant code since
+progress_idx2_onecodec.md (the ~50 IDX2V7_* A/B knobs and their alternative paths are gone: 3D column order, the
+overlapped level-0 lift, inverse Z first, the old separable Z / register X lifting, scalar / division rANS encoders,
+...; get them from git history before gpu-v7 15152a6 to re-run an old experiment). Stream: Version 7, Flags 7
+(idx2v7::StreamFlags) only; Decompress / Peek refuse anything else. New experiments: a branch + an A/B of two
+builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longer has).
 
 ## Pitfalls
 - thread_local buffers read inside an OpenMP region are the WORKER's (empty) copies: pass raw pointers in.

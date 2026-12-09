@@ -58,7 +58,7 @@ SetLiftThreads(int N);
 
 /* Whether the transform can run in single precision: the rounding noise of f32 lifting must stay far below
 the quantization step. The smallest tolerance kept in f32, as a power of 2 of the value range: not centered
-(stream v6, float32 data): 2^-15; Centered (the data minus their mean, format 1.2): float32 data 2^-16 (<= 0.034 dB
+(float32 data): 2^-15; Centered (the data minus their mean, format 1.2): float32 data 2^-16 (<= 0.034 dB
 on 8 SDRBench fields; 2^-18 cost up to 0.5 dB), float64 data 2^-12 (Miranda density lost 0.11 dB at 2^-14: its
 coarse coefficients stay large). */
 bool

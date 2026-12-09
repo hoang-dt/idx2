@@ -1,7 +1,7 @@
 #!/bin/bash
 # GPU progressive (v1.2) encoding: GPU-encoded files decoded by the CPU (full and coarser precision) vs CPU-encoded
 # files with the same brick sizes: gpu12test.sh <idx2App with --gpu> (env KS "6 12 20", FIELDS "h m n s")
-S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; A=$1; CT=$S/bin/idx2V6Tool-p10
+S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; A=$1
 KS=${KS:-"6 12 20"}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
 T=/tmp/idx2uni/g12t$$; rm -rf $T; mkdir -p $T
@@ -24,8 +24,8 @@ for F in ${FIELDS:-h m n s}; do
     $A --decode $T/c/$N/$FL.idx2 --in_dir $T/c --out_dir $T --out_file dc.raw > /dev/null 2>&1
     $A --decode $T/g/$N/$FL.idx2 --in_dir $T/g --out_dir $T --out_file dg4.raw --tolerance $TOL4 > /dev/null 2>&1
     $A --decode $T/c/$N/$FL.idx2 --in_dir $T/c --out_dir $T --out_file dc4.raw --tolerance $TOL4 > /dev/null 2>&1
-    PG=$($CT cmp "$FILE" $T/dg.raw $TY | awk '{print $(NF-1)}'); PC=$($CT cmp "$FILE" $T/dc.raw $TY | awk '{print $(NF-1)}')
-    PG4=$($CT cmp "$FILE" $T/dg4.raw $TY | awk '{print $(NF-1)}'); PC4=$($CT cmp "$FILE" $T/dc4.raw $TY | awk '{print $(NF-1)}')
+    PG=$(python3 $S/one/psnr.py "$FILE" $T/dg.raw $TY | awk '{print $2}'); PC=$(python3 $S/one/psnr.py "$FILE" $T/dc.raw $TY | awk '{print $2}')
+    PG4=$(python3 $S/one/psnr.py "$FILE" $T/dg4.raw $TY | awk '{print $2}'); PC4=$(python3 $S/one/psnr.py "$FILE" $T/dc4.raw $TY | awk '{print $2}')
     BG=$(du -sb $T/g/$N | cut -f1); BC=$(du -sb $T/c/$N | cut -f1)
     python3 -I -c "print('$F k$K bricks $BS | GPU-encoded %d bytes (%+.3f%% vs CPU %d) | psnr full %s (CPU %s) coarse x16 %s (CPU %s)' % ($BG, 100.0 * ($BG / $BC - 1), $BC, '$PG', '$PC', '$PG4', '$PC4'))"
   done

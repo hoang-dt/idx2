@@ -5869,7 +5869,7 @@ struct codec_impl
     const plan_desc& D = Plan.Desc;
     const int NU = D.NUnits, ND = std::max(NFuDepths, 1), NSeg = (NU + SegUnits - 1) / SegUnits;
     Hd.Version = 7;
-    Hd.Flags = 7; // (1 | full units first | state words in the directory)
+    Hd.Flags = idx2v7::StreamFlags; // (1 | full units first | state words in the directory)
     for (int K = 0; K < 7; ++K)
       Hd.Reserved6[K] = 0;
     Hd.Reserved6[1] = PlanSepBrick;
@@ -6575,7 +6575,7 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     C.Err = "bad header";
     return false;
   }
-  if (Hd.Version != 7 || Hd.Flags != 7)
+  if (Hd.Version != 7 || Hd.Flags != idx2v7::StreamFlags)
   {
     C.Err = "unsupported stream (only version 7, flags 7)";
     return false;

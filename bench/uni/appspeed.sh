@@ -21,7 +21,7 @@ run() { # <tag> <app> <extra enc args> -> globals E D B (best times, bytes)
     EE+=($(python3 -I -c "print($t1-$t0)")); DD+=($(python3 -I -c "print($t2-$t1)"))
   done
   E=$(best ${EE[@]}); D=$(best ${DD[@]}); B=$(du -sb $T/$TG/$N | cut -f1)
-  P=$($S/bin/idx2V6Tool-p10 cmp "$FILE" $T/$TG/d.raw $TY | awk '{print $(NF-1)}')
+  P=$(python3 $S/one/psnr.py "$FILE" $T/$TG/d.raw $TY | awk '{print $2}')
 }
 for TH in ${TH:-1 16}; do
   CS=$([ $TH = 1 ] && echo 33 || echo 32-$((32 + TH - 1)))

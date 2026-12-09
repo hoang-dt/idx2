@@ -1,7 +1,7 @@
 #!/bin/bash
 # GPU progressive (v1.2) decoding: CPU-encoded (and GPU-encoded) files decoded on the GPU vs the CPU decoder, full and
 # 16x coarser precision: gpu12dec.sh <idx2App with --gpu> (env KS "6 12 20", FIELDS "h m n s", GENC=1: GPU-encoded too)
-S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; A=$1; CT=$S/bin/idx2V6Tool-p10
+S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; A=$1
 KS=${KS:-"6 12 20"}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1
 T=/tmp/idx2uni/g12d$$; rm -rf $T; mkdir -p $T
@@ -9,7 +9,7 @@ F_h="$D/hurricane-TC-[500-500-100]-Float32.raw f32"
 F_m="$D/miranda-velocityx-[384-384-256]-Float64.raw f64"
 F_n="$D/nyx-temperature-[512-512-512]-Float32.raw f32"
 F_s="$D/scale-T-[1200-1200-98]-Float32.raw f32"
-psnr() { $CT cmp "$1" "$2" $3 | awk '{print $(NF-1)}'; }
+psnr() { python3 $S/one/psnr.py "$1" "$2" $3 | awk '{print $2}'; }
 for F in ${FIELDS:-h m n s}; do
   eval X=\$F_$F
   set -- $X; FILE=$1; TY=$2
