@@ -1,0 +1,1484 @@
+{
+ "cpu_bd": {
+  "idx2 progressive on": {
+   "idx2 progressive off": {
+    "n": 31,
+    "median": 2.40169560882062,
+    "fewer": 31,
+    "min": 0.1882230509702154,
+    "max": 53.977145136243365,
+    "per_field": {
+     "hurricane/TC": 0.5974065279636953,
+     "miranda/velocityx": 4.442432598946766,
+     "hurricane/W": 0.5262461963615683,
+     "hurricane/V": 0.8472635784376736,
+     "hurricane/P": 0.7945041917817308,
+     "hurricane/U": 0.8606888926931955,
+     "miranda/viscocity": 2.3956766392276174,
+     "miranda/velocityz": 4.584815131511766,
+     "miranda/pressure": 3.3236218561024433,
+     "miranda/velocityy": 4.379912050493795,
+     "miranda/density": 3.5406565827360126,
+     "miranda/diffusivity": 2.3950174540908753,
+     "hurricane/QVAPOR": 3.91151296097183,
+     "hurricane/QCLOUD": 46.01082751566983,
+     "hurricane/QRAIN": 18.75998600443762,
+     "hurricane/QICE": 53.977145136243365,
+     "hurricane/QSNOW": 42.599072008128715,
+     "hurricane/QGRAUP": 35.41311478403153,
+     "hurricane/CLOUD": 40.86616912801877,
+     "hurricane/PRECIP": 10.663244968819097,
+     "nyx/temperature": 1.2194319705084888,
+     "nyx/velocity_x": 1.3039476967557473,
+     "nyx/velocity_y": 0.820573216060394,
+     "nyx/velocity_z": 0.819300461760708,
+     "nyx/baryon_density": 6.02571342615994,
+     "nyx/dark_matter_density": 0.1882230509702154,
+     "scale/T": 1.6172738368165795,
+     "scale/U": 1.3488405433440764,
+     "scale/PRES": 4.180316787076732,
+     "scale/QV": 0.8587131347959298,
+     "qmcpack/einspline": 2.40169560882062
+    }
+   },
+   "idx2 v1.0 (original)": {
+    "n": 31,
+    "median": 166.95894759463502,
+    "fewer": 31,
+    "min": 60.15528651253632,
+    "max": 1141.632099525618,
+    "per_field": {
+     "hurricane/TC": 146.56023153715392,
+     "miranda/velocityx": 238.09910744284304,
+     "hurricane/W": 166.95894759463502,
+     "hurricane/V": 128.59549531417778,
+     "hurricane/P": 211.9766758701994,
+     "hurricane/U": 128.43230246575908,
+     "miranda/viscocity": 206.09360168794217,
+     "miranda/velocityz": 241.80502881380755,
+     "miranda/pressure": 211.63630746217987,
+     "miranda/velocityy": 239.1983968733017,
+     "miranda/density": 197.40103329851436,
+     "miranda/diffusivity": 206.15275317410226,
+     "hurricane/QVAPOR": 87.94435020335303,
+     "hurricane/QCLOUD": 64.44425504416597,
+     "hurricane/QRAIN": 138.88003295753788,
+     "hurricane/QICE": 88.15373497724246,
+     "hurricane/QSNOW": 125.13907302505896,
+     "hurricane/QGRAUP": 186.39946104081386,
+     "hurricane/CLOUD": 71.61747033439923,
+     "hurricane/PRECIP": 126.16864015872365,
+     "nyx/temperature": 261.01365247049074,
+     "nyx/velocity_x": 145.53356903619738,
+     "nyx/velocity_y": 147.95500585064275,
+     "nyx/velocity_z": 142.03059523650234,
+     "nyx/baryon_density": 1141.632099525618,
+     "nyx/dark_matter_density": 240.39992096967833,
+     "scale/T": 307.77427861777437,
+     "scale/U": 223.8007473947699,
+     "scale/PRES": 1124.3236213634677,
+     "scale/QV": 141.87800101945146,
+     "qmcpack/einspline": 60.15528651253632
+    }
+   },
+   "tthresh": {
+    "n": 31,
+    "median": 60.40965558026332,
+    "fewer": 25,
+    "min": -66.48459759240326,
+    "max": 1372.3533368340518,
+    "per_field": {
+     "hurricane/TC": 60.88365705794079,
+     "miranda/velocityx": -16.183978324269155,
+     "hurricane/W": 31.965315006426607,
+     "hurricane/V": 37.03912015070263,
+     "hurricane/P": 101.08573696233658,
+     "hurricane/U": 37.898648837354784,
+     "miranda/viscocity": 7.046022612361114,
+     "miranda/velocityz": -8.609012733242217,
+     "miranda/pressure": -1.4013987641176562,
+     "miranda/velocityy": -17.146836127609554,
+     "miranda/density": -27.528398033532962,
+     "miranda/diffusivity": 7.140563346045181,
+     "hurricane/QVAPOR": 60.40965558026332,
+     "hurricane/QCLOUD": 241.89812559593165,
+     "hurricane/QRAIN": 280.7495568386082,
+     "hurricane/QICE": 259.3850758423594,
+     "hurricane/QSNOW": 267.1907307501743,
+     "hurricane/QGRAUP": 267.4246669946001,
+     "hurricane/CLOUD": 233.63459289682206,
+     "hurricane/PRECIP": 271.69194291914584,
+     "nyx/temperature": 286.09742704624057,
+     "nyx/velocity_x": 91.52547719583322,
+     "nyx/velocity_y": 87.1351645530227,
+     "nyx/velocity_z": 84.6644954320275,
+     "nyx/baryon_density": 1372.3533368340518,
+     "nyx/dark_matter_density": 279.3017457806342,
+     "scale/T": 35.1263139453367,
+     "scale/U": 14.102900197901258,
+     "scale/PRES": 37.74666117460044,
+     "scale/QV": 20.397656444882163,
+     "qmcpack/einspline": -66.48459759240326
+    }
+   },
+   "SZx": {
+    "n": 29,
+    "median": 613.4405416999349,
+    "fewer": 29,
+    "min": 66.81758728792637,
+    "max": 7904.927501961242,
+    "per_field": {
+     "hurricane/TC": 525.8965382022195,
+     "miranda/velocityx": 3419.270816613304,
+     "hurricane/W": 613.4405416999349,
+     "hurricane/V": 504.53105556987146,
+     "hurricane/P": 944.6051635842736,
+     "hurricane/U": 490.9330926261346,
+     "miranda/velocityz": 3188.9713077653178,
+     "miranda/pressure": 1556.56122544821,
+     "miranda/velocityy": 3166.957987392066,
+     "miranda/density": 899.1220342434082,
+     "hurricane/QVAPOR": 377.01145746833646,
+     "hurricane/QCLOUD": 71.98824897641015,
+     "hurricane/QRAIN": 366.8789778700468,
+     "hurricane/QICE": 281.0933095534085,
+     "hurricane/QSNOW": 479.4058658175417,
+     "hurricane/QGRAUP": 620.8365020914997,
+     "hurricane/CLOUD": 137.60873022856478,
+     "hurricane/PRECIP": 488.2768076747755,
+     "nyx/temperature": 1362.8484685129483,
+     "nyx/velocity_x": 588.6958520168117,
+     "nyx/velocity_y": 604.2506189646045,
+     "nyx/velocity_z": 633.9729428196162,
+     "nyx/baryon_density": 7904.927501961242,
+     "nyx/dark_matter_density": 652.0817954762133,
+     "scale/T": 1111.060071240655,
+     "scale/U": 813.9591110131536,
+     "scale/PRES": 6380.062595154865,
+     "scale/QV": 551.7527467157695,
+     "qmcpack/einspline": 66.81758728792637
+    }
+   },
+   "SPERR": {
+    "n": 31,
+    "median": 14.207345558072104,
+    "fewer": 31,
+    "min": 0.6453037454063226,
+    "max": 188.32384570401732,
+    "per_field": {
+     "hurricane/TC": 0.6453037454063226,
+     "miranda/velocityx": 13.777297022298374,
+     "hurricane/W": 4.0840624654500335,
+     "hurricane/V": 5.449180488374905,
+     "hurricane/P": 18.597525043359077,
+     "hurricane/U": 7.656990475550263,
+     "miranda/viscocity": 9.852358410136898,
+     "miranda/velocityz": 14.207345558072104,
+     "miranda/pressure": 10.201559871061638,
+     "miranda/velocityy": 13.990597262910764,
+     "miranda/density": 10.429297062142929,
+     "miranda/diffusivity": 9.85945062802227,
+     "hurricane/QVAPOR": 1.8240975267091786,
+     "hurricane/QCLOUD": 49.486383836166596,
+     "hurricane/QRAIN": 28.34911242865146,
+     "hurricane/QICE": 51.8327994597112,
+     "hurricane/QSNOW": 42.34014682383982,
+     "hurricane/QGRAUP": 41.65210999670465,
+     "hurricane/CLOUD": 42.20002899935109,
+     "hurricane/PRECIP": 15.975116603430251,
+     "nyx/temperature": 127.88669104690644,
+     "nyx/velocity_x": 18.787174111723793,
+     "nyx/velocity_y": 25.957653562488247,
+     "nyx/velocity_z": 20.124985049454303,
+     "nyx/baryon_density": 188.32384570401732,
+     "nyx/dark_matter_density": 57.7894179900545,
+     "scale/T": 10.518241512416404,
+     "scale/U": 13.488065301560148,
+     "scale/PRES": 20.440258734551886,
+     "scale/QV": 4.088428511339193,
+     "qmcpack/einspline": 11.824966117643608
+    }
+   },
+   "SZ3": {
+    "n": 31,
+    "median": 69.41487849193697,
+    "fewer": 26,
+    "min": -51.093097089087955,
+    "max": 572.9086014220771,
+    "per_field": {
+     "hurricane/TC": 63.10997908514948,
+     "miranda/velocityx": 118.90969119517143,
+     "hurricane/W": 72.46303298419849,
+     "hurricane/V": 69.41487849193697,
+     "hurricane/P": 90.14435114505915,
+     "hurricane/U": 64.81041876907132,
+     "miranda/viscocity": 71.39468686656114,
+     "miranda/velocityz": 105.66018911202906,
+     "miranda/pressure": 97.18874384236639,
+     "miranda/velocityy": 117.50545691776857,
+     "miranda/density": 88.34879218436791,
+     "miranda/diffusivity": 71.29426207010907,
+     "hurricane/QVAPOR": 48.116846281486445,
+     "hurricane/QCLOUD": -51.093097089087955,
+     "hurricane/QRAIN": -9.272212557741,
+     "hurricane/QICE": -16.474590334670715,
+     "hurricane/QSNOW": 15.761424273611313,
+     "hurricane/QGRAUP": 9.994604291253362,
+     "hurricane/CLOUD": -37.43762233711314,
+     "hurricane/PRECIP": 8.997207420902175,
+     "nyx/temperature": 76.3597682340547,
+     "nyx/velocity_x": 41.091133179161154,
+     "nyx/velocity_y": 44.07174883488063,
+     "nyx/velocity_z": 38.907435658678025,
+     "nyx/baryon_density": 84.0732717714587,
+     "nyx/dark_matter_density": 32.270794977514306,
+     "scale/T": 193.8124905950923,
+     "scale/U": 138.43217147101097,
+     "scale/PRES": 572.9086014220771,
+     "scale/QV": 99.73580220847924,
+     "qmcpack/einspline": -2.0229037930734495
+    }
+   },
+   "MGARD": {
+    "n": 31,
+    "median": 129.3055994391041,
+    "fewer": 31,
+    "min": 0.20169802445140217,
+    "max": 1449.888896496503,
+    "per_field": {
+     "hurricane/TC": 121.79331404399467,
+     "miranda/velocityx": 486.44923523097214,
+     "hurricane/W": 187.9052912707449,
+     "hurricane/V": 126.77498623475603,
+     "hurricane/P": 178.98800472911174,
+     "hurricane/U": 129.3055994391041,
+     "miranda/viscocity": 248.4915917962535,
+     "miranda/velocityz": 530.3071830238484,
+     "miranda/pressure": 320.7265818037279,
+     "miranda/velocityy": 483.16678047519827,
+     "miranda/density": 331.4106184265465,
+     "miranda/diffusivity": 248.7090127379812,
+     "hurricane/QVAPOR": 95.53578064452451,
+     "hurricane/QCLOUD": 0.20169802445140217,
+     "hurricane/QRAIN": 78.6958511405643,
+     "hurricane/QICE": 64.42058118484806,
+     "hurricane/QSNOW": 94.10304589108533,
+     "hurricane/QGRAUP": 114.79909049841588,
+     "hurricane/CLOUD": 20.10156950249824,
+     "hurricane/PRECIP": 106.23203322650112,
+     "nyx/temperature": 131.47030550010874,
+     "nyx/velocity_x": 80.25354805430855,
+     "nyx/velocity_y": 83.18334496627786,
+     "nyx/velocity_z": 82.60222524656153,
+     "nyx/baryon_density": 302.5776053767623,
+     "nyx/dark_matter_density": 58.799033950997305,
+     "scale/T": 356.07807512156836,
+     "scale/U": 310.8560199846046,
+     "scale/PRES": 1449.888896496503,
+     "scale/QV": 197.74624665832837,
+     "qmcpack/einspline": 7.100557280629705
+    }
+   }
+  },
+  "idx2 progressive off": {
+   "idx2 progressive on": {
+    "n": 31,
+    "median": -2.3453670318069886,
+    "fewer": 0,
+    "min": -35.05529673802099,
+    "max": -0.18786943738333672,
+    "per_field": {
+     "hurricane/TC": -0.5938587768638204,
+     "miranda/velocityx": -4.253474845808569,
+     "hurricane/W": -0.523491343080329,
+     "hurricane/V": -0.8401453330250219,
+     "hurricane/P": -0.7882415793921016,
+     "hurricane/U": -0.8533442534870095,
+     "miranda/viscocity": -2.3396267477857835,
+     "miranda/velocityz": -4.383824865728847,
+     "miranda/pressure": -3.216710560854341,
+     "miranda/velocityy": -4.196125446412536,
+     "miranda/density": -3.4195809642242114,
+     "miranda/diffusivity": -2.3389980427169665,
+     "hurricane/QVAPOR": -3.7642729371489048,
+     "hurricane/QCLOUD": -31.51192846347779,
+     "hurricane/QRAIN": -15.796554576670818,
+     "hurricane/QICE": -35.05529673802099,
+     "hurricane/QSNOW": -29.87331643062894,
+     "hurricane/QGRAUP": -26.15190917106619,
+     "hurricane/CLOUD": -29.01063426441285,
+     "hurricane/PRECIP": -9.635760248873614,
+     "nyx/temperature": -1.2047409739108117,
+     "nyx/velocity_x": -1.2871637546238657,
+     "nyx/velocity_y": -0.8138946148440351,
+     "nyx/velocity_z": -0.8126424781844888,
+     "nyx/baryon_density": -5.683256666182645,
+     "nyx/dark_matter_density": -0.18786943738333672,
+     "scale/T": -1.591534367880898,
+     "scale/U": -1.3308889732855045,
+     "scale/PRES": -4.012578302694592,
+     "scale/QV": -0.8514020337026196,
+     "qmcpack/einspline": -2.3453670318069886
+    }
+   },
+   "idx2 v1.0 (original)": {
+    "n": 31,
+    "median": 163.46892952145433,
+    "fewer": 31,
+    "min": 13.610956588715917,
+    "max": 1119.37003115598,
+    "per_field": {
+     "hurricane/TC": 152.31647429347436,
+     "miranda/velocityx": 223.71857060241874,
+     "hurricane/W": 165.56367954527488,
+     "hurricane/V": 134.90045876660238,
+     "hurricane/P": 209.51082030147958,
+     "hurricane/U": 126.4866494731955,
+     "miranda/viscocity": 198.9309045367699,
+     "miranda/velocityz": 226.825157874641,
+     "miranda/pressure": 201.61269295190544,
+     "miranda/velocityy": 224.96520662827777,
+     "miranda/density": 192.04323354525607,
+     "miranda/diffusivity": 198.99184626963603,
+     "hurricane/QVAPOR": 84.44664952965661,
+     "hurricane/QCLOUD": 13.610956588715917,
+     "hurricane/QRAIN": 99.04722922782317,
+     "hurricane/QICE": 23.348998069751037,
+     "hurricane/QSNOW": 59.66456780655438,
+     "hurricane/QGRAUP": 111.75993274365146,
+     "hurricane/CLOUD": 22.792331324794567,
+     "hurricane/PRECIP": 101.59360498002385,
+     "nyx/temperature": 256.6609276906256,
+     "nyx/velocity_x": 163.46892952145433,
+     "nyx/velocity_y": 159.3006604368228,
+     "nyx/velocity_z": 157.92866620052558,
+     "nyx/baryon_density": 1071.0669604598654,
+     "nyx/dark_matter_density": 239.76186265765622,
+     "scale/T": 347.92721522154466,
+     "scale/U": 233.56588982709448,
+     "scale/PRES": 1119.37003115598,
+     "scale/QV": 150.36668398973322,
+     "qmcpack/einspline": 56.47058848421316
+    }
+   },
+   "tthresh": {
+    "n": 31,
+    "median": 57.091408787614625,
+    "fewer": 25,
+    "min": -67.38080817427073,
+    "max": 1288.6757176686676,
+    "per_field": {
+     "hurricane/TC": 62.71901320853943,
+     "miranda/velocityx": -19.749030952260714,
+     "hurricane/W": 31.274826675081858,
+     "hurricane/V": 37.90319243640323,
+     "hurricane/P": 99.49978736066556,
+     "hurricane/U": 36.722166361848416,
+     "miranda/viscocity": 4.541367434205301,
+     "miranda/velocityz": -12.61507894466105,
+     "miranda/pressure": -4.57293880381342,
+     "miranda/velocityy": -20.623458820016804,
+     "miranda/density": -29.884204910233002,
+     "miranda/diffusivity": 4.634547666425237,
+     "hurricane/QVAPOR": 57.091408787614625,
+     "hurricane/QCLOUD": 134.33527776368885,
+     "hurricane/QRAIN": 221.1578129568295,
+     "hurricane/QICE": 133.07178014961713,
+     "hurricane/QSNOW": 157.44942437052737,
+     "hurricane/QGRAUP": 171.30693761298767,
+     "hurricane/CLOUD": 137.17098416660352,
+     "hurricane/PRECIP": 236.26233694300026,
+     "nyx/temperature": 281.4447702240905,
+     "nyx/velocity_x": 101.72491027021606,
+     "nyx/velocity_y": 92.74079330495321,
+     "nyx/velocity_z": 93.0889431632684,
+     "nyx/baryon_density": 1288.6757176686676,
+     "nyx/dark_matter_density": 278.5895428675923,
+     "scale/T": 35.05991887006037,
+     "scale/U": 13.008417576392883,
+     "scale/PRES": 31.514324393963022,
+     "scale/QV": 20.43403893374758,
+     "qmcpack/einspline": -67.38080817427073
+    }
+   },
+   "SZx": {
+    "n": 29,
+    "median": 650.6728870606628,
+    "fewer": 29,
+    "min": 20.515758668299423,
+    "max": 7449.986926082933,
+    "per_field": {
+     "hurricane/TC": 563.440915852439,
+     "miranda/velocityx": 3270.2809135313623,
+     "hurricane/W": 609.718507605585,
+     "hurricane/V": 553.8056620153508,
+     "hurricane/P": 936.3311995662519,
+     "hurricane/U": 485.9109639471872,
+     "miranda/velocityz": 3044.7604792558873,
+     "miranda/pressure": 1501.4137686150718,
+     "miranda/velocityy": 3030.453712396806,
+     "miranda/density": 863.8262079277462,
+     "hurricane/QVAPOR": 384.14242001990175,
+     "hurricane/QCLOUD": 20.515758668299423,
+     "hurricane/QRAIN": 286.85784941183437,
+     "hurricane/QICE": 153.20039142634826,
+     "hurricane/QSNOW": 313.6861958037035,
+     "hurricane/QGRAUP": 433.1615013953119,
+     "hurricane/CLOUD": 72.08513487414416,
+     "hurricane/PRECIP": 419.2557222837226,
+     "nyx/temperature": 1345.2053637302636,
+     "nyx/velocity_x": 713.926086749671,
+     "nyx/velocity_y": 683.1626557004217,
+     "nyx/velocity_z": 756.3738791048946,
+     "nyx/baryon_density": 7449.986926082933,
+     "nyx/dark_matter_density": 650.6728870606628,
+     "scale/T": 1307.1938441733455,
+     "scale/U": 877.619362930953,
+     "scale/PRES": 6518.672878456604,
+     "scale/QV": 602.2825968225818,
+     "qmcpack/einspline": 62.83649893978711
+    }
+   },
+   "SPERR": {
+    "n": 31,
+    "median": 7.289840228093225,
+    "fewer": 28,
+    "min": -1.8233677475649301,
+    "max": 171.9376615228498,
+    "per_field": {
+     "hurricane/TC": 0.055507903042317785,
+     "miranda/velocityx": 8.937794228072505,
+     "hurricane/W": 3.5390912881928083,
+     "hurricane/V": 4.863570768091741,
+     "hurricane/P": 17.662404258673313,
+     "hurricane/U": 6.738236002827747,
+     "miranda/viscocity": 7.282243109719433,
+     "miranda/velocityz": 9.200549808854364,
+     "miranda/pressure": 6.65667183998917,
+     "miranda/velocityy": 9.207408804644125,
+     "miranda/density": 6.807646847694837,
+     "miranda/diffusivity": 7.289840228093225,
+     "hurricane/QVAPOR": -1.8233677475649301,
+     "hurricane/QCLOUD": 2.3214541756863216,
+     "hurricane/QRAIN": 8.437091429607646,
+     "hurricane/QICE": -1.4830686000743665,
+     "hurricane/QSNOW": -0.26407523520805,
+     "hurricane/QGRAUP": 4.597422580973709,
+     "hurricane/CLOUD": 0.9018944343581747,
+     "hurricane/PRECIP": 5.330075070526719,
+     "nyx/temperature": 125.14073236758443,
+     "nyx/velocity_x": 19.285052933193047,
+     "nyx/velocity_y": 26.78297510733305,
+     "nyx/velocity_z": 21.044863945160785,
+     "nyx/baryon_density": 171.9376615228498,
+     "nyx/dark_matter_density": 57.49305577850603,
+     "scale/T": 9.345321789483862,
+     "scale/U": 12.555522847724232,
+     "scale/PRES": 16.0489520853385,
+     "scale/QV": 3.576351484162066,
+     "qmcpack/einspline": 9.195425834408887
+    }
+   },
+   "SZ3": {
+    "n": 31,
+    "median": 67.2876926330028,
+    "fewer": 23,
+    "min": -66.28254810519105,
+    "max": 557.161664366098,
+    "per_field": {
+     "hurricane/TC": 65.15782481455349,
+     "miranda/velocityx": 109.59839316292874,
+     "hurricane/W": 71.5606661626665,
+     "hurricane/V": 73.41968259757394,
+     "hurricane/P": 88.64511578363296,
+     "hurricane/U": 63.404724299717394,
+     "miranda/viscocity": 67.38476936048315,
+     "miranda/velocityz": 96.64403601495314,
+     "miranda/pressure": 90.84568142374232,
+     "miranda/velocityy": 108.37865509270625,
+     "miranda/density": 82.62932087299455,
+     "miranda/diffusivity": 67.2876926330028,
+     "hurricane/QVAPOR": 44.31593875952995,
+     "hurricane/QCLOUD": -66.28254810519105,
+     "hurricane/QRAIN": -23.780567462497558,
+     "hurricane/QICE": -45.34023926514613,
+     "hurricane/QSNOW": -18.567248129020708,
+     "hurricane/QGRAUP": -18.744315133507484,
+     "hurricane/CLOUD": -55.38207162917963,
+     "hurricane/PRECIP": -2.0260755071911163,
+     "nyx/temperature": 74.23454977712316,
+     "nyx/velocity_x": 44.71805365560508,
+     "nyx/velocity_y": 46.4572122690875,
+     "nyx/velocity_z": 42.36381457762566,
+     "nyx/baryon_density": 73.61191528284681,
+     "nyx/dark_matter_density": 32.022420364901684,
+     "scale/T": 189.12531157200374,
+     "scale/U": 142.935046303027,
+     "scale/PRES": 557.161664366098,
+     "scale/QV": 104.1376943468927,
+     "qmcpack/einspline": -4.40609381875845
+    }
+   },
+   "MGARD": {
+    "n": 31,
+    "median": 128.6806314177608,
+    "fewer": 29,
+    "min": -30.82465653937898,
+    "max": 1427.515815560918,
+    "per_field": {
+     "hurricane/TC": 124.6783906578695,
+     "miranda/velocityx": 461.504657046498,
+     "hurricane/W": 186.39943581071097,
+     "hurricane/V": 130.81236351226,
+     "hurricane/P": 176.78895140723282,
+     "hurricane/U": 127.35020495594837,
+     "miranda/viscocity": 240.3381472553191,
+     "miranda/velocityz": 502.6768145845521,
+     "miranda/pressure": 307.19289708280996,
+     "miranda/velocityy": 458.69637080465384,
+     "miranda/density": 321.91410214266085,
+     "miranda/diffusivity": 240.5527157552624,
+     "hurricane/QVAPOR": 89.23128302413883,
+     "hurricane/QCLOUD": -30.82465653937898,
+     "hurricane/QRAIN": 49.59143781260522,
+     "hurricane/QICE": 7.792182931986025,
+     "hurricane/QSNOW": 37.02255053611179,
+     "hurricane/QGRAUP": 58.725052116291266,
+     "hurricane/CLOUD": -14.26559439928009,
+     "hurricane/PRECIP": 84.8371542936325,
+     "nyx/temperature": 128.6806314177608,
+     "nyx/velocity_x": 87.21440919807822,
+     "nyx/velocity_y": 87.74855544308417,
+     "nyx/velocity_z": 89.39174753367666,
+     "nyx/baryon_density": 279.69808678262905,
+     "nyx/dark_matter_density": 58.50101635019844,
+     "scale/T": 375.50040378731484,
+     "scale/U": 322.9922276941755,
+     "scale/PRES": 1427.515815560918,
+     "scale/QV": 205.56465076830293,
+     "qmcpack/einspline": 4.261283408244432
+    }
+   }
+  }
+ },
+ "cpu_speed": {
+  "idx2 progressive off 1t Compression vs idx2 progressive on": {
+   "n": 16,
+   "won": 16,
+   "min": 1.0414294750158128,
+   "max": 2.1948244950920097,
+   "median": 1.5844893146360821
+  },
+  "idx2 progressive off 1t Decompression vs idx2 progressive on": {
+   "n": 16,
+   "won": 16,
+   "min": 1.6228858942197384,
+   "max": 3.897921948926146,
+   "median": 2.339078149003206
+  },
+  "idx2 progressive off 1t Compression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 6.465949958243641,
+   "max": 9.960894896729526,
+   "median": 7.757875227418637
+  },
+  "idx2 progressive off 1t Decompression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 6.061123239508528,
+   "max": 10.039822630922306,
+   "median": 8.62319028670998
+  },
+  "idx2 progressive off 1t Compression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 57.51266451488659,
+   "max": 245.69031691796025,
+   "median": 117.69182704452714
+  },
+  "idx2 progressive off 1t Decompression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 20.977173572846866,
+   "max": 132.83503911315745,
+   "median": 71.2648051511394
+  },
+  "idx2 progressive off 1t Compression vs SZ3": {
+   "n": 12,
+   "won": 12,
+   "min": 1.5214431806527238,
+   "max": 4.11773706776335,
+   "median": 2.828951723011904
+  },
+  "idx2 progressive off 1t Decompression vs SZ3": {
+   "n": 12,
+   "won": 12,
+   "min": 1.3405145269963006,
+   "max": 2.4704798066690725,
+   "median": 1.9070934474347427
+  },
+  "idx2 progressive off 1t Compression vs MGARD": {
+   "n": 12,
+   "won": 12,
+   "min": 10.453606054015433,
+   "max": 33.95318296145882,
+   "median": 20.26054214786577
+  },
+  "idx2 progressive off 1t Decompression vs MGARD": {
+   "n": 12,
+   "won": 12,
+   "min": 17.819329676509092,
+   "max": 49.07502486593453,
+   "median": 30.919288087125494
+  },
+  "idx2 progressive off 1t Compression vs SZx": {
+   "n": 11,
+   "won": 7,
+   "min": 0.7437281007597085,
+   "max": 1.6201370058440654,
+   "median": 1.1716379030397246
+  },
+  "idx2 progressive off 1t Decompression vs SZx": {
+   "n": 11,
+   "won": 6,
+   "min": 0.7683193836661246,
+   "max": 1.778868822146551,
+   "median": 1.0976042182568997
+  },
+  "idx2 progressive off 1t Compression vs idx2 v1.0 (original)": {
+   "n": 12,
+   "won": 12,
+   "min": 3.8878495142021374,
+   "max": 7.1644795476179235,
+   "median": 5.339794539984064
+  },
+  "idx2 progressive off 1t Decompression vs idx2 v1.0 (original)": {
+   "n": 12,
+   "won": 12,
+   "min": 4.683989270874047,
+   "max": 7.268773681573963,
+   "median": 5.502090063136944
+  },
+  "idx2 progressive off 16t Compression vs idx2 progressive on": {
+   "n": 16,
+   "won": 16,
+   "min": 1.5286807234285773,
+   "max": 2.9526487426119328,
+   "median": 2.0589656788665316
+  },
+  "idx2 progressive off 16t Decompression vs idx2 progressive on": {
+   "n": 16,
+   "won": 16,
+   "min": 2.3523241699393074,
+   "max": 6.148104415128684,
+   "median": 3.9668200850603386
+  },
+  "idx2 progressive off 16t Compression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 8.572815426398522,
+   "max": 65.31489810513166,
+   "median": 15.415556018742736
+  },
+  "idx2 progressive off 16t Decompression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 16.125016637877117,
+   "max": 47.87646887610638,
+   "median": 25.329087242549974
+  },
+  "idx2 progressive off 16t Compression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 180.68881695139257,
+   "max": 387.72641310633253,
+   "median": 241.3068377172799
+  },
+  "idx2 progressive off 16t Decompression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 60.81062800464492,
+   "max": 292.15887823072774,
+   "median": 205.84079389686275
+  },
+  "idx2 progressive off 16t Compression vs SZx": {
+   "n": 11,
+   "won": 11,
+   "min": 2.31155789824079,
+   "max": 4.534843735021892,
+   "median": 3.624561370824725
+  },
+  "idx2 progressive off 16t Decompression vs SZx": {
+   "n": 11,
+   "won": 2,
+   "min": 0.6718790310918151,
+   "max": 1.2487192642290128,
+   "median": 0.8508880038040203
+  },
+  "idx2 progressive on 1t Compression vs idx2 progressive off": {
+   "n": 16,
+   "won": 0,
+   "min": 0.45567892416082584,
+   "max": 0.960218645611904,
+   "median": 0.6316926703875122
+  },
+  "idx2 progressive on 1t Decompression vs idx2 progressive off": {
+   "n": 16,
+   "won": 0,
+   "min": 0.2565446509519492,
+   "max": 0.6161866779946057,
+   "median": 0.4275405598657249
+  },
+  "idx2 progressive on 1t Compression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 3.506081482531606,
+   "max": 5.68331090955928,
+   "median": 4.579816545419438
+  },
+  "idx2 progressive on 1t Decompression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 2.7383213598830904,
+   "max": 4.024674966912046,
+   "median": 3.303519248764139
+  },
+  "idx2 progressive on 1t Compression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 30.71253008079181,
+   "max": 143.2675910447988,
+   "median": 72.5758786687708
+  },
+  "idx2 progressive on 1t Decompression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 10.247197078996871,
+   "max": 58.12797162263845,
+   "median": 29.311709083020922
+  },
+  "idx2 progressive on 1t Compression vs SZ3": {
+   "n": 12,
+   "won": 11,
+   "min": 0.8124797799786075,
+   "max": 2.819179924487801,
+   "median": 1.6431105698120416
+  },
+  "idx2 progressive on 1t Decompression vs SZ3": {
+   "n": 12,
+   "won": 3,
+   "min": 0.4579851409614191,
+   "max": 1.2701156118352994,
+   "median": 0.8073687028878722
+  },
+  "idx2 progressive on 1t Compression vs MGARD": {
+   "n": 12,
+   "won": 12,
+   "min": 5.582377143271809,
+   "max": 23.245810441619415,
+   "median": 11.70007686218159
+  },
+  "idx2 progressive on 1t Decompression vs MGARD": {
+   "n": 12,
+   "won": 12,
+   "min": 6.087942676848904,
+   "max": 28.913845500439532,
+   "median": 12.959149662844673
+  },
+  "idx2 progressive on 1t Compression vs SZx": {
+   "n": 11,
+   "won": 2,
+   "min": 0.3971561362464851,
+   "max": 1.1092159639744223,
+   "median": 0.7178010677477598
+  },
+  "idx2 progressive on 1t Decompression vs SZx": {
+   "n": 11,
+   "won": 1,
+   "min": 0.26249086100522573,
+   "max": 1.0869348209049274,
+   "median": 0.4803066959159588
+  },
+  "idx2 progressive on 1t Compression vs idx2 v1.0 (original)": {
+   "n": 12,
+   "won": 12,
+   "min": 2.2187032677227787,
+   "max": 4.17777409707625,
+   "median": 3.25070796274765
+  },
+  "idx2 progressive on 1t Decompression vs idx2 v1.0 (original)": {
+   "n": 12,
+   "won": 12,
+   "min": 1.738209767807548,
+   "max": 3.096405841280034,
+   "median": 2.6115749785885995
+  },
+  "idx2 progressive on 16t Compression vs idx2 progressive off": {
+   "n": 16,
+   "won": 0,
+   "min": 0.3386757110773929,
+   "max": 0.6541588342640744,
+   "median": 0.485694905882042
+  },
+  "idx2 progressive on 16t Decompression vs idx2 progressive off": {
+   "n": 16,
+   "won": 0,
+   "min": 0.1626505232506189,
+   "max": 0.4251114760368258,
+   "median": 0.25209895169602703
+  },
+  "idx2 progressive on 16t Compression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 4.302713159255913,
+   "max": 26.229426627574004,
+   "median": 6.679752812162628
+  },
+  "idx2 progressive on 16t Decompression vs SPERR": {
+   "n": 9,
+   "won": 9,
+   "min": 4.430392137921821,
+   "max": 13.18578117982954,
+   "median": 5.8421964827848045
+  },
+  "idx2 progressive on 16t Compression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 74.91517743571605,
+   "max": 187.31096956309582,
+   "median": 127.11466269165027
+  },
+  "idx2 progressive on 16t Decompression vs tthresh": {
+   "n": 12,
+   "won": 12,
+   "min": 20.723617197131325,
+   "max": 66.97090316826836,
+   "median": 48.12590914750925
+  },
+  "idx2 progressive on 16t Compression vs SZx": {
+   "n": 11,
+   "won": 10,
+   "min": 0.8045814120579778,
+   "max": 2.369565188711286,
+   "median": 1.904392590657498
+  },
+  "idx2 progressive on 16t Decompression vs SZx": {
+   "n": 11,
+   "won": 0,
+   "min": 0.13095679048742287,
+   "max": 0.352794969464972,
+   "median": 0.22182102087009375
+  }
+ },
+ "cpu_mbs": {
+  "idx2 progressive on 1t": {
+   "encode": [
+    153.02,
+    1635.66
+   ],
+   "decode": [
+    154.05,
+    2100.77
+   ]
+  },
+  "idx2 progressive on 16t": {
+   "encode": [
+    956.06,
+    7572.27
+   ],
+   "decode": [
+    953.3,
+    6595.68
+   ]
+  },
+  "idx2 progressive off 1t": {
+   "encode": [
+    205.99,
+    2389.07
+   ],
+   "decode": [
+    394.59,
+    3409.31
+   ]
+  },
+  "idx2 progressive off 16t": {
+   "encode": [
+    2143.58,
+    13573.19
+   ],
+   "decode": [
+    2745.22,
+    16452.73
+   ]
+  }
+ },
+ "gpu_fields": {
+  "miranda/velocityx": {
+   "idx2 GPU progressive on": {
+    "n": 8,
+    "psnr": [
+     64.7928,
+     136.7461
+    ],
+    "enc": [
+     11.926459776470123,
+     33.96961619797525
+    ],
+    "dec": [
+     13.1867555128597,
+     24.96609523809524
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.0,
+      0.0
+     ],
+     [
+      20,
+      1.0,
+      0.0
+     ],
+     [
+      8,
+      1.0,
+      -0.0002
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 1831.9356580020735
+    }
+   },
+   "idx2 GPU progressive off": {
+    "n": 8,
+    "psnr": [
+     64.7928,
+     136.7461
+    ],
+    "enc": [
+     107.89206430868168,
+     279.10340850277265
+    ],
+    "dec": [
+     85.98800911161732,
+     242.3674863563403
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.00326,
+      0.0004
+     ],
+     [
+      20,
+      1.00291,
+      0.0
+     ],
+     [
+      8,
+      0.99421,
+      0.0001
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 1754.771756569374
+    }
+   },
+   "off_vs_on_bd": 4.290716287116925
+  },
+  "hurricane/TC": {
+   "idx2 GPU progressive on": {
+    "n": 8,
+    "psnr": [
+     61.8979,
+     135.3807
+    ],
+    "enc": [
+     1.9171779141104295,
+     4.713201677899797
+    ],
+    "dec": [
+     4.283022100394039,
+     6.34960949901581
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.00038,
+      0.0009
+     ],
+     [
+      20,
+      1.00019,
+      0.0
+     ],
+     [
+      8,
+      1.00145,
+      0.0001
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 582.832753172769,
+     "cuSZ spl": 518.5022635634508,
+     "cuSZ hicr": 133.9446101190601,
+     "cuSZ hitp": 317.9056956094889
+    }
+   },
+   "idx2 GPU progressive off": {
+    "n": 8,
+    "psnr": [
+     61.8979,
+     135.3809
+    ],
+    "enc": [
+     48.216007714561236,
+     108.93246187363835
+    ],
+    "dec": [
+     46.21072088724584,
+     123.91573729863691
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.00538,
+      -0.0002
+     ],
+     [
+      20,
+      1.00186,
+      0.0001
+     ],
+     [
+      8,
+      1.0118,
+      0.0002
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 574.9209417251951,
+     "cuSZ spl": 511.3347924274123,
+     "cuSZ hicr": 131.23355902152744,
+     "cuSZ hitp": 313.0628240675002
+    }
+   },
+   "off_vs_on_bd": 1.1193478774362609
+  },
+  "nyx/temperature": {
+   "idx2 GPU progressive on": {
+    "n": 8,
+    "psnr": [
+     68.5794,
+     131.9986
+    ],
+    "enc": [
+     3.2976518513058646,
+     46.142751353674264
+    ],
+    "dec": [
+     10.380936867954444,
+     30.085229027738865
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.0,
+      0.0
+     ],
+     [
+      20,
+      1.0,
+      0.0
+     ],
+     [
+      8,
+      1.0,
+      0.0
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 660.8236206778515,
+     "cuSZ spl": 619.8318467244447,
+     "cuSZ hicr": 159.13697301165044,
+     "cuSZ hitp": 412.3098186401205
+    }
+   },
+   "idx2 GPU progressive off": {
+    "n": 8,
+    "psnr": [
+     68.5795,
+     131.9983
+    ],
+    "enc": [
+     123.78854323264932,
+     239.46071008028545
+    ],
+    "dec": [
+     99.10853092117408,
+     219.3996371066612
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.00151,
+      0.0
+     ],
+     [
+      20,
+      0.9994,
+      0.0001
+     ],
+     [
+      8,
+      1.006,
+      0.0
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 653.6575224454941,
+     "cuSZ spl": 613.1015316256252,
+     "cuSZ hicr": 156.7146634059926,
+     "cuSZ hitp": 407.52171920486353
+    }
+   },
+   "off_vs_on_bd": 0.8434271157408801
+  },
+  "scale/T": {
+   "idx2 GPU progressive on": {
+    "n": 8,
+    "psnr": [
+     63.9526,
+     131.132
+    ],
+    "enc": [
+     2.6188134429454224,
+     20.0
+    ],
+    "dec": [
+     9.862324411209729,
+     24.96594427244582
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.0004,
+      0.0004
+     ],
+     [
+      20,
+      1.00028,
+      0.0
+     ],
+     [
+      8,
+      1.00027,
+      -0.0001
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 1269.3175482342247,
+     "cuSZ spl": 927.2021254559965,
+     "cuSZ hicr": 308.9778910411084,
+     "cuSZ hitp": 690.3071986433505
+    }
+   },
+   "idx2 GPU progressive off": {
+    "n": 8,
+    "psnr": [
+     63.9528,
+     131.132
+    ],
+    "enc": [
+     50.05142755807767,
+     177.17514124293785
+    ],
+    "dec": [
+     48.98299201666089,
+     205.11627906976744
+    ],
+    "gpu_over_cpu_bits_same_tol": [
+     [
+      14,
+      1.00052,
+      0.0002
+     ],
+     [
+      20,
+      1.00009,
+      0.0
+     ],
+     [
+      8,
+      1.0079,
+      0.0001
+     ]
+    ],
+    "cusz_bd": {
+     "cuSZ lrz": 1246.5699626551966,
+     "cuSZ spl": 910.2619698649063,
+     "cuSZ hicr": 302.2336875165287,
+     "cuSZ hitp": 677.2750051850458
+    }
+   },
+   "off_vs_on_bd": 1.5638382863672584
+  }
+ },
+ "gpu_points": {
+  "idx2 GPU progressive on bits vs cuSZ lrz": {
+   "n": 27,
+   "won": 27,
+   "min": 2.287536466570046,
+   "max": 179.3826182990299,
+   "median": 12.167981992490764
+  },
+  "idx2 GPU progressive on enc vs cuSZ lrz": {
+   "n": 27,
+   "won": 0,
+   "min": 0.016774977169577526,
+   "max": 0.19124235963519237,
+   "median": 0.05835985725394967
+  },
+  "idx2 GPU progressive on dec vs cuSZ lrz": {
+   "n": 27,
+   "won": 0,
+   "min": 0.02525996714599083,
+   "max": 0.14566616311133662,
+   "median": 0.08665746154366302
+  },
+  "idx2 GPU progressive off bits vs cuSZ lrz": {
+   "n": 27,
+   "won": 27,
+   "min": 2.2846953531022947,
+   "max": 178.60979471226864,
+   "median": 12.080752478352517
+  },
+  "idx2 GPU progressive off enc vs cuSZ lrz": {
+   "n": 27,
+   "won": 0,
+   "min": 0.42534731932619446,
+   "max": 0.992464313273286,
+   "median": 0.7480341714193037
+  },
+  "idx2 GPU progressive off dec vs cuSZ lrz": {
+   "n": 27,
+   "won": 5,
+   "min": 0.45069707501589457,
+   "max": 1.147825809280467,
+   "median": 0.83455877621765
+  },
+  "idx2 GPU progressive on bits vs cuSZ spl": {
+   "n": 21,
+   "won": 21,
+   "min": 2.7181349575147324,
+   "max": 150.0732800735495,
+   "median": 7.020857904369658
+  },
+  "idx2 GPU progressive on enc vs cuSZ spl": {
+   "n": 21,
+   "won": 0,
+   "min": 0.03028499424231572,
+   "max": 0.30294610242751385,
+   "median": 0.07732777332110755
+  },
+  "idx2 GPU progressive on dec vs cuSZ spl": {
+   "n": 21,
+   "won": 0,
+   "min": 0.04425732836528573,
+   "max": 0.21381877018986353,
+   "median": 0.14430260392059663
+  },
+  "idx2 GPU progressive on bits vs cuSZ hicr": {
+   "n": 21,
+   "won": 21,
+   "min": 1.3317522484887094,
+   "max": 21.831913172335593,
+   "median": 2.6683229276817477
+  },
+  "idx2 GPU progressive on enc vs cuSZ hicr": {
+   "n": 21,
+   "won": 0,
+   "min": 0.0363215458783373,
+   "max": 0.5990364590379422,
+   "median": 0.11533978759598842
+  },
+  "idx2 GPU progressive on dec vs cuSZ hicr": {
+   "n": 21,
+   "won": 0,
+   "min": 0.08697591890452125,
+   "max": 0.3232936353898185,
+   "median": 0.17329253034169925
+  },
+  "idx2 GPU progressive on bits vs cuSZ hitp": {
+   "n": 21,
+   "won": 21,
+   "min": 2.6222480402561805,
+   "max": 37.97160092009947,
+   "median": 5.642748715125017
+  },
+  "idx2 GPU progressive on enc vs cuSZ hitp": {
+   "n": 21,
+   "won": 0,
+   "min": 0.01995318415031726,
+   "max": 0.2746907581727432,
+   "median": 0.051521037444123896
+  },
+  "idx2 GPU progressive on dec vs cuSZ hitp": {
+   "n": 21,
+   "won": 0,
+   "min": 0.051034021939679305,
+   "max": 0.24837436328146129,
+   "median": 0.12983145370462795
+  },
+  "idx2 GPU progressive off bits vs cuSZ spl": {
+   "n": 21,
+   "won": 21,
+   "min": 2.704129236205285,
+   "max": 149.42653059076466,
+   "median": 6.947890303914901
+  },
+  "idx2 GPU progressive off enc vs cuSZ spl": {
+   "n": 21,
+   "won": 18,
+   "min": 0.9390492740681892,
+   "max": 1.5721578697214684,
+   "median": 1.1561458932336193
+  },
+  "idx2 GPU progressive off dec vs cuSZ spl": {
+   "n": 21,
+   "won": 15,
+   "min": 0.7884461745339749,
+   "max": 1.696782735977716,
+   "median": 1.1707497676397967
+  },
+  "idx2 GPU progressive off bits vs cuSZ hicr": {
+   "n": 21,
+   "won": 21,
+   "min": 1.3300982161687076,
+   "max": 21.39145644581186,
+   "median": 2.631946242544606
+  },
+  "idx2 GPU progressive off enc vs cuSZ hicr": {
+   "n": 21,
+   "won": 21,
+   "min": 1.4507830946213633,
+   "max": 3.108737574520138,
+   "median": 1.958986699177077
+  },
+  "idx2 GPU progressive off dec vs cuSZ hicr": {
+   "n": 21,
+   "won": 21,
+   "min": 1.2240878072375119,
+   "max": 2.357653236413969,
+   "median": 1.5846726899442685
+  },
+  "idx2 GPU progressive off bits vs cuSZ hitp": {
+   "n": 21,
+   "won": 21,
+   "min": 2.6189912160123567,
+   "max": 37.20571785038898,
+   "median": 5.584197272108044
+  },
+  "idx2 GPU progressive off enc vs cuSZ hitp": {
+   "n": 21,
+   "won": 7,
+   "min": 0.7877307297982177,
+   "max": 1.4255249602427797,
+   "median": 0.9114416525052397
+  },
+  "idx2 GPU progressive off dec vs cuSZ hitp": {
+   "n": 21,
+   "won": 12,
+   "min": 0.8479515849621616,
+   "max": 1.8169574165063707,
+   "median": 1.0756490217285197
+  }
+ },
+ "cpu_off_vs_on_bd": {
+  "median": 2.40169560882062,
+  "per_field": {
+   "hurricane/TC": 0.5974065279636953,
+   "miranda/velocityx": 4.442432598946766,
+   "hurricane/W": 0.5262461963615683,
+   "hurricane/V": 0.8472635784376736,
+   "hurricane/P": 0.7945041917817308,
+   "hurricane/U": 0.8606888926931955,
+   "miranda/viscocity": 2.3956766392276174,
+   "miranda/velocityz": 4.584815131511766,
+   "miranda/pressure": 3.3236218561024433,
+   "miranda/velocityy": 4.379912050493795,
+   "miranda/density": 3.5406565827360126,
+   "miranda/diffusivity": 2.3950174540908753,
+   "hurricane/QVAPOR": 3.91151296097183,
+   "hurricane/QCLOUD": 46.01082751566983,
+   "hurricane/QRAIN": 18.75998600443762,
+   "hurricane/QICE": 53.977145136243365,
+   "hurricane/QSNOW": 42.599072008128715,
+   "hurricane/QGRAUP": 35.41311478403153,
+   "hurricane/CLOUD": 40.86616912801877,
+   "hurricane/PRECIP": 10.663244968819097,
+   "nyx/temperature": 1.2194319705084888,
+   "nyx/velocity_x": 1.3039476967557473,
+   "nyx/velocity_y": 0.820573216060394,
+   "nyx/velocity_z": 0.819300461760708,
+   "nyx/baryon_density": 6.02571342615994,
+   "nyx/dark_matter_density": 0.1882230509702154,
+   "scale/T": 1.6172738368165795,
+   "scale/U": 1.3488405433440764,
+   "scale/PRES": 4.180316787076732,
+   "scale/QV": 0.8587131347959298,
+   "qmcpack/einspline": 2.40169560882062
+  }
+ },
+ "gpu_rounds": {
+  "cuSZ hicr": {
+   "rounds": 3,
+   "median_second_over_best": 1.002961697797805,
+   "max_second_over_best": 1.022174937572539,
+   "median_slowest_over_best": 1.0127578193086084,
+   "max_slowest_over_best": 1.0291559475682959,
+   "max_bytes_spread": 7.138010736706946e-06
+  },
+  "cuSZ hitp": {
+   "rounds": 3,
+   "median_second_over_best": 1.0032399740802074,
+   "max_second_over_best": 1.0110517640488907,
+   "median_slowest_over_best": 1.0096569250317662,
+   "max_slowest_over_best": 1.0231552270327349,
+   "max_bytes_spread": 0.0006489150319726189
+  },
+  "cuSZ lrz": {
+   "rounds": 3,
+   "median_second_over_best": 1.0034249935366697,
+   "max_second_over_best": 1.013605619901884,
+   "median_slowest_over_best": 1.0060537325379468,
+   "max_slowest_over_best": 1.0648375876050427,
+   "max_bytes_spread": 0.0
+  },
+  "cuSZ spl": {
+   "rounds": 3,
+   "median_second_over_best": 1.0033500419794343,
+   "max_second_over_best": 1.0093566482601455,
+   "median_slowest_over_best": 1.0072971480070938,
+   "max_slowest_over_best": 1.0193654091396624,
+   "max_bytes_spread": 0.0
+  },
+  "idx2 GPU progressive off": {
+   "rounds": 3,
+   "median_second_over_best": 1.0112509452126437,
+   "max_second_over_best": 1.064350797266515,
+   "median_slowest_over_best": 1.022691764881663,
+   "max_slowest_over_best": 1.0677676537585423,
+   "max_bytes_spread": 0.0
+  },
+  "idx2 GPU progressive on": {
+   "rounds": 3,
+   "median_second_over_best": 1.0226551055573538,
+   "max_second_over_best": 1.2412260232417043,
+   "median_slowest_over_best": 1.084074034065309,
+   "max_slowest_over_best": 1.3288354824543895,
+   "max_bytes_spread": 0.0
+  }
+ }
+}

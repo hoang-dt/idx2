@@ -1,0 +1,104 @@
+{
+ "SPERR 16t": {
+  "default": 370.7062955058848,
+  "passive": 370.8539085637244,
+  "points": 16,
+  "chosen": "passive"
+ },
+ "SZx 16t": {
+  "default": 5564.591043730891,
+  "passive": 4753.141629960327,
+  "points": 16,
+  "chosen": "default"
+ },
+ "idx2 progressive off 16t": {
+  "default": 7334.868791630447,
+  "passive": 7357.81352707359,
+  "points": 16,
+  "chosen": "passive"
+ },
+ "idx2 progressive on 16t": {
+  "default": 2598.69537665764,
+  "passive": 2570.5734627637003,
+  "points": 16,
+  "chosen": "default"
+ },
+ "tthresh 16t": {
+  "default": 40.364172789171576,
+  "passive": 40.099466953818414,
+  "points": 16,
+  "chosen": "default"
+ },
+ "rounds": {
+  "SPERR 16t default": {
+   "points": 16,
+   "median_second_over_best": 1.023,
+   "max_second_over_best": 1.067,
+   "median_slowest_over_best": 1.047,
+   "max_slowest_over_best": 1.12
+  },
+  "SPERR 16t passive": {
+   "points": 16,
+   "median_second_over_best": 1.026,
+   "max_second_over_best": 1.067,
+   "median_slowest_over_best": 1.037,
+   "max_slowest_over_best": 1.145
+  },
+  "SZx 16t default": {
+   "points": 16,
+   "median_second_over_best": 1.053,
+   "max_second_over_best": 1.638,
+   "median_slowest_over_best": 1.35,
+   "max_slowest_over_best": 1.69
+  },
+  "SZx 16t passive": {
+   "points": 16,
+   "median_second_over_best": 1.059,
+   "max_second_over_best": 1.214,
+   "median_slowest_over_best": 1.091,
+   "max_slowest_over_best": 1.452
+  },
+  "idx2 progressive off 16t default": {
+   "points": 16,
+   "median_second_over_best": 1.045,
+   "max_second_over_best": 1.095,
+   "median_slowest_over_best": 1.072,
+   "max_slowest_over_best": 1.125
+  },
+  "idx2 progressive off 16t passive": {
+   "points": 16,
+   "median_second_over_best": 1.042,
+   "max_second_over_best": 1.083,
+   "median_slowest_over_best": 1.113,
+   "max_slowest_over_best": 1.207
+  },
+  "idx2 progressive on 16t default": {
+   "points": 16,
+   "median_second_over_best": 1.085,
+   "max_second_over_best": 1.154,
+   "median_slowest_over_best": 1.172,
+   "max_slowest_over_best": 1.362
+  },
+  "idx2 progressive on 16t passive": {
+   "points": 16,
+   "median_second_over_best": 1.075,
+   "max_second_over_best": 1.244,
+   "median_slowest_over_best": 1.219,
+   "max_slowest_over_best": 1.33
+  },
+  "tthresh 16t default": {
+   "points": 16,
+   "median_second_over_best": 1.064,
+   "max_second_over_best": 1.181,
+   "median_slowest_over_best": 1.109,
+   "max_slowest_over_best": 1.43
+  },
+  "tthresh 16t passive": {
+   "points": 16,
+   "median_second_over_best": 1.064,
+   "max_second_over_best": 1.11,
+   "median_slowest_over_best": 1.118,
+   "max_slowest_over_best": 1.318
+  }
+ }
+}
