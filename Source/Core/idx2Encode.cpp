@@ -503,11 +503,10 @@ EncodeLevels(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_data
   }
   {
     prof_scope Ps(&ProfSig_);
-    int SampleShift = 4; // 1/16 of the bricks of each level (0: all)
-    if (cstr Env = getenv("IDX2_SIG_SAMPLE"))
-      SampleShift = Max(0, atoi(Env));
-    /* a sample of 1 / 2^SampleShift of the bricks of each level is counted (IDX2_SIG_SAMPLE=0: all, as the training
-    of the default model does) */
+    /* a sample of 1 / 2^SampleShift of the bricks of each level is counted (all of them when the counts are dumped
+    for the training of the default model, IDX2_SIG_DUMP) */
+    const bool Dump = getenv("IDX2_SIG_DUMP") != nullptr;
+    int SampleShift = Dump ? 0 : 4; // 1/16 of the bricks of each level
     const int NT = Pool ? P.NThreads : 1;
     /* per thread: two halves of the bricks; calloc: the pages of contexts never counted are never touched */
     struct free_deleter
@@ -528,11 +527,9 @@ EncodeLevels(idx2_file* Idx2, const params& P, brick_copier& Copier, encode_data
     coding (1-2% of the encode at 1/16), the model needs a number of masks, not a fraction of the data. Sizes vs
     the sample (Nyx fields stacked, 512 x 512 x 3072, k = 6 / 12 / 20): 1/32 (~770 bricks) vs 1/16 (~1540):
     +0.005 / +0.06 / +0.007%, 1/64: +0.06 / +0.13 / +0.02%; 1/8: -0.07 / -0.01 / -0.002%. Binds above ~65K
-    bricks (~2G values with 32^3 bricks). IDX2_SIG_SAMPLE_CAP=0: no cap. */
-    i64 SampleCap = 4096;
-    if (cstr Env = getenv("IDX2_SIG_SAMPLE_CAP"))
-      SampleCap = atoll(Env);
-    if (SampleShift > 0 && SampleCap > 0)
+    bricks (~2G values with 32^3 bricks). */
+    const i64 SampleCap = 4096;
+    if (SampleShift > 0)
       while (SampleShift < 40 && (NBricksAll >> SampleShift) > SampleCap)
         ++SampleShift;
     for (i8 L = 0; L <= Lc; ++L)
@@ -902,15 +899,11 @@ V12LevelBricks(const idx2_file& Idx2, i8 L)
 
 void
 V12Sample(const idx2_file& Idx2, std::vector<std::vector<u8>>* Flags, int* Shift)
-{ /* EncodeLevels' rule: 1 / 16 of the bricks of each level (IDX2_SIG_SAMPLE), at most SampleCap sampled bricks
-  (IDX2_SIG_SAMPLE_CAP), a tiny level at least one brick; the halves by another hash of the linear index */
+{ /* EncodeLevels' rule: 1 / 16 of the bricks of each level, at most SampleCap sampled bricks, a tiny level at least
+  one brick; the halves by another hash of the linear index */
   const i8 Lc = Idx2.NLevels - 1;
   int SampleShift = 4;
-  if (cstr Env = getenv("IDX2_SIG_SAMPLE"))
-    SampleShift = Max(0, atoi(Env));
-  i64 SampleCap = 4096;
-  if (cstr Env = getenv("IDX2_SIG_SAMPLE_CAP"))
-    SampleCap = atoll(Env);
+  const i64 SampleCap = 4096;
   std::vector<std::vector<v3i>> Lists(Lc + 1);
   i64 NBricksAll = 0;
   for (i8 L = 0; L <= Lc; ++L)

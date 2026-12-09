@@ -1,6 +1,6 @@
 #!/bin/bash
 # idx2 GPU RD + speed sweep on the cuSZ fields and error bounds (same GPU, same timing rules as gpu_cusz_sweep.sh)
-# usage: gpu_sweep.sh [build variant (gpu|gpu-nofmad)] [output name]
+# usage: gpu_sweep.sh [build variant (gpu)] [output name]
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data
 V=${1:-gpu}; O=$S/results/${2:-gpu_idx2}.jsonl
 B=$S/src/build-$V/Source/Cuda/idx2GpuBench

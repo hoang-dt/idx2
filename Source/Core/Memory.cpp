@@ -83,9 +83,8 @@ static void
 AdviseHugePages(void* Data, i64 Bytes)
 {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-  static const bool Enabled = []() { const char* E = getenv("IDX2_THP"); return E ? atoi(E) != 0 : true; }();
   constexpr uintptr_t Huge = uintptr_t(2) << 20;
-  if (!Enabled || !Data || Bytes < (i64(8) << 20))
+  if (!Data || Bytes < (i64(8) << 20))
     return;
   uintptr_t B = (uintptr_t(Data) + Huge - 1) & ~(Huge - 1);
   uintptr_t E = (uintptr_t(Data) + uintptr_t(Bytes)) & ~(Huge - 1);

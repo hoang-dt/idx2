@@ -45,9 +45,9 @@ Pass binaries as absolute paths (`$S/bin/idx2App-<tag>`): the scripts `cd` into 
 - Unit test of the container pieces: `bench/test_container12.cpp` (see its header for the g++ line).
 - Stage profiles: `IDX2_PROF=1` (encoder `prof:` + `sigprof:`, decoder `dprof:`), 1 thread, pinned.
 
-## Knobs (env; none changes the format)
-IDX2_SIG_SAMPLE (log2 of the brick sample, 4; 0 = all bricks), IDX2_SIG_SAMPLE_CAP=<bricks> (default 4096, 0 = no
-cap), IDX2_BRICK_GROUP (bricks per group, 8), IDX2_PROF (stage times), IDX2_SIG_DUMP=<file> / IDX2_SIG_TRAIN (training
+## Knobs (env): diagnostics and training only
+No tuning knobs (constants: the model sample 1/16 of the bricks, at most 4096; brick groups of 8; Z lifting chunks of
+32 KB). IDX2_PROF (stage times), IDX2_SIG_DUMP=<file> (training dumps; counts every brick) / IDX2_SIG_TRAIN (training
 the default model, below).
 
 ## Retraining the default significance model (changes the format: model files record its hash)

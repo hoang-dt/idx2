@@ -34,12 +34,12 @@ The outputs will be multiple files written to the `out_dir/Name` directory, and 
 - `--progressive 1` (the default): bit-plane progressive files (format 1.2: compact chunk container, Huffman-coded
   joint significance masks, CDF 9/7 transform of whole levels). Decoding can stop at a coarser precision
   (`--tolerance`), resolution (`--downsampling`) or region (`--first` / `--last`).
-- `--progressive 0`: one stream file (stream v6: rANS-coded significance symbols, raw leaf tails), the fastest to
-  encode and decode, always decoded whole.
+- `--progressive 0`: one stream file (stream v7: rANS-coded significance symbols in warps of 32 lanes, raw leaf
+  tails), the fastest to encode and decode, always decoded whole.
 
-`--threads N` encodes / decodes with N CPU threads; in builds with the CUDA codec (`-DIDX2_CUDA=ON`), `--gpu` encodes or
-decodes on the GPU (either format; the CPU and the GPU read each other's files). Files written by earlier versions of
-idx2 (formats 1.0 and 1.1) cannot be read.
+Each format has exactly one variant. `--threads N` encodes / decodes with N CPU threads; in builds with the CUDA codec
+(`-DIDX2_CUDA=ON`), `--gpu` encodes or decodes on the GPU (either format; the CPU and the GPU read each other's files).
+Files written by earlier versions of idx2 (formats 1.0 and 1.1, streams v6 and older) cannot be read.
 
 # Using the `idx2App` command line tool to decode idx2 to raw
 ```

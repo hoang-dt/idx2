@@ -1,9 +1,9 @@
 #!/bin/bash
-# In-memory sizes / speeds (idx2Bench) of master vs this branch: membench.sh <idx2Bench master> <idx2Bench unified> <out.jsonl>
+# In-memory sizes / speeds (idx2Bench) of master (stream v6) vs this branch (stream v7): membench.sh <idx2Bench master> <idx2Bench unified> <out.jsonl>
 # env FIELDS ("h m n s"), KS ("4,6,8,10,12,14,16,18,20"), REPS1 (3: runs per point, 1 thread), REPS16 (6: 16 threads and
 # GPU), ROUNDS (2: master and unified alternate per field), T1 (1; 0: skip the 1-thread runs). Each run set starts with a
 # warm-up run (dropped).
-# 1 thread: core 33 (cpu12, cpu6); 16 threads: cores 32-47 (cpu12, cpu6, then the GPU modes, GPU 1 = RTX 6000 Ada)
+# 1 thread: core 33 (cpu12, cpu6 / cpu7); 16 threads: cores 32-47 (cpu12, cpu6 / cpu7, then the GPU modes, GPU 1 = RTX 6000 Ada)
 D=/tmp/idx2bench/data; BM=$1; BU=$2; OUT=$3
 KS=${KS:-4,6,8,10,12,14,16,18,20}; R1=${REPS1:-3}; R16=${REPS16:-6}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 OMP_WAIT_POLICY=passive
@@ -20,7 +20,7 @@ for F in ${FIELDS:-h m n s}; do
   for r in $(seq ${ROUNDS:-2}); do
     echo "$(date +%T) $F round $r"
     run $BM master cpu12 cpu12,gpu6
-    run $BU unified cpu12,cpu6 cpu12,cpu6,gpu12,gpu6
+    run $BU unified cpu12,cpu7 cpu12,cpu7,gpu12,gpu7
   done
 done
 echo "$(date +%T) done"

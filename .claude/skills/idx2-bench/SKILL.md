@@ -73,8 +73,8 @@ via strace on the chunk files, region time, exactness; writes results/roi_study.
 - Do not sync a changed `bench/bench.py` while job pools are running: every new job re-reads it.
 - The lifting's fast paths (X lines lifted on even/odd halves, X+Y per plane, separable axis lift + deinterleave
   in one sweep, Z lines in 32 KB chunks of contiguous X rows) are the only paths since the format cleanup (their
-  IDX2_ROW_EO / FUSE_XY / FUSE_SEP / ZCHUNK knobs are gone). Memory knobs: `IDX2_THP` (madvise huge pages on
-  buffers >= 8 MB; THP is "madvise" on marie), `IDX2_POPULATE` (MAP_POPULATE).
+  IDX2_ROW_EO / FUSE_XY / FUSE_SEP / ZCHUNK knobs are gone). Memory: madvise huge pages on buffers >= 8 MB (THP is
+  "madvise" on marie) and MAP_POPULATE on mapped files, always on (the IDX2_THP / IDX2_POPULATE knobs are gone).
   Power-of-two planes (Nyx 512^2 f32 = 1 MiB) + huge pages made narrow Z tiles slow (same DRAM bank per row).
 - Stage profile: `IDX2_PROF=1` prints `prof: choose gather copy tform parent blocks meta flush sig` (encoder) and
   `dprof: exp locate tree scatter lift parent brick out` (decoder; brick includes tree+scatter). Profile 1-thread

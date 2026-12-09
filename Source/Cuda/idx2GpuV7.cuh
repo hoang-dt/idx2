@@ -1,22 +1,34 @@
-/* Stream v7 on the GPU (included by idx2Gpu.cu after the v6 kernels). The format is the CPU codec's
-(Source/Core/idx2V7Codec.cpp; the shared pieces in idx2V7Format.h): the v6 transform, weights and quantization, the
-units in v7 order (levels finest first, bricks, the subbands of a brick together), warps of units coded with 32 rANS
-lanes, symbol set T (one symbol per existing child of a significant node), tails per warp in raster order.
+/* Stream v7 on the GPU (included by idx2Gpu.cu). The format is the CPU codec's (Source/Core/idx2V7Codec.cpp; the shared
+pieces in idx2V7Format.h): the plan's transform, weights and quantization, the units in v7 order (levels finest first,
+bricks, the subbands of a brick together), warps of units coded with 32 rANS lanes, symbol set T (one symbol per
+existing child of a significant node), tails per warp in raster order.
 
-Decoder: the exponent table (KTopTableDec as v6, then KSegTablesDec7), the warp directory and the model (host), the
-symbols (KBfs7: one CUDA warp per v7 warp, the frames of a depth 32 per round, step c = child c of every lane; the node
-planes to DV as v6, the tail bits of each unit, then the units' first tail bits in their warp), the values (KRecon in
-raster order: ReconUnit<Real, true>), the v6 inverse transform. */
+Decoder: the exponent table (KTopTableDec, then KSegTablesDec7), the warp directory and the model (host), the symbols
+(KBfs7: one CUDA warp per v7 warp, the frames of a depth 32 per round, step c = child c of every lane; the node planes to
+DV, the tail bits of each unit, then the units' first tail bits in their warp), the values (KRecon in raster order), the
+inverse transform. */
+
+/* the decoder's tables (Decompress7, K7DTabs): per context Off = cumulative offset | LUT offset / 8 << 16 | (LUT bits - 1)
+<< 29, the packed cumulative tables (each up to its last symbol with a frequency) and LUTs */
+struct dec7_tabs
+{
+  const uint32_t* Off;  // [NCtx]
+  const uint16_t* Cum;  // packed
+  const uint8_t* Lut;   // packed
+  int CumN, LutN;       // entries
+  int InShared;         // copied to shared memory by KBfs7
+  int NCtx;             // contexts (idx2v7::NCtx)
+};
 
 /* the warps' symbols (one CUDA warp per v7 warp) */
 struct bfs7_args
 {
   const uinfo* UI;        // by plan unit
   const uint8_t* Exps;    // by plan unit
-  int8_t* V;              // node planes (v6 layout)
+  int8_t* V;              // node planes (KEncode5 layout)
   const uint32_t* LeafPos;
   const tree_desc* Trees;
-  int NTrees, NU, NW, MaxFr, FullFirst;
+  int NTrees, NU, NW, MaxFr;
   const int* WarpU;       // [NW + 1] first v7 unit of each warp
   const int* Ord;         // v7 unit -> plan unit
   uint64_t* Front;        // [2][NU * MaxFr] frames (plan unit << 32 | node << 8 | plane)
@@ -70,7 +82,7 @@ constexpr int Ring7 = 256; // a warp's ring of 16-bit words in shared memory: 4 
 present in any lane (ascending), each decoding one symbol in every lane whose frame has child c (renormalizations in
 lane order). The words come from a ring in shared memory, 3 chunks ahead. Dbg: per-warp statistics (B.Dbg). */
 template <bool Sh, bool Dbg> __global__ void __launch_bounds__(1024)
-KBfs7(bfs7_args B, v6_dec_tabs Tb)
+KBfs7(bfs7_args B, dec7_tabs Tb)
 {
   extern __shared__ uint32_t SmW7[];
   const uint32_t* Off = Tb.Off;
@@ -83,21 +95,21 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
     uint32_t* O = (uint32_t*)Sp;
     CpBlock16(O, Tb.Off, size_t(Tb.NCtx) * 4);
     Off = O;
-    Sp += V6Pad16(size_t(Tb.NCtx) * 4);
+    Sp += Pad16(size_t(Tb.NCtx) * 4);
     uint16_t* C = (uint16_t*)Sp;
     CpBlock16(C, Tb.Cum, size_t((Tb.CumN + 1) / 2) * 4);
     Cm = C;
-    Sp += V6Pad16(size_t((Tb.CumN + 1) / 2) * 4);
+    Sp += Pad16(size_t((Tb.CumN + 1) / 2) * 4);
     uint8_t* L = Sp;
     CpBlock16(L, Tb.Lut, size_t((Tb.LutN + 3) / 4) * 4);
     Lut = L;
-    Sp += V6Pad16(size_t((Tb.LutN + 3) / 4) * 4);
+    Sp += Pad16(size_t((Tb.LutN + 3) / 4) * 4);
     CpCommit();
   }
   tree_desc* Trees = (tree_desc*)Sp;
   for (int I = threadIdx.x; I < B.NTrees * int(sizeof(tree_desc) / 4); I += blockDim.x)
     ((uint32_t*)Trees)[I] = ((const uint32_t*)B.Trees)[I];
-  Sp += V6Pad16(size_t(B.NTrees) * sizeof(tree_desc));
+  Sp += Pad16(size_t(B.NTrees) * sizeof(tree_desc));
   uint16_t* Rg = (uint16_t*)Sp + (threadIdx.x >> 5) * Ring7;
   if (Sh)
     CpWait<0>();
@@ -139,10 +151,10 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   CpWait<2>();
   __syncwarp();
   int Ptr = 0, Chunk = 0;
-  /* the roots (full units first when FullFirst); the unit tail bits start at 0 (a single coefficient: its E bits) */
+  /* the roots (full units first); the unit tail bits start at 0 (a single coefficient: its E bits) */
   int NF = 0;
   const int J0 = int(B.NEPre[U0]), J1 = int(B.NEPre[U1]); // (the warp's non-empty units: NEList[J0 .. J1))
-  for (int Pass = 0; Pass < (B.FullFirst ? 2 : 1); ++Pass)
+  for (int Pass = 0; Pass < 2; ++Pass)
     for (int R = J0; R < J1; R += 32)
     {
       const int J = R + Lane;
@@ -155,7 +167,7 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
         const int H = Trees[Ui.Tree].Height;
         if (Pass == 0)
           B.UBits[P] = (E && H == 0) ? uint32_t(E) : 0u;
-        if (H < 1 || (B.FullFirst && int((Ui.Sb >> 30) & 1u) != (Pass == 0 ? 1 : 0)))
+        if (H < 1 || int((Ui.Sb >> 30) & 1u) != (Pass == 0 ? 1 : 0))
           E = 0;
       }
       const unsigned M = __ballot_sync(0xFFFFFFFFu, E != 0);
@@ -386,7 +398,7 @@ KBfs7(bfs7_args B, v6_dec_tabs Tb)
   }
 }
 
-/* the exponents of a segment of 64 v7 units (the v6 table without the tail totals), to plan order */
+/* the exponents of a segment of 64 v7 units, to plan order */
 __global__ void
 KSegTablesDec7(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegOff, int NU, int NSeg, const int* Ord,
                uint8_t* Exps, uint32_t* NEFlag)
@@ -440,34 +452,6 @@ struct lay7
 
 constexpr int NKeys7 = 30720; // idx2v7::Keys().NKeys
 constexpr int Hist7Words = NKeys7 / 2;
-
-/* v7 position I: the plan unit's exponent, tail bits, lane steps (I = NU: zeros, the scans' totals) */
-__global__ void
-K7Prep(const int* Ord, const uint8_t* Exps, const uint32_t* Sizes, const uint32_t* CntW, int NU, uint8_t* E7,
-       uint32_t* Tot7, uint32_t* Cost7, unsigned* Hist, int* RecCtr, uint32_t* SegLenEnd)
-{ // (also zeroes the key histogram, KRecord7's counter, the sentinel after the segment lengths)
-  const int I = blockIdx.x * blockDim.x + threadIdx.x;
-  if (I < NKeys7)
-    Hist[I] = 0u;
-  if (I == 0)
-  {
-    *RecCtr = 0;
-    *SegLenEnd = 0u;
-  }
-  if (I > NU)
-    return;
-  if (I == NU)
-  {
-    Tot7[NU] = 0;
-    Cost7[NU] = 0;
-    return;
-  }
-  const int P = Ord[I];
-  const uint8_t E = Exps[P];
-  E7[I] = E;
-  Tot7[I] = E ? Sizes[size_t(P) * MaxNP] : 0u;
-  Cost7[I] = E ? CntW[P] : 0u;
-}
 
 /* the prep scan (one CUB scan): per v7 position the unit's (tail bits, lane steps), gathered through Ord, scanned as
 pairs, written to TailPre / CostPre */
@@ -695,12 +679,12 @@ K7Warps(const uint64_t* TailPre, const int* Cand, const uint64_t* CandT, const i
   }
 }
 
-/* per v7 unit (a thread each): its place in its warp's units with the full ones first (FullFirst; FullPre: the full
+/* per v7 unit (a thread each): its place in its warp's units with the full ones first (FullPre: the full
 units before each v7 position) to EncPos (by plan unit), its frame counts per depth to that place (depth-major, for
 the scan GS7) */
 __global__ void
 K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const int* FullPre, const uint8_t* Full7, int NU, int ND,
-        const uint32_t* NFu, int FullFirst, int* EncPos, uint32_t* NFuE, const uint32_t* CntW, const uint64_t* CostPre,
+        const uint32_t* NFu, int* EncPos, uint32_t* NFuE, const uint32_t* CntW, const uint64_t* CostPre,
         int NRecW, int BigF, const uinfo* UI, const tree_desc* Trees, uint64_t* Items, int* NItems)
 { // (the big units (BigF > 0, a record warp's fair share CostPre[NU] / NRecW below 2048 lane steps, lane steps > max(1024,
   // BigF x the fair share); at most 64 chunks) flagged in EncPos' sign bit, their chunks listed for KRecord7 (*NItems: P | D << 32 | chunk << 40,
@@ -708,22 +692,18 @@ K7Order(const int* WarpU, const lay7* Lay, const int* Ord, const int* FullPre, c
   const int I0 = blockIdx.x * blockDim.x + threadIdx.x;
   const int Lane = threadIdx.x & 31;
   const int I = min(I0, NU - 1);
-  int Pj = I;
-  if (FullFirst)
+  int Lo = 0, Hi = Lay->NW; // the warp: the last with WarpU <= I
+  while (Hi - Lo > 1)
   {
-    int Lo = 0, Hi = Lay->NW; // the warp: the last with WarpU <= I
-    while (Hi - Lo > 1)
-    {
-      const int M = (Lo + Hi) >> 1;
-      if (WarpU[M] <= I)
-        Lo = M;
-      else
-        Hi = M;
-    }
-    const int U0 = WarpU[Lo], U1 = WarpU[Lo + 1];
-    const int F0 = FullPre[U0], Fi = FullPre[I];
-    Pj = Full7[I] ? U0 + (Fi - F0) : U0 + (FullPre[U1] - F0) + (I - U0) - (Fi - F0);
+    const int M = (Lo + Hi) >> 1;
+    if (WarpU[M] <= I)
+      Lo = M;
+    else
+      Hi = M;
   }
+  const int U0 = WarpU[Lo], U1 = WarpU[Lo + 1];
+  const int F0 = FullPre[U0], Fi = FullPre[I];
+  const int Pj = Full7[I] ? U0 + (Fi - F0) : U0 + (FullPre[U1] - F0) + (I - U0) - (Fi - F0);
   const int P = Ord[I];
   const bool In = I0 < NU;
   uint32_t Fr = 0;
@@ -804,6 +784,49 @@ Rec7Frame(uint64_t Kd, uint32_t Ex, int Ps, int Hc, int Nc, const int* KBase, co
   return R;
 }
 
+/* one count of key K: 16-bit counters, two per word in shared memory; a carry out of a counter goes to Hist */
+__device__ __forceinline__ void
+Hist7Add(uint32_t* Hw, unsigned* Hist, int K)
+{
+  const uint32_t Sh = 16u * uint32_t(K & 1);
+  const uint32_t Old = atomicAdd(&Hw[K >> 1], 1u << Sh);
+  if (((Old >> Sh) & 0xFFFFu) == 0xFFFFu)
+  { // (the low counter wrapped into the high one: take it back)
+    if (!Sh)
+      atomicSub(&Hw[K >> 1], 1u << 16);
+    atomicAdd(&Hist[K], 65536u);
+  }
+}
+
+/* the bytes of the Nc children of node Node at depth D + 1 (0xFF above Nc) and their existence mask Ex (a partial
+unit: the children whose first leaf is inside the subband's valid part) */
+__device__ __forceinline__ uint64_t
+Kids7(const bfs_args& B, const tree_desc& T, const uinfo& Ui, int D, int Node, uint32_t* Ex)
+{
+  const int H = T.Height, Nc = T.NChildren[D];
+  uint32_t E = (1u << Nc) - 1u;
+  if (!(Ui.Sb >> 30))
+  {
+    E = 0;
+    const int Sx = Ui.Sb & 0x3FF, Sy = (Ui.Sb >> 10) & 0x3FF, Sz = (Ui.Sb >> 20) & 0x3FF;
+    const int Nl = D + 1 >= H ? 1 : T.NodeLeaves[D + 1];
+    for (int C = 0; C < Nc; ++C)
+    {
+      const uint32_t Pos = __ldg(&B.LeafPos[T.LeafPosBase + int64_t(Node * Nc + C) * Nl]);
+      if (int(Pos & 0x3FF) < Sx && int((Pos >> 10) & 0x3FF) < Sy && int((Pos >> 20) & 0x3FF) < Sz)
+        E |= 1u << C;
+    }
+  }
+  *Ex = E;
+  const int8_t* P = B.V + Ui.NodeOff + T.VBase[D + 1] + Node * Nc;
+  if (Nc == 8)
+    return *(const uint64_t*)P;
+  uint64_t K = ~uint64_t(0);
+  for (int C = 0; C < Nc; ++C)
+    K = (K & ~(uint64_t(0xFF) << (8 * C))) | (uint64_t(uint8_t(P[C])) << (8 * C));
+  return K;
+}
+
 /* the frame records (a warp per unit, the significant nodes of a depth queued 32 at a time, the record of the f-th
 frame of depth D of the unit at GS7[D NU + its place] + f) and the key histogram (16-bit counters in shared memory) */
 template <bool St> __global__ void __launch_bounds__(1024)
@@ -822,7 +845,7 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
   extern __shared__ unsigned Sm7[];
   uint32_t* Hw = (uint32_t*)Sm7;
   int* KBase = (int*)(Hw + Hist7Words);
-  tree_desc* Trees = (tree_desc*)(KBase + V6Pad16(size_t(idx2v7::NCtx) * 4) / 4);
+  tree_desc* Trees = (tree_desc*)(KBase + Pad16(size_t(idx2v7::NCtx) * 4) / 4);
   for (int I = threadIdx.x; I < Hist7Words; I += blockDim.x)
     Hw[I] = 0;
   for (int I = threadIdx.x; I < idx2v7::NCtx; I += blockDim.x)
@@ -834,7 +857,7 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
   unsigned long long DU = 0, DF = 0, DMx = 0, DMf = 0;
   const int Lane = threadIdx.x & 31, Wi = threadIdx.x >> 5;
   const unsigned LtM = (1u << Lane) - 1u;
-  auto Add = [&](int K) { VDHistAdd(Hw, Hist, K); };
+  auto Add = [&](int K) { Hist7Add(Hw, Hist, K); };
   /* the frames of nodes [N0s, N0e) of depth D of unit U (the first one's record at GS7 + Run0) */
   auto Nodes = [&](int U, int E, const uinfo& Ui, const tree_desc& T, int J, int D, int N0s, int N0e, int Run0) {
     const int H = T.Height;
@@ -850,7 +873,7 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
       {
         const int Pk = Qw[Lane];
         uint32_t Ex;
-        const uint64_t Kd = VDKids(B, T, Ui, D, Pk >> 8, &Ex);
+        const uint64_t Kd = Kids7(B, T, Ui, D, Pk >> 8, &Ex);
         uint4 Kq;
         const uint64_t Rs = Rec7Frame(Kd, Ex, Pk & 0xFF, Hc, Nc, KBase, Add, &Kq);
         if (KeyRec)
@@ -945,7 +968,7 @@ KRecord7(bfs_args B, const int* EncPos, const uint32_t* GS7, const int* KBaseG, 
         {
           const int Pk = Qw[Lane];
           uint32_t Ex;
-          const uint64_t Kd = VDKids(B, T, Ui, D, Pk >> 8, &Ex);
+          const uint64_t Kd = Kids7(B, T, Ui, D, Pk >> 8, &Ex);
           uint4 Kq;
           const uint64_t Rs = Rec7Frame(Kd, Ex, Pk & 0xFF, Hc, Nc, KBase, Add, &Kq);
           if (KeyRec)
@@ -1951,7 +1974,7 @@ KGather7(const uint32_t* States, const uint32_t* NWords, const uint32_t* SWords,
 
 /* decoder: the tables of the used contexts (a warp each; Desc: alphabet, cumulative offset, LUT offset, LUT bits | code
 offset << 8): frequencies (NormCodes), the cumulative table (A + 1 entries), the LUT (bucket b: the symbols >= 1 whose
-cumulative is <= b << (12 - bits)), as the host's LutFromCum; block 0 also writes the guard entries after the tables */
+cumulative is <= b << (12 - bits)); block 0 also writes the guard entries after the tables */
 __global__ void __launch_bounds__(256)
 K7DTabs(const uint4* Desc, int NUsed, const uint8_t* Codes, const uint64_t* CodeW, uint16_t* Cum, uint8_t* Lut,
         uint32_t CumEnd)

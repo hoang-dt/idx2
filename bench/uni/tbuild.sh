@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build CPU targets in a source tree on marie (Release): tbuild.sh <tree> <target...> -> bin/<target>-<tree>
-# (e.g. tbuild.sh srcuni idx2V6Tool). Never build from src (GPU session's work tree).
+# (e.g. tbuild.sh srcuni idx2V7Tool). Never build from src (GPU session's work tree).
 S=/home/scratch.duongh_ent/idx2bench
 T=$1; shift
 builtin cd $S/$T || exit 1

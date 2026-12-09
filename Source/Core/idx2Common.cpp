@@ -798,10 +798,7 @@ Finalize(idx2_file* Idx2, params* P)
     the chunk offset tables (the decoder decodes a group's bricks in order: region decoding decodes the earlier
     bricks of the group too) */
     Idx2->Rounding64 = 21;
-    int G = P->BrickGroup > 0 ? P->BrickGroup : 8;
-    if (cstr Env = getenv("IDX2_BRICK_GROUP"))
-      G = Max(1, atoi(Env));
-    Idx2->BrickGroup = G;
+    Idx2->BrickGroup = P->BrickGroup > 0 ? P->BrickGroup : 8;
   }
 
   return idx2_Error(idx2_err_code::NoError);

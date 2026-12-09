@@ -1,5 +1,5 @@
-"""gpu6 summary of an in-memory benchmark jsonl (gpubenchd.sh): per (field, k) bytes and the best encode / decode times
-of master v5 and the branch, ratios (speed: master time / branch time). gpusum.py <jsonl>"""
+"""progressive-off GPU summary of an in-memory benchmark jsonl (gpubench.sh): per (field, k) bytes and the best encode /
+decode times of master (gpu6) and the branch (gpu7), ratios (speed: master time / branch time). gpusum.py <jsonl>"""
 import json, sys
 from collections import defaultdict
 best = defaultdict(lambda: [1e30, 1e30, 0])
@@ -8,7 +8,7 @@ for l in open(sys.argv[1]):
         j = json.loads(l)
     except ValueError:
         continue
-    if j.get('mode') != 'gpu6':
+    if j.get('mode') not in ('gpu6', 'gpu7'):
         continue
     k = (j['field'], j['k'], j['tag'])
     b = best[k]

@@ -6,7 +6,7 @@ the MSB).
 A block per unit. Mode 0: count the masks of the model's sample (two halves); mode 1: the bits of every plane
 stream; mode 2: the unit's record (idx2Encode.cpp EncodeSubband's recorder format) with its plane streams. The plane streams are
 coded plane by plane, the nodes in preorder (the order of EncNodeJ's depth-first traversal within each stream).
-Included by idx2Gpu.cu (uses uinfo, tree_desc, GetRun, v6_bits / V6Pext8).
+Included by idx2Gpu.cu (uses uinfo, tree_desc, GetRun, nib_tabs / NibPext8 of idx2GpuBits.cuh).
 ------------------------------------------------------------------------------------------------ */
 
 namespace v12
@@ -103,7 +103,7 @@ struct v12_unit
 /* one node's bits at plane B (and its state update); Count: the masks go to the counts instead */
 template <bool Count>
 __device__ __forceinline__ void
-V12NodePlane(const v12_args& A, const v6_bits& Tb, const tree_desc& T, const v12_unit& Us, int N, int D, int J, int B,
+V12NodePlane(const v12_args& A, const nib_tabs& Tb, const tree_desc& T, const v12_unit& Us, int N, int D, int J, int B,
              bool JR, bool CntSigns, unsigned* Cnt, uint64_t& Acc, int& NAcc, bool& Stop)
 {
   const int Ps = Us.Pl[N];
@@ -133,7 +133,7 @@ V12NodePlane(const v12_args& A, const v6_bits& Tb, const tree_desc& T, const v12
     for (int C = 0; C < Nc; ++C)
       BvU |= (Us.Pl[C0 + C] == B ? 1u : 0u) << C;
   }
-  const uint32_t Bv = V6Pext8(Tb, ExU, BvU), SignBits = V6Pext8(Tb, ExU, SgnU);
+  const uint32_t Bv = NibPext8(Tb, ExU, BvU), SignBits = NibPext8(Tb, ExU, SgnU);
   const bool Joint = JR && Leaves && B == Ps - 1;
   if (Sig == All && !Joint)
   {
@@ -148,12 +148,12 @@ V12NodePlane(const v12_args& A, const v6_bits& Tb, const tree_desc& T, const v12
   }
   const uint32_t Cand = All & ~Sig, Newly = Bv & Cand;
   const int NCand = __popc(Cand), Psb = V12PlaneBucket(Ps);
-  uint32_t Mask = V6Pext8(Tb, Cand, Newly);
+  uint32_t Mask = NibPext8(Tb, Cand, Newly);
   int Ctx, Width = NCand;
   if (Joint)
   {
     Ctx = v12::RefJCtx(NCand, Psb);
-    Mask |= V6Pext8(Tb, Sig, Bv) << NCand;
+    Mask |= NibPext8(Tb, Sig, Bv) << NCand;
     Width += __popc(Sig);
   }
   else
@@ -163,7 +163,7 @@ V12NodePlane(const v12_args& A, const v6_bits& Tb, const tree_desc& T, const v12
   {
     atomicAdd(&Cnt[Ctx * v12::NSym + Mask], 1u);
     if (Leaves && Newly && CntSigns)
-      atomicAdd(&Cnt[v12::SignCtx(__popc(Newly), LastSign) * v12::NSym + V6Pext8(Tb, Newly, SignBits)], 1u);
+      atomicAdd(&Cnt[v12::SignCtx(__popc(Newly), LastSign) * v12::NSym + NibPext8(Tb, Newly, SignBits)], 1u);
   }
   else
   {
@@ -173,7 +173,7 @@ V12NodePlane(const v12_args& A, const v6_bits& Tb, const tree_desc& T, const v12
       if (Newly)
       {
         const int Nn = __popc(Newly);
-        const uint32_t Sm = V6Pext8(Tb, Newly, SignBits);
+        const uint32_t Sm = NibPext8(Tb, Newly, SignBits);
         if (A.AnySign)
           V12EmitMask(A, v12::SignCtx(Nn, LastSign), Sm, Nn, false, Acc, NAcc);
         else
@@ -184,7 +184,7 @@ V12NodePlane(const v12_args& A, const v6_bits& Tb, const tree_desc& T, const v12
       }
       if (Sig && !Joint)
       {
-        Acc |= uint64_t(V6Pext8(Tb, Sig, Bv)) << NAcc;
+        Acc |= uint64_t(NibPext8(Tb, Sig, Bv)) << NAcc;
         NAcc += __popc(Sig);
       }
     }
@@ -214,9 +214,9 @@ KCode12(v12_args A)
   if (Mode == 0 && !A.SampleH[U])
     return;
   extern __shared__ uint32_t Sm12[];
-  __shared__ v6_bits Tb;
+  __shared__ nib_tabs Tb;
   __shared__ int Scan[BS + 1];
-  V6BitsInit(&Tb);
+  NibTabsInit(&Tb);
   const int E = A.Exps[U];
   const uinfo Ui = A.UI[U];
   const tree_desc& T = A.Trees[Ui.Tree];

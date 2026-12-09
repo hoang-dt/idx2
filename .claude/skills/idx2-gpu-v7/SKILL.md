@@ -1,21 +1,23 @@
 ---
 name: idx2-gpu-v7
-description: Work on stream v7 in the GPU codec (Source/Cuda/idx2GpuV7.cuh, Compress7 / Decompress7 in idx2Gpu.cu) - build, cross-decode CPU <-> GPU, A/B GPU v7 vs GPU v6 speed, profile KBfs7 / KRansEnc7. Use when the user mentions "GPU v7", "v7 on the GPU", "IDX2GPU_V7", "KBfs7", "KRansEnc7", "K7Warps", or compares GPU v7 with GPU v6 / CPU v7.
+description: Work on stream v7 in the GPU codec (Source/Cuda/idx2GpuV7.cuh, Compress7 / Decompress7 in idx2Gpu.cu; the only GPU progressive-off stream) - build, cross-decode CPU <-> GPU, A/B against a reference build or master's GPU v6, profile KBfs7 / KRansEnc7. Use when the user mentions "GPU v7", "v7 on the GPU", "KBfs7", "KRansEnc7", "K7Warps", "KRecord7", or compares GPU v7 with GPU v6 / CPU v7.
 ---
 
 # GPU stream v7 (branch gpu-v7; progress_idx2_gpu7.md has the history)
 
-Format = the CPU codec's (Source/Core/idx2V7Codec.cpp; shared pieces in idx2V7Format.h). GPU encoder on with
-`IDX2GPU_V7=1` (else v6); the GPU decoder reads any v7 stream with flag 4 (state words in the directory).
+Format = the CPU codec's (Source/Core/idx2V7Codec.cpp; shared pieces in idx2V7Format.h). The GPU codec encodes only
+v7 and decodes only Version 7 / Flags 7 (since progress_idx2_onecodec.md; before it IDX2GPU_V7=1 chose v7 over v6: the
+g7 scripts still set it, which only matters for older binaries). No tuning knobs: the values are constants in
+Compress7 / SetupEnc7 / Decompress7 (MinCost 7200, MaxW7 16 x SMs, BigF7 2, KeyRecMax 4M, SmMax 99 KB).
 
 ## Build / check / measure (marie, GPU 1; tree srcg7, scripts in bench/g7 = Z:/idx2bench/g7)
 - Sync: `bash bench/sync.sh marie /home/scratch.duongh_ent/idx2bench/srcg7`; build: `bash g7/build.sh [tree] [targets]`
   (build-gpucheck, arch 89; idx2GpuBench + idx2V7Tool). Never build in `src`.
 - Correctness: `g7/enc.sh [fields] [tols]` (GPU streams: GPU decode + CPU idx2V7Tool decode, PSNR, max |cpu-gpu|);
   `g7/xdec.sh` (CPU streams decoded on the GPU). Field lists are space-separated there; ab7.sh takes commas.
-- Speed: `g7/ab7.sh [rounds] [fields,comma] [tols:colon]` (v6 master vs v7, interleaved, medians, bytes, PSNR);
-  `g7/abenv.sh VAR=V,... rounds fields tols` (extra env for v7). Marie is noisy: identical kernels vary up to 8%
-  between runs; use >= 3 rounds, 5 for final numbers.
+- Speed: `g7/ab7.sh [rounds] [fields,comma] [tols:colon]` (master's GPU v6 vs v7, interleaved, medians, bytes,
+  PSNR); v7 vs v7: `g7/ab77.sh <old bin> ...` or `one/gab.sh [rounds] [fields] [tols] [reps]` (one/ref vs srcone).
+  Marie is noisy: identical kernels vary up to 8% between runs; use >= 3 rounds, 5 for final numbers.
 - Profiles: `g7/gk7.sh <f> <tol> [V7] [bin]` (kernel sums; the decode part holds 2 decodes), `g7/tl7.sh <f> <tol>
   enc|dec` (timeline with gaps), `g7/tl6.sh` (same for v6 master), `g7/hotbn.sh <kernel> <f> <tol>` (ncu stall samples
   per source line, no cache flush / clock lock: use this one; hotb.sh flushes L2 and locks clocks, which inflates
@@ -23,20 +25,20 @@ Format = the CPU codec's (Source/Core/idx2V7Codec.cpp; shared pieces in idx2V7Fo
   `g7/ncub.sh <kernel> <f> <tol>` (occupancy, stalls), `g7/wstatg.sh <f> <tol> [VAR=V]` (per-warp KBfs7 steps / clocks
   of a GPU stream), `g7/estat.sh <f> <tol>` (per-warp KRansEnc7 rounds / steps / clocks + per-round phase split,
   IDX2GPU_V7ESTAT), `g7/res.sh <kernel>` (registers / stack), `g7/fn.sh` + `g7/sass.sh <mangled> [out]`.
-- Speed-only encoder change: `g7/same.sh <old bin> <new bin>` (12 streams byte-identical). Save the old binary first:
+- Speed-only encoder change: `g7/same.sh <old bin> <new bin>` (12 streams byte-identical) or `one/gsame.sh <old>
+  <new>` (20 streams + GPU decodes). Save the old binary first:
   `cp srcg7/build-gpucheck/Source/Cuda/idx2GpuBench g7/bin/idx2GpuBench.<tag>`.
 - csh on marie: no env prefixes or redirects inside the ssh string: use the wrapper scripts (one6.sh, tl7e.sh...).
 
 ## Pipeline
-Encoder (Compress7): KEncode5<Real, 2> (leaves in raster order per thread) -> one CUB scan of (tail bits, lane steps)
-pairs in v7 order -> K7Cand (a warp per candidate, 32-ary search; zeroes histogram / carry words) + K7Warps (warps
-at any unit by default, IDX2GPU_V7CUTS=1 bricks / 2 columns; 7200 lane steps per warp, IDX2GPU_V7WCOST; at most 16 x
-SMs, IDX2GPU_V7MAXW) -> side stream: KMove7 part 1 (carry words, EvCarry7), table sizes, K7Lay1, zeroing, K7Ends,
+Encoder (Compress7): KEncode5<Real, true> (leaves in raster order per thread) -> one CUB scan of (tail bits, lane
+steps) pairs in v7 order -> K7Cand (a warp per candidate, 32-ary search; zeroes histogram / carry words) + K7Warps
+(warps start at any unit; at least 7200 lane steps per warp; at most 16 x SMs) -> side stream: KMove7 part 1 (carry words, EvCarry7), table sizes, K7Lay1, zeroing, K7Ends,
 table codes, KMove7 part 2 | S: K7Order + GS7 scan -> KRecord7 (16-byte key records up to 4M frames, else 8-byte
 symbol records; histogram) -> K7Model1-3 (model on the device) -> KRansEnc7 -> K7Tail -> KGather7.
 Stream: header | payload (224) | exponent table | model (directory + model bits) | symbols.
 Decoder (Decompress7): KTopTableDec + KSegTablesDec7 (+ non-empty flags) -> scan + KNEList7 -> host: directory +
-model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KClearLP -> KBfs7 -> KRecon<Real, true>.
+model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KClearLP -> KBfs7 -> KRecon<Real>.
 
 ## Pitfalls
 - KBfs7 / KRansEnc7 are latency-bound per warp: balance warps on lane steps, and allow cuts inside bricks (a dense
@@ -59,9 +61,9 @@ model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KC
 - Encoder entries (Re7Entry / K7FTab): x = Robison magic M, y = cum | s << 12 | round-down << 17 | (4096 - f) << 20;
   the zero entry (keys >= NKeys7, key 0x7FFF = absent child) is the identity. A store whose address needs
   POPC(ballot) placed before the state update stalls the state chain (in-order issue): defer stores to round end.
-- Smaller warps (IDX2GPU_V7WCOST < 7200) speed 1e-2 up but cost +2..6% size vs v6: keep 7200.
+- Smaller warps (MinCost < 7200 in Compress7) speed 1e-2 up but cost +2..6% size vs v6: keep 7200.
 - KRecord7: at 1e-2 the slowest unit is the time (rstat.sh); big units of sparse data go as 64-node chunks
-  (IDX2GPU_V7BIG); keep the other units in plan order (a list order cost 10-30% at 1e-4). Debug statistics only as a
+  (BigF7 in Compress7); keep the other units in plan order (a list order cost 10-30% at 1e-4). Debug statistics only as a
   template instance (a runtime `if (Dbg)` cost 2-5% via registers).
 - Small changes (< 1%): compare v7 builds directly (`g7/ab77.sh <old bin> rounds fields tols`), kernel durations
   (`g7/krec.sh` / `krecv.sh` encode, `g7/krecd.sh <kernel> <bin|cur|v6>` decode sums), coding-phase spans

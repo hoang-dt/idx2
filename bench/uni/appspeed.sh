@@ -1,5 +1,5 @@
 #!/bin/bash
-# idx2App progressive on (v1.2) vs off (stream v6), whole-process wall times, same binary + I/O path:
+# idx2App progressive on (v1.2) vs off (stream v7), whole-process wall times, same binary + I/O path:
 # appspeed.sh <idx2App> [<idx2App for v1.2>] (env KS "6 12 20", FIELDS "h m n s", TH "1 16", REPS 3)
 S=/home/scratch.duongh_ent/idx2bench; D=/tmp/idx2bench/data; AP=$1; AP12=${2:-$1}; R=${REPS:-3}
 KS=${KS:-"6 12 20"}
