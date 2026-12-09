@@ -82,6 +82,8 @@ set(IDX2_CORE_SOURCE_FILES
   idx2V6PriorD.cpp
   idx2Plan.cpp
   idx2V6Codec.cpp
+  idx2V7Codec.cpp
+  idx2V7Lift.cpp
   idx2Common.cpp
   idx2Decode.cpp
   idx2Encode.cpp
@@ -141,6 +143,10 @@ if (MSVC)
   target_link_options(idx2Core PUBLIC dbghelp.lib)
 elseif (UNIX)
   target_compile_options(idx2Core PUBLIC -Wno-format-zero-length -mavx2)
+  # stream v7 only (not the rest of the library, nor its users such as the GPU library's host code): BMI2 / LZCNT /
+  # PREFETCHW; its lifting: FMA available to explicit intrinsics only (no contraction of mul + add: same bits by default)
+  set_source_files_properties(idx2V7Codec.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw")
+  set_source_files_properties(idx2V7Lift.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw;-mfma;-ffp-contract=off")
 endif()
 
 #export(TARGETS faster idx2Core NAMESPACE idx2CoreConfig:: FILE idx2CoreConfig.cmake)

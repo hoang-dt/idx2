@@ -770,6 +770,14 @@ struct unit_ws
   std::vector<uint8_t> Fr;    // the frames
 };
 
+/* (study) IDX2V6_DUMPQ=<file>: the quantized values of every non-empty unit, appended */
+FILE*
+DumpQFile()
+{
+  static FILE* F = getenv("IDX2V6_DUMPQ") ? fopen(getenv("IDX2V6_DUMPQ"), "ab") : nullptr;
+  return F;
+}
+
 /* the steps of a frame (its byte: bit 0 M, bit 1 S, bits 2..4 the d count; steps M 0, S 1, d 2 + j) */
 inline int
 DStepsC(uint32_t Fl)
@@ -883,6 +891,22 @@ EncodeUnit(const layout& Ly, int U, const Real* A, const int LD[3], int Cut, dou
   {
     Out->Err = true; // more than 32 planes in a unit
     return;
+  }
+  if (DumpQFile())
+  { // (study: the unit's quantized values in raster order over its tree dims, signed)
+    std::vector<int32_t> Q(size_t(NL), 0);
+    for (int R = 0; R < NL; ++R)
+    {
+      const uint32_t L = Inv[R];
+      Q[size_t(R)] = Neg[L] ? -int32_t(Mg[L]) : int32_t(Mg[L]);
+    }
+    const int32_t Hdr[16] = { U, G.Level, Cd.Sub, T.D[0], T.D[1], T.D[2], G.SbV[0], G.SbV[1], G.SbV[2],
+                              OrAll ? 32 - int(Clz32(OrAll)) : 0, Cut, G.O[0], G.O[1], G.O[2], G.Chunk, 0 };
+#pragma omp critical(idx2v6_dumpq)
+    {
+      fwrite(Hdr, 4, 16, DumpQFile());
+      fwrite(Q.data(), 4, Q.size(), DumpQFile());
+    }
   }
   if (!OrAll)
     return;
@@ -1649,8 +1673,14 @@ CompressT(const void* In, const int Dims[3], bool F64In, double Tolerance, const
   Pf.Mark("tables+out");
   Pf.Print("v6 enc");
   if (Pf.On)
+  {
     fprintf(stderr, "v6 enc unit Mcycles: gather %.1f planes %.1f frames %.1f tails %.1f; symbols %.1f M\n", CyTot[0] / 1e6,
             CyTot[1] / 1e6, CyTot[2] / 1e6, CyTot[3] / 1e6, double(TotSym) / 1e6);
+    fprintf(stderr, "v6 bytes: total %llu tables %llu payload %llu model %llu sym %llu (tail bits %llu, symbols %llu)\n",
+            (unsigned long long)Hd->TotalBytes, (unsigned long long)((Hd->TableBits + 7) / 8),
+            (unsigned long long)(Rb - Carried), (unsigned long long)Hd->ModelBytes, (unsigned long long)Hd->SymBytes,
+            (unsigned long long)PayloadBits, (unsigned long long)TotSym);
+  }
   return true;
 }
 

@@ -33,6 +33,11 @@ ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask = 7);
 void
 InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask = 7);
 
+/* One pass of either on the lattice with a stride per axis (Count3 samples per axis): lifts the axes of DoMask
+(the in-place pyramid of stream v7, whose levels may stride only some axes) */
+void
+LiftPass(bool Forward, volume* Vol, const v3i& Count3, const v3i& Stride3, int DoMask);
+
 
 /* L2 norm of the 1D synthesis basis function at a given depth (1 = finest), low or high pass */
 f64
@@ -65,6 +70,12 @@ GetLiftThreads();
 /* Multi-level 1D lifting along one axis of a whole volume (the separable axes) */
 void
 SeparableLift(bool Forward, volume* Vol, int Axis, int NPasses);
+
+/* The same in one sweep (all passes per tile of lines; the same results). Forward may read its input from Src
+(float32 or float64, minus Center); inverse adds AddC to every sample it writes. */
+void
+SeparableLiftSweep(bool Forward, volume* Vol, int Axis, int NPasses, const void* Src = nullptr, bool SrcF64 = false,
+                   f64 Center = 0, f64 AddC = 0);
 
 
 /* Number of valid coefficients of a subband (grid) given the valid extent of the brick */
