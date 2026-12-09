@@ -3,7 +3,7 @@
 /* Stream v7: the pieces of the format shared by the CPU codec (idx2V7Codec.cpp) and the GPU codec (Source/Cuda):
 constants, contexts and keys, bit streams, binary interpolative coding, varints, the model (codes, frequencies,
 decoding tables) and the layout (the v7 order of the plan's units, the trees' leaf raster maps). The small helpers
-compile for the device too (nvcc). */
+compile for the device too (nvcc). The format has one variant: header Version 7, Flags 7 (StreamFlags). */
 
 #include "idx2Plan.h"
 
@@ -28,6 +28,9 @@ constexpr uint32_t RansL = 1u << 16;
 constexpr int NLanes = 32;        // rANS lanes per warp
 constexpr int CarryBytes = 124;   // tail bytes carried by a warp's final states (32 lanes x 31 bits)
 constexpr int MaxDepth7 = 16;
+/* the header's Flags (the only variant): 1, + 2: per depth a warp's frames of its full units first, + 4: the warp
+directory gives each warp's state words */
+constexpr uint32_t StreamFlags = 7;
 
 /* ---------------- contexts and keys ---------------- */
 

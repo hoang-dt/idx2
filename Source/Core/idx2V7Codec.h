@@ -1,7 +1,8 @@
 #pragma once
 
 /* idx2 stream v7 (progressive off, CPU): the v6 transform, weights and quantization (the same decoded data as v6), a
-coding of the units built for fast CPU encoding and decoding (idx2V7Codec.cpp). */
+coding of the units built for fast CPU encoding and decoding (idx2V7Codec.cpp). One variant: header Version 7, Flags 7
+(idx2v7::StreamFlags); the GPU codec (Source/Cuda) writes and reads the same streams. */
 
 #include <cstddef>
 #include <cstdint>
