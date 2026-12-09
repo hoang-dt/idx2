@@ -1,5 +1,5 @@
 #!/bin/bash
-# GPU timing session of the comparison: idx2 (idx2Bench, GPU build: gpu12 = progressive on, gpu6 = progressive off)
+# GPU timing session of the comparison: idx2 (idx2Bench, GPU build: gpu12 = progressive on, gpu7 = progressive off)
 # and cuSZ 0.19 (bench/gpu/cusz_bench.cu: lrz, spl, hicr, hitp) on the same GPU in one session, 4 fields. Input and
 # output on the device, a warm-up then the best of 5; R rounds, in each round per field both codecs (the order
 # rotated from round to round), each invocation pinned to the 16 idlest physical cores picked right before it (gpu12
@@ -37,7 +37,7 @@ for ((RD = 1; RD <= R; RD++)); do
       read C1 C16 < <(bash $REPO/bench/pick_cores.sh 2 16 2> /dev/null)
       echo "$(date +%T) [$c round $RD] $f cores $C16"
       if [ $c = idx2 ]; then
-        taskset -c $C16 $BIN/idx2Bench-gpu "$D/$fn" --modes gpu12,gpu6 --ks 6,8,10,12,14,16,18,20 --reps 5 --tag idx2           | grep "^@@" | cut -c4- | sed "s/^{/{\"round\":$RD,/" >> ${P}_idx2.jsonl
+        taskset -c $C16 $BIN/idx2Bench-gpu "$D/$fn" --modes gpu12,gpu7 --ks 6,8,10,12,14,16,18,20 --reps 5 --tag idx2           | grep "^@@" | cut -c4- | sed "s/^{/{\"round\":$RD,/" >> ${P}_idx2.jsonl
       else
         taskset -c $C16 $BIN/cusz_bench "$D/$fn" $nx $ny $nz $t 5 lrz,spl,hicr,hitp $EB           | grep "^{" | sed "s#^{#{\"field\":\"$f\",\"round\":$RD,#" >> ${P}_cusz.jsonl
       fi

@@ -42,7 +42,7 @@ r() { # cores threads tag cmd...   (OMP: the OpenMP wait policy, RD: the round)
   "${pol[@]}" OMP_NUM_THREADS=$t taskset -c $c "$@" | grep "^@@ " | cut -c4-     | sed "s/^{/{\"run\":\"$tag\",\"omp\":\"$OMP\",\"round\":$RD,/" >> $O
 }
 idx2() { # cores threads tag file
-  r $1 $2 $3 $X $D/$4 --modes cpu12,cpu6 --ks 8,12,16,20 --threads $2 --reps $REPS --tag idx2
+  r $1 $2 $3 $X $D/$4 --modes cpu12,cpu7 --ks 8,12,16,20 --threads $2 --reps $REPS --tag idx2
 }
 rot() { # rotate: rot <n> words...
   local n=$1; shift; local a=("$@") k

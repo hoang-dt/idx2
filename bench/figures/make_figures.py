@@ -1,5 +1,5 @@
-"""Comparison figures for idx2 master (1d3ca15): both idx2 modes - progressive on (format 1.2) and progressive off
-(stream v6) - on the CPU against SPERR / tthresh / SZ3 / MGARD / SZx / the original idx2, and on the GPU against the
+"""Comparison figures for idx2: both idx2 modes - progressive on (format 1.2) and progressive off (stream v7; v6 in
+sessions before it, e.g. master 1d3ca15's) - on the CPU against SPERR / tthresh / SZ3 / MGARD / SZx / the original idx2, and on the GPU against the
 cuSZ 0.19 pipelines.
 Usage: python -I make_figures.py <dir>   (reads <dir>/data: rd.csv and speed.csv from bench/export_csv.py,
 gpu_idx2.jsonl and gpu_cusz.jsonl from bench/gpu/session.sh; writes <dir>/fig/<name>-{light,dark}.png and summary.json;

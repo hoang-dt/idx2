@@ -9,8 +9,8 @@ Usage: python3 -I export_csv.py <results dir> <out dir> [speed jsonl in the resu
        timed in rounds under two OpenMP wait policies, keep the best over the rounds, then each codec its faster
        policy (speed_policy.json: the policy scores and the spread of the rounds). Earlier whole-command sessions
        (bench/run_speed.sh, incl. I/O and process start): speed_v12.jsonl (idx2 v1.2), speed_final.jsonl (v1.1))
-idx2 is master's: progressive on (format 1.2) and progressive off (stream v6), swept with IDX2_BENCH_META=1 (rows
-with "incl_meta": the bytes already include the .idx2 file).
+idx2 is master's: progressive on (format 1.2) and progressive off (stream v7; sessions before it: stream v6, idx2Bench
+mode cpu6), swept with IDX2_BENCH_META=1 (rows with "incl_meta": the bytes already include the .idx2 file).
 """
 import collections, csv, glob, json, math, os, sys
 
@@ -97,7 +97,8 @@ SPEED_NAMES = {"idx2on": "idx2 progressive on", "idx2off": "idx2 progressive off
                "idx2": "idx2 v1.1", "idx2-v12": "idx2 v1.2"}  # (the last two: earlier sessions' tags)
 # in-memory sessions (bench/cbench/speed.sh): run tag prefix (mode for idx2Bench rows) -> codec name; "idx2B" rows
 # (a second idx2 pass, run-to-run check) are skipped
-MEM_NAMES = {("idx2", "cpu12"): "idx2 progressive on", ("idx2", "cpu6"): "idx2 progressive off",
+MEM_NAMES = {("idx2", "cpu12"): "idx2 progressive on", ("idx2", "cpu7"): "idx2 progressive off",
+             ("idx2", "cpu6"): "idx2 progressive off",  # (stream v6: sessions before stream v7)
              "v10": "idx2 (original)", "szx": "SZx", "sz3": "SZ3", "sperr": "SPERR", "mgard": "MGARD",
              "tthresh": "tthresh"}
 
