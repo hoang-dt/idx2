@@ -55,6 +55,12 @@ Optionally, use `--first x_begin y_begin z_begin` and `--last x_end y_end z_end`
 See the `Source/Applications/idx2Samples.cpp` file for an example of how to use idx2's C++ API.
 With CMake, build the `idx2` library and link it against your project. Then, just `#include <idx2.h>` to use it.
 
+Multi-threaded encoding and decoding runs best under `OMP_WAIT_POLICY=passive`. On a shared machine, 16-thread runs
+under libgomp's default policy were up to 1.7x slower, and the same run repeated could take up to 4-6x longer. On Linux, executables that link
+the static `idx2` library get the passive policy without doing anything, unless `OMP_WAIT_POLICY` is already set
+(`Source/Core/idx2WaitPolicy.cpp`). A shared library or Python module that links idx2 cannot change the policy of
+its host process: set `OMP_WAIT_POLICY=passive` in the environment before the process starts.
+
 <!-- For instructions on using the library, please refer to the code examples with comments in `Source/Applications/Examples.cpp`. -->
 
 # References
