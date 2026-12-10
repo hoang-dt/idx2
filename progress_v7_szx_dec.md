@@ -231,6 +231,34 @@ double output 8.1.
   instruction set. Bounds: lifting store-port bound (load-cutting fusions: no gain); symbols: table gathers missing
   L2 (the most L2-missing lines after the lifting's DRAM traffic) plus the per-lane serial rANS chain; 1.5 M branch
   mispredictions per Hurricane 2^-12 decode (~7 % of cycles). Not a SIMD-width problem: no ISPC port.
+- bench (1026449): speed.sh's 16-thread settings default / passive / default+close / passive+close for every codec,
+  export_csv keeps each codec's fastest. Smoke test (homer, Hurricane, 1 round): SZx / SPERR / idx2 progressive off
+  pick default+close; idx2 progressive ON is 2-4x slower bound (its BS::thread_pool std::threads, created after
+  libgomp bound the main thread to one CPU, inherit that mask: every worker on one core): it picks default.
+- Two warps per thread (user request: more independent lookups in flight). Probe first (one/smt.sh, x57, 1 thread
+  vs 2 threads on the two hardware threads of one core; per-thread TSC cycles, so throughput = 2 x 1-thread cycles /
+  2-thread sum): leaf steps 1.14..1.19x (Hurricane 2^-12 / 2^-16, Nyx 2^-16, SCALE 2^-16), values 1.30..1.35x, warp
+  phase x0.87..0.91. Symbol decoding is mostly throughput bound (Zen 2's microcoded gathers), ~15-19 % latency left;
+  SMT halves the reorder window per thread, two warps in one thread keep all of it.
+  [-] x58 / x59 prototype (IDX2V7_PAIR=1: at 1 thread, 2: always; IDX2V7_NOFUSE=1: alternate whole rounds only): the
+  warp body split into Init / Round / Finish over a per-warp state (wsym); a thread takes two warps, alternates their
+  rounds; when both next rounds are lean 16-bit ones of the same kind (leaf / inner), Lean2 runs their 8 child steps
+  together (per step: 4 + 4 gathers issued, then each warp's renormalization and effects); then each warp's values.
+  Identical outputs (9 points x 1 / 4 / 16 threads, 3 more Hurricane fields). 70-87 % of the paired rounds fused.
+  The split alone: x58 1 t x1.04..1.06 (gcc kept the round body, a lambda in a lambda, out of line: 15 KB function,
+  locals through the closure); x59 with it always_inline: x1.014 Hurricane, x1.00 Nyx / SCALE. Pairing vs off (x59,
+  one binary, rotated, alone on homer): 1 t fused x1.025 / 1.028 / 1.013 / 1.011 (Hurricane 2^-12 / 2^-16, Nyx 2^-16,
+  SCALE 2^-16), alternated rounds x1.012 / 1.010 / 1.002 / 0.999; 16 t (pairs) x1.038 / 1.022 / 1.011 / 1.017.
+  SLOWER: the steps are micro-op bound (8 gathers in flight add register spills, no latency to hide), and two warps'
+  leaf bytes / tails between their symbols and values double the L2 footprint. Prototype kept in the scratchpad
+  (idx2V7Codec.x59pair.cpp), not committed.
+- [x] B2'. x60 / x61: the symbol steps' gathers as 8 scalar loads (Gather8: vpgatherdd is microcoded on Zen 2):
+  vs x59 1 t x0.976..0.989, leaf steps x0.94..0.96 (Hurricane 2^-16 145 -> 140 Mc, SCALE 2^-16 616 -> 581),
+  identical outputs. x61 = 1026449 + Gather8 at the 3 gather sites (no pairing code): identical outputs (9 points x
+  1 / 4 / 16 threads + 4 Hurricane fields); vs x57 (homer, hab.sh, per-round medians) 1 t x0.984..0.995 (Hurricane
+  2^-12 98.8 -> 97.5 ms, 2^-16 123.5 -> 121.8, Nyx 2^-16 503 -> 496, SCALE 2^-16 608 -> 598; Miranda 2^-8 x0.998),
+  16 t x0.979..0.997 (Hurricane 2^-16 10.8 -> 10.5, Nyx 2^-16 45.6 -> 44.5, SCALE 2^-16 49.0 -> 47.7). Kept. [-] x62 = x61 with the lean steps' odd vectors by vpgatherdd (microcode
+  sequencer and decoders in parallel?): vs x61 1 t x1.003..1.009: all scalar.
 
 ## Summary (kept up to date)
 - Decoder only (no format change: streams byte-identical to master's), every step with identical decoded outputs at
