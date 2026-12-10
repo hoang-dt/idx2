@@ -127,6 +127,14 @@ double output 8.1.
   vpgatherdd: +2.5%. [-] Column mode at 1 thread (now with streaming copies): +5..6%.
   1 thread now (homer, ms vs the SZx targets): Nyx 2^-16 522 (542, won), Hurricane 2^-12 100.4 (97), 2^-16 126.7
   (116), SCALE 2^-16 625 (594).
+- [x] Unused contexts' tables not refilled (a per-slot flag, the tables kept per thread): 1 t x0.995.
+- [x] 16^3 leaf scatter of 32 consecutive nodes (a 4 x 4 x 2 node block) by 4 x 4 transposes of byte pairs: 1 t
+  x0.987..0.999.
+- [x] Step4V: the inverse pipeline's 4 stages of an even iteration in one pass (6 loads instead of 12 per vector; all
+  the decoder's pipes skip their scale stage): 1 t Nyx x0.96..0.98, SCALE x0.98, Hurricane x0.99. (The X lifting's
+  stages cannot be fused that way without cross-lane shifts.)
+- Streams byte-identical to master's (15 points, one/hencid.sh): sizes unchanged. The marie session now times
+  idx2Bench-szx34 (86e7568).
 
 ## Summary (kept up to date)
 - Decoder only so far (no format change), every step with identical outputs at 1 / 16 threads. 1 thread vs master
