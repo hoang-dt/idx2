@@ -121,3 +121,6 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - A big lambda inside a lambda (a round body run as `[&] { ... }()` inside a per-warp lambda) was NOT inlined by
   gcc 13 (a 15 KB function): its locals became closure references in memory, 1 thread x1.04..1.06. Mark such inner
   lambdas `[&]() __attribute__((always_inline)) { ... }` and check `nm -C --size-sort -S <bin> | grep lambda`.
+- Detached runs (one/bg.sh, nohup bash -c) on marie get PATH with /home/scratch.duongh_ent/miniforge3/bin first: its
+  python3 has no matplotlib (bench/figures/make_figures.py fails); a direct ssh shell gets /usr/bin/python3 (matplotlib
+  3.6.3). Run figure steps from a direct ssh shell or call /usr/bin/python3 explicitly.
