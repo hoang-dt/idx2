@@ -59,6 +59,11 @@ template <> struct vt<float>
   static V Sub(V A, V B) { return _mm256_sub_ps(A, B); }
   static V Mul(V A, V B) { return _mm256_mul_ps(A, B); }
   static V Fma(V A, V B, V C) { return _mm256_add_ps(C, _mm256_mul_ps(A, B)); }
+  static V Last(V A, V B, int K)
+  {
+    alignas(32) static const int32_t M[16] = { 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1 };
+    return _mm256_blendv_ps(A, B, _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*)(M + K))));
+  }
 };
 template <> struct vt<double>
 {
@@ -71,26 +76,47 @@ template <> struct vt<double>
   static V Sub(V A, V B) { return _mm256_sub_pd(A, B); }
   static V Mul(V A, V B) { return _mm256_mul_pd(A, B); }
   static V Fma(V A, V B, V C) { return _mm256_add_pd(C, _mm256_mul_pd(A, B)); }
+  static V Last(V A, V B, int K)
+  {
+    alignas(32) static const int64_t M[8] = { 0, 0, 0, 0, -1, -1, -1, -1 };
+    return _mm256_blendv_pd(A, B, _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i*)(M + K))));
+  }
 };
 #endif
 
-/* X[a] += C (L[a] + R[a]), a < Na */
+/* (vector tails) a row whose length is not a multiple of the vector width ends with one full vector ending at Na,
+overlapping the last ones of the loop, after the loop (a row's first access at its end defeats the hardware
+prefetcher on rows that come from memory: x1.11 on a 500 x 500 x 100 XY lifting). Out of place kernels: recomputed;
+in place ones (the output none of their inputs, the lanes independent): the vector's lanes past the loop's end from
+their original values (StepRowV: loaded before the loop; others: blended with the updated ones). The same values as
+a scalar tail. */
+
+/* X[a] += C (L[a] + R[a]), a < Na (X none of L, R) */
 template <typename Real> inline void
 StepRowV(Real* X, const Real* L, const Real* R, int Na, Real C)
 {
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Cv = T::Set(C);
-  for (; A + 2 * T::W <= Na; A += 2 * T::W)
-  {
-    const typename T::V X0 = T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A));
-    const typename T::V X1 = T::Fma(Cv, T::Add(T::Ld(L + A + T::W), T::Ld(R + A + T::W)), T::Ld(X + A + T::W));
-    T::St(X + A, X0);
-    T::St(X + A + T::W, X1);
+  if (Na >= T::W)
+  { /* (the tail: X's original values loaded before the loop, L / R after it: their last samples are often just
+    written by a scalar boundary update, a vector load over them before the loop would stall on store forwarding) */
+    const typename T::V Cv = T::Set(C);
+    const int At = Na - T::W;
+    const typename T::V Xo = T::Ld(X + At);
+    for (; A + 2 * T::W <= Na; A += 2 * T::W)
+    {
+      const typename T::V X0 = T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A));
+      const typename T::V X1 = T::Fma(Cv, T::Add(T::Ld(L + A + T::W), T::Ld(R + A + T::W)), T::Ld(X + A + T::W));
+      T::St(X + A, X0);
+      T::St(X + A + T::W, X1);
+    }
+    for (; A + T::W <= Na; A += T::W)
+      T::St(X + A, T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A)));
+    if (A < Na)
+      T::St(X + At, T::Fma(Cv, T::Add(T::Ld(L + At), T::Ld(R + At)), Xo));
+    return;
   }
-  for (; A + T::W <= Na; A += T::W)
-    T::St(X + A, T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A)));
 #endif
   for (; A < Na; ++A)
     X[A] = FmaS(C, L[A] + R[A], X[A]);
@@ -102,51 +128,72 @@ ScaleRowV(Real* X, int Na, Real S)
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Sv = T::Set(S);
-  for (; A + T::W <= Na; A += T::W)
-    T::St(X + A, T::Mul(T::Ld(X + A), Sv));
+  if (Na >= T::W)
+  {
+    const typename T::V Sv = T::Set(S);
+    for (; A + T::W <= Na; A += T::W)
+      T::St(X + A, T::Mul(T::Ld(X + A), Sv));
+    if (A < Na)
+    {
+      const typename T::V Xc = T::Ld(X + Na - T::W);
+      T::St(X + Na - T::W, T::Last(Xc, T::Mul(Xc, Sv), Na - A));
+    }
+    return;
+  }
 #endif
   for (; A < Na; ++A)
     X[A] *= S;
 }
 
-/* Dst[a] = Src[a] S */
+/* Dst[a] = Src[a] S (Dst and Src apart) */
 template <typename Real> inline void
 ScaleToV(Real* Dst, const Real* Src, int Na, Real S)
 {
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Sv = T::Set(S);
-  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  if (Na >= T::W)
   {
-    const typename T::V X0 = T::Mul(T::Ld(Src + A), Sv), X1 = T::Mul(T::Ld(Src + A + T::W), Sv);
-    T::St(Dst + A, X0);
-    T::St(Dst + A + T::W, X1);
+    const typename T::V Sv = T::Set(S);
+    for (; A + 2 * T::W <= Na; A += 2 * T::W)
+    {
+      const typename T::V X0 = T::Mul(T::Ld(Src + A), Sv), X1 = T::Mul(T::Ld(Src + A + T::W), Sv);
+      T::St(Dst + A, X0);
+      T::St(Dst + A + T::W, X1);
+    }
+    for (; A + T::W <= Na; A += T::W)
+      T::St(Dst + A, T::Mul(T::Ld(Src + A), Sv));
+    if (A < Na)
+      T::St(Dst + Na - T::W, T::Mul(T::Ld(Src + Na - T::W), Sv));
+    return;
   }
-  for (; A + T::W <= Na; A += T::W)
-    T::St(Dst + A, T::Mul(T::Ld(Src + A), Sv));
 #endif
   for (; A < Na; ++A)
     Dst[A] = Src[A] * S;
 }
 
-/* Dst[a] = Src[a] + C */
+/* Dst[a] = Src[a] + C (Dst and Src apart) */
 template <typename Real> inline void
 AddToV(Real* Dst, const Real* Src, int Na, Real C)
 {
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Cv = T::Set(C);
-  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  if (Na >= T::W)
   {
-    const typename T::V X0 = T::Add(T::Ld(Src + A), Cv), X1 = T::Add(T::Ld(Src + A + T::W), Cv);
-    T::St(Dst + A, X0);
-    T::St(Dst + A + T::W, X1);
+    const typename T::V Cv = T::Set(C);
+    for (; A + 2 * T::W <= Na; A += 2 * T::W)
+    {
+      const typename T::V X0 = T::Add(T::Ld(Src + A), Cv), X1 = T::Add(T::Ld(Src + A + T::W), Cv);
+      T::St(Dst + A, X0);
+      T::St(Dst + A + T::W, X1);
+    }
+    for (; A + T::W <= Na; A += T::W)
+      T::St(Dst + A, T::Add(T::Ld(Src + A), Cv));
+    if (A < Na)
+      T::St(Dst + Na - T::W, T::Add(T::Ld(Src + Na - T::W), Cv));
+    return;
   }
-  for (; A + T::W <= Na; A += T::W)
-    T::St(Dst + A, T::Add(T::Ld(Src + A), Cv));
 #endif
   for (; A < Na; ++A)
     Dst[A] = Src[A] + C;
@@ -164,6 +211,12 @@ ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
     const typename T::V K3 = T::Set(Real(3));
     for (; A + T::W <= Na; A += T::W)
       T::St(Out + A, T::Add(T::Sub(T::Mul(K3, T::Ld(P1 + A)), T::Mul(K3, T::Ld(P3 + A))), T::Ld(P5 + A)));
+    if (A < Na && Na >= T::W)
+    { // (vector tail: Out apart from P1, P3, P5)
+      A = Na - T::W;
+      T::St(Out + A, T::Add(T::Sub(T::Mul(K3, T::Ld(P1 + A)), T::Mul(K3, T::Ld(P3 + A))), T::Ld(P5 + A)));
+      A = Na;
+    }
 #endif
     for (; A < Na; ++A)
       Out[A] = 3 * P1[A] - 3 * P3[A] + P5[A];
@@ -372,6 +425,15 @@ Deint(const float* X, int N, float* E, float* O)
     _mm256_storeu_ps(E + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)));
     _mm256_storeu_ps(O + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)));
   }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)));
+    _mm256_storeu_ps(O + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)));
+    K = NO;
+  }
 #endif
   for (; K < NO; ++K)
   {
@@ -393,6 +455,14 @@ Deint(const double* X, int N, double* E, double* O)
     const __m256d A = _mm256_loadu_pd(X + 2 * K), B = _mm256_loadu_pd(X + 2 * K + 4);
     _mm256_storeu_pd(E + K, _mm256_permute4x64_pd(_mm256_unpacklo_pd(A, B), 0xD8));
     _mm256_storeu_pd(O + K, _mm256_permute4x64_pd(_mm256_unpackhi_pd(A, B), 0xD8));
+  }
+  if (K < NO && NO >= 4)
+  { // (vector tail: the output apart from the input)
+    K = NO - 4;
+    const __m256d A = _mm256_loadu_pd(X + 2 * K), B = _mm256_loadu_pd(X + 2 * K + 4);
+    _mm256_storeu_pd(E + K, _mm256_permute4x64_pd(_mm256_unpacklo_pd(A, B), 0xD8));
+    _mm256_storeu_pd(O + K, _mm256_permute4x64_pd(_mm256_unpackhi_pd(A, B), 0xD8));
+    K = NO;
   }
 #endif
   for (; K < NO; ++K)
@@ -417,6 +487,15 @@ Inter(const float* E, const float* O, int N, float* X)
     _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
     _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
   }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 Ev = _mm256_loadu_ps(E + K), Ov = _mm256_loadu_ps(O + K);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    K = NO;
+  }
 #endif
   for (; K < NO; ++K)
   {
@@ -439,6 +518,15 @@ Inter(const double* E, const double* O, int N, double* X)
     const __m256d Lo = _mm256_unpacklo_pd(Ev, Ov), Hi = _mm256_unpackhi_pd(Ev, Ov);
     _mm256_storeu_pd(X + 2 * K, _mm256_permute2f128_pd(Lo, Hi, 0x20));
     _mm256_storeu_pd(X + 2 * K + 4, _mm256_permute2f128_pd(Lo, Hi, 0x31));
+  }
+  if (K < NO && NO >= 4)
+  { // (vector tail: the output apart from the input)
+    K = NO - 4;
+    const __m256d Ev = _mm256_loadu_pd(E + K), Ov = _mm256_loadu_pd(O + K);
+    const __m256d Lo = _mm256_unpacklo_pd(Ev, Ov), Hi = _mm256_unpackhi_pd(Ev, Ov);
+    _mm256_storeu_pd(X + 2 * K, _mm256_permute2f128_pd(Lo, Hi, 0x20));
+    _mm256_storeu_pd(X + 2 * K + 4, _mm256_permute2f128_pd(Lo, Hi, 0x31));
+    K = NO;
   }
 #endif
   for (; K < NO; ++K)
@@ -464,6 +552,15 @@ DeintScale(const float* X, int N, float* E, float* O, float SE, float SO)
     const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
     _mm256_storeu_ps(E + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)), Se));
     _mm256_storeu_ps(O + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)), So));
+  }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)), Se));
+    _mm256_storeu_ps(O + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)), So));
+    K = NO;
   }
 #endif
   for (; K < NO; ++K)
@@ -498,6 +595,15 @@ InterAdd(const float* E, const float* O, int N, float* X, float C)
     _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
     _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
   }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 Ev = _mm256_add_ps(_mm256_loadu_ps(E + K), Cv), Ov = _mm256_add_ps(_mm256_loadu_ps(O + K), Cv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    K = NO;
+  }
 #endif
   for (; K < NO; ++K)
   {
@@ -530,6 +636,15 @@ InterScale(const float* E, const float* O, int N, float* X, float S)
     const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
     _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
     _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 Ev = _mm256_mul_ps(_mm256_loadu_ps(E + K), Sv), Ov = _mm256_mul_ps(_mm256_loadu_ps(O + K), Sv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    K = NO;
   }
 #endif
   for (; K < NO; ++K)
@@ -705,17 +820,37 @@ PutEvenScale(float* Row, const float* L, int N, int NX, float S)
 {
   int I = 0;
 #if defined(__AVX2__)
-  const __m256 Sv = _mm256_set1_ps(S);
-  for (; I + 8 <= N && 2 * I + 16 <= NX; I += 8)
+  const int M = std::min(N, NX / 2); // (pairs with a low-pass value)
+  if (M >= 8)
   {
-    const __m256 R0 = _mm256_loadu_ps(Row + 2 * I), R1 = _mm256_loadu_ps(Row + 2 * I + 8);
-    const __m256 Lv = _mm256_mul_ps(_mm256_loadu_ps(L + I), Sv);
-    const __m256 Od = _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(
-                                      _mm256_castps_pd(_mm256_shuffle_ps(R0, R1, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8)),
-                                    Sv);
-    const __m256 Lo = _mm256_unpacklo_ps(Lv, Od), Hi = _mm256_unpackhi_ps(Lv, Od);
-    _mm256_storeu_ps(Row + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
-    _mm256_storeu_ps(Row + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    const __m256 Sv = _mm256_set1_ps(S);
+    auto Two = [&](int J, __m256* A, __m256* B) {
+      const __m256 R0 = _mm256_loadu_ps(Row + 2 * J), R1 = _mm256_loadu_ps(Row + 2 * J + 8);
+      const __m256 Lv = _mm256_mul_ps(_mm256_loadu_ps(L + J), Sv);
+      const __m256 Od = _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(
+                                        _mm256_castps_pd(_mm256_shuffle_ps(R0, R1, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8)),
+                                      Sv);
+      const __m256 Lo = _mm256_unpacklo_ps(Lv, Od), Hi = _mm256_unpackhi_ps(Lv, Od);
+      *A = _mm256_permute2f128_ps(Lo, Hi, 0x20);
+      *B = _mm256_permute2f128_ps(Lo, Hi, 0x31);
+    };
+    for (; I + 8 <= M; I += 8)
+    {
+      __m256 A, B;
+      Two(I, &A, &B);
+      _mm256_storeu_ps(Row + 2 * I, A);
+      _mm256_storeu_ps(Row + 2 * I + 8, B);
+    }
+    if (I < M)
+    { /* (the vector tail: its pairs below I already done, kept) */
+      __m256 A, B;
+      Two(M - 8, &A, &B);
+      const int K = 2 * (M - I); // (the last K of its 16 samples are new)
+      float* Q = Row + 2 * (M - 8);
+      _mm256_storeu_ps(Q, vt<float>::Last(_mm256_loadu_ps(Q), A, std::max(0, K - 8)));
+      _mm256_storeu_ps(Q + 8, vt<float>::Last(_mm256_loadu_ps(Q + 8), B, std::min(8, K)));
+      I = M;
+    }
   }
 #endif
   for (int X = 2 * I; X < NX; ++X)
