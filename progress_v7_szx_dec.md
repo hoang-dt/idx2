@@ -323,16 +323,19 @@ double output 8.1.
 
 ## Summary (kept up to date)
 - Decoder only (no format change: streams byte-identical to master's), every step with identical decoded outputs at
-  1 / 4 / 16 threads (9 timed points + 15 more fields). Branch v7-szx-dec, latest 4465ba9.
+  1 / 4 / 16 threads (9 timed points + 15 more fields). Branch v7-szx-dec, latest code 59b5abd.
 - 1 thread vs master (homer): x0.81 (Hurricane 2^-16, 151.5 -> 122.9 ms) .. x0.83 (Nyx 2^-16, 605 -> 502 ms) at
   616d4c5; since then (e967aab scalar gathers, 77f9f24 slow-path blends, 4465ba9 edge rows): Hurricane 2^-12
   98.8 -> 96.0 ms, 2^-16 123.5 -> 119.8, Nyx 2^-16 503 -> 489, SCALE 2^-16 608 -> 595 (homer, hab.sh).
 - 16 threads: Miranda x0.81 (output conversion fused), serial setup x0.88..0.97, thread pinning (195f34e)
   x0.71..0.91, then e967aab / 77f9f24 / 4465ba9 x0.96..0.99 (Hurricane 2^-16 10.8 -> 10.4 ms, SCALE 2^-16 49.0 -> 47.4).
-- Against SZx (marie targets; homer idx2 times, 1 t ~ marie): 1 t Hurricane 2^-12 96.0 (97), 2^-16 119.8 (116),
-  SCALE 2^-16 595 (594): Hurricane 2^-16 still behind; the rest won or even. The real standing: marie session vs2
-  (idx2Bench-szx68 = 4465ba9 vs szx48 = 616d4c5 vs SZx, every program bound, results/szx/vs2.jsonl) after the
-  repro's rd step.
+- Against SZx, marie session vs2 (every program bound, results/szx/vs2.jsonl; 4465ba9): 1 t wins 10 / 11 (median
+  x1.35; behind: Hurricane 2^-16 x0.96; close: Hurricane 2^-12 x1.02, SCALE 2^-16 x1.01), 16 t wins 10 / 11 (median
+  x1.30; behind: Nyx 2^-16 x0.90; close: SCALE 2^-16 x1.04). 59b5abd since: 1 t Nyx x0.96..0.99, Miranda x0.89 (won
+  points). Left: Hurricane 2^-16 1 t (~4 %: no cheap idea left, the profile is flat) and Nyx 2^-16 16 t (~10 %: level
+  0's two lifting passes are DRAM bound; fusing them or overlapping them with the warps loses at 16 threads; option:
+  column-ordered units for 3D plans with level 0's Z lifted in the warps' columns, as for separable-Z plans: a format
+  change for the CPU and GPU codecs, the decoded output's last bits change).
 - Two warps per thread (user request): slower (1 t x1.011..1.028 fused, 16 t x1.011..1.038); the symbol steps are
   micro-op bound (SMT: x1.15..1.19 leaf-step throughput only), not latency bound. Prototype not committed.
 - Tried without gain: Z sweep fusions / ring / per-column (store-port and latency bound), column mode at 1 t, level 0
