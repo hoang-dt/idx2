@@ -107,6 +107,15 @@ double output 8.1.
   Z steady state by 512-lane blocks (L1) no better; whole-row bands (16 x 32 rows + 8-row margins): 4 t equal, 16 t
   31.6 vs ~21 ms (one band per thread: a late passive thread holds up the phase; the current XY / Z have 512 / 64
   tasks). Reverted.
+- [x] Lean (16-bit) step for full internal frames too + the 16^3 leaf scatter with one unit base per round (a unit's
+  frames are consecutive in the list): 1 t x0.982..0.995.
+- [-] Separable Z sweep: prefetch 4 / 8 rows ahead, chunks of 160 / 640 lanes: no gain (the current 2 rows and L2
+  sized chunks are best). [~] Value chunk target total / (NT x 8) instead of x 4: 16 t -5..8% on Hurricane / Nyx /
+  Miranda 2^-8, SCALE neutral (homer noise): to measure on marie.
+- Hurricane 2^-16 1 t by region (szx15, perf): lifting 27.6%, lean leaf step 19.2%, Vals8 16.2%, values other 8.7%,
+  non-lean steps 6.5%, leaf scatter + inner compaction 6.4%.
+- marie session (one/fig8hold.sh): fig8's driver stopped after its cpu step, results/szx/vs1.jsonl (SZx, master
+  idx2Bench-cpu, branch idx2Bench-szx19; 2 rounds), then fig8's rd and figures (one/fig8b.sh).
 
 ## Summary (kept up to date)
 - Decoder only so far (no format change), every step with identical outputs at 1 / 16 threads. 1 thread vs master
