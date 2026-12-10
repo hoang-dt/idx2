@@ -608,8 +608,48 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
   }
 }
 
+/* Dst[i] = double(Src[i]) + C (the float transform of float64 data: the output conversion). Stream: the output is
+written once and not read again, streaming stores (no read for ownership; the caller fences): with several threads
+(memory bound: -4..8% at 16 threads); 10% slower at 1 thread */
+inline void
+ToDoubleRow(double* Dst, const float* Src, int N, double C, bool Stream)
+{
+  int I = 0;
+#if defined(__AVX2__)
+  const __m256d Cv = _mm256_set1_pd(C);
+  if (Stream)
+  {
+    for (; I < N && (uintptr_t(Dst + I) & 31); ++I)
+      Dst[I] = double(Src[I]) + C;
+    for (; I + 8 <= N; I += 8)
+    {
+      const __m256 V = _mm256_loadu_ps(Src + I);
+      _mm256_stream_pd(Dst + I, _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(V)), Cv));
+      _mm256_stream_pd(Dst + I + 4, _mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(V, 1)), Cv));
+    }
+  }
+  else
+    for (; I + 8 <= N; I += 8)
+    {
+      const __m256 V = _mm256_loadu_ps(Src + I);
+      _mm256_storeu_pd(Dst + I, _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(V)), Cv));
+      _mm256_storeu_pd(Dst + I + 4, _mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(V, 1)), Cv));
+    }
+#endif
+  for (; I < N; ++I)
+    Dst[I] = double(Src[I]) + C;
+}
+
+inline void
+ToDoubleRow(double* Dst, const double* Src, int N, double C, bool)
+{
+  for (int I = 0; I < N; ++I)
+    Dst[I] = Src[I] + C;
+}
+
 template <typename Real> void
-Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC)
+Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC, double* OutD, double OutC,
+        bool OutStream)
 {
   constexpr int Chunk = 512;
   for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
@@ -617,11 +657,17 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
     const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
     Real* P = A + C0;
     auto Final = [&](int R) {
-      if (AddC != 0)
+      if (OutD && !Forward)
+        ToDoubleRow(OutD + C0 + int64_t(R) * PlaneStride, P + int64_t(R) * PlaneStride, Na, OutC, OutStream);
+      else if (AddC != 0)
         AddRowD(P + int64_t(R) * PlaneStride, Na, AddC);
     };
     Pipe(Forward, P, NZ, PlaneStride, Na, [](int) {}, Final);
   }
+#if defined(__AVX2__)
+  if (OutD && !Forward && OutStream)
+    _mm_sfence(); // (the streaming stores of ToDoubleRow)
+#endif
 }
 
 int
@@ -762,8 +808,8 @@ template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int
                               const low_pass<float>*);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
                                const low_pass<double>*);
-template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
-template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
+template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double, double*, double, bool);
+template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double, double*, double, bool);
 template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 

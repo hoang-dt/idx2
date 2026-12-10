@@ -1,0 +1,80 @@
+# Progress: beat SZx's decode speed, 1 and 16 threads (task `v7_szx_dec`, branch `v7-szx-dec`)
+
+## Goal
+idx2 progressive off (stream v7) decodes faster than SZx at the same PSNR, at 1 thread and at 16 threads, at every
+comparison point of the figures (4 timed fields: Hurricane TC, Miranda velocityx, Nyx temperature, SCALE T; idx2 at
+2^-8, 2^-12, 2^-16 of the range: 11 points with an SZx point within reach), without a worse compression ratio
+(format changes allowed if no stream gets larger). Measured as in the figures (idx2Bench / cb_szx in memory on marie,
+SZx interpolated to idx2's PSNR).
+
+Starting point (v7 figures round, master 0f9f8fa, marie; ratio = idx2 MB/s / SZx MB/s at idx2's PSNR):
+| point | 1 thread | 16 threads |
+|---|---|---|
+| Hurricane 2^-8 / 2^-12 / 2^-16 | 0.99 / 0.81 / 0.77 | 0.83 / 0.70 / 0.67 |
+| Miranda 2^-8 / 2^-12 | 1.76 / 1.78 | 0.88 / 0.85 |
+| Nyx 2^-8 / 2^-12 / 2^-16 | 1.61 / 1.23 / 0.89 | 1.07 / 0.89 / 0.67 |
+| SCALE 2^-8 / 2^-12 / 2^-16 | 1.53 / 1.10 / 0.81 | 1.25 / 0.85 / 0.70 |
+(1 thread: 6/11 won, median 1.10; 16 threads: 2/11, median 0.85.) Master b3f54d4 (PR #12) decodes the same; its
+session vs SZx is results/fig (the fig8 run's cpu step, Dec 9-10).
+
+## Method
+- Develop on homer (same CPU as marie: Threadripper PRO 3975WX; idx2 1-thread decode times equal marie's within
+  ~2%, 16 threads ~10% slower under its load) while marie runs the fig8 comparison: tree srcszx
+  (`bash bench/sync.sh homer /home/scratch.duongh_ent/idx2bench/srcszx`), build `Z:/idx2bench/one/hbuild.sh srcszx
+  <tag>` (homer has no system cmake: venv-cmake 3.28.3 = marie's), -> bin/idx2V7Tool-<tag>.
+- Stage profiles: `one/hprof.sh <tool> f:k:th ...` (best-of-5 `dr` time + IDX2V7_PROF lines); perf:
+  `one/hdperf.sh <tool> f k th` (symbols + source lines through inline chains).
+- Targets per point: the idx2 decode time at which idx2 = SZx (raw MB / SZx MB/s at idx2's PSNR, marie):
+  1t Hurricane 2^-8 82 ms, 2^-12 97, 2^-16 116; Nyx 2^-16 542; SCALE 2^-16 590 (homer ~ marie at 1t).
+  16t Hurricane 8.2 / 8.7 / 10.2 ms; Miranda 16.1 / 16.0; Nyx 2^-12 38.2, 2^-16 40.1; SCALE 2^-12 44.9, 2^-16 45.8.
+- Speed-only changes: decoded output identical to the reference at the same thread count (or, for arithmetic
+  reorderings such as folded scales, PSNR equal and max |diff| at float rounding level: stated per change).
+
+## Baseline profiles (homer, szx0 = b3f54d4)
+1 thread (ms): Hurricane 2^-16 151 = warps 102.5 (symbols 225 Mc, values 133 Mc) + lifting 32 + separable Z 16;
+Nyx 2^-16 605 = warps 415 (symbols 815 Mc: leaf steps 472 for 88.6 M symbols, inner 155 for 16.8 M; values 634 Mc)
++ L0 lifting 180 (XY 400 Mc, Z 231 Mc) + L1 23; SCALE 2^-16 704 = warps 442 (symbols 928, values 614 Mc) + L0 122
++ L1 29 + separable Z 102. perf (Nyx 2^-16 1t): lifting ~29% (Z 11, XY 10, row X 5, row steps 4, the K scale pass
+4), Vals8 ~19%, the leaf-step gather 7%, leaf byte scatter 4%, low-pass insertion (PutEven) 2%.
+16 threads (ms): Nyx 2^-16 65 = warps 45 (per thread 154 Mc vs 90 at the 1-thread rate: values 2x, symbols 1.5x)
++ L0 23 (XY 13 + Z 10: ~80-107 GB/s, memory bound) + L1 5.7; SCALE 2^-16 79 = warps 49 (column Z 337 + copy 684 Mc
+of it) + L0 12; Hurricane 2^-16 21.5 = warps 15.8 + L0 3.5; Miranda 2^-8 20.6 = warps 2.4 + lifting 8.4 + float ->
+double output 8.1.
+
+## Idea tree
+(status: [ ] todo, [~] in progress, [x] done, [-] rejected)
+- [ ] A. Values (Vals8 15-19% of the 1-thread decode at 2^-16; 2x slower per value at 16 threads: memory)
+  - [ ] A1. fold the inverse lifting's K97 scales into the dequantization weights (per subband parity) and into the
+        low pass's insertion: no ScaleRowV passes (4% at Nyx 2^-16 1t)
+  - [ ] A2. Vals8: fewer instructions per 8 values (prefix sum, two-window extraction, magnitude, sign)
+  - [ ] A3. leaf byte scatter / PutEven / row placement costs
+- [ ] B. Symbols (leaf steps 5.3 cycles / symbol, inner 9.2)
+  - [ ] B1. slow-path vectors (5% of vectors, ~74 cycles each: ~3% of the decode)
+  - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
+  - [ ] B3. the per-step context bookkeeping (effects): table-driven
+- [ ] C. Lifting (30-35% at 1 thread)
+  - [ ] C1. (= A1) no scale passes
+  - [ ] C2. X lifting of a row: fewer passes over E / O (deinterleave, 4 steps, interleave)
+  - [ ] C3. separable Z sweep at 1 thread (Hurricane / SCALE 10-15%)
+- [ ] D. 16 threads: memory passes
+  - [ ] D1. fused XY + Z of level 0 for 3D plans (one pass over the 537 MB instead of two)
+  - [x] D2. Miranda (float64 data, float transform): the float -> double output conversion fused into the last pass
+        (level 0's Z writes double(v) + center to the output; streaming stores from 4 threads): 16 t x0.81, same bits
+  - [ ] D3. separable Z in column order: the column copies (SCALE 2^-16: 18 of 79 ms)
+  - [ ] D4. value writes (RFO): values placed into the array's lines once
+- [ ] E. Format changes that keep sizes (only if A-D are not enough)
+
+## Log
+- 2026-12-09: branch v7-szx-dec from master b3f54d4; homer build setup (venv cmake); baseline profiles above.
+- Tools (Z:/idx2bench/one): hid.sh <ref> <new> "<threads>" f:k ... (decoded outputs identical? else max diff and
+  PSNRs), hab.sh <A> <B> <rounds> f:k:th ... (decode A/B on one stream, alternated; OWN=1 each its own stream).
+- D2: the float transform of float64 data (Miranda) worked in the output's first half and widened it in place at the
+  end (log2 N halving ranges: ~750 MB of traffic, 8 ms at 16 t). Now a pooled float scratch array; level 0's Z
+  lifting (3D plans) writes double(v) + center to the output as its final rows leave (same values); other plans
+  convert from the scratch in one loop. Streaming stores for that output: 16 t -4..8%, 1 t +10% (write combining
+  at 1 thread): from 4 threads only. Identical outputs (1 / 4 / 16 threads). Miranda decode vs master: 16 t x0.81
+  (2^-8 20.6 -> 16.6 ms, 2^-12 21.6 -> 17.4), 1 t x0.99 (homer; marie 18.4 / 18.8 ms x0.81 ~ 14.9 / 15.2 vs
+  SZx's 16.1 / 16.0).
+
+## Summary (kept up to date)
+- (nothing yet)

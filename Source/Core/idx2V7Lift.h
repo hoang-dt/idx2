@@ -36,9 +36,11 @@ void Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t 
               const void* Src, bool SrcF64, double Center, double AddC, const low_pass<Real>* LL = nullptr);
 
 /* Z lifting of the lanes [L0, L1) of each of the NZ planes (PlaneStride elements apart), in place, in chunks of
-lanes; AddC (when not 0, inverse) added to the final values. */
+lanes; AddC (when not 0, inverse) added to the final values. Inverse with OutD (AddC 0): the final values go to OutD
+(same layout) as double(value) + OutC instead of back to A (OutStream: by streaming stores). */
 template <typename Real>
-void Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC);
+void Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC,
+             double* OutD = nullptr, double OutC = 0, bool OutStream = false);
 
 /* Separable multi-level lifting along Z (idx2BrickCoder's SeparableLiftSweep along Z: after pass k the low band first,
 pass k + 1 on it) of the lanes [L0, L1) of each plane, in chunks of lanes kept in a buffer across the passes (one

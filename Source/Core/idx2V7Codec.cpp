@@ -1617,10 +1617,11 @@ SepLiftZ(bool Forward, Real* A, const int* N3, int NPasses, int NT, const void* 
     Lift97ZSep<Real>(Forward, A, N3[2], PS, NPasses, C * Ch, std::min(PS, (C + 1) * Ch), Src, SrcF64, Center, AddC);
 }
 
-/* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end) */
+/* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end; with
+OutD, Z lifted: the final values to OutD as double(value) + OutC) */
 template <typename Real> void
 LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Src, bool SrcF64, double Center, double AddC,
-          const low_pass<Real>* LL = nullptr)
+          const low_pass<Real>* LL = nullptr, double* OutD = nullptr, double OutC = 0)
 {
   const int64_t PS = int64_t(LD[0]) * LD[1];
   const bool HasZ = (Axes & 4) && LD[2] > 1;
@@ -1636,7 +1637,7 @@ LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Sr
     const uint64_t T1 = CyNow();
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
     for (int64_t C = 0; C < NCh; ++C)
-      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC);
+      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC, OutD, OutC, NT >= 4);
     static const bool Prof = getenv("IDX2V7_PROF") != nullptr;
     if (Prof)
       fprintf(stderr, "v7 lift inv %dx%dx%d Mcycles: xy %.1f z %.1f\n", LD[0], LD[1], LD[2], (T1 - T0) / 1e6,
@@ -2393,12 +2394,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             "x" + std::to_string(D.Levels[L].D[2]) + " p" + std::to_string(D.Levels[L].Passes);
     fprintf(stderr, "%s\n", Pl.c_str());
   }
-  /* the arrays: level 0 is the output array (a scratch one for a double transform of float32 data; a float
-  transform of float64 data uses the output's first half), the coarser levels two scratch arrays */
+  /* the arrays: level 0 is the output array (a scratch one when the transform's precision differs from the data's:
+  a float transform of float64 data converts as level 0's Z lifting writes its final rows, OutZ, else in a last
+  pass), the coarser levels scratch arrays */
   const int NLv = D.NLevels;
   auto LevelN = [&](int L) { return L < NLv ? size_t(D.Levels[L].D[0]) * D.Levels[L].D[1] * D.Levels[L].D[2] : size_t(0); };
-  scratch TmpS(sizeof(Real) == 8 && !Hd.F64Input ? size_t(NV) * sizeof(Real) : 0);
+  const bool F32of64 = sizeof(Real) == 4 && Hd.F64Input;
+  scratch TmpS((sizeof(Real) == 8) != (Hd.F64Input != 0) ? size_t(NV) * sizeof(Real) : 0);
   Real* Ar = TmpS.P ? TmpS.As<Real>() : (Real*)OutV;
+  const bool OutZ = F32of64 && !D.SepAxes && NLv > 0 && NewLiftLevel(D, 0) && (D.Axes & 4) && D.Levels[0].D[2] > 1;
   /* every level its array (all levels are decoded first, then lifted coarse to fine) */
   std::vector<std::unique_ptr<scratch>> LvS(static_cast<size_t>(NLv));
   std::vector<Real*> LvA(static_cast<size_t>(NLv), nullptr);
@@ -2571,7 +2575,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     if (NewLiftLevel(D, Lev))
     {
       const low_pass<Real> Lp = MakeLp(Lev);
-      LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, Lev == 0 && FuseCenter ? Hd.Center : 0, &Lp);
+      LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, Lev == 0 && FuseCenter ? Hd.Center : 0, &Lp,
+                      Lev == 0 && OutZ ? (double*)OutV : nullptr, Hd.Center);
     }
     else
     {
@@ -4031,24 +4036,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     }
   Pf.Mark("lift");
   const double C0 = Hd.Center;
-  if (sizeof(Real) == 4 && Hd.F64Input)
-  { /* float transform of float64 data: expand in place from the end, in halving ranges (each range reads floats the
-    previous ranges did not overwrite) */
-    double* Od = (double*)OutV;
-    const float* Fs = (const float*)OutV;
-    int64_t Hi = NV;
-    while (Hi > 1)
-    { // (range [Lo, Hi) writes the float slots [2 Lo, 2 Hi), all >= Hi: read already or unused)
-      const int64_t Lo = (Hi + 1) / 2;
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1 && Hi - Lo > 65536)
-      for (int64_t I = Lo; I < Hi; ++I)
-        Od[I] = double(Fs[I]) + C0;
-      Hi = Lo;
-    }
-    if (NV > 0)
+  if (F32of64)
+  { /* float transform of float64 data: converted by level 0's Z lifting (OutZ), else from the scratch array here */
+    if (!OutZ)
     {
-      const float F0 = Fs[0];
-      Od[0] = double(F0) + C0;
+      double* Od = (double*)OutV;
+      const float* Fs = (const float*)Ar;
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (int64_t I = 0; I < NV; ++I)
+        Od[I] = double(Fs[I]) + C0;
     }
   }
   else if (sizeof(Real) == 8 && !Hd.F64Input)
