@@ -175,6 +175,39 @@ ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
     memcpy(Out, P1, size_t(Na) * sizeof(Real));
 }
 
+/* (inverse) the 4 lifting stages of an iteration of the lag-1 pipeline in one pass: rows R1 .. R6 = rows W - 1 .. W - 6,
+R2 += C1 (R3 + R1), R3 += C2 (R4 + R2), R4 += C3 (R5 + R3), R5 += C4 (R6 + R4), the same operations in the same order
+as the 4 StepRowV calls (6 loads instead of 12 per vector) */
+template <typename Real> inline void
+Step4V(const Real* R1, Real* R2, Real* R3, Real* R4, Real* R5, const Real* R6, int Na, Real C1, Real C2, Real C3, Real C4)
+{
+  int A = 0;
+#if defined(__AVX2__)
+  using T = vt<Real>;
+  const typename T::V V1 = T::Set(C1), V2 = T::Set(C2), V3 = T::Set(C3), V4 = T::Set(C4);
+  for (; A + T::W <= Na; A += T::W)
+  {
+    const typename T::V X1 = T::Ld(R1 + A), X6 = T::Ld(R6 + A);
+    typename T::V X2 = T::Ld(R2 + A), X3 = T::Ld(R3 + A), X4 = T::Ld(R4 + A), X5 = T::Ld(R5 + A);
+    X2 = T::Fma(V1, T::Add(X3, X1), X2);
+    X3 = T::Fma(V2, T::Add(X4, X2), X3);
+    X4 = T::Fma(V3, T::Add(X5, X3), X4);
+    X5 = T::Fma(V4, T::Add(X6, X4), X5);
+    T::St(R2 + A, X2);
+    T::St(R3 + A, X3);
+    T::St(R4 + A, X4);
+    T::St(R5 + A, X5);
+  }
+#endif
+  for (; A < Na; ++A)
+  {
+    R2[A] = FmaS(C1, R3[A] + R1[A], R2[A]);
+    R3[A] = FmaS(C2, R4[A] + R2[A], R3[A]);
+    R4[A] = FmaS(C3, R5[A] + R3[A], R4[A]);
+    R5[A] = FmaS(C4, R6[A] + R4[A], R5[A]);
+  }
+}
+
 /* Lifting of N rows (St elements apart) of Na contiguous lanes, in place. Arrive(r) runs before row r is first read
 (forward: the X lifting of the row), Final(r) once row r is no longer read (inverse: the X lifting). N >= 32: the lag-1
 pipeline (iteration W: row W arrives, stage s lifts row W - 1 - s, row W - 6 leaves), its ends stage by stage in
@@ -255,11 +288,21 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
     for (int F = 0; F < WP - NS - 1; ++F)
       Final(F);
     const int WE = N - 9; // (the last iteration of the pipeline: stage 0 at row N - 10)
+    /* (inverse without its scale stage: an iteration's stages all act when W - 2 is even (stage 1: the even rows), none
+    when it is odd: the even iterations in one pass, Step4V) */
+    const bool Fuse4 = !Forward && SkipScale && NS == 5 && S[1].Par == 0 && S[2].Par == 1 && S[3].Par == 0 && S[4].Par == 1;
     for (int W = WP; W <= WE; ++W)
     {
       Arrive(W);
-      for (int Sg = 0; Sg < NS; ++Sg)
-        Do(Sg, W - 1 - Sg);
+      if (Fuse4)
+      {
+        if (!(W & 1))
+          Step4V(Row(W - 1), Row(W - 2), Row(W - 3), Row(W - 4), Row(W - 5), Row(W - 6), Na, Real(S[1].C), Real(S[2].C),
+                 Real(S[3].C), Real(S[4].C));
+      }
+      else
+        for (int Sg = 0; Sg < NS; ++Sg)
+          Do(Sg, W - 1 - Sg);
       Final(W - NS - 1);
     }
     for (int R = WE + 1; R < N; ++R)
