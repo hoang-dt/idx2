@@ -2595,6 +2595,27 @@ LeafTailBits(const uint8_t* L, int N)
   return T[0] + T[1] + T[2] + T[3];
 }
 
+/* 8 table entries T[Ix] for the symbol steps, by 8 scalar loads: AVX2's gather (vpgatherdd) is microcoded on Zen 2,
+and the steps are bound by their micro-ops more than by the lookups' latency (two hardware threads on one core:
+x1.15..1.19 the leaf steps' throughput; two warps' steps interleaved in one thread: slower). 1 thread x0.976..0.989,
+leaf steps x0.94..0.96 */
+inline __m256i
+Gather8(const uint32_t* T, __m256i Ix)
+{
+  const __m128i Lo = _mm256_castsi256_si128(Ix), Hi = _mm256_extracti128_si256(Ix, 1);
+  const uint64_t A = uint64_t(_mm_cvtsi128_si64(Lo)), B = uint64_t(_mm_extract_epi64(Lo, 1)),
+                 C = uint64_t(_mm_cvtsi128_si64(Hi)), D = uint64_t(_mm_extract_epi64(Hi, 1));
+  __m128i R0 = _mm_cvtsi32_si128(int(T[uint32_t(A)]));
+  R0 = _mm_insert_epi32(R0, int(T[A >> 32]), 1);
+  R0 = _mm_insert_epi32(R0, int(T[uint32_t(B)]), 2);
+  R0 = _mm_insert_epi32(R0, int(T[B >> 32]), 3);
+  __m128i R1 = _mm_cvtsi32_si128(int(T[uint32_t(C)]));
+  R1 = _mm_insert_epi32(R1, int(T[C >> 32]), 1);
+  R1 = _mm_insert_epi32(R1, int(T[uint32_t(D)]), 2);
+  R1 = _mm_insert_epi32(R1, int(T[D >> 32]), 3);
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(R0), R1, 1);
+}
+
 /* 8 values of a row of 16-leaf units (magnitudes below 2^31) from their leaf bytes (W | lead << 5, 0xFF
 insignificant) and the tails at bit Pr: magnitude (lead << W | tail) >> 1, the sign the tail's bit 0 */
 inline __m256
@@ -3458,7 +3479,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   const __m256i Ix = _mm256_add_epi32(
                     _mm256_add_epi32(CbT[V], StT32[V]),
                     _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + 8 * V)), K4095), KBs));
-                  Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                  Ev[V] = Gather8(E32, Ix);
                 }
                 __m256i SyV[4];
                 for (int V = 0; V < 4; ++V)
@@ -3567,7 +3588,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   const __m256i Ix = _mm256_add_epi32(
                     _mm256_mullo_epi32(Ctx, KTbS),
                     _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + 8 * V)), K4095), KBs));
-                  Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                  Ev[V] = Gather8(E32, Ix);
                 }
                 const __m256i NlC = C == 6 ? One : Zero; // (child 7 is the last: forced when none at Ps so far)
                 for (int V = 0; V < 4; ++V)
@@ -3652,7 +3673,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                 const __m256i Ix = _mm256_add_epi32(
                   _mm256_mullo_epi32(Ctx, _mm256_set1_epi32(TbS)),
                   _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + L0)), K4095), _mm_cvtsi32_si128(TbB)));
-                Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                Ev[V] = Gather8(E32, Ix);
               }
               /* (B) per vector in lane order: the next states with their renormalization, then (C) the effects */
               for (int V = 0; V < NV; ++V)

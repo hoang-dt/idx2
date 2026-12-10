@@ -113,3 +113,11 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - Lifting kernels at 1 thread are compute / store-port bound (5.5-7 GB/s vs a 19 GB/s read-modify-write): fusing
   passes that keep the store count (the Z sweep's arrival + Step4V + final) gains nothing; a row's first access at its
   end (a vector tail computed before the loop) defeats the hardware prefetcher (x1.11 on rows from memory).
+- Stopping a detached run (one/bg.sh) on homer / marie: `ssh host "bash -c 'true; pkill -f one/t58.sh; ...'"` kills
+  its own `bash -c` wrapper first (its command line holds the pattern) and nothing else runs: put the kill commands
+  in a script file (one/psx.sh lists the bench processes) and check with ps afterwards. one/envmulti.sh writes
+  /tmp/idx2bench/hprof/envmulti.txt: two envmulti runs on one host at once corrupt each other's tables (a leftover
+  run showed up as impossible minima, e.g. 76 ms for a 1-thread Nyx 2^-16 decode).
+- A big lambda inside a lambda (a round body run as `[&] { ... }()` inside a per-warp lambda) was NOT inlined by
+  gcc 13 (a 15 KB function): its locals became closure references in memory, 1 thread x1.04..1.06. Mark such inner
+  lambdas `[&]() __attribute__((always_inline)) { ... }` and check `nm -C --size-sort -S <bin> | grep lambda`.
