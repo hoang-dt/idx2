@@ -2864,8 +2864,119 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             bool Lean = Leaf && Nc == 8 && NLn == NLanes; // (every lane: a full frame of 8 leaves)
             for (int L = 0; L < NLanes && Lean && !RUni; ++L)
               Lean = ExV[L] == 0xFFu;
-            if (Lean)
-            { /* full leaf frames: no inactive lanes, the last child known by the step */
+            if (Lean && TbS * 24 < 65536)
+            { /* full leaf frames: no inactive lanes, the last child known by the step. The per-lane state (plane, the
+              child state times the table stride, the count at Ps) and the effects in 16-bit lanes, two vectors of 16:
+              W = packus_epi32(V 2w, V 2w + 1) holds, per 128-bit half, 4 lanes of the first vector then 4 of the
+              second; unpacklo / unpackhi_epi16 with zero give the 32-bit vectors back in lane order */
+              const __m256i KTbS = _mm256_set1_epi32(TbS);
+              const __m128i KBs = _mm_cvtsi32_si128(TbB);
+              const __m256i Z16 = _mm256_setzero_si256(), One16 = _mm256_set1_epi16(1), K2w = _mm256_set1_epi16(2),
+                            K3w = _mm256_set1_epi16(3), K5w = _mm256_set1_epi16(5), KFFw = _mm256_set1_epi16(0xFF),
+                            K40w = _mm256_set1_epi16(0x40), K21w = _mm256_set1_epi16(0x21), KTbSw = _mm256_set1_epi16(int16_t(TbS));
+              __m256i CbT[4];
+              for (int V = 0; V < 4; ++V)
+                CbT[V] = _mm256_mullo_epi32(_mm256_load_si256((const __m256i*)(CbV + 8 * V)), KTbS);
+              __m256i PsW[2], Ps1W[2], CnW[2], StT[2], Bad16 = Z16;
+              for (int W = 0; W < 2; ++W)
+              {
+                PsW[W] = _mm256_packus_epi32(_mm256_load_si256((const __m256i*)(PsV + 16 * W)),
+                                             _mm256_load_si256((const __m256i*)(PsV + 16 * W + 8)));
+                Ps1W[W] = _mm256_add_epi16(PsW[W], One16);
+                CnW[W] = Z16;
+                StT[W] = Z16; // (every lane: 8 existing children, the first not forced: state 0)
+              }
+              __m256i PcW[8][2];
+              for (int C = 0; C < 8; ++C)
+              {
+                __m256i Ev[4], StT32[4];
+                for (int V = 0; V < 4; ++V)
+                {
+                  StT32[V] = (V & 1) ? _mm256_unpackhi_epi16(StT[V >> 1], Z16) : _mm256_unpacklo_epi16(StT[V >> 1], Z16);
+                  const __m256i Ix = _mm256_add_epi32(
+                    _mm256_add_epi32(CbT[V], StT32[V]),
+                    _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + 8 * V)), K4095), KBs));
+                  Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                }
+                __m256i SyV[4];
+                for (int V = 0; V < 4; ++V)
+                {
+                  const int L0 = 8 * V;
+                  const __m256i E = Ev[V], Xv = _mm256_loadu_si256((const __m256i*)(X + L0)), Slot = _mm256_and_si256(Xv, K4095);
+                  __m256i Sy = _mm256_and_si256(E, K127);
+                  __m256i Fq = _mm256_and_si256(_mm256_srli_epi32(E, 7), K1FFF);
+                  __m256i Cm0 = _mm256_srli_epi32(E, 20);
+                  const uint32_t Slow = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(Fq, Zero))));
+                  ++NVecSteps;
+                  if (Slow)
+                  {
+                    ++NSlowVec;
+                    alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                    _mm256_store_si256((__m256i*)SyT, Sy);
+                    _mm256_store_si256((__m256i*)FqT, Fq);
+                    _mm256_store_si256((__m256i*)CmT, Cm0);
+                    _mm256_store_si256((__m256i*)SlT, Slot);
+                    _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(CbT[V], StT32[V])); // (the context times TbS)
+                    for (uint32_t M = Slow; M; M &= M - 1)
+                    {
+                      const int J = __builtin_ctz(M);
+                      const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) + TbN);
+                      uint32_t Sj = SyT[J];
+                      while (Cm[Sj + 1] <= SlT[J])
+                        ++Sj;
+                      SyT[J] = Sj;
+                      CmT[J] = Cm[Sj];
+                      FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                    }
+                    Sy = _mm256_load_si256((const __m256i*)SyT);
+                    Fq = _mm256_load_si256((const __m256i*)FqT);
+                    Cm0 = _mm256_load_si256((const __m256i*)CmT);
+                  }
+                  SyV[V] = Sy;
+                  const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
+                                                      _mm256_sub_epi32(Slot, Cm0));
+                  const uint32_t Rm =
+                    uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_srli_epi32(Xn, 16), Zero))));
+                  const __m256i Wv = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(Wp + Ptr)));
+                  const __m256i Pw = _mm256_permutevar8x32_epi32(Wv, _mm256_load_si256((const __m256i*)PermLut[Rm]));
+                  _mm256_storeu_si256((__m256i*)(X + L0),
+                                      _mm256_blendv_epi8(Xn, _mm256_or_si256(_mm256_slli_epi32(Xn, 16), Pw),
+                                                         _mm256_load_si256((const __m256i*)MaskLut[Rm])));
+                  Ptr += uint32_t(__builtin_popcount(Rm));
+                }
+                /* the effects (leaves), 16 lanes per vector */
+                const __m256i NlC = C == 6 ? One16 : Z16; // (child 7 is the last: forced when none at Ps so far)
+                for (int W = 0; W < 2; ++W)
+                {
+                  const __m256i Sy = _mm256_packus_epi32(SyV[2 * W], SyV[2 * W + 1]);
+                  const __m256i Sv = _mm256_srli_epi16(Sy, 1);
+                  const __m256i Pc = _mm256_sub_epi16(PsW[W], Sv);
+                  const __m256i Insig = _mm256_cmpgt_epi16(Z16, Pc);
+                  Bad16 = _mm256_or_si256(Bad16, _mm256_cmpgt_epi16(Sv, Ps1W[W]));
+                  const __m256i Pv = _mm256_blendv_epi8(_mm256_add_epi16(_mm256_min_epu16(Sv, K3w), One16), K5w, Insig);
+                  const __m256i Cn = _mm256_min_epu16(_mm256_sub_epi16(CnW[W], _mm256_cmpeq_epi16(Sv, Z16)), K2w);
+                  CnW[W] = Cn;
+                  const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi16(Cn, One16), NlC, _mm256_cmpeq_epi16(Cn, Z16));
+                  StT[W] = _mm256_mullo_epi16(_mm256_add_epi16(_mm256_slli_epi16(Pv, 2), Cs), KTbSw);
+                  const __m256i Add = _mm256_blendv_epi8(
+                    K21w, _mm256_or_si256(K40w, _mm256_slli_epi16(_mm256_and_si256(Sy, One16), 5)), _mm256_cmpgt_epi16(Pc, Z16));
+                  PcW[C][W] = _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFFw, Insig);
+                }
+                if (Ptr > NWd)
+                {
+                  WBad = 1;
+                  break;
+                }
+              }
+              WBad |= uint32_t(_mm256_movemask_epi8(Bad16) != 0);
+              if (!WBad) // (the leaf bytes back to 32-bit lanes in lane order, for the scatter below)
+                for (int C = 0; C < 8; ++C)
+                  for (int V = 0; V < 4; ++V)
+                    _mm256_store_si256((__m256i*)(PcV[C] + 8 * V), (V & 1) ? _mm256_unpackhi_epi16(PcW[C][V >> 1], Z16)
+                                                                             : _mm256_unpacklo_epi16(PcW[C][V >> 1], Z16));
+            }
+            else if (Lean)
+            { /* (the same with the state in 32-bit lanes: a table stride too large for 16-bit products) */
               alignas(32) uint32_t Ps1V[NLanes];
               for (int L = 0; L < NLanes; ++L)
                 Ps1V[L] = PsV[L] + 1u;
