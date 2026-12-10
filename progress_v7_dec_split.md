@@ -35,6 +35,8 @@ symbols per warp; results/warpfloor.jsonl)
       streams, 4..3214 warps, PSNR = the CPU decode's within 0.0031 dB; the k16 streams are master's bytes).
 - [x] D. Timing: master vs new, 1 and 16 threads, low rates (k 4..12) and the speed figure's points (k 8..20),
       interleaved rounds (final: splitab2, 5 rounds, load-gated). [x] RD sweep of the 31 fields (sizes, BD-rates).
+- [x] G. GPU decode time of the CPU streams, master's vs new, one binary (splitgput.sh; the GPU encoder and decoder
+      code are unchanged, its own streams too).
 - [ ] F. (not tried) The owner of a split warp waits at its taskgroup for chunks other threads run while warps may
       remain queued; a help-first scheme (per-warp atomic chunk counter, thieves only once out of warps) would avoid
       it. The warp phase is now 1-8 ms of 8-40 ms at low rates.
@@ -89,6 +91,22 @@ symbols per warp; results/warpfloor.jsonl)
   16 threads x0.998 (0.904..1.101). Nyx temperature 16t read x1.03-1.10 in every round (encode too, k16-k20 streams
   identical, no split): re-run alone (results/nyxt.jsonl, 8 alternations, with a copy of master as a control): new
   x0.99 / 1.02 / 1.03 (k8 / 16 / 20), control x1.01 / 1.01 / 1.02: session noise.
+- PR #12 opened. GPU: no CUDA code changed and the GPU encoder never had the floor, so GPU-encoded streams and their
+  decode are unchanged; only CPU streams decoded on the GPU change. idx2App `--decode --gpu` got IDX2GPU_V7REPS
+  (timed repeats, device stream -> device array). splitgput.sh (5 fields x k 4..20, 5 rounds x best of 20, one
+  binary decodes master's and the new streams) on the RTX A6000 (GPU 0, build-gpu86; GPU 1 was taken by another
+  user's job; results/split/gpudec_a6000.txt): 35 points median x0.995; the 25 changed streams median x0.948, geomean
+  x0.914, 14 points faster than x0.95 (SCALE k6 9.58 -> 6.61 ms, Nyx k8 7.65 -> 5.43, baryon k12 6.56 -> 5.32,
+  Miranda k6 2.94 -> 2.43). Slower: baryon k8 x1.039 (+0.19 ms, 65 -> 7 warps), baryon k6 x1.019 (+0.08, 65 -> 4),
+  SCALE k12 x1.009 (+0.08, same longest warp: placement noise). IDX2GPU_V7STAT (one/sgstat.sh): the GPU decode
+  follows KBfs7's longest warp; master's low-rate streams had one coarse warp with most steps (Nyx k8 11240 steps of
+  mean 1006, SCALE k6 12520 of 669), the scaled cut balances them (3344, 3382); at baryon k6 / k8 the 4 / 7 warps are
+  longer than master's longest (640 vs 456, 2040 vs 1632 steps; ~0.7k clocks per step).
+- Same on the RTX 6000 Ada (GPU 1 once free; results/split/gpudec_ada.txt): 35 points median x0.993 (0.620..1.047);
+  the 25 changed streams median x0.945, geomean x0.899 (SCALE k6 5.51 -> 3.42 ms, Nyx k8 4.71 -> 3.16, baryon k12
+  3.94 -> 3.07); slower only baryon k6 x1.024 (+0.06 ms) and k8 x1.047 (+0.13 ms); SCALE k12 x0.993 here.
+  Possible follow-up (not done, costs bytes): a GPU-friendly minimum such as 16 warps once each would hold a few
+  thousand symbols (~30 B per extra full warp: ~+0.9% at baryon k8's 31 KB) would shorten those few long warps.
 
 ## Summary
 Goal: drop v7's 64-warp minimum (6-9 KB of nearly empty rANS warps per stream at low rates) without slowing the
@@ -107,4 +125,8 @@ multi-threaded decode, which relied on those warps for balance.
 - Speed (idx2Bench, 5 rounds): decode 1 thread x0.996, 16 threads x0.998 median vs master (noise +-5-10% on the
   shared host); decode-only A/Bs on the low-rate points (warp phase, 16 threads): mostly 0.2-1.7 ms shorter
   (Miranda k4 2.0 -> 1.3 ms, SCALE k6 4.65 -> 2.95, baryon k8 5.9 -> 4.55).
+- GPU: its code and its own streams are unchanged. CPU streams decoded on the GPU (35 points): RTX 6000 Ada median
+  x0.993, the 25 changed streams geomean x0.899 (up to x0.62: the balanced cut shortens KBfs7's longest warp); A6000
+  x0.995 / x0.914. Slower only at baryon_density k8 (x1.047 Ada / x1.039 A6000, +0.13 / +0.19 ms) and k6 (x1.024 /
+  x1.019) where the 4-7 warps are longer than master's longest.
 - Not done: F (help-first chunk scheduling instead of the owner waiting at its taskgroup).

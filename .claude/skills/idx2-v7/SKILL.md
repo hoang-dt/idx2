@@ -50,7 +50,13 @@ split, the old path.
   encoder's floor and symbols per warp): `fast/splitid.sh <tool>` (identity at 1 / 8 / 16 threads, sizes),
   `fast/splitdab.sh <tool> <th> f:k ...` (decode only, ref / new alternated N times, medians + warp phase; OWN=1: each
   tool its own stream), `fast/splitab.sh` + `splitab.py` (idx2Bench rounds, rotated), `fast/splitgpu.sh <tree>` (CPU
-  streams decoded on the GPU). Run detached with `fast/bg.sh <name> <cmd>` (log + .done marker in Z:/idx2bench/one).
+  streams decoded on the GPU: PSNR), `fast/splitgput.sh <tree>` (GPU decode time of master's vs <tree>'s CPU streams,
+  one binary, `IDX2GPU_V7REPS=N idx2App --decode <stream> --gpu` prints best / median; GB=build-gpu86 ARCH=86
+  IDX2BENCH_GPU=0 runs on an A6000 when GPU 1 is taken: check `nvidia-smi` first, other users run jobs on it).
+  Run detached with `fast/bg.sh <name> <cmd>` (log + .done marker in Z:/idx2bench/one).
+- A CPU encoder change that moves warp boundaries changes the GPU decode time of its streams: the GPU's rANS
+  kernel (KBfs7, one CUDA warp per stream warp) lasts as long as the longest warp (~0.7k clocks per step on the
+  A6000); IDX2GPU_V7STAT=<csv> prints per-warp steps / clocks.
 
 ## Knobs (env): diagnostics only
 IDX2V7_PROF=1 (stage times), IDX2V7_WARPSTAT=<file> (per-warp dump). Everything else is constant code since
