@@ -3610,6 +3610,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       (the scratch buffers are the running thread's; the leaf bytes and the tails the warp's, read only) */
       const uint8_t* Tp = Tails.data();
       const leaf_tab& Lt = LeafTab();
+      /* the values go to the level array by streaming stores (written once, read again only by the lifting after all
+      the warps: no read for ownership, no cache pollution): 1 thread x0.92..0.99, the caller's output buffer on 16-byte
+      alignment too (16-byte streaming stores) */
+      constexpr bool VStream = true;
       auto Values = [&](const int UA, const int UB, const uint64_t Pr0) {
         std::vector<float>& BrickBuf = Dw.BrickBuf; // (the running thread's)
         std::vector<float>& ColBuf = Dw.ColBuf;
@@ -3669,8 +3673,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const bool Split = SplitOK && V0x == 32 && V0y == 32;
             /* (the brick's rows of the level array prefetched for writing before its values are computed: their reads for
             ownership overlap; from 4 threads: +5% at 16 threads, -2% at 1) */
-            if (NT >= 4 && !Cols)
-            { // (the brick's rows of the level array, for writing: their lines arrive while its values are computed)
+            if (NT >= 4 && !Cols && !VStream)
+            { // (without streaming stores: the brick's rows of the level array prefetched for writing)
               for (int Z = 0; Z < V0z; ++Z)
                 for (int Y = 0; Y < V0y; ++Y)
                 {
@@ -3785,6 +3789,30 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                                          : DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
                       const __m256 L0 = _mm256_unpacklo_ps(A0, B0), H0 = _mm256_unpackhi_ps(A0, B0);
                       const __m256 L1 = _mm256_unpacklo_ps(A1, B1), H1 = _mm256_unpackhi_ps(A1, B1);
+                      if (VStream && !Cols && !(uintptr_t(Dst) & 15))
+                      { // (to the level array: streaming stores, 16-byte ones on a 16-byte aligned row)
+                        const __m256 S0 = _mm256_permute2f128_ps(L0, H0, 0x20), S1 = _mm256_permute2f128_ps(L0, H0, 0x31),
+                                     S2 = _mm256_permute2f128_ps(L1, H1, 0x20), S3 = _mm256_permute2f128_ps(L1, H1, 0x31);
+                        if (!(uintptr_t(Dst) & 31))
+                        {
+                          _mm256_stream_ps(Dst, S0);
+                          _mm256_stream_ps(Dst + 8, S1);
+                          _mm256_stream_ps(Dst + 16, S2);
+                          _mm256_stream_ps(Dst + 24, S3);
+                        }
+                        else
+                        {
+                          _mm_stream_ps(Dst, _mm256_castps256_ps128(S0));
+                          _mm_stream_ps(Dst + 4, _mm256_extractf128_ps(S0, 1));
+                          _mm_stream_ps(Dst + 8, _mm256_castps256_ps128(S1));
+                          _mm_stream_ps(Dst + 12, _mm256_extractf128_ps(S1, 1));
+                          _mm_stream_ps(Dst + 16, _mm256_castps256_ps128(S2));
+                          _mm_stream_ps(Dst + 20, _mm256_extractf128_ps(S2, 1));
+                          _mm_stream_ps(Dst + 24, _mm256_castps256_ps128(S3));
+                          _mm_stream_ps(Dst + 28, _mm256_extractf128_ps(S3, 1));
+                        }
+                        continue;
+                      }
                       _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
                       _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
                       _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
@@ -4151,6 +4179,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         }
         if (Pr > uint64_t(TB) * 8)
           Bad = 1;
+#if defined(__AVX2__)
+        if (VStream)
+          _mm_sfence();
+#endif
         if (ProfOn)
         {
           ANRowVecAll += NRowVec;
