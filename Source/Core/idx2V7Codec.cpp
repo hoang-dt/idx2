@@ -678,6 +678,61 @@ PartWarps(const layout& Ly, const part_plan& Pp, const int* WarpU, int NW)
 }
 
 
+/* the decoder's per-unit geometry, a function of the layout (built with it once per stream shape, SharedLayout): per
+v7 unit the existing children of its nodes if partial (a byte per node at NodeBase[depth] + node, shared by the units
+of a shape: tree and valid extent; the warps look them up instead of testing the children's positions per frame), its
+brick's index in its level (x fastest) */
+struct dec_geo
+{
+  std::vector<std::vector<uint8_t>> ExTabs;
+  std::vector<const uint8_t*> UEx; // (nullptr: full, or no nodes)
+  std::vector<int32_t> BrickIx;
+};
+
+static void
+BuildDecGeo(const layout& Ly, dec_geo* G)
+{
+  const plan_desc& D = Ly.Plan.Desc;
+  const int NU = D.NUnits;
+  G->UEx.assign(size_t(NU), nullptr);
+  G->BrickIx.assign(size_t(NU), 0);
+  G->ExTabs.clear();
+  std::map<std::array<int, 4>, int> Shapes;
+  std::vector<int> TabOf(size_t(NU), -1);
+  for (int U = 0; U < NU; ++U)
+  {
+    const unit_geo& Ug = Ly.U[size_t(Ly.Ord[size_t(U)])];
+    const level_desc& Lv = D.Levels[Ug.Level];
+    const int Nb0 = (Lv.D[0] + D.BrickD[0] - 1) / D.BrickD[0], Nb1 = (Lv.D[1] + D.BrickD[1] - 1) / D.BrickD[1];
+    G->BrickIx[size_t(U)] = int32_t((int64_t(Ug.O[2] / D.BrickD[2]) * Nb1 + Ug.O[1] / D.BrickD[1]) * Nb0 + Ug.O[0] / D.BrickD[0]);
+    const tree_desc& T = Ly.Plan.Trees[size_t(Ug.Tree)];
+    if (Ug.Full || T.Height < 1)
+      continue;
+    const std::array<int, 4> K = { Ug.Tree, Ug.SbV[0], Ug.SbV[1], Ug.SbV[2] };
+    auto It = Shapes.find(K);
+    if (It == Shapes.end())
+    {
+      std::vector<uint8_t> Tab(size_t(T.NodeBase[T.Height]), 0);
+      for (int Dd = 0; Dd < T.Height; ++Dd)
+        for (int J = 0; J < T.NodeBase[Dd + 1] - T.NodeBase[Dd]; ++J)
+          Tab[size_t(T.NodeBase[Dd] + J)] = uint8_t(ExistMask(Ly, Ug, T, Dd, J));
+      It = Shapes.emplace(K, int(G->ExTabs.size())).first;
+      G->ExTabs.push_back(std::move(Tab));
+    }
+    TabOf[size_t(U)] = It->second;
+  }
+  for (int U = 0; U < NU; ++U) // (pointers once the tables stop moving)
+    if (TabOf[size_t(U)] >= 0)
+      G->UEx[size_t(U)] = G->ExTabs[size_t(TabOf[size_t(U)])].data();
+}
+
+/* a stream shape's layout and the decoder's geometry of it */
+struct dec_layout
+{
+  layout Ly;
+  dec_geo DG;
+};
+
 namespace
 {
 
@@ -749,13 +804,27 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
   idx2v7::BuildModel(Hist, &M->F, &M->Cum, Out);
 }
 
-/* the decoder's tables */
+/* the decoder's tables of the contexts, one by one (ParseModel with a model_fill: the caller fills them, e.g. in a
+parallel region it runs anyway); E32 null: nothing to fill (the tables hold this model already) */
+struct model_fill
+{
+  uint32_t* E32 = nullptr;
+  uint8_t* StP = nullptr;
+  const int16_t* CtxIx = nullptr;
+  const uint8_t *CodeQ = nullptr, *CodeA = nullptr;
+  int NBk = 0, BS = 0, Stride = 0;
+  void Fill(int C) const;
+};
+
+/* the decoder's tables (Defer: filled by the caller, which must fill every context 0 .. NCtx before decoding) */
 bool
-ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
+ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1, model_fill* Defer = nullptr)
 {
   M->BS = 3;
   M->NBk = 4096 >> 3;
   M->Stride = M->NBk + 64;
+  if (Defer)
+    *Defer = model_fill();
   /* the decoding thread's tables, kept across calls: per context what its table holds (0 unknown, 1 the "invalid"
   fill, 2 a model's table), and the model bytes they were built from: a call on the same model (parts of one stream)
   rebuilds nothing, another model refills only the contexts it does not use that held a table (the 4.4 MB of tables
@@ -781,51 +850,64 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
     return false;
   if (getenv("IDX2V7_PROF"))
     fprintf(stderr, "v7 model: %u contexts used\n", Mc.NUsed);
-  const int NBk = M->NBk, BS = M->BS, Stride = M->Stride;
-  uint32_t* E32 = M->E32;
-  uint8_t* StP = E32St.data();
-  const int16_t* CtxIxP = Mc.CtxIx.data(); // (the thread-local buffers by pointer: the pool threads have their own)
-  const uint8_t *CodeQP = Mc.CodeQ.data(), *CodeAP = Mc.CodeA.data();
+  model_fill Mf; // (the thread-local buffers by pointer: the pool threads have their own)
+  Mf.E32 = M->E32;
+  Mf.StP = E32St.data();
+  Mf.CtxIx = Mc.CtxIx.data();
+  Mf.CodeQ = Mc.CodeQ.data();
+  Mf.CodeA = Mc.CodeA.data();
+  Mf.NBk = M->NBk;
+  Mf.BS = M->BS;
+  Mf.Stride = M->Stride;
+  if (Br.Size > 0) // (Defer: the caller fills every context before it decodes)
+    LastModel.assign(Br.B, Br.B + Br.Size);
+  if (Defer)
+  {
+    *Defer = Mf;
+    return true;
+  }
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 32) if (NT > 1)
   for (int C = 0; C <= NCtx; ++C)
-  {
-    uint32_t* Tb = E32 + size_t(C) * size_t(Stride);
-    const int I = CtxIxP[size_t(C)];
-    if (I < 0)
-    {
-      if (StP[C] != 1)
-      {
-        for (int K = 0; K < NBk; ++K)
-          Tb[K] = 127u | (4096u << 7);
-        StP[C] = 1;
-      }
-      continue;
-    }
-    StP[C] = 2;
-    const int A = CodeAP[size_t(I)];
-    uint16_t F[128], Cum[136];
-    NormCodes(CodeQP + size_t(I) * 128, A, F);
-    uint16_t Cm = 0;
-    for (int S = 0; S < A; ++S)
-    {
-      Cum[S] = Cm;
-      Cm = uint16_t(Cm + F[S]);
-    }
-    Cum[A] = 4096;
-    Cum[A + 1] = Cum[A + 2] = Cum[A + 3] = 0xFFFF; // (sentinels: the searches read up to 3 entries ahead)
-    int S = 0;
-    for (int Bk = 0; Bk < NBk; ++Bk)
-    {
-      const uint32_t S0 = uint32_t(Bk) << BS, S1 = S0 + (1u << BS) - 1u;
-      while (Cum[S + 1] <= S0)
-        ++S;
-      Tb[Bk] = Cum[S + 1] > S1 ? uint32_t(S) | (uint32_t(F[S]) << 7) | (uint32_t(Cum[S]) << 20) : uint32_t(S);
-    }
-    memcpy(Tb + NBk, Cum, size_t(A + 4) * 2);
-  }
-  if (Br.Size > 0)
-    LastModel.assign(Br.B, Br.B + Br.Size);
+    Mf.Fill(C);
   return true;
+}
+
+void
+model_fill::Fill(int C) const
+{
+  uint32_t* Tb = E32 + size_t(C) * size_t(Stride);
+  const int I = CtxIx[size_t(C)];
+  if (I < 0)
+  {
+    if (StP[C] != 1)
+    {
+      for (int K = 0; K < NBk; ++K)
+        Tb[K] = 127u | (4096u << 7);
+      StP[C] = 1;
+    }
+    return;
+  }
+  StP[C] = 2;
+  const int A = CodeA[size_t(I)];
+  uint16_t F[128], Cum[136];
+  NormCodes(CodeQ + size_t(I) * 128, A, F);
+  uint16_t Cm = 0;
+  for (int S = 0; S < A; ++S)
+  {
+    Cum[S] = Cm;
+    Cm = uint16_t(Cm + F[S]);
+  }
+  Cum[A] = 4096;
+  Cum[A + 1] = Cum[A + 2] = Cum[A + 3] = 0xFFFF; // (sentinels: the searches read up to 3 entries ahead)
+  int S = 0;
+  for (int Bk = 0; Bk < NBk; ++Bk)
+  {
+    const uint32_t S0 = uint32_t(Bk) << BS, S1 = S0 + (1u << BS) - 1u;
+    while (Cum[S + 1] <= S0)
+      ++S;
+    Tb[Bk] = Cum[S + 1] > S1 ? uint32_t(S) | (uint32_t(F[S]) << 7) | (uint32_t(Cum[S]) << 20) : uint32_t(S);
+  }
+  memcpy(Tb + NBk, Cum, size_t(A + 4) * 2);
 }
 
 /* AVX2 lane tables: per 8-bit mask the lanes as int32 masks, and the permutation that gives the k-th set lane the
@@ -1832,7 +1914,7 @@ struct prof
       return;
     const auto T1 = std::chrono::steady_clock::now();
     char B[64];
-    snprintf(B, sizeof(B), " %s %.1f", Name, std::chrono::duration<double, std::milli>(T1 - T0).count());
+    snprintf(B, sizeof(B), " %s %.2f", Name, std::chrono::duration<double, std::milli>(T1 - T0).count());
     Line += B;
     T0 = T1;
   }
@@ -2991,8 +3073,8 @@ FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, con
 }
 
 template <typename Real> bool
-DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layout& Ly, void* OutV, int NT, std::string* Err,
-            const part_plan* Pp = nullptr)
+DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layout& Ly, const dec_geo& DG, void* OutV, int NT,
+            std::string* Err, const part_plan* Pp = nullptr)
 {
   const plan_desc& D = Ly.Plan.Desc;
   const int NU = D.NUnits;
@@ -3069,8 +3151,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     WNeed = PartWarps(Ly, *Pp, WarpU.data(), NW);
   const bool CoarseUse = Pp && D.NLevels - 1 > Pp->Sl;
   /* the unit exponents (a part: the segments of its warps' units and of the coarsest level's, the key of its cache;
-  all of them were 0.3 ms of a 1.4 ms part) */
+  all of them were 0.3 ms of a 1.4 ms part; a whole decode: all segments, decoded below in one parallel region with
+  the model's tables) */
   std::vector<uint8_t> Exps;
+  bit_in ExpTb{ nullptr, 0, 0 };
+  int ExpNSeg = 0;
+  std::vector<uint64_t> ExpSegOff;
   if (Ses)
     Exps = Ses->Exps;
   else
@@ -3096,13 +3182,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       if (CoarseUse)
         Mark(Ly.ULo[size_t(D.NLevels - 1)], NU);
     }
-    const uint64_t Top = Tb.Pos;
+    ExpTb = Tb; // (Pos: the segments' start)
+    ExpNSeg = NSeg;
+    ExpSegOff.swap(SegOff);
     std::vector<uint32_t> Ts(2 * SegUnits);
-    for (int Sg = 0; Sg < NSeg; ++Sg)
+    for (int Sg = 0; Sg < NSeg && Pp; ++Sg)
     {
-      if (Pp && !SesMake && !SegNeed[size_t(Sg)])
+      if (!SesMake && !SegNeed[size_t(Sg)])
         continue;
-      bit_in S{ Tb.B, Tb.Size, Top + SegOff[size_t(Sg)] };
+      bit_in S{ Tb.B, Tb.Size, ExpTb.Pos + ExpSegOff[size_t(Sg)] };
       const int U0 = Sg * SegUnits, N = std::min(SegUnits, NU - U0);
       BicGet(S, Ts, N);
       for (int I = 0; I < N; ++I)
@@ -3111,15 +3199,40 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   }
   Pf.Mark("exps");
   model Mo;
+  model_fill Mf;
   {
     bit_in Br{ Mr + Pos, size_t(Hd.ModelBytes) - Pos, 0 };
-    if (!ParseModel(Br, &Mo, Err, NT))
+    if (!ParseModel(Br, &Mo, Err, NT, Pp ? nullptr : &Mf))
       return false;
   }
   Pf.Mark("model");
+  if (!Pp)
+  { /* (one parallel region: the exponent segments, the contexts' tables unless they hold this model already) */
+#pragma omp parallel num_threads(NT) if (NT > 1)
+    {
+      std::vector<uint32_t> Ts(2 * SegUnits);
+#pragma omp for schedule(dynamic, 1) nowait
+      for (int Sg = 0; Sg < ExpNSeg; ++Sg)
+      {
+        bit_in S{ ExpTb.B, ExpTb.Size, ExpTb.Pos + ExpSegOff[size_t(Sg)] };
+        const int U0 = Sg * SegUnits, N = std::min(SegUnits, NU - U0);
+        BicGet(S, Ts, N);
+        for (int I = 0; I < N; ++I)
+          Exps[size_t(U0 + I)] = uint8_t(std::min<uint32_t>(33, Ts[size_t(N - 1 + I)] - 1));
+      }
+      if (Mf.E32)
+      {
+#pragma omp for schedule(dynamic, 32)
+        for (int C = 0; C <= NCtx; ++C)
+          Mf.Fill(C);
+      }
+    }
+    Pf.Mark("expmodel");
+  }
   /* the warps' segments from the directory (16 bytes of state lengths, the state words, the symbol words), their
   tails' payload; the state lengths read and checked for the warps decoded (a part's: reading every warp's was ~0.1
-  ms of a small part) */
+  ms of a small part; a whole decode: each warp checks its own, reading them here was a cache miss per warp, 0.4 ms
+  of serial work at 3214 warps) */
   std::vector<uint64_t> SegOff, PayOff;
   std::vector<uint32_t> StateBits;
   if (Ses)
@@ -3135,6 +3248,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     StateBits.assign(size_t(NW), 0);
     for (int W = 0; W < NW; ++W)
     {
+      if (SWords[size_t(W)] < 16 || SWords[size_t(W)] > 31) // (32 lanes of 16 .. 31 bits)
+      {
+        *Err = "v7 stream: bad warp directory (state words)";
+        return false;
+      }
       SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t(SWords[size_t(W)]) * 4 + uint64_t((NWords[size_t(W)] + 1) / 2) * 4;
       PayOff[size_t(W) + 1] = PayOff[size_t(W)] + (TailB[size_t(W)] - std::min<uint32_t>(TailB[size_t(W)], CarryBytes));
     }
@@ -3144,9 +3262,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     *Err = "v7 stream: truncated";
     return false;
   }
-  for (int W = 0; W < NW && !Ses; ++W)
+  for (int W = 0; W < NW && !Ses && Pp; ++W) // (a whole decode: each warp checks its own, in parallel)
   {
-    if (Pp && !SesMake && !WNeed[size_t(W)])
+    if (!SesMake && !WNeed[size_t(W)])
       continue;
     const uint8_t* Sg = In + Hd.SymOffset + SegOff[size_t(W)];
     uint32_t Sb = 0;
@@ -3351,32 +3469,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   for (int Lev = 0; Lev < NLv; ++Lev)
     for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1]; ++W)
       WLev[size_t(W)] = Lev;
-  /* the existing children of the nodes of partial units, per shape (tree, valid extent): a byte per node, at
-  NodeBase[depth] + node (the warps look them up instead of testing the children's positions per frame) */
-  std::vector<const uint8_t*> UEx(static_cast<size_t>(NU), nullptr);
-  std::vector<std::vector<uint8_t>> ExTabs;
-  {
-    std::map<std::array<int, 4>, int> Shapes;
-    for (int U = 0; U < NU; ++U)
-    {
-      const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
-      const tree_desc& T = Ly.Plan.Trees[size_t(G.Tree)];
-      if (G.Full || !Exps[size_t(U)] || T.Height < 1)
-        continue;
-      const std::array<int, 4> K = { G.Tree, G.SbV[0], G.SbV[1], G.SbV[2] };
-      auto It = Shapes.find(K);
-      if (It == Shapes.end())
-      {
-        std::vector<uint8_t> Tab(size_t(T.NodeBase[T.Height]), 0);
-        for (int Dd = 0; Dd < T.Height; ++Dd)
-          for (int J = 0; J < T.NodeBase[Dd + 1] - T.NodeBase[Dd]; ++J)
-            Tab[size_t(T.NodeBase[Dd] + J)] = uint8_t(ExistMask(Ly, G, T, Dd, J));
-        It = Shapes.emplace(K, int(ExTabs.size())).first;
-        ExTabs.push_back(std::move(Tab));
-      }
-      UEx[size_t(U)] = ExTabs[size_t(It->second)].data();
-    }
-  }
+  Pf.Mark("misc");
+  /* the existing children of the nodes of partial units (dec_geo, kept with the layout: the warps look them up instead
+  of testing the children's positions per frame) */
+  const std::vector<const uint8_t*>& UEx = DG.UEx;
   /* empty bricks of brick-path levels lifted by Lift97XY first (no separable Z before it): not written by the warps,
   zero-filled by the XY lifting as their rows enter */
   std::vector<std::vector<uint8_t>> EmptyM(static_cast<size_t>(NLv));
@@ -3396,10 +3492,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       Em.assign(size_t(Nb[0]) * size_t(Nb[1]) * size_t(Nb[2]), 1);
       for (int U = ULo[size_t(Lev)]; U < ULo[size_t(Lev) + 1]; ++U)
         if (Exps[size_t(U)])
-        {
-          const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
-          Em[(size_t(G.O[2] / BD[2]) * size_t(Nb[1]) + size_t(G.O[1] / BD[1])) * size_t(Nb[0]) + size_t(G.O[0] / BD[0])] = 0;
-        }
+          Em[size_t(DG.BrickIx[size_t(U)])] = 0;
       if (PerLevelZ)
       { /* (its separable Z in the warps' columns) a brick counts as empty when its whole column is */
         const size_t NC = size_t(Nb[0]) * size_t(Nb[1]);
@@ -3747,6 +3840,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     ChLo[size_t(NW)] = int(ChU.size());
     ChU.push_back(NU);
   }
+  Pf.Mark("setup");
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
     uint64_t ThrBusy = 0, ThrWarps = 0;
@@ -3820,8 +3914,19 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       uint64_t NVecAll = 0, CyLSetup = 0, CyLSteps = 0, CySym = 0, CyVal = 0, NSlowAll = 0, CyLeaf = 0, CyInner = 0, CyGen = 0, NLeafS = 0, NInnerS = 0, NGenS = 0;
       uint32_t X[NLanes];
       {
+        if (!Pp)
+        { // (a whole decode: the lanes' state bits checked against the directory's state words here)
+          uint32_t Sb = 0;
+          for (int L = 0; L < NLanes; ++L)
+            Sb += uint32_t(16 + ((Sg[L >> 1] >> (4 * (L & 1))) & 15));
+          if ((Sb + 31) / 32 != SWords[size_t(W)])
+          {
+            Bad = 1;
+            continue;
+          }
+        }
         uint8_t Sp[128 + 16] = {}; // (the packed states, with slack)
-        memcpy(Sp, Sg + 16, size_t((StateBits[size_t(W)] + 31) / 32) * 4);
+        memcpy(Sp, Sg + 16, size_t(SWords[size_t(W)]) * 4);
         uint64_t SbO = 0;
         for (int L = 0; L < NLanes; ++L)
         {
@@ -3833,7 +3938,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       const uint64_t Cy0 = CyP();
       static const uint16_t Zero16[1] = { 0 };
       const uint32_t NWd = NWords[size_t(W)];
-      const uint16_t* Wd = NWd ? (const uint16_t*)(Sg + 16 + (StateBits[size_t(W)] + 31) / 32 * 4) : Zero16;
+      const uint16_t* Wd = NWd ? (const uint16_t*)(Sg + 16 + SWords[size_t(W)] * 4) : Zero16;
       uint32_t Ptr = 0;
       /* the warp's units; the leaf bytes of the non-empty ones in raster order (0xFF: insignificant) */
       Ui.resize(size_t(NWu));
@@ -5756,15 +5861,16 @@ Compress(const void* In, const int Dims[3], bool F64Input, double Tolerance, con
                          : CompressT<double>(In, Dims, F64Input, O, Ly, &Hd, Out, Err);
 }
 
-/* a stream shape's layout, built once per process and shared (fields, time steps and parts of one stream have the
-same shape; BuildLayout was 3-21% of a small part): the 2 most recent shapes kept */
-static std::shared_ptr<const layout>
+/* a stream shape's layout and the decoder's geometry of it, built once per process and shared (fields, time steps and
+parts of one stream have the same shape; BuildLayout was 3-21% of a small part, 0.4 ms (500 x 500 x 100) .. 3 ms
+(512^3) of a whole decode, serial): the 2 most recent shapes kept */
+static std::shared_ptr<const dec_layout>
 SharedLayout(const stream_header& Hd)
 {
   struct entry
   {
     int Key[7];
-    std::shared_ptr<const layout> Ly;
+    std::shared_ptr<const dec_layout> Ly;
   };
   static std::mutex M;
   static std::vector<entry> Cache; // (the most recent last)
@@ -5781,9 +5887,10 @@ SharedLayout(const stream_header& Hd)
         return E.Ly;
       }
   }
-  std::shared_ptr<layout> Ly = std::make_shared<layout>();
-  if (!BuildLayout(Hd.Dims, Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels, Hd.Reserved6[1], Ly.get()))
+  std::shared_ptr<dec_layout> Ly = std::make_shared<dec_layout>();
+  if (!BuildLayout(Hd.Dims, Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels, Hd.Reserved6[1], &Ly->Ly))
     return nullptr;
+  BuildDecGeo(Ly->Ly, &Ly->DG);
   std::lock_guard<std::mutex> G(M);
   constexpr size_t MaxShapes = 2;
   if (Cache.size() >= MaxShapes)
@@ -5810,20 +5917,23 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
     *Err = "not a v7 stream";
     return false;
   }
-  const std::shared_ptr<const layout> Ly = SharedLayout(Hd);
+  prof Pf;
+  const std::shared_ptr<const dec_layout> Ly = SharedLayout(Hd);
   if (!Ly)
   {
     *Err = "BuildPlan failed";
     return false;
   }
+  Pf.Mark("layout");
+  Pf.Print("v7 dec pre");
   const int NT = std::max(1, NThreads);
-  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, *Ly, Out, NT, Err)
-                         : DecompressT<double>(In, Bytes, Hd, *Ly, Out, NT, Err);
+  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, Ly->Ly, Ly->DG, Out, NT, Err)
+                         : DecompressT<double>(In, Bytes, Hd, Ly->Ly, Ly->DG, Out, NT, Err);
 }
 
 /* a stream's header and layout */
 static bool
-OpenStream(const uint8_t* In, size_t Bytes, stream_header* Hd, std::shared_ptr<const layout>* Ly, std::string* Err)
+OpenStream(const uint8_t* In, size_t Bytes, stream_header* Hd, std::shared_ptr<const dec_layout>* Ly, std::string* Err)
 {
   if (Bytes < sizeof(stream_header))
   {
@@ -5849,9 +5959,9 @@ bool
 PartGrid(const uint8_t* In, size_t Bytes, const part& P, int From[3], int Dims[3], int Strd[3], std::string* Err)
 {
   stream_header Hd;
-  std::shared_ptr<const layout> Ly;
+  std::shared_ptr<const dec_layout> Ly;
   part_plan Pp;
-  if (!OpenStream(In, Bytes, &Hd, &Ly, Err) || !PlanPart(Ly->Plan.Desc, P, &Pp, Err))
+  if (!OpenStream(In, Bytes, &Hd, &Ly, Err) || !PlanPart(Ly->Ly.Plan.Desc, P, &Pp, Err))
     return false;
   for (int A = 0; A < 3; ++A)
   {
@@ -5866,14 +5976,14 @@ bool
 DecompressPart(const uint8_t* In, size_t Bytes, const part& P, void* Out, int NThreads, std::string* Err)
 {
   stream_header Hd;
-  std::shared_ptr<const layout> Ly;
+  std::shared_ptr<const dec_layout> Ly;
   part_plan Pp;
-  if (!OpenStream(In, Bytes, &Hd, &Ly, Err) || !PlanPart(Ly->Plan.Desc, P, &Pp, Err))
+  if (!OpenStream(In, Bytes, &Hd, &Ly, Err) || !PlanPart(Ly->Ly.Plan.Desc, P, &Pp, Err))
     return false;
   const int NT = std::max(1, NThreads);
   const part_plan* Q = Pp.Whole ? nullptr : &Pp; // (the whole volume: the whole decoder)
-  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, *Ly, Out, NT, Err, Q)
-                         : DecompressT<double>(In, Bytes, Hd, *Ly, Out, NT, Err, Q);
+  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, Ly->Ly, Ly->DG, Out, NT, Err, Q)
+                         : DecompressT<double>(In, Bytes, Hd, Ly->Ly, Ly->DG, Out, NT, Err, Q);
 }
 
 } // namespace idx2v7

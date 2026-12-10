@@ -62,6 +62,11 @@ double output 8.1.
         (level 0's Z writes double(v) + center to the output; streaming stores from 4 threads): 16 t x0.81, same bits
   - [ ] D3. separable Z in column order: the column copies (SCALE 2^-16: 18 of 79 ms)
   - [ ] D4. value writes (RFO): values placed into the array's lines once
+  - [x] D5. serial setup before the warp phase (layout, per-unit geometry, state bits): cached / moved into the warps
+  - [ ] D6. exps + model tables (+ the model's own parallel region) into one region / the warp phase's region
+  - [ ] D7. level 0's lifting (memory bound, Nyx 20 of ~52 ms at 16 t) overlapped with the compute-bound warps
+- [ ] C4. lifting kernels compute bound at 1 thread (5.5..7 GB/s vs 19 GB/s rmw): [x] vector tails; [-] Z sweep
+      fusions / ring / per-column (see log); [ ] per-column Z with a padded chunk copy + straight-line ends
 - [ ] E. Format changes that keep sizes (only if A-D are not enough)
 
 ## Log
@@ -135,9 +140,45 @@ double output 8.1.
   stages cannot be fused that way without cross-lane shifts.)
 - Streams byte-identical to master's (15 points, one/hencid.sh): sizes unchanged. The marie session now times
   idx2Bench-szx34 (86e7568).
+- Broader identity check (one/hid2.sh: any field of the shared data dir; one/hid2run.sh): szx34 vs master on 15
+  more fields (Nyx baryon / dark matter / velocity, Hurricane QCLOUD / P / U / CLOUD log10, SCALE PRES / QV / U,
+  Miranda density / pressure / viscosity, QMCPack 69 x 69 x 33120) x 1 / 4 / 16 threads: all identical.
+- 16-thread profiles (homer, szx34; one/hp16.sh): per-symbol / per-value cost at 16 t is 1.3..2x the 1-thread one on
+  Hurricane; perf stat: 4.06 vs 4.14 GHz, IPC 1.82 vs 2.12, CPU time x1.26, 8.2 of 16 CPUs used over the run.
+  [-] Column mode vs final Z sweep at 16 t again (now with streaming stores; knob build): x0.99..1.03 per round
+  (homer noise +-15%): kept. At 1 thread column mode stays slower (SCALE 670 vs 614 ms): its in-cache column Z costs
+  as much as the DRAM final sweep.
+- Lifting kernels at 1 thread are compute bound: inverse XY 5.4..6.9 GB/s and the separable Z 5.8 (DRAM) .. 7.3 GB/s
+  (in L2) vs a 19 GB/s one-core read-modify-write (idx2V7Tool `zsep nx ny nz passes [reps] [threads] [chunks]`, `lift
+  ... [phase mask]`: new micro-benchmarks).
+- [x] Vector tails (e98f7c9): the X lifting steps run on NO - 1 lanes (199 for a 400-wide row: a 7-lane scalar tail
+  per step, 35% of StepRowV's samples); one full vector overlapping the loop's end instead (after the loop: computed
+  before it, a row's first touch at its end broke the hardware prefetcher on rows from memory, x1.11; tail vectors
+  kept live across Step4V's loop spilled). Lift micro-benchmark x0.92..1.00, decode 1 t x0.995..0.999, identical.
+- [-] Separable Z sweep restructures (all identical values, none faster): the pipeline's even iterations fused with
+  the arrivals and finals (one pass instead of three: x0.98..1.00: the loop is store-port bound, 7 stores per 2 rows
+  either way); the last pass's rows in a 16-row ring in L1 (no change); per 8-lane column, all passes in L1 column
+  buffers with the pipeline in registers (x0.75: the pipeline ends' fixed costs per column); hybrid (ends per chunk,
+  steady state per column in registers reading the array directly: x0.5..1.0: L1 set conflicts of the plane-strided
+  rows, e.g. every row of a 160 x 160 plane in one set). A per-column design needs the chunk copied into a padded
+  buffer and straight-line end code; its two extra copies eat most of the gain.
+- [x] Serial setup at 16 threads (IDX2V7_PROF marks): BuildLayout 0.4 (Hurricane) .. 2.9 ms (Nyx 512^3) per call,
+  then exps / model / the warps' state bits (a cache miss per warp: 0.43 ms at 3214 warps) / per-shape existing
+  children / empty bricks through the 10 MB unit array: 1.0 (Hurricane) .. 5.6 ms (Nyx) of a 12 .. 56 ms decode.
+  Now: the layout and the decoder's per-unit geometry (existing-children tables, brick indices, level starts) kept
+  per shape (last 4) across calls; the segment offsets from the directory's state words (each warp checks its own);
+  left: exps + model (+ its parallel region) 0.25 .. 0.55 ms.
+- [x] Exponent segments and the model's tables decoded in one parallel region (was: exps serial, then the tables'
+  own region: one passive wake-up less).
+- Incident (2026-12-10 ~03:58 PST): a debug command `idx2V7Tool d s.bin <data>/100x500x500/Pf48.bin.f32` (`d` WRITES
+  its second argument) overwrote the shared Hurricane P field with a 2^-8 decode. Restored ~04:10 from the SDRBench
+  archive (get_sdrbench.sh's URL, `tar -xz --occurrence=1 100x500x500/Pf48.bin.f32`): PSNR restored vs damaged =
+  72.2813 dB, max error 66.70 = what the encoder reported for that stream; timestamp 2018-09-20 kept. Nothing but my
+  own decoder checks read it meanwhile (marie's cpu step times Hurricane TC; its rd step, which uses P, starts later).
 
 ## Summary (kept up to date)
-- Decoder only so far (no format change), every step with identical outputs at 1 / 16 threads. 1 thread vs master
-  (homer): x0.88 (Hurricane 2^-16) .. x0.93 (Nyx 2^-16); Miranda 16 threads x0.81 (output conversion fused).
-  Still behind SZx (estimated): 1 t Hurricane 2^-12 / 2^-16, Nyx 2^-16, SCALE 2^-16; 16 t most points but Miranda,
-  Nyx / SCALE 2^-8.
+- Decoder only so far (no format change), every step with identical outputs at 1 / 4 / 16 threads (20 points + 15
+  more fields). 1 thread vs master (homer): x0.82 (Hurricane 2^-16) .. x0.86 (Nyx 2^-16); Miranda 16 threads x0.81
+  (output conversion fused); 16-thread serial setup 1.0 .. 5.6 ms -> 0.3 .. 1.3 ms.
+  Still behind SZx (homer estimates, 1 t): Hurricane 2^-12 101 ms (97), 2^-16 124 (116), SCALE 2^-16 610 (594);
+  16 t: Hurricane points, Nyx / SCALE 2^-16 (marie session pending).
