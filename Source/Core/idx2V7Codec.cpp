@@ -3438,6 +3438,27 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 const uint16_t* __restrict const MoR = MortR;
                 /* (a unit's frames are consecutive in the list: the round's first and last lanes in one unit, all are) */
                 const uint8_t* const Lb1 = NLn > 0 && FrU[0] == FrU[NLn - 1] ? LbP + UiP[FrU[0]].LeafOff : nullptr;
+                if (Lb1 && NLn == NLanes && FrN[NLanes - 1] == FrN[0] + NLanes - 1 && !(FrN[0] & 31))
+                { /* 32 consecutive nodes from a multiple of 32: a 4 x 4 x 2 block of nodes (Morton bits x0 y0 z0 x1 y1), 8 x 8 x 4
+                  leaves. Per node row (y, z) of the block, its 4 nodes along x hold 4 pairs of bytes each (pair p: the leaves at
+                  y + (p & 1), z + (p >> 1)): a 4 x 4 transpose of the pairs gives the 4 leaf row segments of 8 bytes */
+                  uint8_t* const Bo = (uint8_t*)Lb1 + MoR[FrN[0]];
+                  for (int Zn = 0; Zn < 2; ++Zn)
+                    for (int Yn = 0; Yn < 4; ++Yn)
+                    {
+                      const int J = ((Yn & 1) << 1) | (Zn << 2) | ((Yn >> 1) << 4); // (the node at x 0; x 1: J + 1, 2: + 8, 3: + 9)
+                      const __m128i A = _mm_set_epi64x(int64_t(LB8[J + 1]), int64_t(LB8[J]));
+                      const __m128i B = _mm_set_epi64x(int64_t(LB8[J + 9]), int64_t(LB8[J + 8]));
+                      const __m128i T0 = _mm_unpacklo_epi16(A, _mm_srli_si128(A, 8)), T1 = _mm_unpacklo_epi16(B, _mm_srli_si128(B, 8));
+                      const __m128i U0 = _mm_unpacklo_epi32(T0, T1), U1 = _mm_unpackhi_epi32(T0, T1); // (pairs 0, 1 | 2, 3)
+                      uint8_t* Q = Bo + (2 * Yn) * 16 + (2 * Zn) * 256;
+                      _mm_storel_epi64((__m128i*)Q, U0);
+                      _mm_storel_epi64((__m128i*)(Q + 16), _mm_srli_si128(U0, 8));
+                      _mm_storel_epi64((__m128i*)(Q + 256), U1);
+                      _mm_storel_epi64((__m128i*)(Q + 272), _mm_srli_si128(U1, 8));
+                    }
+                }
+                else
                 for (int L = 0; L < NLn; ++L)
                 {
                   uint8_t* Lb = (Lb1 ? (uint8_t*)Lb1 : LbP + UiP[FrU[L]].LeafOff) + MoR[FrN[L]];
