@@ -407,32 +407,105 @@ Inter(const double* E, const double* O, int N, double* X)
     X[N - 1] = E[NO];
 }
 
+/* (inverse) Deint with the even / odd halves scaled (the same products as a scale pass after it) */
+inline void
+DeintScale(const float* X, int N, float* E, float* O, float SE, float SO)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  const __m256 Se = _mm256_set1_ps(SE), So = _mm256_set1_ps(SO);
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)), Se));
+    _mm256_storeu_ps(O + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)), So));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    E[K] = X[2 * K] * SE;
+    O[K] = X[2 * K + 1] * SO;
+  }
+  if (N & 1)
+    E[NO] = X[N - 1] * SE;
+}
+
+inline void
+DeintScale(const double* X, int N, double* E, double* O, double SE, double SO)
+{
+  Deint(X, N, E, O);
+  ScaleRowV(E, (N + 1) / 2, SE);
+  ScaleRowV(O, N / 2, SO);
+}
+
+/* (inverse) Inter with C added to every value (float rows: in float, as AddRowD) */
+inline void
+InterAdd(const float* E, const float* O, int N, float* X, float C)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  const __m256 Cv = _mm256_set1_ps(C);
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 Ev = _mm256_add_ps(_mm256_loadu_ps(E + K), Cv), Ov = _mm256_add_ps(_mm256_loadu_ps(O + K), Cv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    X[2 * K] = E[K] + C;
+    X[2 * K + 1] = O[K] + C;
+  }
+  if (N & 1)
+    X[N - 1] = E[NO] + C;
+}
+
+inline void
+InterAdd(const double* E, const double* O, int N, double* X, double C)
+{
+  Inter(E, O, N, X);
+  for (int I = 0; I < N; ++I)
+    X[I] += C;
+}
+
+/* the X lifting of a row; inverse: AddC (when not 0) added to the final values (float rows: in float, as AddRowD) */
 template <typename Real> void
-LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O)
+LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O, double AddC = 0)
 {
   if (N < 2)
+  {
+    if (!Forward && AddC != 0)
+      for (int I = 0; I < N; ++I)
+        X[I] += Real(AddC);
     return;
+  }
   const int NE = (N + 1) / 2, NO = N / 2;
-  Deint(X, N, E, O);
   if (Forward)
   {
+    Deint(X, N, E, O);
     StepEOV(E, O, N, 1, Alpha97);
     StepEOV(E, O, N, 0, Beta97);
     StepEOV(E, O, N, 1, Gamma97);
     StepEOV(E, O, N, 0, Delta97);
     ScaleRowV(E, NE, Real(1.0 / K97));
     ScaleRowV(O, NO, Real(K97));
+    Inter(E, O, N, X);
+    return;
   }
+  DeintScale(X, N, E, O, Real(K97), Real(1.0 / K97));
+  StepEOV(E, O, N, 0, -Delta97);
+  StepEOV(E, O, N, 1, -Gamma97);
+  StepEOV(E, O, N, 0, -Beta97);
+  StepEOV(E, O, N, 1, -Alpha97);
+  if (AddC != 0)
+    InterAdd(E, O, N, X, Real(AddC));
   else
-  {
-    ScaleRowV(E, NE, Real(K97));
-    ScaleRowV(O, NO, Real(1.0 / K97));
-    StepEOV(E, O, N, 0, -Delta97);
-    StepEOV(E, O, N, 1, -Gamma97);
-    StepEOV(E, O, N, 0, -Beta97);
-    StepEOV(E, O, N, 1, -Alpha97);
-  }
-  Inter(E, O, N, X);
+    Inter(E, O, N, X);
 }
 
 /* X[i] += C; float rows: in float (at most 1 ulp more error than in double) */
@@ -599,10 +672,7 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
     auto Final = [&](int R) {
       if (Forward)
         return;
-      Real* Row = P + int64_t(R) * RowStride;
-      LiftRowX(false, Row, NX, E, O);
-      if (AddC != 0)
-        AddRowD(Row, NX, AddC);
+      LiftRowX(false, P + int64_t(R) * RowStride, NX, E, O, AddC); // (AddC in the interleave)
     };
     Pipe(Forward, P, NY, RowStride, NX, Arrive, Final);
   }
