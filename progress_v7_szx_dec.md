@@ -49,7 +49,11 @@ double output 8.1.
   - [ ] A2. Vals8: fewer instructions per 8 values (prefix sum, two-window extraction, magnitude, sign)
   - [ ] A3. leaf byte scatter / PutEven / row placement costs
 - [ ] B. Symbols (leaf steps 5.3 cycles / symbol, inner 9.2)
-  - [ ] B1. slow-path vectors (5% of vectors, ~74 cycles each: ~3% of the decode)
+  - [x] B1. slow-path vectors (5% of vectors, ~74 cycles each: ~3% of the decode; Hurricane 2^-16: 10 %, 0.31 M of
+        3.0 M per decode): [-] x63 4-slot buckets (BS 2: 4.7 MB of tables instead of 2.5): slow vectors halved
+        (0.31 -> 0.14 M) but inner steps slower (table misses), table fill +0.6 ms: 1 t x1.003..1.019, 16 t
+        x1.009..1.027. [x] x64 the corrected lanes blended in registers (no scalar stores reloaded as vectors):
+        1 t x0.996..1.000, 16 t x0.982..1.005, same bits: kept. The slow path is not where the time goes.
   - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
   - [ ] B3. the per-step context bookkeeping (effects): table-driven
 - [ ] C. Lifting (30-35% at 1 thread)
