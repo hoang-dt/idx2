@@ -170,6 +170,45 @@ double output 8.1.
   left: exps + model (+ its parallel region) 0.25 .. 0.55 ms.
 - [x] Exponent segments and the model's tables decoded in one parallel region (was: exps serial, then the tables'
   own region: one passive wake-up less).
+  616d4c5 (setup changes): identical outputs (8 points + 15 fields x 1 / 4 / 16 threads), streams identical to
+  master (12 points); 16 threads vs szx34 (homer, 9 alternated rounds, per-round medians): Hurricane 2^-8 / -12 /
+  -16 x0.90 / 0.91 / 0.88, Nyx 2^-8 / -12 / -16 x0.90 / 0.91 / 0.95, SCALE 2^-12 / -16 x0.94 / 0.97, Miranda 2^-8
+  x0.95. The marie session (fig8hold.sh, restarted 04:14) times idx2Bench-szx48 = 616d4c5 instead of szx34.
+- Output alignment: idx2Bench's output is a std::vector (malloc: 16 bytes past a 64-byte line); level 0 is lifted in
+  place there, so every other 32-byte access splits a line and every brick row's streaming stores are two partial
+  lines. `dr` with IDX2V7_TOOL_OUTOFS=16 (malloc's) vs 0 (aligned), x48 (one/t48al.sh), aligned / malloc'd:
+  1 t Nyx 2^-16 x0.975, SCALE 2^-16 x0.965 (587 ms: under SZx's 594), Hurricane x1.00; 16 t Nyx x0.99..1.01,
+  SCALE x0.91..0.96, Hurricane x1.08..1.13 (slower aligned: unexplained). [ ] An aligned (2 MB page, pooled)
+  scratch for level 0 with the last pass writing the output would get SCALE's gain (and fewer TLB misses: the
+  output buffer has 4 KB pages) at +1 output size of memory; Hurricane's 16 t loss to understand first.
+- [~] x50: level 0 in a pooled scratch (64-byte aligned, 2 MB pages) when the output is not 64-byte aligned and
+  level 0's rows are whole lines (NX * 4 % 64 == 0: SCALE, Nyx, Miranda; not Hurricane's 2000-byte rows), the last
+  pass writing the output (Lift97XY / Lift97Z / Lift97ZSep take an output array: LiftRowX's interleave, the Z
+  finals). +1 output size of pooled memory. Identical outputs (9 timed points + 15 fields, 1 / 4 / 16 threads).
+  But slower vs x47 (homer, alternated): 1 t SCALE 2^-16 / 2^-12 x1.013 / 1.025, Nyx 2^-16 / 2^-12 x1.036 / 1.065;
+  16 t SCALE x1.10..1.21, Nyx x1.15..1.22 (the out-of-place last pass reads each output line for ownership: a third
+  memory stream; the aligned-output gain was measured in place). x52 = x50 + streaming stores for those writes:
+  1 t SCALE 2^-16 x1.005, Nyx 2^-16 x1.15 (streaming at 1 thread: slow, as for Miranda's double output); 16 t
+  x1.00..1.12. [-] Both reverted.
+- Where the aligned-output gain comes from (one/alperf.sh: perf of 1-thread decodes, malloc offset 16 vs aligned,
+  cycles per symbol): SCALE 2^-16 16.30 -> 15.86 G: the warps' lambda (value placement) -0.26 G, Step4V -0.13 G,
+  LiftRowX + Inter -0.10 G; Nyx 2^-16 13.69 -> 13.38 G: value placement -0.37 G. So mostly the placed values'
+  streaming stores: a 64-byte brick row 16 bytes past a line is two partial lines (partial write-combining flushes:
+  read-modify-write in memory, ECC). [ ] In place: carry each row's last (offset) bytes to the x-adjacent brick written
+  next (consecutive bricks of a warp), so the shared line goes out whole: 2 partial lines per row per run of bricks
+  instead of per brick. [-] x54 (the pair path, level 0, a per-thread table of carried 16-byte pieces keyed by row
+  and plane, checked by line address, flushed at the end of the thread's warps / of a chunk task): identical outputs,
+  but SCALE 2^-16 1 t x1.065: the per-row table work (~25 cycles per 128-byte row) costs more than the partial lines
+  (~9 ms of 606 per decode by the perf comparison). Reverted (scratchpad idx2V7Codec.x54.cpp).
+- [-] NormCodes' 64-bit divisions as 32-bit ones (exact: numerators < 2^32): the exps + model tables phase at 1 t
+  unchanged (Hurricane 0.85 ms, SCALE 1.2, Nyx 1.1): its cost is writing ~2.5 MB of decode tables. Reverted.
+- [-] x51: the row kernels force-inlined (always_inline): lift micro-benchmark XY x0.965..0.989 but Z x1.013..1.029;
+  decode 1 t x0.992..1.003. [-] x53: only the X lifting's functions (StepEOV, deinterleave / interleave, LiftRowX and
+  an always-inline copy of StepRowV for StepEOV): micro-benchmark XY x0.96..0.995, Z x0.99; decode 1 t x0.996..1.005
+  (Hurricane 2^-12 98.1 ms): not kept.
+- [-] Per-column separable Z, second try (x49: padded chunk copy, straight-line ends, the last pass into the copy):
+  identical values; zsep in cache +10%, from DRAM -6% (the copy-in / copy-out phases expose the memory latency the
+  pipeline's interleaved arrivals hid). Reverted (scratchpad idx2V7Lift.x49.cpp).
 - Incident (2026-12-10 ~03:58 PST): a debug command `idx2V7Tool d s.bin <data>/100x500x500/Pf48.bin.f32` (`d` WRITES
   its second argument) overwrote the shared Hurricane P field with a 2^-8 decode. Restored ~04:10 from the SDRBench
   archive (get_sdrbench.sh's URL, `tar -xz --occurrence=1 100x500x500/Pf48.bin.f32`): PSNR restored vs damaged =
@@ -177,8 +216,17 @@ double output 8.1.
   own decoder checks read it meanwhile (marie's cpu step times Hurricane TC; its rd step, which uses P, starts later).
 
 ## Summary (kept up to date)
-- Decoder only so far (no format change), every step with identical outputs at 1 / 4 / 16 threads (20 points + 15
-  more fields). 1 thread vs master (homer): x0.82 (Hurricane 2^-16) .. x0.86 (Nyx 2^-16); Miranda 16 threads x0.81
-  (output conversion fused); 16-thread serial setup 1.0 .. 5.6 ms -> 0.3 .. 1.3 ms.
-  Still behind SZx (homer estimates, 1 t): Hurricane 2^-12 101 ms (97), 2^-16 124 (116), SCALE 2^-16 610 (594);
-  16 t: Hurricane points, Nyx / SCALE 2^-16 (marie session pending).
+- Decoder only (no format change: streams byte-identical to master's), every step with identical decoded outputs at
+  1 / 4 / 16 threads (9 timed points + 15 more fields). Branch v7-szx-dec, latest 616d4c5.
+- 1 thread vs master (homer): x0.81 (Hurricane 2^-16, 151.5 -> 122.9 ms) .. x0.83 (Nyx 2^-16, 605 -> 502 ms); SCALE
+  2^-16 704 -> 607 ms. 16 threads: Miranda x0.81 (output conversion fused), the 616d4c5 setup work x0.88..0.97 on
+  top (serial setup 1.0 .. 5.6 ms -> 0.3 .. 1.3 ms).
+- Against SZx (marie targets; homer idx2 times, 1 t ~ marie, 16 t ~10% slower on homer): 1 t still behind at
+  Hurricane 2^-12 98-101 ms (97), 2^-16 123 (116), SCALE 2^-16 607 (594); won elsewhere. 16 t (homer): Hurricane 9.5
+  / 12.0 / 12.7 ms (8.2 / 8.7 / 10.2), Nyx 2^-12 38.2 (38.2), 2^-16 49 (40.1), SCALE 2^-12 41.5 (44.9), 2^-16 56
+  (45.8), Miranda 14.6 (16.1), Nyx / SCALE 2^-8 won. The marie session (idx2Bench-szx48 = 616d4c5, master, SZx in
+  one session, results/szx/vs1.jsonl) gives the real standing.
+- Tried without gain: Z sweep fusions / ring / per-column (store-port and latency bound), column mode at 1 t, level 0
+  in an aligned scratch with the last pass out of place (x50: 1 t x1.01..1.07 slower: the output's reads for
+  ownership), alignment-sensitive (aligned output buffers: SCALE / Nyx 1 t x0.965 / 0.975, not reachable in place
+  from a malloc'd buffer).
