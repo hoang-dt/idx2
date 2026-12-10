@@ -115,7 +115,18 @@ double output 8.1.
 - Hurricane 2^-16 1 t by region (szx15, perf): lifting 27.6%, lean leaf step 19.2%, Vals8 16.2%, values other 8.7%,
   non-lean steps 6.5%, leaf scatter + inner compaction 6.4%.
 - marie session (one/fig8hold.sh): fig8's driver stopped after its cpu step, results/szx/vs1.jsonl (SZx, master
-  idx2Bench-cpu, branch idx2Bench-szx19; 2 rounds), then fig8's rd and figures (one/fig8b.sh).
+  idx2Bench-cpu, branch idx2Bench-szx26 = d615e89; 2 rounds), then fig8's rd and figures (one/fig8b.sh).
+- [x] Streaming stores for the placed values (the earlier "no gain" tries used 32-byte streaming stores only: level
+  0's array is the caller's output, 16-byte aligned from malloc, so it never streamed): 16-byte streaming stores on
+  16-byte aligned rows. 1 t x0.915..0.986 (Nyx 2^-16 559 -> 528 ms: under SZx's 542), 16 t x0.85..0.96. [x] The
+  column mode's copy streamed too: 16 t x0.89..0.94 (Hurricane 2^-12 / 2^-16, SCALE 2^-16).
+- [x] Slow symbol lookups (8-slot buckets of several symbols: 10% of Hurricane's vectors) without branches (the next 3
+  cumulative entries counted; 2 more sentinels): Hurricane / SCALE 1 t x0.987..0.992.
+- [-] Zeroing only the carried part of the tails buffer: neutral. [-] Y pipe stages in 512-lane blocks for long rows
+  (SCALE's 4.8 KB rows overflow L1 by a little): +0.6..1.3%. [-] Scalar table loads through the stack instead of
+  vpgatherdd: +2.5%. [-] Column mode at 1 thread (now with streaming copies): +5..6%.
+  1 thread now (homer, ms vs the SZx targets): Nyx 2^-16 522 (542, won), Hurricane 2^-12 100.4 (97), 2^-16 126.7
+  (116), SCALE 2^-16 625 (594).
 
 ## Summary (kept up to date)
 - Decoder only so far (no format change), every step with identical outputs at 1 / 16 threads. 1 thread vs master
