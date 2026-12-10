@@ -124,3 +124,9 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - Detached runs (one/bg.sh, nohup bash -c) on marie get PATH with /home/scratch.duongh_ent/miniforge3/bin first: its
   python3 has no matplotlib (bench/figures/make_figures.py fails); a direct ssh shell gets /usr/bin/python3 (matplotlib
   3.6.3). Run figure steps from a direct ssh shell or call /usr/bin/python3 explicitly.
+- Code-layout / inlining sensitivity (~1-1.5 % at 1 thread): new code in idx2V7Lift.cpp changed gcc's inlining of
+  the existing kernels (Pipe out of line from Lift97XY, Lift97ZSep / Lift97Z split) and slowed Hurricane / SCALE on
+  paths it did not touch. Check two builds with one/nmdiff.sh <tool A> <tool B> (idx2v7 symbols whose size differs);
+  put new lifting code in idx2V7LiftSeg.inl (its own translation unit: idx2V7LiftSeg.cpp includes idx2V7Lift.cpp
+  under IDX2V7_LIFT_SEG_TU; extern template for the kernels it calls). The v7 sources build with
+  -falign-functions=64. A change that only removes work can still read +-1.5 % on one point (Miranda 2^-8): repeat.

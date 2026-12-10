@@ -45,6 +45,14 @@ template <typename Real>
 void Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC,
              double* OutD = nullptr, double OutC = 0, bool OutStream = false, bool PreScaled = false);
 
+/* the inverse lifting of a level with Z (LD: its dims) on one thread: XY (Lift97XY with the low pass LL, ZScale) then Z
+(Lift97Z, PreScaled, AddC / OutD as there) in one sweep over z: 2 planes XY lifted at a time (the first time 16),
+then the Z pipelines advanced through the planes ready (in cache). The same values as the two passes; with threads
+the two passes are faster (a slab's planes XY lifted on one CCX, read by Z tasks on all). Nyx 2^-8 .. 2^-16 x0.96 ..
+0.98, Miranda x0.91 .. 0.93 (1 thread, homer) */
+template <typename Real>
+void Lift97XYZInv1(Real* A, const int* LD, const low_pass<Real>* LL, double AddC, double* OutD, double OutC);
+
 /* Separable multi-level lifting along Z (idx2BrickCoder's SeparableLiftSweep along Z: after pass k the low band first,
 pass k + 1 on it) of the lanes [L0, L1) of each plane, in chunks of lanes kept in a buffer across the passes (one
 read and one write of the array). Forward: the input read from Src (same layout, float32 / float64 per SrcF64)

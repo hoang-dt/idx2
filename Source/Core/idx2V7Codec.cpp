@@ -1973,6 +1973,11 @@ LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Sr
   /* lanes per Z task (4096: smaller tasks were slower, e.g. 256^3 at 16 threads 2.3 ms with 512 vs 1.3) */
   const int64_t Ch = 4096;
   const int64_t NCh = (PS + Ch - 1) / Ch;
+  if (!Forward && HasZ && NT == 1 && LD[2] >= 32)
+  { // (inverse, one thread: XY then Z in one sweep over z, the same values)
+    Lift97XYZInv1<Real>(A, LD, LL, AddC, OutD, OutC);
+    return;
+  }
   if (!Forward && HasZ)
   { // (inverse: XY first, then Z with the center)
     const uint64_t T0 = CyNow();

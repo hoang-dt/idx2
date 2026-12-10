@@ -1000,12 +1000,14 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
 #endif
 }
 
+#if !defined(IDX2V7_LIFT_SEG_TU)
 int
 SepChunk(int NZ, int RealBytes)
 {
   /* the chunk's two buffers (NZ rows each) in about half of L2 */
   return std::max(64, std::min(1024, int(int64_t(128 << 10) / (int64_t(std::max(NZ, 1)) * RealBytes) / 32 * 32)));
 }
+#endif
 
 /* chunks sized to L2, each pass a lag-1 pipeline over its working buffer, the scale fused into the arrival (inverse) /
 the final write (forward), the center add into the final write */
@@ -1134,6 +1136,7 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
   }
 }
 
+#if !defined(IDX2V7_LIFT_SEG_TU)
 template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
                               const low_pass<float>*, bool);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
@@ -1142,5 +1145,9 @@ template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, doubl
 template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double, double*, double, bool, bool);
 template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
+#endif
+#if defined(IDX2V7_LIFT_SEG_TU)
+#include "idx2V7LiftSeg.inl"
+#endif
 
 } // namespace idx2v7

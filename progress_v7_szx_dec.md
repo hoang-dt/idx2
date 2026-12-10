@@ -78,6 +78,38 @@ double output 8.1.
     Zen 2 (as for x52 / Miranda's double output). Reverted.
   - [-] x70: the lean16 steps' lane states in registers through a round (no store / reload per child step):
     identical, 1 t x1.003..1.006 (leaf steps 108.8 -> 111.3 Mc at Hurricane 2^-16: register spills), 16 t noise.
+- marie session vs2 (one/vs2now.sh, 08:34-08:45, load 7-12; every program bound: vs.sh BIND=close; results/szx/vs2.jsonl):
+  v7t = 4465ba9 (idx2Bench-szx68) vs SZx at idx2's PSNR: 1 t wins 10 / 11 (median x1.35; Hurricane 2^-16 x0.96 behind,
+  Hurricane 2^-12 x1.02, SCALE 2^-16 x1.01), 16 t wins 10 / 11 (median x1.30; Nyx 2^-16 x0.90 behind: SZx bound 12.8
+  GB/s; SCALE 2^-16 x1.04). v7s = 616d4c5: 1 t 9 / 11, 16 t 9 / 11 (Nyx 2^-16 x0.86). SZx gains much from binding at 16 t.
+- [-] x71: Lift97ZSep's prefetch distance (rows ahead) 0 / 1 / 3 / 4 / 6 vs 2: 0 x1.025..1.038, the others x0.999..1.007:
+  2 kept.
+- Nyx 2^-16 16 t (homer, x66): 44.0 ms = warps 26.1 (balanced: 75 Mc per thread, the 1-thread total) + level 0's lifting
+  17.6 (XY 8.7 + Z 8.9: each a read + write of the 537 MB array at ~120 GB/s): memory bound, two passes.
+  [~] x72 (D1): level 0's inverse XY + Z in one sweep over z (IDX2V7_ZSLAB=S knob): slabs of S planes XY-lifted, then each
+  Z task's pipelines advanced through the ready planes (Pipe's inverse in resumable segments: PipeInvSeg / Lift97ZPart,
+  the same operations per lane), so the Z pass reads the slab from cache. Identical outputs at slabs 1 / 16 / 32 (1 / 4 / 16 threads).
+  16 t: SLOWER at every slab size (Nyx 2^-16: S 4 x2.27, 16 x1.26, 32 x1.19, 64 x1.14; Nyx 2^-8 up to x3.1): a slab's
+  planes are XY-lifted on one CCX and read by Z tasks on all of them (remote-L3 latency ~ DRAM), two barriers per
+  slab, per-slab imbalance. 1 t: faster: slab 2 Nyx 2^-16 / 2^-12 / 2^-8 x0.993 / 0.979 / 0.976, Miranda 2^-8 / 2^-12
+  x0.890 / 0.911 (slab 3-4 best for Nyx x0.96-0.99, 1-2 for Miranda): to keep at 1 thread, slab 2.
+  [-] x74 / x75 (D7): level 0's XY planes as work items of the warp phase (level-0 warps handed out by z slab of
+  bricks; a plane once its slab's warps and level 1 are done): identical outputs, every plane lifted during the
+  warps, but 16 t Nyx 2^-16 x1.13, 2^-8 x4.6, Miranda x2.8: the warp phase's busy time grows by the XY work (all 16
+  threads busy: memory-bound items take thread time, nothing is hidden) plus an end tail; the slab order alone
+  (IDX2V7_XYOV=2) costs nothing. Overlap only pays with idle threads / SMT siblings (not in the 16-CPU benchmark mask).
+  [-] x76: Lift97Z's lanes per pipeline (512 -> 1024 / 2048 / 4096) and software prefetch of rows ahead (2 / 4): Nyx 16 t
+  x0.992..1.014, 1 t x0.997..1.006: bandwidth bound as it is. Not kept.
+  [x] x77 / x78 / x80 / x82: the 1-thread fused sweep as constant code (slabs of 2 planes). x77 (in the codec) and x78
+  (in idx2V7Lift.cpp) cost Hurricane / SCALE 1 t x1.008..1.015 on paths they do not touch: the new code changed gcc's
+  inlining in idx2V7Lift.cpp (Pipe no longer inlined into Lift97XY, parts of Lift97ZSep / Lift97Z out of line:
+  one/nmdiff.sh lists symbols whose size differs between two builds); 64-byte function alignment alone (x79) is
+  neutral (x0.997..1.005) and did not fix it (x80); forcing Pipe inline moved other decisions. x82: the new code in a
+  translation unit of its own (idx2V7LiftSeg.cpp includes idx2V7Lift.cpp under IDX2V7_LIFT_SEG_TU, new code in
+  idx2V7LiftSeg.inl, extern template for Lift97XY): idx2V7Lift.cpp's symbols identical to x79. x82 vs x79: identical
+  outputs (10 points x 1 / 4 / 16 threads + 2 Hurricane fields); 1 t Nyx 2^-8 / 12 / 16 x0.957 / 0.965 / 0.990, Miranda
+  2^-8 / 12 x0.888 / 0.896, Hurricane / SCALE x1.001..1.005 (noise); 16 t x0.997..1.007. Kept (with -falign-functions=64
+  for the v7 sources).
   - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
   - [ ] B3. the per-step context bookkeeping (effects): table-driven
 - [ ] C. Lifting (30-35% at 1 thread)
@@ -85,7 +117,8 @@ double output 8.1.
   - [ ] C2. X lifting of a row: fewer passes over E / O (deinterleave, 4 steps, interleave)
   - [ ] C3. separable Z sweep at 1 thread (Hurricane / SCALE 10-15%)
 - [ ] D. 16 threads: memory passes
-  - [ ] D1. fused XY + Z of level 0 for 3D plans (one pass over the 537 MB instead of two)
+  - [x] D1. fused XY + Z of level 0 for 3D plans (one pass over the 537 MB instead of two): at 1 thread only (x82); with
+        threads slower (x72); [-] D7 overlap with the warps (x74)
   - [x] D2. Miranda (float64 data, float transform): the float -> double output conversion fused into the last pass
         (level 0's Z writes double(v) + center to the output; streaming stores from 4 threads): 16 t x0.81, same bits
   - [ ] D3. separable Z in column order: the column copies (SCALE 2^-16: 18 of 79 ms)
