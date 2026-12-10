@@ -3998,11 +3998,23 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               const uint64_t CyZ1 = CyP();
               CyColZ += CyZ1 - CyZ0;
               /* (the rows of plane Z + ColPf prefetched for writing while plane Z is copied: their reads for ownership
-              overlap) */
+              overlap; with streaming stores (VStream) no reads for ownership: no prefetch) */
               constexpr int ColPf = 2;
+              /* 8 values to the level array: streaming stores (Al 2: 32-byte aligned, 1: 16-byte) or plain ones */
+              auto St8 = [](float* Q, __m256 V, int Al) {
+                if (Al == 2)
+                  _mm256_stream_ps(Q, V);
+                else if (Al == 1)
+                {
+                  _mm_stream_ps(Q, _mm256_castps256_ps128(V));
+                  _mm_stream_ps(Q + 4, _mm256_extractf128_ps(V, 1));
+                }
+                else
+                  _mm256_storeu_ps(Q, V);
+              };
               for (int Z = 0; Z < LD[2]; ++Z)
               {
-                if (Z + ColPf < LD[2])
+                if (!VStream && Z + ColPf < LD[2])
                   for (int Y = 0; Y < V0y; ++Y)
                   {
                     const char* Pq = (const char*)((float*)LA + int64_t(Z + ColPf) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0]);
@@ -4014,6 +4026,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 for (int Y = 0; Y < V0y; ++Y)
                 {
                   float* Dr = (float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0];
+                  const int Al = !VStream ? 0 : !(uintptr_t(Dr) & 31) ? 2 : !(uintptr_t(Dr) & 15) ? 1 : 0;
                   if (Split)
                   { // (split column: an even row interleaved from its LL block and odd-x values, an odd row as is)
                     const float* Pl = CB + Z * CPl;
@@ -4021,7 +4034,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     {
                       const float* Sr = Pl + 48 * (Y >> 1) + 16;
                       for (int I = 0; I < 32; I += 8)
-                        _mm256_storeu_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                        St8(Dr + I, _mm256_loadu_ps(Sr + I), Al);
                     }
                     else
                     {
@@ -4030,8 +4043,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       {
                         const __m256 E0 = _mm256_loadu_ps(Ev + I), O0 = _mm256_loadu_ps(Od + I);
                         const __m256 Lo = _mm256_unpacklo_ps(E0, O0), Hi = _mm256_unpackhi_ps(E0, O0);
-                        _mm256_storeu_ps(Dr + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
-                        _mm256_storeu_ps(Dr + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+                        St8(Dr + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20), Al);
+                        St8(Dr + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31), Al);
                       }
                     }
                     continue;
@@ -4040,7 +4053,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   if (V0x == 32)
                   {
                     for (int I = 0; I < 32; I += 8)
-                      _mm256_storeu_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                      St8(Dr + I, _mm256_loadu_ps(Sr + I), Al);
                   }
                   else
                     memcpy(Dr, Sr, size_t(V0x) * 4);
