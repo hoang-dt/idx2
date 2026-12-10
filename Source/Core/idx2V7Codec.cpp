@@ -4561,6 +4561,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       (the scratch buffers are the running thread's; the leaf bytes and the tails the warp's, read only) */
       const uint8_t* Tp = Tails.data();
       const leaf_tab& Lt = LeafTab();
+      /* the values go to the level array by streaming stores (written once, read again only by the lifting after all
+      the warps: no read for ownership, no cache pollution): 1 thread x0.92..0.99, the caller's output buffer on 16-byte
+      alignment too (16-byte streaming stores). A part: plain stores (its windows are read by FinishPart right after) */
+      const bool VStream = !Pp;
       auto Values = [&](const int UA, const int UB, const uint64_t Pr0) {
         std::vector<float>& BrickBuf = Dw.BrickBuf; // (the running thread's)
         std::vector<float>& ColBuf = Dw.ColBuf;
@@ -4641,8 +4645,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
             const int By0 = KLo ? std::max(0, KLo[1] - Gb.O[1]) : 0, By1 = KLo ? std::min(V0y - 1, KHi[1] - Gb.O[1]) : V0y - 1;
             const int Bz0 = KLo ? std::max(0, KLo[2] - Gb.O[2]) : 0, Bz1 = KLo ? std::min(V0z - 1, KHi[2] - Gb.O[2]) : V0z - 1;
             const int Bx0 = KLo ? std::max(0, AX0 - Gb.O[0]) : 0, Bx1 = KLo ? std::min(V0x, AX1 + 1 - Gb.O[0]) : V0x; // ([Bx0, Bx1))
-            if (NT >= 4 && !Cols)
-            { // (the brick's rows of the level array, for writing: their lines arrive while its values are computed)
+            if (NT >= 4 && !Cols && !VStream)
+            { // (without streaming stores: the brick's rows of the level array prefetched for writing)
               for (int Z = Bz0; Z <= Bz1; ++Z)
                 for (int Y = By0; Y <= By1; ++Y)
                 {
@@ -4797,6 +4801,33 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                         }
                         float* Dst = !Clip && Split ? CB + (int64_t(Gb.O[2]) + Zb) * CPl + 48 * (Yb >> 1) + 16
                                                     : DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
+                        if constexpr (!Clip)
+                          if (VStream && !Cols && !(uintptr_t(Dst) & 15))
+                          { // (to the level array: streaming stores, 16-byte ones on a 16-byte aligned row)
+                            const __m256 L0 = _mm256_unpacklo_ps(A0, B0), Q0 = _mm256_unpackhi_ps(A0, B0);
+                            const __m256 L1 = _mm256_unpacklo_ps(A1, B1), Q1 = _mm256_unpackhi_ps(A1, B1);
+                            const __m256 S0 = _mm256_permute2f128_ps(L0, Q0, 0x20), S1 = _mm256_permute2f128_ps(L0, Q0, 0x31),
+                                         S2 = _mm256_permute2f128_ps(L1, Q1, 0x20), S3 = _mm256_permute2f128_ps(L1, Q1, 0x31);
+                            if (!(uintptr_t(Dst) & 31))
+                            {
+                              _mm256_stream_ps(Dst, S0);
+                              _mm256_stream_ps(Dst + 8, S1);
+                              _mm256_stream_ps(Dst + 16, S2);
+                              _mm256_stream_ps(Dst + 24, S3);
+                            }
+                            else
+                            {
+                              _mm_stream_ps(Dst, _mm256_castps256_ps128(S0));
+                              _mm_stream_ps(Dst + 4, _mm256_extractf128_ps(S0, 1));
+                              _mm_stream_ps(Dst + 8, _mm256_castps256_ps128(S1));
+                              _mm_stream_ps(Dst + 12, _mm256_extractf128_ps(S1, 1));
+                              _mm_stream_ps(Dst + 16, _mm256_castps256_ps128(S2));
+                              _mm_stream_ps(Dst + 20, _mm256_extractf128_ps(S2, 1));
+                              _mm_stream_ps(Dst + 24, _mm256_castps256_ps128(S3));
+                              _mm_stream_ps(Dst + 28, _mm256_extractf128_ps(S3, 1));
+                            }
+                            continue;
+                          }
                         if (H0)
                         {
                           const __m256 L0 = _mm256_unpacklo_ps(A0, B0), Q0 = _mm256_unpackhi_ps(A0, B0);
@@ -5241,6 +5272,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         }
         if (Pr > uint64_t(TB) * 8)
           Bad = 1;
+#if defined(__AVX2__)
+        if (VStream)
+          _mm_sfence();
+#endif
         if (ProfOn)
         {
           ANRowVecAll += NRowVec;
