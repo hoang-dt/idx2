@@ -47,6 +47,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2266,6 +2267,7 @@ struct uinfo
   const unit_geo* G;
   const tree_desc* T;
   const uint16_t* LeafR;
+  const uint8_t* Ex; // (a partial unit: its existing children per node, at T->NodeBase[depth] + node; null if full)
   uint32_t LeafOff;
 };
 
@@ -2494,6 +2496,32 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   for (int Lev = 0; Lev < NLv; ++Lev)
     for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1]; ++W)
       WLev[size_t(W)] = Lev;
+  /* the existing children of the nodes of partial units, per shape (tree, valid extent): a byte per node, at
+  NodeBase[depth] + node (the warps look them up instead of testing the children's positions per frame) */
+  std::vector<const uint8_t*> UEx(static_cast<size_t>(NU), nullptr);
+  std::vector<std::vector<uint8_t>> ExTabs;
+  {
+    std::map<std::array<int, 4>, int> Shapes;
+    for (int U = 0; U < NU; ++U)
+    {
+      const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
+      const tree_desc& T = Ly.Plan.Trees[size_t(G.Tree)];
+      if (G.Full || !Exps[size_t(U)] || T.Height < 1)
+        continue;
+      const std::array<int, 4> K = { G.Tree, G.SbV[0], G.SbV[1], G.SbV[2] };
+      auto It = Shapes.find(K);
+      if (It == Shapes.end())
+      {
+        std::vector<uint8_t> Tab(size_t(T.NodeBase[T.Height]), 0);
+        for (int Dd = 0; Dd < T.Height; ++Dd)
+          for (int J = 0; J < T.NodeBase[Dd + 1] - T.NodeBase[Dd]; ++J)
+            Tab[size_t(T.NodeBase[Dd] + J)] = uint8_t(ExistMask(Ly, G, T, Dd, J));
+        It = Shapes.emplace(K, int(ExTabs.size())).first;
+        ExTabs.push_back(std::move(Tab));
+      }
+      UEx[size_t(U)] = ExTabs[size_t(It->second)].data();
+    }
+  }
   /* empty bricks of brick-path levels lifted by Lift97XY first (no separable Z before it): not written by the warps,
   zero-filled by the XY lifting as their rows enter */
   std::vector<std::vector<uint8_t>> EmptyM(static_cast<size_t>(NLv));
@@ -2730,6 +2758,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         I.G = &Ly.U[size_t(Ly.Ord[size_t(U0 + U)])];
         I.T = &Ly.Plan.Trees[size_t(I.G->Tree)];
         I.LeafR = Ly.LeafR[size_t(I.G->Tree)].data();
+        I.Ex = UEx[size_t(U0 + U)];
         I.LeafOff = LeafN;
         if (Exps[size_t(U0 + U)] && I.T->Height >= 1)
         {
@@ -2843,7 +2872,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 CbV[L] = uint32_t(CtxOf(Hc, PsClass(FrP[L]), 0));
                 PsV[L] = uint32_t(FrP[L]);
                 const uinfo& I = Ui[size_t(FrU[L])];
-                ExV[L] = AllFull || I.G->Full ? FullEx : ExistMask(Ly, *I.G, T, Dp, FrN[L]);
+                ExV[L] = AllFull || !I.Ex ? FullEx : uint32_t(I.Ex[T.NodeBase[Dp] + FrN[L]]);
               }
               else
               {
@@ -3318,7 +3347,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const tree_desc& T = *I.T;
             const int N = T.NChildren[Dp];
             Nc[L] = N;
-            Ex[L] = I.G->Full ? (1u << N) - 1u : ExistMask(Ly, *I.G, T, Dp, FrN[L]);
+            Ex[L] = !I.Ex ? (1u << N) - 1u : uint32_t(I.Ex[T.NodeBase[Dp] + FrN[L]]);
             AllEx |= Ex[L];
             Lf[L] = Dp + 1 == T.Height;
             AnyInner |= !Lf[L];
