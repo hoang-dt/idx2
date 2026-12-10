@@ -256,20 +256,27 @@ main(int Argc, char** Argv)
     if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
       return 1;
     const int NT = Argc > 3 ? atoi(Argv[3]) : 1, Reps = Argc > 4 ? std::max(1, atoi(Argv[4])) : 5;
-    std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
+    /* (the output: a std::vector, as idx2Bench: malloc's alignment, 16 bytes past a 64-byte line for large sizes;
+    IDX2V7_TOOL_OUTOFS=<bytes>: the output at that offset from a 64-byte boundary instead, an experiment) */
+    const char* OfsE = getenv("IDX2V7_TOOL_OUTOFS");
+    std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4) + (OfsE ? 128 : 0));
+    uint8_t* OutP = Out.data();
+    if (OfsE)
+      OutP = (uint8_t*)(((uintptr_t)Out.data() + 63) & ~uintptr_t(63)) + atoi(OfsE);
     std::string Err;
     double Td = 1e30;
     for (int R = 0; R < Reps; ++R)
     {
       const double T0 = NowS();
-      if (!idx2v7::Decompress(S.data(), S.size(), Out.data(), NT, &Err))
+      if (!idx2v7::Decompress(S.data(), S.size(), OutP, NT, &Err))
       {
         fprintf(stderr, "%s\n", Err.c_str());
         return 1;
       }
       Td = std::min(Td, NowS() - T0);
     }
-    printf("{\"dec_s\":%.6f,\"dec_mbs\":%.1f,\"threads\":%d}\n", Td, double(Out.size()) / 1e6 / Td, NT);
+    printf("{\"dec_s\":%.6f,\"dec_mbs\":%.1f,\"threads\":%d,\"out_ofs\":%d}\n", Td,
+           double(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4)) / 1e6 / Td, NT, int((uintptr_t)OutP & 63));
     return 0;
   }
   if (Argc >= 4 && !strcmp(Argv[1], "d"))
