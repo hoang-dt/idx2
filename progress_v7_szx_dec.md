@@ -64,6 +64,12 @@ double output 8.1.
     of 8 then one value at a time (magnitudes below 2^31: same floats), instead of all one at a time: identical
     outputs; values Hurricane 2^-16 114 -> 110 Mc; vs x64 1 t x0.988..0.996 (Hurricane 2^-8 / 12 / 16 x0.989 / 0.988 /
     0.989, SCALE x0.995), 16 t x0.990..0.998 (Hurricane 2^-8 x1.010, noise). Kept (with x65).
+  - [-] x67: the same vector prefix in the non-brick value path (levels not on whole bricks / columns, coarse levels):
+    identical, 1 t x0.996..1.003 on Hurricane / SCALE / Nyx but Miranda 2^-8 / 2^-12 x1.019 / 1.011, 16 t up to
+    x1.016: not kept (short rows of coarse levels: the 8-vector setup costs more than it saves).
+  - [-] x68: the tails buffer zeroed only over the carried bytes (the stored tails and the padding overwrite the rest):
+    identical, 1 t x0.999..1.007, 16 t x0.996..1.004: neutral, not kept. Miranda 2^-8 read x1.014 slower again
+    (also in x67) on a change that only removes work: code-layout noise of ~1.5 % on that point.
   - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
   - [ ] B3. the per-step context bookkeeping (effects): table-driven
 - [ ] C. Lifting (30-35% at 1 thread)
@@ -276,16 +282,20 @@ double output 8.1.
 
 ## Summary (kept up to date)
 - Decoder only (no format change: streams byte-identical to master's), every step with identical decoded outputs at
-  1 / 4 / 16 threads (9 timed points + 15 more fields). Branch v7-szx-dec, latest 616d4c5.
-- 1 thread vs master (homer): x0.81 (Hurricane 2^-16, 151.5 -> 122.9 ms) .. x0.83 (Nyx 2^-16, 605 -> 502 ms); SCALE
-  2^-16 704 -> 607 ms. 16 threads: Miranda x0.81 (output conversion fused), the 616d4c5 setup work x0.88..0.97 on
-  top (serial setup 1.0 .. 5.6 ms -> 0.3 .. 1.3 ms).
-- Against SZx (marie targets; homer idx2 times, 1 t ~ marie, 16 t ~10% slower on homer): 1 t still behind at
-  Hurricane 2^-12 98-101 ms (97), 2^-16 123 (116), SCALE 2^-16 607 (594); won elsewhere. 16 t (homer): Hurricane 9.5
-  / 12.0 / 12.7 ms (8.2 / 8.7 / 10.2), Nyx 2^-12 38.2 (38.2), 2^-16 49 (40.1), SCALE 2^-12 41.5 (44.9), 2^-16 56
-  (45.8), Miranda 14.6 (16.1), Nyx / SCALE 2^-8 won. The marie session (idx2Bench-szx48 = 616d4c5, master, SZx in
-  one session, results/szx/vs1.jsonl) gives the real standing.
+  1 / 4 / 16 threads (9 timed points + 15 more fields). Branch v7-szx-dec, latest 4465ba9.
+- 1 thread vs master (homer): x0.81 (Hurricane 2^-16, 151.5 -> 122.9 ms) .. x0.83 (Nyx 2^-16, 605 -> 502 ms) at
+  616d4c5; since then (e967aab scalar gathers, 77f9f24 slow-path blends, 4465ba9 edge rows): Hurricane 2^-12
+  98.8 -> 96.0 ms, 2^-16 123.5 -> 119.8, Nyx 2^-16 503 -> 489, SCALE 2^-16 608 -> 595 (homer, hab.sh).
+- 16 threads: Miranda x0.81 (output conversion fused), serial setup x0.88..0.97, thread pinning (195f34e)
+  x0.71..0.91, then e967aab / 77f9f24 / 4465ba9 x0.96..0.99 (Hurricane 2^-16 10.8 -> 10.4 ms, SCALE 2^-16 49.0 -> 47.4).
+- Against SZx (marie targets; homer idx2 times, 1 t ~ marie): 1 t Hurricane 2^-12 96.0 (97), 2^-16 119.8 (116),
+  SCALE 2^-16 595 (594): Hurricane 2^-16 still behind; the rest won or even. The real standing: marie session vs2
+  (idx2Bench-szx68 = 4465ba9 vs szx48 = 616d4c5 vs SZx, every program bound, results/szx/vs2.jsonl) after the
+  repro's rd step.
+- Two warps per thread (user request): slower (1 t x1.011..1.028 fused, 16 t x1.011..1.038); the symbol steps are
+  micro-op bound (SMT: x1.15..1.19 leaf-step throughput only), not latency bound. Prototype not committed.
 - Tried without gain: Z sweep fusions / ring / per-column (store-port and latency bound), column mode at 1 t, level 0
   in an aligned scratch with the last pass out of place (x50: 1 t x1.01..1.07 slower: the output's reads for
   ownership), alignment-sensitive (aligned output buffers: SCALE / Nyx 1 t x0.965 / 0.975, not reachable in place
-  from a malloc'd buffer).
+  from a malloc'd buffer), 4-slot decode buckets (x63), mixed hardware / scalar gathers (x62), the vector row prefix
+  in the non-brick path (x67), a smaller tails memset (x68), FMA (changes bits; store-port bound anyway).
