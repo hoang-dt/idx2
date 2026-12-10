@@ -473,15 +473,52 @@ InterAdd(const double* E, const double* O, int N, double* X, double C)
     X[I] += C;
 }
 
-/* the X lifting of a row; inverse: AddC (when not 0) added to the final values (float rows: in float, as AddRowD) */
+/* (inverse) Inter with every value multiplied by S (the next pass's scale of this line, as its scale stage would) */
+inline void
+InterScale(const float* E, const float* O, int N, float* X, float S)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  const __m256 Sv = _mm256_set1_ps(S);
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 Ev = _mm256_mul_ps(_mm256_loadu_ps(E + K), Sv), Ov = _mm256_mul_ps(_mm256_loadu_ps(O + K), Sv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    X[2 * K] = E[K] * S;
+    X[2 * K + 1] = O[K] * S;
+  }
+  if (N & 1)
+    X[N - 1] = E[NO] * S;
+}
+
+inline void
+InterScale(const double* E, const double* O, int N, double* X, double S)
+{
+  Inter(E, O, N, X);
+  for (int I = 0; I < N; ++I)
+    X[I] *= S;
+}
+
+/* the X lifting of a row; inverse: AddC (when not 0) added to the final values (float rows: in float, as AddRowD), or
+(Scale != 1, AddC 0) the final values multiplied by Scale */
 template <typename Real> void
-LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O, double AddC = 0)
+LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O, double AddC = 0, Real Scale = Real(1))
 {
   if (N < 2)
   {
     if (!Forward && AddC != 0)
       for (int I = 0; I < N; ++I)
         X[I] += Real(AddC);
+    else if (!Forward && Scale != Real(1))
+      for (int I = 0; I < N; ++I)
+        X[I] *= Scale;
     return;
   }
   const int NE = (N + 1) / 2, NO = N / 2;
@@ -504,6 +541,8 @@ LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O, double AddC = 0)
   StepEOV(E, O, N, 1, -Alpha97);
   if (AddC != 0)
     InterAdd(E, O, N, X, Real(AddC));
+  else if (Scale != Real(1))
+    InterScale(E, O, N, X, Scale);
   else
     Inter(E, O, N, X);
 }
@@ -617,9 +656,39 @@ PutEven(double* Row, const double* L, int N)
     Row[2 * I] = L[I];
 }
 
+/* (inverse) PutEven, then the row (NX samples) scaled by S: the same products as a scale pass after it */
+inline void
+PutEvenScale(float* Row, const float* L, int N, int NX, float S)
+{
+  int I = 0;
+#if defined(__AVX2__)
+  const __m256 Sv = _mm256_set1_ps(S);
+  for (; I + 8 <= N && 2 * I + 16 <= NX; I += 8)
+  {
+    const __m256 R0 = _mm256_loadu_ps(Row + 2 * I), R1 = _mm256_loadu_ps(Row + 2 * I + 8);
+    const __m256 Lv = _mm256_mul_ps(_mm256_loadu_ps(L + I), Sv);
+    const __m256 Od = _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(
+                                      _mm256_castps_pd(_mm256_shuffle_ps(R0, R1, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8)),
+                                    Sv);
+    const __m256 Lo = _mm256_unpacklo_ps(Lv, Od), Hi = _mm256_unpackhi_ps(Lv, Od);
+    _mm256_storeu_ps(Row + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(Row + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+#endif
+  for (int X = 2 * I; X < NX; ++X)
+    Row[X] = (X & 1) || (X >> 1) >= N ? Row[X] * S : L[X >> 1] * S;
+}
+
+inline void
+PutEvenScale(double* Row, const double* L, int N, int NX, double S)
+{
+  PutEven(Row, L, N);
+  ScaleRowV(Row, NX, S);
+}
+
 template <typename Real> void
 Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, const void* Src,
-         bool SrcF64, double Center, double AddC, const low_pass<Real>* LL)
+         bool SrcF64, double Center, double AddC, const low_pass<Real>* LL, bool ZScale)
 {
   /* (the inverse X lifting in registers was 5% slower on Zen 2: the cross-lane neighbor shifts load the two shuffle
   pipes, while the passes over even / odd halves are cheap L1 loads) */
@@ -630,6 +699,7 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
   Real* E = EO.data();
   Real* O = E + Half;
   const Real C = Real(Center);
+  const bool YArrive = !Forward && NY >= 2; // (inverse: the Y scale as rows arrive; a single row: no Y lifting)
   for (int Z = Z0; Z < Z1; ++Z)
   {
     Real* P = A + int64_t(Z) * PlaneStride;
@@ -660,8 +730,18 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
             B = B1;
           }
         }
+        /* (the Y lifting's scale, its first stage, applied as the row arrives: the pipe skips that stage) */
+        Real* Rw = P + int64_t(R) * RowStride;
+        const Real Ys = Real((R & 1) ? InvSt[0].SO : InvSt[0].SE);
         if (Lp && !(R & 1) && (R >> 1) < LL->NY)
-          PutEven(P + int64_t(R) * RowStride, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX);
+        {
+          if (YArrive)
+            PutEvenScale(Rw, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX, NX, Ys);
+          else
+            PutEven(Rw, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX);
+        }
+        else if (YArrive)
+          ScaleRowV(Rw, NX, Ys);
         return;
       }
       Real* Row = P + int64_t(R) * RowStride;
@@ -669,12 +749,14 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
         LoadRow(Row, Src, SrcF64, SrcOff + int64_t(R) * RowStride, NX, C);
       LiftRowX(true, Row, NX, E, O);
     };
+    /* (inverse, ZScale: the plane's scale of the inverse Z lifting, its first stage, applied as the final rows leave) */
+    const Real Zs = !Forward && ZScale ? Real((Z & 1) ? InvSt[0].SO : InvSt[0].SE) : Real(1);
     auto Final = [&](int R) {
       if (Forward)
         return;
-      LiftRowX(false, P + int64_t(R) * RowStride, NX, E, O, AddC); // (AddC in the interleave)
+      LiftRowX(false, P + int64_t(R) * RowStride, NX, E, O, AddC, Zs); // (AddC / the Z scale in the interleave)
     };
-    Pipe(Forward, P, NY, RowStride, NX, Arrive, Final);
+    Pipe(Forward, P, NY, RowStride, NX, Arrive, Final, YArrive);
   }
 }
 
@@ -719,7 +801,7 @@ ToDoubleRow(double* Dst, const double* Src, int N, double C, bool)
 
 template <typename Real> void
 Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC, double* OutD, double OutC,
-        bool OutStream)
+        bool OutStream, bool PreScaled)
 {
   constexpr int Chunk = 512;
   for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
@@ -732,7 +814,7 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
       else if (AddC != 0)
         AddRowD(P + int64_t(R) * PlaneStride, Na, AddC);
     };
-    Pipe(Forward, P, NZ, PlaneStride, Na, [](int) {}, Final);
+    Pipe(Forward, P, NZ, PlaneStride, Na, [](int) {}, Final, !Forward && PreScaled);
   }
 #if defined(__AVX2__)
   if (OutD && !Forward && OutStream)
@@ -875,11 +957,11 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
 }
 
 template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
-                              const low_pass<float>*);
+                              const low_pass<float>*, bool);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
-                               const low_pass<double>*);
-template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double, double*, double, bool);
-template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double, double*, double, bool);
+                               const low_pass<double>*, bool);
+template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double, double*, double, bool, bool);
+template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double, double*, double, bool, bool);
 template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 

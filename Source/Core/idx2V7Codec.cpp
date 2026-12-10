@@ -1633,11 +1633,11 @@ LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Sr
     const uint64_t T0 = CyNow();
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
     for (int Z = 0; Z < LD[2]; ++Z)
-      Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0, LL);
+      Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0, LL, true);
     const uint64_t T1 = CyNow();
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C)
-      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC, OutD, OutC, NT >= 4);
+    for (int64_t C = 0; C < NCh; ++C) // (the planes scaled by the XY lifting's last writes)
+      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC, OutD, OutC, NT >= 4, true);
     static const bool Prof = getenv("IDX2V7_PROF") != nullptr;
     if (Prof)
       fprintf(stderr, "v7 lift inv %dx%dx%d Mcycles: xy %.1f z %.1f\n", LD[0], LD[1], LD[2], (T1 - T0) / 1e6,

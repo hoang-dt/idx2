@@ -30,17 +30,20 @@ template <typename Real> struct low_pass
 /* X and Y lifting of the planes [Z0, Z1) of an NX x NY x ... array (x fastest, rows RowStride elements apart, planes
 PlaneStride), in place. Forward: X then Y; when Src is not null, a row is first read from Src (same layout, float32 or
 float64 per SrcF64) minus Center. Inverse: Y then X (LL: the next level's low pass, inserted first); AddC (when not 0)
-added to the final values (float rows: in float). */
+added to the final values (float rows: in float); ZScale: the final values multiplied by the inverse Z lifting's scale
+of their plane (its first stage: the Z lifting then runs with PreScaled). */
 template <typename Real>
 void Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1,
-              const void* Src, bool SrcF64, double Center, double AddC, const low_pass<Real>* LL = nullptr);
+              const void* Src, bool SrcF64, double Center, double AddC, const low_pass<Real>* LL = nullptr,
+              bool ZScale = false);
 
 /* Z lifting of the lanes [L0, L1) of each of the NZ planes (PlaneStride elements apart), in place, in chunks of
 lanes; AddC (when not 0, inverse) added to the final values. Inverse with OutD (AddC 0): the final values go to OutD
-(same layout) as double(value) + OutC instead of back to A (OutStream: by streaming stores). */
+(same layout) as double(value) + OutC instead of back to A (OutStream: by streaming stores). Inverse with PreScaled:
+the planes are scaled already (Lift97XY's ZScale): no scale stage. */
 template <typename Real>
 void Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC,
-             double* OutD = nullptr, double OutC = 0, bool OutStream = false);
+             double* OutD = nullptr, double OutC = 0, bool OutStream = false, bool PreScaled = false);
 
 /* Separable multi-level lifting along Z (idx2BrickCoder's SeparableLiftSweep along Z: after pass k the low band first,
 pass k + 1 on it) of the lanes [L0, L1) of each plane, in chunks of lanes kept in a buffer across the passes (one
