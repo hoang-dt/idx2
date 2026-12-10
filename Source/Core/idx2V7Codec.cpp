@@ -58,6 +58,8 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <immintrin.h>
 #endif
 #if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #endif
 #ifdef _OPENMP
@@ -746,6 +748,242 @@ CyNow()
 #else
   return 0;
 #endif
+}
+
+/* (IDX2V7_TL=1) the decoder's parallel regions on a timeline: per region its start (the calling thread, before it),
+each thread's entry and exit (its share done, before the region's barrier); printed per decode: wall, the threads'
+wake-up delays, busy share, the tail after the median thread (TSC cycles at the TSC rate) */
+struct tl_region
+{
+  const char* Name = "";
+  uint64_t Start = 0;
+  uint64_t Enter[64], Exit[64];
+};
+struct tl_log
+{
+  bool On = getenv("IDX2V7_TL") != nullptr;
+  int NR = 0;
+  uint64_t T0 = 0;
+  std::chrono::steady_clock::time_point C0;
+  tl_region R[16];
+};
+inline tl_log&
+TL()
+{
+  static tl_log L;
+  return L;
+}
+/* (Linux, OpenMP) the decoder's threads on one CPU each for the decode: with as many threads as CPUs in the
+process's mask (taskset), threads woken from passive waits were stacked two on a CPU until the scheduler moved one
+(the busy time of a 16-thread warp phase x1.2..1.5, wake-ups up to ms late); pinned: x0.68..0.90 decodes. CPUs of the
+mask, distinct physical cores first; the threads' masks restored at the end. Not when OMP_PROC_BIND / OMP_PLACES /
+GOMP_CPU_AFFINITY is set (the runtime places the threads), or when the mask has fewer CPUs than threads. Whole decodes
+only (a part's pinning and unpinning, two system calls per thread, would be a large share of a small part). */
+struct thread_binding
+{
+  int NT = 0;
+#if defined(__linux__) && defined(_OPENMP)
+  std::vector<int> Cpu;                // (per thread)
+  std::vector<pthread_t> Th;           // (per thread)
+  std::vector<cpu_set_t> Old;          // (per thread: its mask before)
+  std::vector<uint8_t> Bound;          // (per thread)
+#endif
+  bool On = false;
+  void Plan(int N)
+  {
+    NT = N;
+#if defined(__linux__) && defined(_OPENMP)
+    static const bool Allowed = !getenv("OMP_PROC_BIND") && !getenv("OMP_PLACES") && !getenv("GOMP_CPU_AFFINITY");
+    On = false;
+    if (!Allowed || N < 2)
+      return;
+    cpu_set_t M;
+    CPU_ZERO(&M);
+    if (sched_getaffinity(0, sizeof(M), &M) || CPU_COUNT(&M) < N)
+      return;
+    /* (the plan of the last mask and thread count kept: sysfs reads cost ~10 us each) */
+    static std::mutex PlanMx;
+    static cpu_set_t PlanM;
+    static int PlanN = 0;
+    static std::vector<int> PlanCpu;
+    {
+      std::lock_guard<std::mutex> Lk(PlanMx);
+      if (PlanN == N && CPU_EQUAL(&PlanM, &M))
+      {
+        Cpu = PlanCpu;
+        Th.assign(size_t(N), pthread_t());
+        Old.assign(size_t(N), cpu_set_t());
+        Bound.assign(size_t(N), 0);
+        On = int(Cpu.size()) == N;
+        return;
+      }
+    }
+    /* distinct physical cores first (core id, package id from sysfs), then their siblings */
+    std::vector<std::pair<int, int>> Cores; // (cpu, core key)
+    for (int C = 0; C < CPU_SETSIZE; ++C)
+      if (CPU_ISSET(C, &M))
+      {
+        int Key = C;
+        char Pth[128];
+        int Core = -1, Pkg = 0;
+        snprintf(Pth, sizeof(Pth), "/sys/devices/system/cpu/cpu%d/topology/core_id", C);
+        if (FILE* F = fopen(Pth, "r"))
+        {
+          if (fscanf(F, "%d", &Core) != 1)
+            Core = -1;
+          fclose(F);
+        }
+        snprintf(Pth, sizeof(Pth), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", C);
+        if (FILE* F = fopen(Pth, "r"))
+        {
+          if (fscanf(F, "%d", &Pkg) != 1)
+            Pkg = 0;
+          fclose(F);
+        }
+        if (Core >= 0)
+          Key = Pkg * 1000000 + Core;
+        Cores.push_back({ C, Key });
+      }
+    Cpu.clear();
+    std::vector<int> Seen;
+    for (int Pass = 0; Pass < 2 && int(Cpu.size()) < N; ++Pass)
+      for (const auto& X : Cores)
+      {
+        if (int(Cpu.size()) >= N)
+          break;
+        const bool New = std::find(Seen.begin(), Seen.end(), X.second) == Seen.end();
+        if ((Pass == 0) != New || std::find(Cpu.begin(), Cpu.end(), X.first) != Cpu.end())
+          continue;
+        Cpu.push_back(X.first);
+        Seen.push_back(X.second);
+      }
+    Th.assign(size_t(N), pthread_t());
+    Old.assign(size_t(N), cpu_set_t());
+    Bound.assign(size_t(N), 0);
+    On = int(Cpu.size()) == N;
+    std::lock_guard<std::mutex> Lk(PlanMx);
+    PlanM = M;
+    PlanN = N;
+    PlanCpu = Cpu;
+#endif
+  }
+  /* (in a parallel region) the calling thread to its CPU */
+  void Bind()
+  {
+#if defined(__linux__) && defined(_OPENMP)
+    if (!On)
+      return;
+    const int T = omp_get_thread_num();
+    if (T >= NT || Bound[size_t(T)])
+      return;
+    Th[size_t(T)] = pthread_self();
+    if (pthread_getaffinity_np(Th[size_t(T)], sizeof(cpu_set_t), &Old[size_t(T)]))
+      return;
+    cpu_set_t S;
+    CPU_ZERO(&S);
+    CPU_SET(Cpu[size_t(T)], &S);
+    Bound[size_t(T)] = pthread_setaffinity_np(Th[size_t(T)], sizeof(S), &S) == 0;
+#endif
+  }
+  /* (after the last region) the threads' masks back */
+  void Restore()
+  {
+#if defined(__linux__) && defined(_OPENMP)
+    if (!On)
+      return;
+    for (int T = 0; T < NT; ++T)
+      if (Bound[size_t(T)])
+      {
+        pthread_setaffinity_np(Th[size_t(T)], sizeof(cpu_set_t), &Old[size_t(T)]);
+        Bound[size_t(T)] = 0;
+      }
+#endif
+  }
+};
+
+inline int
+TlThread()
+{
+#ifdef _OPENMP
+  return omp_get_thread_num();
+#else
+  return 0;
+#endif
+}
+inline int
+TlBegin(const char* Name)
+{
+  tl_log& L = TL();
+  if (!L.On || L.NR >= 16)
+    return -1;
+  tl_region& R = L.R[L.NR];
+  R.Name = Name;
+  memset(R.Enter, 0, sizeof(R.Enter));
+  memset(R.Exit, 0, sizeof(R.Exit));
+  R.Start = CyNow();
+  return L.NR++;
+}
+inline void
+TlEnter(int I)
+{
+  if (I >= 0 && TlThread() < 64)
+    TL().R[I].Enter[TlThread()] = CyNow();
+}
+inline void
+TlExit(int I)
+{
+  if (I >= 0 && TlThread() < 64)
+    TL().R[I].Exit[TlThread()] = CyNow();
+}
+void
+TlReset()
+{
+  tl_log& L = TL();
+  L.NR = 0;
+  L.T0 = CyNow();
+  L.C0 = std::chrono::steady_clock::now();
+}
+void
+TlPrint(int NT)
+{
+  tl_log& L = TL();
+  if (!L.On)
+    return;
+  const double Ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - L.C0).count();
+  const double Us = Ns > 0 ? double(CyNow() - L.T0) / Ns * 1e3 : 3500; // (cycles per microsecond)
+  double SumWall = 0, SumIdle = 0;
+  std::string Out = "v7 tl (us):";
+  for (int I = 0; I < L.NR; ++I)
+  {
+    const tl_region& R = L.R[I];
+    std::vector<double> Wk, Bz, Ex;
+    for (int T = 0; T < std::min(NT, 64); ++T)
+      if (R.Enter[T] && R.Exit[T])
+      {
+        Wk.push_back(double(R.Enter[T] - R.Start) / Us);
+        Bz.push_back(double(R.Exit[T] - R.Enter[T]) / Us);
+        Ex.push_back(double(R.Exit[T] - R.Start) / Us);
+      }
+    if (Ex.empty())
+      continue;
+    std::sort(Wk.begin(), Wk.end());
+    std::sort(Ex.begin(), Ex.end());
+    double SB = 0;
+    for (double B : Bz)
+      SB += B;
+    const double Wall = Ex.back(), Idle = Wall * double(NT) - SB;
+    SumWall += Wall;
+    SumIdle += Idle;
+    char B[256];
+    snprintf(B, sizeof(B), " | %s wall %.0f threads %d wake med %.0f max %.0f busy avg %.0f tail %.0f idle %.0f%%", R.Name,
+             Wall, int(Ex.size()), Wk[Wk.size() / 2], Wk.back(), SB / double(Bz.size()), Ex.back() - Ex[Ex.size() / 2],
+             100.0 * Idle / (Wall * double(NT)));
+    Out += B;
+  }
+  char B[128];
+  snprintf(B, sizeof(B), " | regions %.0f us, idle %.0f thread-us (%.0f%%)", SumWall, SumIdle,
+           SumWall > 0 ? 100.0 * SumIdle / (SumWall * double(NT)) : 0.0);
+  fprintf(stderr, "%s%s\n", Out.c_str(), B);
 }
 
 
@@ -1940,9 +2178,15 @@ SepLiftZ(bool Forward, Real* A, const int* N3, int NPasses, int NT, const void* 
   const int64_t PS = int64_t(N3[0]) * N3[1];
   const int64_t Ch = 4 * int64_t(SepChunk(N3[2], int(sizeof(Real)))); // (a task: whole chunks)
   const int64_t NCh = (PS + Ch - 1) / Ch;
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-  for (int64_t C = 0; C < NCh; ++C)
-    Lift97ZSep<Real>(Forward, A, N3[2], PS, NPasses, C * Ch, std::min(PS, (C + 1) * Ch), Src, SrcF64, Center, AddC);
+  const int Ts = Forward ? -1 : TlBegin("sepz");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+  {
+    TlEnter(Ts);
+#pragma omp for schedule(dynamic, 1) nowait
+    for (int64_t C = 0; C < NCh; ++C)
+      Lift97ZSep<Real>(Forward, A, N3[2], PS, NPasses, C * Ch, std::min(PS, (C + 1) * Ch), Src, SrcF64, Center, AddC);
+    TlExit(Ts);
+  }
 }
 
 /* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end; with
@@ -1959,23 +2203,41 @@ LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Sr
   if (!Forward && HasZ)
   { // (inverse: XY first, then Z with the center)
     const uint64_t T0 = CyNow();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int Z = 0; Z < LD[2]; ++Z)
-      Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0, LL, true);
+    const int Ta = TlBegin("xy");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+    {
+      TlEnter(Ta);
+#pragma omp for schedule(dynamic, 1) nowait
+      for (int Z = 0; Z < LD[2]; ++Z)
+        Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0, LL, true);
+      TlExit(Ta);
+    }
     const uint64_t T1 = CyNow();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C) // (the planes scaled by the XY lifting's last writes)
-      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC, OutD, OutC, NT >= 4, true);
+    const int Tb = TlBegin("z");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+    {
+      TlEnter(Tb);
+#pragma omp for schedule(dynamic, 1) nowait
+      for (int64_t C = 0; C < NCh; ++C) // (the planes scaled by the XY lifting's last writes)
+        Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC, OutD, OutC, NT >= 4, true);
+      TlExit(Tb);
+    }
     static const bool Prof = getenv("IDX2V7_PROF") != nullptr;
     if (Prof)
       fprintf(stderr, "v7 lift inv %dx%dx%d Mcycles: xy %.1f z %.1f\n", LD[0], LD[1], LD[2], (T1 - T0) / 1e6,
               (CyNow() - T1) / 1e6);
     return;
   }
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-  for (int Z = 0; Z < LD[2]; ++Z)
-    Lift97XY<Real>(Forward, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, Src, SrcF64, Center, Forward ? 0 : AddC,
-                   Forward ? nullptr : LL);
+  const int Tx = Forward ? -1 : TlBegin("xy");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+  {
+    TlEnter(Tx);
+#pragma omp for schedule(dynamic, 1) nowait
+    for (int Z = 0; Z < LD[2]; ++Z)
+      Lift97XY<Real>(Forward, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, Src, SrcF64, Center, Forward ? 0 : AddC,
+                     Forward ? nullptr : LL);
+    TlExit(Tx);
+  }
   if (HasZ)
   {
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
@@ -3081,6 +3343,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   const int64_t NV = int64_t(Hd.Dims[0]) * Hd.Dims[1] * Hd.Dims[2];
   const int N3[3] = { Hd.Dims[0], Hd.Dims[1], Hd.Dims[2] };
   prof Pf;
+  TlReset();
+  thread_binding TBind; // (a whole decode: its threads one per CPU during the decode)
+  if (!Pp)
+    TBind.Plan(NT);
+  struct restore_binding
+  {
+    thread_binding* B;
+    ~restore_binding() { B->Restore(); }
+  } RestoreTb{ &TBind };
   /* a part: the stream's entry in the warp cache (its warps' symbols, and from its second part on its session: the
   directory, the exponents, the warps' offsets and boxes); the part that finds no session fills it */
   bool WSeen = false;
@@ -3208,8 +3479,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   Pf.Mark("model");
   if (!Pp)
   { /* (one parallel region: the exponent segments, the contexts' tables unless they hold this model already) */
+    const int Tm = TlBegin("expmodel");
 #pragma omp parallel num_threads(NT) if (NT > 1)
     {
+      TBind.Bind();
+      TlEnter(Tm);
       std::vector<uint32_t> Ts(2 * SegUnits);
 #pragma omp for schedule(dynamic, 1) nowait
       for (int Sg = 0; Sg < ExpNSeg; ++Sg)
@@ -3222,10 +3496,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       }
       if (Mf.E32)
       {
-#pragma omp for schedule(dynamic, 32)
+#pragma omp for schedule(dynamic, 32) nowait
         for (int C = 0; C <= NCtx; ++C)
           Mf.Fill(C);
       }
+      TlExit(Tm);
     }
     Pf.Mark("expmodel");
   }
@@ -3841,8 +4116,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     ChU.push_back(NU);
   }
   Pf.Mark("setup");
+  const int Tw = TlBegin("warps");
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
+    TBind.Bind();
+    TlEnter(Tw);
     uint64_t ThrBusy = 0, ThrWarps = 0;
     auto NextWarp = [&]() -> int {
       if (NextW.load(std::memory_order_relaxed) < NHand)
@@ -5572,6 +5850,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         }
       }
     }
+    TlExit(Tw);
     if (ProfOn)
     {
 #ifdef _OPENMP
@@ -5701,6 +5980,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   }
   Pf.Mark("out");
   Pf.Print("v7 dec");
+  TlPrint(NT);
   return true;
 }
 

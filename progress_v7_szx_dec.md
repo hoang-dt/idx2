@@ -215,6 +215,23 @@ double output 8.1.
   72.2813 dB, max error 66.70 = what the encoder reported for that stream; timestamp 2018-09-20 kept. Nothing but my
   own decoder checks read it meanwhile (marie's cpu step times Hurricane TC; its rd step, which uses P, starts later).
 
+- marie session (one/fig8hold.sh -> results/szx/vs1.jsonl, 05:07-05:14, load 12-14; master idx2Bench-cpu = v7m,
+  idx2Bench-szx48 = 616d4c5 = v7s, SZx; 2 rounds): decode vs SZx at idx2's PSNR, v7s: 1 t wins 8 / 11 (median x1.32;
+  Hurricane 2^-12 x0.93, 2^-16 x0.91, SCALE 2^-16 x0.98 behind), 16 t wins 10 / 11 (median x1.45; SCALE 2^-16 x0.92
+  behind; SZx's 16-thread numbers lower than the earlier session's: load); v7m: 6 / 11 and 6 / 11.
+- Threading model (user question: is OpenMP right?). OpenMP runtime knobs (one/envmulti.sh, 16 t, 6 rotated rounds):
+  short spins x0.97..1.09, libgomp's default spin x1.16..2.30, OMP_PROC_BIND=close / spread (passive) x0.68..0.90.
+  Timelines (IDX2V7_TL=1, per region wall / wake-up / busy / tail / idle): unpinned, the warp phase's per-thread busy
+  time is x1.2..1.5 the pinned one (threads stacked two on a CPU of the 16-CPU taskset mask until the scheduler moves
+  one), wake-ups up to 9.7 ms late; pinned ~20 us, idle 0..1 %. SZx gains as much from OMP_PROC_BIND=close.
+  [x] x57: the decoder pins its threads itself (thread_binding: one CPU each of the process's mask, distinct cores
+  first, restored after the decode; off under OMP_PROC_BIND / OMP_PLACES / GOMP_CPU_AFFINITY / IDX2_NO_BIND):
+  x0.71..0.91 at 16 t on all 9 points (= OMP_PROC_BIND=close), identical outputs.
+- SIMD / ISPC: Zen 2 has AVX2 only; the decoder's hot loops are AVX2 intrinsics already; ISPC would emit the same
+  instruction set. Bounds: lifting store-port bound (load-cutting fusions: no gain); symbols: table gathers missing
+  L2 (the most L2-missing lines after the lifting's DRAM traffic) plus the per-lane serial rANS chain; 1.5 M branch
+  mispredictions per Hurricane 2^-12 decode (~7 % of cycles). Not a SIMD-width problem: no ISPC port.
+
 ## Summary (kept up to date)
 - Decoder only (no format change: streams byte-identical to master's), every step with identical decoded outputs at
   1 / 4 / 16 threads (9 timed points + 15 more fields). Branch v7-szx-dec, latest 616d4c5.
