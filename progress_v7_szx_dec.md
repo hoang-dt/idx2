@@ -54,6 +54,16 @@ double output 8.1.
         (0.31 -> 0.14 M) but inner steps slower (table misses), table fill +0.6 ms: 1 t x1.003..1.019, 16 t
         x1.009..1.027. [x] x64 the corrected lanes blended in registers (no scalar stores reloaded as vectors):
         1 t x0.996..1.000, 16 t x0.982..1.005, same bits: kept. The slow path is not where the time goes.
+- Profile after 77f9f24 (Hurricane 2^-16, 1 t, perf -F 20000, samples by the nearest idx2 source line: one/plines.sh,
+  regions by scratchpad bucket.py): lifting 32 %, lean16 symbol steps 20 % + scalar gathers 6.8 %, pair-path values
+  (Vals8 14.8 % + rows / stores 4.8 %), other value paths 7.6 % (edge bricks: brick buffer, 10-wide scalar rows),
+  leaf scatter 4.5 %, round prologue / epilogue 3.9 %. Flat: no line above 1.7 %.
+  - [-] x65: the pair path for bricks full in x / y but cut in z (Hurricane's last 4 planes): identical, values
+    114.7 -> 113.7 Mc only, 1 t x0.996..1.003, 16 t x0.989..1.002: neutral (not kept alone).
+  - [x] x66 (x65 +): rows whose width is not a multiple of 8 (Hurricane's 10-wide edge units: 0.16 M rows) in vectors
+    of 8 then one value at a time (magnitudes below 2^31: same floats), instead of all one at a time: identical
+    outputs; values Hurricane 2^-16 114 -> 110 Mc; vs x64 1 t x0.988..0.996 (Hurricane 2^-8 / 12 / 16 x0.989 / 0.988 /
+    0.989, SCALE x0.995), 16 t x0.990..0.998 (Hurricane 2^-8 x1.010, noise). Kept (with x65).
   - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
   - [ ] B3. the per-step context bookkeeping (effects): table-driven
 - [ ] C. Lifting (30-35% at 1 thread)

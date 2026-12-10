@@ -4093,11 +4093,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                     __builtin_prefetch(Dr + B8, 1, 3);
                 }
             }
-            /* full bricks of 16-wide units with magnitudes below 2^31: the x-low / x-high units of each (y, z) parity
-            decoded row by row together (their tails' starts from the leaf bytes), interleaved in registers, stored to
-            the level array (or the column buffer): no brick buffer */
+            /* bricks full in x and y (z: any valid planes) of 16-wide units with magnitudes below 2^31: the x-low /
+            x-high units of each (y, z) parity decoded row by row together (their tails' starts from the leaf bytes),
+            interleaved in registers, stored to the level array (or the column buffer): no brick buffer. (A unit cut in
+            z keeps its subband's tree: the leaf bytes past its valid planes are 0xFF, no tail bits) */
             bool PairDone = false;
-            if (Tx && SB0 == 16 && V0x == BD[0] && V0y == BD[1] && V0z == BD[2] && NSubL <= 8)
+            if (Tx && SB0 == 16 && V0x == BD[0] && V0y == BD[1] && NSubL <= 8)
             {
               int USb[8];
               uint64_t PrU[8];
@@ -4112,7 +4113,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                 const tree_desc& T = *I.T;
                 const subband_desc& S = Ly.Plan.Subbands[size_t(Ly.Plan.Chunks[size_t(G.Chunk)].Sub)];
                 const int E = Exps[size_t(U0 + U)];
-                Ok = G.Full && G.SbV[0] == 16 && G.SbV[1] == SB1 && G.SbV[2] == SB2 && E <= 31 &&
+                Ok = G.SbV[0] == 16 && G.SbV[1] == SB1 && G.SbV[2] <= SB2 && E <= 31 &&
                      (E == 0 || (T.Height >= 1 && T.D[0] == 16 && T.D[1] == SB1 && T.D[2] == SB2));
                 const int Sb = (S.From[0] & Tx) | ((S.From[1] & Ty) << 1) | ((S.From[2] & Tz) << 2);
                 USb[Sb] = U;
@@ -4130,6 +4131,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   const int UA = USb[Sp], UB = USb[Sp | 1];
                   if (UA < 0 && UB < 0)
                     continue;
+                  const int NZu = Ui[size_t(UA >= 0 ? UA : UB)].G->SbV[2]; // (the pair's valid planes)
                   const int Sy = (Sp >> 1) & 1, Sz = (Sp >> 2) & 1;
                   struct side
                   {
@@ -4165,7 +4167,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   };
                   Init(A, UA, Sp);
                   Init(Bq, UB, Sp | 1);
-                  for (int Zu = 0; Zu < SB2; ++Zu)
+                  for (int Zu = 0; Zu < NZu; ++Zu)
                   {
                     const int Zb = Tz ? 2 * Zu + Sz : Zu;
                     for (int Yu = 0; Yu < SB1; ++Yu)
@@ -4229,7 +4231,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                       _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
                     }
                   }
-                  NRowVec += uint64_t(SB1) * SB2 * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
+                  NRowVec += uint64_t(SB1) * NZu * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
                 }
                 Pr = P;
                 PairDone = true;
@@ -4275,9 +4277,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
               }
               for (int Xx = 0; Xx < Nx; ++Xx)
                 Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
-              /* (rows of any width in vectors of 8 with a masked partial last vector were 5% slower on Hurricane's 10-wide
-              edge rows than one value at a time) */
-              const bool Vec = (Nx & 7) == 0;
+              /* rows in vectors of 8, the rest (Nx not a multiple of 8, magnitudes below 2^31: the same floats either
+              way) one value at a time (a masked partial last vector was 5% slower on Hurricane's 10-wide edge rows than
+              all ten one at a time) */
+              const int NxV = (Nx & 7) == 0 || E <= 31 ? Nx & ~7 : 0;
               if (Nx == 16 && T.D[0] == 16 && E <= 31)
               { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
                 const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
@@ -4310,11 +4313,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   float* Row = B + (int64_t(Z) * SB1 + Y) * SB0;
                   const float Fyz = float(RWy[Py] * RWz[Pz]);
                   const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
-                  if (Vec)
+                  if (NxV)
                   {
                     ++NRowVec;
                     const __m256 FyzV = _mm256_set1_ps(Fyz);
-                    for (int X0 = 0; X0 < Nx; X0 += 8)
+                    for (int X0 = 0; X0 < NxV; X0 += 8)
                     {
                       const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
                       const __m256i Sig = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x80), Bb); // (leaf bytes W | lead << 5, 0xFF)
@@ -4342,10 +4345,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                       _mm256_storeu_ps(Row + X0, F);
                     }
                   }
-                  else
+                  if (NxV < Nx)
                   {
                     ++NRowScal;
-                    for (int Xx = 0; Xx < Nx; ++Xx)
+                    for (int Xx = NxV; Xx < Nx; ++Xx)
                     {
                       const uint32_t Bb = Lb[Xx];
                       uint64_t Wv;
