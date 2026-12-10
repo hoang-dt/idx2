@@ -3106,23 +3106,33 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   _mm256_store_si256((__m256i*)(LB8 + 8 * V), _mm256_permute2x128_si256(U0, U1, 0x20));
                   _mm256_store_si256((__m256i*)(LB8 + 8 * V + 4), _mm256_permute2x128_si256(U0, U1, 0x31));
                 }
+                /* (the buffers' pointers in locals: the byte stores could alias the thread_local vectors, whose data
+                pointers were otherwise reloaded per lane) */
+                uint8_t* __restrict const LbP = LeafB.data();
+                const uinfo* __restrict const UiP = Ui.data();
+                const uint16_t* __restrict const MoR = MortR;
                 for (int L = 0; L < NLn; ++L)
                 {
-                  uint8_t* Lb = LeafB.data() + Ui[size_t(FrU[L])].LeafOff + MortR[FrN[L]];
+                  uint8_t* Lb = LbP + UiP[FrU[L]].LeafOff + MoR[FrN[L]];
                   const uint64_t Bv = LB8[L];
-                  memcpy(Lb, &Bv, 2);
-                  memcpy(Lb + 16, (const uint8_t*)&Bv + 2, 2);
-                  memcpy(Lb + 256, (const uint8_t*)&Bv + 4, 2);
-                  memcpy(Lb + 272, (const uint8_t*)&Bv + 6, 2);
+                  const uint16_t B0 = uint16_t(Bv), B1 = uint16_t(Bv >> 16), B2 = uint16_t(Bv >> 32), B3 = uint16_t(Bv >> 48);
+                  memcpy(Lb, &B0, 2);
+                  memcpy(Lb + 16, &B1, 2);
+                  memcpy(Lb + 256, &B2, 2);
+                  memcpy(Lb + 272, &B3, 2);
                 }
               }
               else if (Leaf)
-              for (int L = 0; L < NLn; ++L)
-              { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
-                uint8_t* Lb = LeafB.data() + Ui[size_t(FrU[L])].LeafOff;
-                const uint16_t* Lr = Ui[size_t(FrU[L])].LeafR + size_t(FrN[L]) * size_t(Nc);
-                for (int C = 0; C < Nc; ++C)
-                  Lb[Lr[C]] = uint8_t(PcV[C][L]);
+              {
+                uint8_t* __restrict const LbP = LeafB.data();
+                const uinfo* __restrict const UiP = Ui.data();
+                for (int L = 0; L < NLn; ++L)
+                { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
+                  uint8_t* Lb = LbP + UiP[FrU[L]].LeafOff;
+                  const uint16_t* Lr = UiP[FrU[L]].LeafR + size_t(FrN[L]) * size_t(Nc);
+                  for (int C = 0; C < Nc; ++C)
+                    Lb[Lr[C]] = uint8_t(PcV[C][L]);
+                }
               }
             else if (Nc == 8)
             { /* per lane its 8 children (an 8 x 8 transpose of the planes), the significant ones compressed by a
