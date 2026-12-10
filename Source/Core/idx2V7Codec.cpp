@@ -629,9 +629,11 @@ static const bool LaneLutsInit = [] {
   return true;
 }();
 
-/* the effect of a decoded symbol, by (Ps, symbol), leaves and internal children: bits 0-7 the leaf byte (plane |
-refinement flag 0x40 | bit 0x20; 0xFF insignificant) or the child's plane (int8, -1 insignificant), bits 8-10 the
-previous-sibling state of the next child, bit 11 at Ps, bit 12 invalid */
+/* the effect of a decoded symbol, by (Ps, symbol), leaves and internal children: bits 0-7 the leaf byte or the child's
+plane (int8, -1 insignificant), bits 8-10 the previous-sibling state of the next child, bit 11 at Ps, bit 12 invalid.
+A leaf byte: W | lead << 5, W the tail bits of the leaf (the sign and the bits below the leading ones), lead its
+leading bits (plane Pc >= 1: W = Pc, lead = 2 + its refinement bit; plane 0: W = 1, lead = 1): magnitude
+(lead << W | tail) >> 1, the sign the tail's bit 0; 0xFF insignificant (bytes of significant leaves are below 0x80) */
 struct effect_tabs
 {
   uint16_t Leaf[32 * 128], Inner[32 * 128];
@@ -649,7 +651,7 @@ Effects()
         {
           const int Sv = Lf ? Sy >> 1 : Sy, Pc = Ps - Sv;
           const bool Bad = Sv > Ps + 1;
-          uint32_t B = Lf ? (Pc < 0 ? 0xFFu : uint32_t(Pc) | (Pc >= 1 ? 0x40u | (uint32_t(Sy & 1) << 5) : 0u))
+          uint32_t B = Lf ? (Pc < 0 ? 0xFFu : Pc >= 1 ? uint32_t(Pc) | 0x40u | (uint32_t(Sy & 1) << 5) : 0x21u)
                           : uint32_t(uint8_t(int8_t(std::max(Pc, -1))));
           if (Bad)
             B = Lf ? 0xFFu : 0xFFu;
@@ -663,8 +665,8 @@ Effects()
   return *E;
 }
 
-/* per leaf byte (plane | refinement flag 0x40 | bit 0x20; 0xFF insignificant): the tail bits it takes (the sign and
-the bits below the refinement bit), its magnitude without them, the mask of those bits, all ones if significant */
+/* per leaf byte (W | lead << 5, see effect_tabs; 0xFF insignificant): the tail bits it takes (W: the sign and the bits
+below the leading ones), its magnitude without them, the mask of those bits, all ones if significant */
 struct leaf_tab
 {
   uint32_t Mg[256], Mk[256], Nb[256], Sg[256];
@@ -677,11 +679,11 @@ LeafTab()
     leaf_tab* L = new leaf_tab;
     for (uint32_t B = 0; B < 256; ++B)
     {
-      const uint32_t Pl = B & 31u, Jr = (B >> 6) & 1u, JrB = (B >> 5) & 1u, Eb = Pl - Jr;
-      const bool Sig = B != 0xFFu && Pl >= Jr;
-      L->Mg[B] = Sig ? (1u << Pl) | ((Jr & JrB) << Eb) : 0u;
-      L->Mk[B] = Sig ? (1u << Eb) - 1u : 0u;
-      L->Nb[B] = Sig ? 1u + Eb : 0u;
+      const uint32_t W = B & 31u, Ld = B >> 5;
+      const bool Sig = B < 0x80u && W >= 1 && Ld >= 1;
+      L->Mg[B] = Sig ? Ld << (W - 1) : 0u;
+      L->Mk[B] = Sig ? (1u << (W - 1)) - 1u : 0u;
+      L->Nb[B] = Sig ? W : 0u;
       L->Sg[B] = Sig ? 0xFFFFFFFFu : 0u;
     }
     return L;
@@ -2215,18 +2217,16 @@ struct dframe
 };
 
 #if defined(__AVX2__)
-/* the tail bits of N (a multiple of 32) leaf bytes: per significant leaf (byte != 0xFF) plane - refinement flag + 1 */
+/* the tail bits of N (a multiple of 32) leaf bytes: per significant leaf (byte != 0xFF) its W (bits 0-4) */
 inline uint64_t
 LeafTailBits(const uint8_t* L, int N)
 {
-  const __m256i KFF = _mm256_set1_epi8(-1), K31 = _mm256_set1_epi8(31), K1 = _mm256_set1_epi8(1);
+  const __m256i KFF = _mm256_set1_epi8(-1), K31 = _mm256_set1_epi8(31);
   __m256i Acc = _mm256_setzero_si256();
   for (int I = 0; I < N; I += 32)
   {
     const __m256i B = _mm256_loadu_si256((const __m256i*)(L + I));
-    const __m256i Jr = _mm256_and_si256(_mm256_srli_epi16(B, 6), K1); // (bit 6 of each byte)
-    const __m256i W = _mm256_andnot_si256(_mm256_cmpeq_epi8(B, KFF),
-                                          _mm256_add_epi8(_mm256_sub_epi8(_mm256_and_si256(B, K31), Jr), K1));
+    const __m256i W = _mm256_andnot_si256(_mm256_cmpeq_epi8(B, KFF), _mm256_and_si256(B, K31));
     Acc = _mm256_add_epi64(Acc, _mm256_sad_epu8(W, _mm256_setzero_si256()));
   }
   alignas(32) uint64_t T[4];
@@ -2234,18 +2234,16 @@ LeafTailBits(const uint8_t* L, int N)
   return T[0] + T[1] + T[2] + T[3];
 }
 
-/* 8 values of a row of 16-leaf units (magnitudes below 2^31) from their leaf bytes and the tails at bit Pr */
+/* 8 values of a row of 16-leaf units (magnitudes below 2^31) from their leaf bytes (W | lead << 5, 0xFF
+insignificant) and the tails at bit Pr: magnitude (lead << W | tail) >> 1, the sign the tail's bit 0 */
 inline __m256
 Vals8(const uint8_t* L8, __m256 Wv, uint64_t& Pr, const uint8_t* Tp, __m256 BiasV)
 {
   const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
-                KFF = _mm256_set1_epi32(0xFF), K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32);
+                K32 = _mm256_set1_epi32(32), K80 = _mm256_set1_epi32(0x80);
   const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
-  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
-  const __m256i Pl = _mm256_and_si256(Bb, K31);
-  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-  const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
-  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
+  const __m256i Sig = _mm256_cmpgt_epi32(K80, Bb);
+  const __m256i Wd = _mm256_and_si256(_mm256_and_si256(Bb, K31), Sig);
   __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
   Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
   Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
@@ -2257,11 +2255,9 @@ Vals8(const uint8_t* L8, __m256 Wv, uint64_t& Pr, const uint8_t* Tp, __m256 Bias
                                 _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
   Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
   Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-  const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
-                                     _mm256_srli_epi32(Val, 1));
+  const __m256i Mg = _mm256_srli_epi32(_mm256_or_si256(_mm256_sllv_epi32(_mm256_srli_epi32(Bb, 5), Wd), Val), 1);
   const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
-  return _mm256_castsi256_ps(
-    _mm256_and_si256(_mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+  return _mm256_castsi256_ps(_mm256_and_si256(_mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(Val, 31)), Sig));
 }
 #endif
 
@@ -2863,7 +2859,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K4095 = _mm256_set1_epi32(4095),
                           K127 = _mm256_set1_epi32(127), K1FFF = _mm256_set1_epi32(0x1FFF), K2 = _mm256_set1_epi32(2),
                           K3 = _mm256_set1_epi32(3), K5 = _mm256_set1_epi32(5), KFF = _mm256_set1_epi32(0xFF),
-                          K40 = _mm256_set1_epi32(0x40);
+                          K40 = _mm256_set1_epi32(0x40), K21 = _mm256_set1_epi32(0x21);
             __m256i Bad8 = Zero;
             bool Lean = Leaf && Nc == 8 && NLn == NLanes; // (every lane: a full frame of 8 leaves)
             for (int L = 0; L < NLanes && Lean && !RUni; ++L)
@@ -2944,8 +2940,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   _mm256_store_si256((__m256i*)(CnV + L0), Cn);
                   const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi32(Cn, One), NlC, _mm256_cmpeq_epi32(Cn, Zero));
                   _mm256_store_si256((__m256i*)(StV + L0), _mm256_add_epi32(_mm256_slli_epi32(Pv, 2), Cs));
-                  const __m256i Add = _mm256_and_si256(
-                    _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
+                  const __m256i Add = _mm256_blendv_epi8(
+                    K21, _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
                   _mm256_store_si256((__m256i*)(PcV[C] + L0), _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFF, Insig));
                 }
                 if (Ptr > NWd)
@@ -3054,8 +3050,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 }
                 if (Leaf)
                 {
-                  const __m256i Add = _mm256_and_si256(
-                    _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
+                  const __m256i Add = _mm256_blendv_epi8(
+                    K21, _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
                   _mm256_store_si256((__m256i*)(PcV[C] + L0),
                                      _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFF, _mm256_or_si256(Insig, _mm256_xor_si256(ActV, _mm256_set1_epi32(-1)))));
                 }
@@ -3535,32 +3531,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               if (Nx == 16 && T.D[0] == 16 && E <= 31)
               { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
                 const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
-                const __m256i K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32), KM1 = _mm256_set1_epi32(-1);
-                auto Vals8 = [&](const uint8_t* L8, __m256 Wv) -> __m256 {
-                  const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
-                  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), KM1);
-                  const __m256i Pl = _mm256_and_si256(Bb, K31);
-                  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-                  const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One); // (set only with Jr)
-                  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
-                  __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
-                  Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
-                  Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
-                  const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
-                  const uint8_t* Wb = Tp + (Pr >> 3);
-                  const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
-                  const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
-                  __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
-                                                _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
-                  Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
-                  Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                  /* the magnitude: (2 + r) << Pl >> 1 (Pl = 0: 1), then the bits below r */
-                  const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
-                                                     _mm256_srli_epi32(Val, 1));
-                  const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
-                  return _mm256_castsi256_ps(_mm256_and_si256(
-                    _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
-                };
+                auto Vals8L = [&](const uint8_t* L8, __m256 Wv) -> __m256 { return Vals8(L8, Wv, Pr, Tp, BiasV); };
                 const uint8_t* Lb = LeafB.data() + I.LeafOff;
                 for (int Z = 0; Z < G.SbV[2]; ++Z)
                 {
@@ -3571,8 +3542,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   for (int Y = 0; Y < G.SbV[1]; ++Y, Row += SB0, Lz += 16)
                   {
                     const __m256 FyzV = _mm256_set1_ps(float(Wyp[Y * S.Strd[1]] * Wz));
-                    const __m256 A0 = Vals8(Lz, _mm256_mul_ps(Wx0, FyzV));
-                    const __m256 A1 = Vals8(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
+                    const __m256 A0 = Vals8L(Lz, _mm256_mul_ps(Wx0, FyzV));
+                    const __m256 A1 = Vals8L(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
                     _mm256_storeu_ps(Row, A0);
                     _mm256_storeu_ps(Row + 8, A1);
                   }
@@ -3596,12 +3567,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     for (int X0 = 0; X0 < Nx; X0 += 8)
                     {
                       const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
-                      const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
-                      const __m256i Pl = _mm256_and_si256(Bb, K31);
-                      const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-                      const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
-                      const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
-                      const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                      const __m256i Sig = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x80), Bb); // (leaf bytes W | lead << 5, 0xFF)
+                      const __m256i Wd = _mm256_and_si256(_mm256_and_si256(Bb, K31), Sig);
                       __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
                       Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
                       Sm = _mm256_add_epi32(
@@ -3615,9 +3582,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                                                                       _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
                       Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
                       Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                      const __m256i Mg = _mm256_or_si256(
-                        _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
-                        _mm256_srli_epi32(Val, 1));
+                      const __m256i Mg = _mm256_or_si256( // (lead << (W - 1): below 2^32 for W <= 31)
+                        _mm256_sllv_epi32(_mm256_srli_epi32(Bb, 5), _mm256_sub_epi32(Wd, One)), _mm256_srli_epi32(Val, 1));
                       __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
                       F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
                       F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
@@ -3813,12 +3779,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 for (int X0 = 0; X0 < Nx; X0 += 8)
                 {
                   const __m256i B = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
-                  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(B, KFF), _mm256_set1_epi32(-1));
-                  const __m256i Pl = _mm256_and_si256(B, K31);
-                  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(B, 6), One);
-                  const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(B, 5), One);
-                  const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
-                  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                  const __m256i Sig = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x80), B); // (leaf bytes W | lead << 5, 0xFF)
+                  const __m256i Wd = _mm256_and_si256(_mm256_and_si256(B, K31), Sig);
                   __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
                   Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
                   Sm = _mm256_add_epi32(
@@ -3832,9 +3794,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                                                                   _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
                   Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
                   Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                  const __m256i Mg = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
-                    _mm256_srli_epi32(Val, 1));
+                  const __m256i Mg = _mm256_or_si256( // (lead << (W - 1): below 2^32 for W <= 31)
+                    _mm256_sllv_epi32(_mm256_srli_epi32(B, 5), _mm256_sub_epi32(Wd, One)), _mm256_srli_epi32(Val, 1));
                   __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
                   F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
                   F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
