@@ -95,6 +95,18 @@ double output 8.1.
   Cumulative 1 thread (homer, ms, master -> now): Hurricane 2^-12 120 -> 107.6 (target 97), 2^-16 151.5 -> 133.4
   (116); Nyx 2^-16 605 -> 563 (542); SCALE 2^-16 704 -> 637 (594); Hurricane 2^-8 83 -> 75 (82: won).
   perf stat (Nyx 2^-16 1 t): IPC 1.76, ~34 instructions per value (Hurricane: 2.0, ~52); instruction bound.
+- [-] Column mode (separable Z in the warps' columns) for lower fills (ColFill 0 / never): 16 t +1.6..7% worse: 0.65
+  stays.
+- [x] Coarse levels' lifting as work items inside the warp phase (their warps first): Nyx 16 t x0.93..0.97 (the L1..L3
+  phases' region overheads gone), others within noise; identical outputs. [-] Level 0's XY too (planes ready per
+  brick layer, level 0's warps layer by layer): the warp phase grew by the XY's time (both memory bound).
+- [-] D1, level 0's XY + Z in one pass over memory (bit-exact: each plane's window = tile + 8-sample margin XY-lifted
+  in a buffer, the tile's rows into a ring of 20 planes walked by the Z pipe; coefficients in a scratch array, the
+  output written once): identical outputs, but 2-D tiles 128 x 128 (16, + margins) made level 0's lifting 2.3-2.6x
+  slower at 4 threads (4x the X lifting calls on 144-sample rows, the Y pipe's per-row costs on short rows); with the
+  Z steady state by 512-lane blocks (L1) no better; whole-row bands (16 x 32 rows + 8-row margins): 4 t equal, 16 t
+  31.6 vs ~21 ms (one band per thread: a late passive thread holds up the phase; the current XY / Z have 512 / 64
+  tasks). Reverted.
 
 ## Summary (kept up to date)
 - Decoder only so far (no format change), every step with identical outputs at 1 / 16 threads. 1 thread vs master
