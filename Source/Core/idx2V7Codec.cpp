@@ -562,7 +562,7 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
       continue;
     }
     const int A = CodeAP[size_t(I)];
-    uint16_t F[128], Cum[132];
+    uint16_t F[128], Cum[136];
     NormCodes(CodeQP + size_t(I) * 128, A, F);
     uint16_t Cm = 0;
     for (int S = 0; S < A; ++S)
@@ -571,7 +571,7 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
       Cm = uint16_t(Cm + F[S]);
     }
     Cum[A] = 4096;
-    Cum[A + 1] = 0xFFFF;
+    Cum[A + 1] = Cum[A + 2] = Cum[A + 3] = 0xFFFF; // (sentinels: the searches read up to 3 entries ahead)
     int S = 0;
     for (int Bk = 0; Bk < NBk; ++Bk)
     {
@@ -580,7 +580,7 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
         ++S;
       Tb[Bk] = Cum[S + 1] > S1 ? uint32_t(S) | (uint32_t(F[S]) << 7) | (uint32_t(Cum[S]) << 20) : uint32_t(S);
     }
-    memcpy(Tb + NBk, Cum, size_t(A + 2) * 2);
+    memcpy(Tb + NBk, Cum, size_t(A + 4) * 2);
   }
   return true;
 }
@@ -2965,6 +2965,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         if (Fq == 0)
         { // (the bucket's slots hold several symbols)
           const uint16_t* Cm = (const uint16_t*)(Tb + TbN);
+          Sy += uint32_t(Cm[Sy + 1] <= Slot) + uint32_t(Cm[Sy + 2] <= Slot) + uint32_t(Cm[Sy + 3] <= Slot);
           while (Cm[Sy + 1] <= Slot)
             ++Sy;
           Cm0 = Cm[Sy];
@@ -3110,7 +3111,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       const int J = __builtin_ctz(M);
                       const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) + TbN);
                       uint32_t Sj = SyT[J];
-                      while (Cm[Sj + 1] <= SlT[J])
+                      const uint32_t Sl = SlT[J]; // (Cum ascending: the boundaries within reach counted, no branches)
+                      Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
+                      while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                         ++Sj;
                       SyT[J] = Sj;
                       CmT[J] = Cm[Sj];
@@ -3218,7 +3221,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       const int J = __builtin_ctz(M);
                       const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * size_t(TbS) + TbN);
                       uint32_t Sj = SyT[J];
-                      while (Cm[Sj + 1] <= SlT[J])
+                      const uint32_t Sl = SlT[J]; // (Cum ascending: the boundaries within reach counted, no branches)
+                      Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
+                      while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                         ++Sj;
                       SyT[J] = Sj;
                       CmT[J] = Cm[Sj];
@@ -3306,7 +3311,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     const int J = __builtin_ctz(M);
                     const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * size_t(TbS) + TbN);
                     uint32_t Sj = SyT[J];
-                    while (Cm[Sj + 1] <= SlT[J])
+                    const uint32_t Sl = SlT[J]; // (Cum ascending: the boundaries within reach counted, no branches)
+                    Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
+                    while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                       ++Sj;
                     SyT[J] = Sj;
                     CmT[J] = Cm[Sj];
