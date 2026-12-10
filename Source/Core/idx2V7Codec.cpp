@@ -538,8 +538,15 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
   M->NBk = 4096 >> 3;
   M->Stride = M->NBk + 64;
   static thread_local std::vector<uint32_t> E32B;
-  E32B.resize(size_t(NCtx + 1) * size_t(M->Stride));
+  /* (per context: its slot holds the invalid table already, from an earlier call on this thread: not written again) */
+  static thread_local std::vector<uint8_t> InvalidB;
+  if (E32B.size() != size_t(NCtx + 1) * size_t(M->Stride))
+  {
+    E32B.assign(size_t(NCtx + 1) * size_t(M->Stride), 0);
+    InvalidB.assign(size_t(NCtx + 1), 0);
+  }
   M->E32 = E32B.data();
+  uint8_t* InvalidP = InvalidB.data();
   /* the contexts' codes (sequential), then the tables (in parallel; contexts without a table decode symbol 127) */
   static thread_local model_codes Mc;
   if (!ParseModelCodes(Br, &Mc, Err))
@@ -557,10 +564,15 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
     const int I = CtxIxP[size_t(C)];
     if (I < 0)
     {
-      for (int K = 0; K < NBk; ++K)
-        Tb[K] = 127u | (4096u << 7);
+      if (!InvalidP[C])
+      {
+        for (int K = 0; K < NBk; ++K)
+          Tb[K] = 127u | (4096u << 7);
+        InvalidP[C] = 1;
+      }
       continue;
     }
+    InvalidP[C] = 0;
     const int A = CodeAP[size_t(I)];
     uint16_t F[128], Cum[136];
     NormCodes(CodeQP + size_t(I) * 128, A, F);
