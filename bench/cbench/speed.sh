@@ -6,20 +6,30 @@
 # SZx at 1e-2 .. 1e-5 of the range, SPERR / tthresh at PSNR 60, 80, 100, 120.
 # - 1 thread: per field, every codec in turn on the idlest core (picked at the start).
 # - 16 threads (idx2, SZx in its OpenMP mode, SPERR, tthresh; SZ3, MGARD and the original idx2 are single-threaded):
-#   R16 rounds; in each round, per field, every codec under each OpenMP wait policy of POLS16 (libgomp's default
-#   spins, idx2App switches itself to passive: on a shared machine the faster one differs per codec), on the 16
-#   idlest physical cores picked right before each invocation (other users' jobs come and go: a busy core holds up
-#   a whole parallel loop), the codec and policy orders rotated from round to round. bench/export_csv.py keeps, per
-#   codec, policy and point, the best over the rounds, then each codec's faster policy.
-#   bash bench/cbench/speed.sh <out jsonl>      (run alone on the machine; ~1.5 h + ~1.2 h per 16-thread round)
-# env: FIELDS, REPS (3), R16 (3), POLS16 ("default passive"), C1 (default: pick_cores.sh), X (idx2Bench, CPU-only
-#      build: $BIN/idx2Bench-cpu), T1 / T16 (1: do the 1- / 16-thread runs), ROUNDB (1: idx2 again at the end on the
-#      1-thread core, tag idx2B, run-to-run check). Each row records "omp" (policy) and "round".
+#   R16 rounds; in each round, per field, every codec under each OpenMP setting of POLS16, on the 16 idlest physical
+#   cores picked right before each invocation (other users' jobs come and go: a busy core holds up a whole parallel
+#   loop), the codec and setting orders rotated from round to round. A setting is a wait policy (default: libgomp's
+#   spins, which idx2 switches to passive; passive) with an optional thread binding "+<OMP_PROC_BIND value>":
+#   "passive+close" = OMP_WAIT_POLICY=passive OMP_PROC_BIND=close. With as many threads as cores in the taskset,
+#   unbound threads woken from passive waits are often stacked two on a core for a while: binding made 16-thread
+#   decodes x0.65..0.90 for SZx and idx2 alike (homer), so every codec runs bound and unbound (idx2's v7 decoder pins
+#   its threads itself unless OMP_PROC_BIND is set: the "+close" settings give the other codecs the same). idx2
+#   progressive on is 2-4x slower bound: its brick pool (BS::thread_pool, std::threads) is created after libgomp
+#   bound the main thread to one CPU and inherits that mask (all workers on one core); its unbound settings win.
+#   bench/export_csv.py keeps, per codec, setting and point, the best over the rounds, then each codec's fastest
+#   setting (speed_policy.json).
+#   bash bench/cbench/speed.sh <out jsonl>      (run alone on the machine; ~1.5 h + ~2.4 h per 16-thread round with
+#   the 4 default settings)
+# env: FIELDS, REPS (3), R16 (3), POLS16 ("default passive default+close passive+close"), C1 (default:
+#      pick_cores.sh), X (idx2Bench, CPU-only build: $BIN/idx2Bench-cpu), T1 / T16 (1: do the 1- / 16-thread runs),
+#      ROUNDB (1: idx2 again at the end on the 1-thread core, tag idx2B, run-to-run check). Each row records "omp"
+#      (the setting) and "round".
 source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 B=$BIN; X=${X:-$BIN/idx2Bench-cpu}; D=$IDX2BENCH_TMP/data
-O=$1; REPS=${REPS:-3}; ROUNDB=${ROUNDB:-1}; T1=${T1:-1}; T16=${T16:-1}; R16=${R16:-3}; POLS16=${POLS16:-"default passive"}
+O=$1; REPS=${REPS:-3}; ROUNDB=${ROUNDB:-1}; T1=${T1:-1}; T16=${T16:-1}; R16=${R16:-3}
+POLS16=${POLS16:-"default passive default+close passive+close"}
 FIELDS=${FIELDS:-"hurricane/TC miranda/velocityx nyx/temperature scale/T"}
-unset OMP_WAIT_POLICY
+unset OMP_WAIT_POLICY OMP_PROC_BIND OMP_PLACES GOMP_CPU_AFFINITY
 python3 -I $REPO/bench/bench.py --stage --fields "${FIELDS// /,}" > /dev/null  # (copies to $D, once)
 if [ -z "$C1" ]; then read C1 C16 < <(bash $REPO/bench/pick_cores.sh 5 16); fi
 echo "C1=$C1 REPS=$REPS R16=$R16 POLS16=$POLS16 X=$X"; uptime
@@ -35,9 +45,11 @@ raw() {
   esac
 }
 OMP=default; RD=1
-r() { # cores threads tag cmd...   (OMP: the OpenMP wait policy, RD: the round)
+r() { # cores threads tag cmd...   (OMP: the OpenMP setting, policy[+binding]; RD: the round)
   local c=$1 t=$2 tag=$3; shift 3
-  local pol=(env -u OMP_WAIT_POLICY); [ "$OMP" = default ] || pol=(env OMP_WAIT_POLICY=$OMP)
+  local wp=${OMP%%+*} bind=""; [ "$OMP" != "$wp" ] && bind=${OMP#*+}
+  local pol=(env -u OMP_WAIT_POLICY -u OMP_PROC_BIND); [ "$wp" = default ] || pol+=(OMP_WAIT_POLICY=$wp)
+  [ -n "$bind" ] && pol+=(OMP_PROC_BIND=$bind)
   echo "$(date +%T) [$tag omp=$OMP round=$RD] cores $c: $(basename $1) ${*:2}"
   "${pol[@]}" OMP_NUM_THREADS=$t taskset -c $c "$@" | grep "^@@ " | cut -c4-     | sed "s/^{/{\"run\":\"$tag\",\"omp\":\"$OMP\",\"round\":$RD,/" >> $O
 }

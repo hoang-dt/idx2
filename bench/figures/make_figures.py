@@ -132,7 +132,7 @@ def med(v):
 # ---------------------------------------------------------------- CPU data
 rd = list(csv.DictReader(open(os.path.join(D, "rd.csv"))))
 sp = list(csv.DictReader(open(os.path.join(D, "speed.csv"))))
-# the OpenMP wait policy export_csv.py kept for each 16-thread codec (its faster one)
+# the OpenMP setting (wait policy [+ thread binding]) export_csv.py kept for each 16-thread codec (its fastest one)
 _pol = os.path.join(D, "speed_policy.json")
 POLICY = {k.rsplit(" ", 1)[0]: v["chosen"] for k, v in json.load(open(_pol)).items() if k.endswith(" 16t")} \
   if os.path.exists(_pol) else {}
@@ -401,7 +401,7 @@ def fig_cpu_speed(mode):
        "One dot per idx2 timing point (4 fields × 4 tolerances); the other codec's MB/s interpolated at the same PSNR, "
        f"no extrapolation. {tick_word(mode)} tick = median.\n"
        "Every codec timed alike, in memory: library calls only (no file I/O, no process start), warm-up then best of 3; "
-       "Threadripper PRO 3975WX. 16 threads: best of 3 rounds, each codec\nunder its faster OpenMP wait policy"
+       "Threadripper PRO 3975WX. 16 threads: best of 3 rounds, each codec\nunder its fastest OpenMP setting (wait policy, thread binding)"
        + (" (" + ", ".join(f"{c}: {p}" for c, p in POLICY.items()) + ")" if POLICY else "")
        + ". SZ3, MGARD, idx2 v1.0: one thread only.", T)
   save(fig, "cpu_speed", mode)
