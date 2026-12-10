@@ -2633,8 +2633,123 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       WOrd[size_t(W)] = W;
       Ce[size_t(W)] = uint64_t(NWords[size_t(W)]) + TailB[size_t(W)] / 2 + uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]) * 64u;
     }
-    std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) { return Ce[size_t(A)] > Ce[size_t(B)]; });
+    /* (the coarse levels' warps first: their lifting then runs as work items during level 0's warps) */
+    std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) {
+      const bool Ca = WLev[size_t(A)] > 0, Cb = WLev[size_t(B)] > 0;
+      return Ca != Cb ? Ca : Ce[size_t(A)] > Ce[size_t(B)];
+    });
   }
+  /* with several threads, the lifting of the coarse levels (1 .. NLv - 1) runs inside the warp phase as work items
+  (XY planes, Z / separable Z chunks of lanes, low pass planes, the old path's whole level), taken ahead of level 0's
+  warps once ready: a level's first items after its warps and the next coarser level's lifting, the others after the
+  level's previous kind of item (each item: the work of one iteration of the parallel loops of LiftOne: the same
+  results). Level 0 is lifted after the warp phase. */
+  const bool Overlap = NT > 1 && NLv > 1;
+  struct lphase
+  {
+    int Lev = 0, Kind = 0, N = 0;
+    bool First = false;
+    std::atomic<int> Next{ 0 }, Done{ 0 };
+  };
+  std::vector<std::unique_ptr<lphase>> Ph;
+  std::vector<int> LastPh(static_cast<size_t>(NLv), -1);
+  std::vector<low_pass<Real>> LpOf(static_cast<size_t>(NLv));
+  std::unique_ptr<std::atomic<int>[]> LevLeft(new std::atomic<int>[size_t(NLv)]);
+  for (int Lev = 0; Lev < NLv; ++Lev)
+    LevLeft[size_t(Lev)] = WLo[size_t(Lev) + 1] - WLo[size_t(Lev)];
+  auto SepCh = [&](const int* LD) { return 4 * int64_t(SepChunk(LD[2], int(sizeof(Real)))); };
+  auto HasZOf = [&](int Lev) { return (D.Axes & 4) && D.Levels[Lev].D[2] > 1; };
+  if (Overlap)
+    for (int Lev = NLv - 1; Lev >= 1; --Lev)
+    {
+      const int* LD = D.Levels[Lev].D;
+      const int64_t PS = int64_t(LD[0]) * LD[1];
+      bool FirstOfLev = true;
+      auto AddPh = [&](int Kind, int64_t N) {
+        if (N <= 0)
+          return;
+        std::unique_ptr<lphase> P(new lphase);
+        P->Lev = Lev;
+        P->Kind = Kind;
+        P->N = int(N);
+        P->First = FirstOfLev;
+        FirstOfLev = false;
+        Ph.push_back(std::move(P));
+      };
+      const bool ZBefore = PerLevelZ && D.Levels[Lev].Passes == 1;
+      if (ZBefore && !LvBrick[size_t(Lev)])
+        AddPh(0, (PS + SepCh(LD) - 1) / SepCh(LD));
+      const bool Fused = Lev + 1 < NLv && LvBrick[size_t(Lev)] && NewLiftLevel(D, Lev);
+      if (Lev + 1 < NLv && !Fused)
+        AddPh(1, D.Levels[Lev + 1].D[2]);
+      if (NewLiftLevel(D, Lev))
+      {
+        LpOf[size_t(Lev)] = MakeLp(Lev);
+        AddPh(2, LD[2]);
+        if (HasZOf(Lev))
+          AddPh(3, (PS + 4095) / 4096);
+      }
+      else
+        AddPh(4, 1);
+      if (PerLevelZ && !ZBefore)
+        AddPh(5, (PS + SepCh(LD) - 1) / SepCh(LD));
+      LastPh[size_t(Lev)] = int(Ph.size()) - 1;
+    }
+  const int NPh = int(Ph.size());
+  auto PhReady = [&](int P) {
+    const lphase& X = *Ph[size_t(P)];
+    if (!X.First)
+      return Ph[size_t(P) - 1]->Done.load(std::memory_order_acquire) == Ph[size_t(P) - 1]->N;
+    if (LevLeft[size_t(X.Lev)].load(std::memory_order_acquire) != 0)
+      return false;
+    if (X.Lev + 1 >= NLv)
+      return true;
+    const lphase& Y = *Ph[size_t(LastPh[size_t(X.Lev) + 1])];
+    return Y.Done.load(std::memory_order_acquire) == Y.N;
+  };
+  auto RunItem = [&](int P, int I) {
+    const lphase& X = *Ph[size_t(P)];
+    const int Lev = X.Lev;
+    Real* LA = LvA[size_t(Lev)];
+    const int* LD = D.Levels[Lev].D;
+    const int64_t PS = int64_t(LD[0]) * LD[1];
+    switch (X.Kind)
+    {
+      case 0:
+      case 5:
+      {
+        const int64_t Ch = SepCh(LD);
+        Lift97ZSep<Real>(false, LA, LD[2], PS, D.SepPasses, I * Ch, std::min(PS, (I + 1) * Ch), nullptr, false, 0, 0);
+        break;
+      }
+      case 1:
+      { // (InsertLow, plane I of the next level's array)
+        const int* Dn = D.Levels[Lev + 1].D;
+        const Real* B = LvA[size_t(Lev) + 1];
+        const int S0 = (D.Axes & 1) ? 2 : 1, S1 = (D.Axes & 2) ? 2 : 1, S2 = (D.Axes & 4) ? 2 : 1;
+        for (int Y = 0; Y < Dn[1]; ++Y)
+        {
+          Real* Dst = LA + (int64_t(I * S2) * LD[1] + Y * S1) * LD[0];
+          const Real* Src = B + (int64_t(I) * Dn[1] + Y) * Dn[0];
+          for (int Xx = 0; Xx < Dn[0]; ++Xx)
+            Dst[Xx * S0] = Src[Xx];
+        }
+        break;
+      }
+      case 2:
+        Lift97XY<Real>(false, LA, LD[0], LD[1], LD[0], PS, I, I + 1, nullptr, false, 0, 0, &LpOf[size_t(Lev)], HasZOf(Lev));
+        break;
+      case 3:
+        Lift97Z<Real>(false, LA, LD[2], PS, int64_t(I) * 4096, std::min(PS, int64_t(I + 1) * 4096), 0, nullptr, 0, false, true);
+        break;
+      default:
+      {
+        idx2::volume Vl(idx2::buffer((const idx2::byte*)LA, int64_t(LevelN(Lev) * sizeof(Real))), v3i(LD[0], LD[1], LD[2]), Dt);
+        idx2::InverseBrickLift(&Vl, v3i(LD[0], LD[1], LD[2]), D.Levels[Lev].Passes, D.Axes);
+        break;
+      }
+    }
+  };
   /* value chunks: the value placement (the coefficients to their places) is most of a warp's decoding work at low
   rates, where the warps are few. With several threads, a warp whose value work exceeds twice the total / (4 x
   threads) is cut into chunks of about that much work, at the starts of its groups (columns in column order, bricks
@@ -2714,8 +2829,52 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     dframes &FA = Dw.FA, &FB = Dw.FB;
     std::vector<uint8_t>&LeafB = Dw.LeafB, &Tails = Dw.Tails;
     std::vector<uint16_t>& Wpad = Dw.Wpad;
-    for (int W; (W = NextWarp()) >= 0;)
+    for (int FirstOpen = 0;;)
     {
+      int W = -1;
+      if (Overlap)
+      { /* a ready lifting item first, else a warp, else wait for the lifting items left */
+        while (FirstOpen < NPh && Ph[size_t(FirstOpen)]->Next.load(std::memory_order_relaxed) >= Ph[size_t(FirstOpen)]->N)
+          ++FirstOpen;
+        int Pi = -1, It = -1;
+        for (int P = FirstOpen; P < NPh && Pi < 0 && !Bad; ++P)
+        {
+          lphase& X = *Ph[size_t(P)];
+          if (X.Next.load(std::memory_order_relaxed) >= X.N)
+            continue;
+          if (!PhReady(P))
+            break;
+          const int I = X.Next.fetch_add(1, std::memory_order_relaxed);
+          if (I < X.N)
+          {
+            Pi = P;
+            It = I;
+          }
+        }
+        if (Pi >= 0)
+        {
+          RunItem(Pi, It);
+          Ph[size_t(Pi)]->Done.fetch_add(1, std::memory_order_release);
+          continue;
+        }
+        W = NextWarp();
+        if (W < 0)
+        {
+          if (FirstOpen >= NPh || Bad)
+            break;
+#if defined(__AVX2__)
+          _mm_pause();
+#endif
+          continue;
+        }
+      }
+      else if ((W = NextWarp()) < 0)
+        break;
+      struct warp_done // (the warp's level counts it done on every way out of the body)
+      {
+        std::atomic<int>* C;
+        ~warp_done() { C->fetch_sub(1, std::memory_order_release); }
+      } WDone{ &LevLeft[size_t(WLev[size_t(W)])] };
       const int Lev = WLev[size_t(W)];
       Real* LA = LvA[size_t(Lev)];
       const int* LD = D.Levels[Lev].D;
@@ -4109,7 +4268,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   Pf.Mark("decode");
   /* the lifting, coarse to fine (the low pass of a brick-path level inserted as its rows enter the XY lifting) */
-  for (int Lev = NLv - 1; Lev >= 0 && !Bad; --Lev)
+  for (int Lev = Overlap ? 0 : NLv - 1; Lev >= 0 && !Bad; --Lev)
     LiftOne(Lev);
   if (Bad)
   {
