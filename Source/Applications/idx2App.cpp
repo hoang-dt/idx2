@@ -17,6 +17,7 @@
 #endif
 
 #include <stdio.h>
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -287,6 +288,21 @@ DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
   cudaStreamCreate(&S);
   const bool Ok = C.Decompress(DComp, Sb.size(), DOut, S);
   cudaStreamSynchronize(S);
+  if (Ok && getenv("IDX2GPU_V7REPS"))
+  { // timing (as idx2Bench's gpu7 decode: device stream to device array): decode again, best and median of the reps
+    std::vector<double> Ms;
+    for (int R = 0, N = atoi(getenv("IDX2GPU_V7REPS")); R < N; ++R)
+    {
+      cudaDeviceSynchronize();
+      const auto T0 = std::chrono::steady_clock::now();
+      C.Decompress(DComp, Sb.size(), DOut, S);
+      cudaStreamSynchronize(S);
+      Ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - T0).count());
+    }
+    std::sort(Ms.begin(), Ms.end());
+    if (!Ms.empty())
+      printf("gpu v7 decode: best %.3f ms, median %.3f ms (%zu reps)\n", Ms[0], Ms[Ms.size() / 2], Ms.size());
+  }
   cudaFree(DComp);
   if (!Ok)
   {

@@ -10,6 +10,15 @@ with a separable Z and XY levels), symbol set T (one symbol per existing child o
 contexts), 32-lane warps with per-warp bits-back, rANS 32-bit / 16-bit words / 12-bit freqs, raw tails per unit in
 raster order. Sizes vs v6: -0.4 .. +1.6% (Miranda 2^-8 the worst).
 
+Warps (progress_v7_dec_split.md): one per 32768 symbols, no minimum count (the old floor of 64 warps cost ~140 B per
+nearly empty warp: 6-9 KB per stream, 3x on Nyx baryon_density at 84 dB). The cut weighs symbols + coefficients / 4,
+the coefficient term scaled down to the symbols' total at low rates (a warp's symbols decode serially). The decoder
+splits a large warp's value placement (work estimated per group, column / brick / unit-brick, from the exponents;
+split above 2 x total / (4 threads)) into chunks at group starts, run as `omp task`s: the owner decodes the symbols,
+computes the chunks' tail offsets (LeafTailBits) and runs chunk 0; threads out of warps take the rest.
+IDX2V7_PROF prints "value chunks: N warps split into M chunks, K run by other threads". 1 thread / high rates: no
+split, the old path.
+
 ## Build / run (marie; tree srcfast)
 - `bash bench/sync.sh marie /home/scratch.duongh_ent/idx2bench/srcfast`, then on marie
   `bash /home/scratch.duongh_ent/idx2bench/fast/build.sh idx2V7Tool idx2Bench` -> bin/idx2V7Tool-srcfast (built
@@ -37,6 +46,17 @@ raster order. Sizes vs v6: -0.4 .. +1.6% (Miranda 2^-8 the worst).
   marie is shared (load 5-7 from other users): +-3% noise per A/B, SZx's 16-thread numbers swing +-20% between
   sessions (compare medians over sessions).
   perf: skill idx2-v7-perf (homer).
+- Decoder A/B vs master (bin/idx2V7Tool-m0f9; scratch tree srcwarp = master + env WOV_MIN / WOV_SYMS for the old
+  encoder's floor and symbols per warp): `fast/splitid.sh <tool>` (identity at 1 / 8 / 16 threads, sizes),
+  `fast/splitdab.sh <tool> <th> f:k ...` (decode only, ref / new alternated N times, medians + warp phase; OWN=1: each
+  tool its own stream), `fast/splitab.sh` + `splitab.py` (idx2Bench rounds, rotated), `fast/splitgpu.sh <tree>` (CPU
+  streams decoded on the GPU: PSNR), `fast/splitgput.sh <tree>` (GPU decode time of master's vs <tree>'s CPU streams,
+  one binary, `IDX2GPU_V7REPS=N idx2App --decode <stream> --gpu` prints best / median; GB=build-gpu86 ARCH=86
+  IDX2BENCH_GPU=0 runs on an A6000 when GPU 1 is taken: check `nvidia-smi` first, other users run jobs on it).
+  Run detached with `fast/bg.sh <name> <cmd>` (log + .done marker in Z:/idx2bench/one).
+- A CPU encoder change that moves warp boundaries changes the GPU decode time of its streams: the GPU's rANS
+  kernel (KBfs7, one CUDA warp per stream warp) lasts as long as the longest warp (~0.7k clocks per step on the
+  A6000); IDX2GPU_V7STAT=<csv> prints per-warp steps / clocks.
 
 ## Knobs (env): diagnostics only
 IDX2V7_PROF=1 (stage times), IDX2V7_WARPSTAT=<file> (per-warp dump). Everything else is constant code since
@@ -64,6 +84,13 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - Writing a column's Z output straight to the level array chunk by chunk is 5-9% slower than the bulk copy (each
   plane's rows written in several visits).
 - 16-thread per-warp profiles show ~3.1 / 6.3 ms outliers (preemption on the shared host), not cost-model errors.
+- Decodes below 4 threads differ in the last bits from decodes at 4+ threads on fields with a separable Z (one final
+  Z sweep vs per-level Z in the warps' columns): compare a new decoder with the reference at the same thread count.
+- At load 20+ on marie, 16-thread idx2Bench rounds swing +-10% even on byte-identical streams and code paths; decoder
+  A/Bs: alternate ref / new many times (splitdab.sh) and read the warp phase ("decode" in "v7 dec ms") too.
+- IDX2V7_WARPSTAT is filled only with IDX2V7_PROF=1 (all zeros otherwise).
+- Only 9-12 of 16 passive OpenMP threads take a warp in a ~3 ms warp phase (they wake late on the shared host); the
+  active policy is 4-6x slower there: balance work that late threads can pick up (tasks), not per-thread shares.
 - Never add ISA flags to idx2Core's PUBLIC compile options: they reach the GPU library's host code (idx2Gpu links
   idx2Core) and changed GPU v6 decode by up to -4%. Scope them with set_source_files_properties (v7 sources only).
   Check GPU speed vs master after touching shared code: `fast/gpucheck.sh <tree>` (CUDA build into
