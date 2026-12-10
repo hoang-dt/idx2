@@ -70,6 +70,10 @@ double output 8.1.
   - [-] x68: the tails buffer zeroed only over the carried bytes (the stored tails and the padding overwrite the rest):
     identical, 1 t x0.999..1.007, 16 t x0.996..1.004: neutral, not kept. Miranda 2^-8 read x1.014 slower again
     (also in x67) on a change that only removes work: code-layout noise of ~1.5 % on that point.
+  - [-] x69: the inverse separable Z sweep's final rows (Lift97ZSep, float) by 16-byte streaming stores (no read for
+    ownership of the array's lines: ~300 -> 200 MB of DRAM traffic at Hurricane 1 t): identical, but 1 t x1.017..1.028
+    (Hurricane / SCALE), 16 t x1.03..1.24 (the coarse levels' sweeps): streaming stores from row-wise passes lose on
+    Zen 2 (as for x52 / Miranda's double output). Reverted.
   - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
   - [ ] B3. the per-step context bookkeeping (effects): table-driven
 - [ ] C. Lifting (30-35% at 1 thread)
