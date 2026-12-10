@@ -44,8 +44,10 @@ double output 8.1.
 ## Idea tree
 (status: [ ] todo, [~] in progress, [x] done, [-] rejected)
 - [ ] A. Values (Vals8 15-19% of the 1-thread decode at 2^-16; 2x slower per value at 16 threads: memory)
-  - [ ] A1. fold the inverse lifting's K97 scales into the dequantization weights (per subband parity) and into the
-        low pass's insertion: no ScaleRowV passes (4% at Nyx 2^-16 1t)
+  - [-] A1. fold the inverse lifting's K97 scales into the dequantization weights (per subband parity) and into the
+        low pass's insertion: no ScaleRowV passes (4% at Nyx 2^-16 1t). Changes the output's last bits (rounding
+        order); the scale multiplies ride in passes that move the data anyway (DeintScale 3.2 %, PutEvenScale 2.3 %,
+        the Z arrivals' ScaleToV 3.5 % at Hurricane 2^-16 1 t): ~1-2 % at best. Not done.
   - [ ] A2. Vals8: fewer instructions per 8 values (prefix sum, two-window extraction, magnitude, sign)
   - [ ] A3. leaf byte scatter / PutEven / row placement costs
 - [ ] B. Symbols (leaf steps 5.3 cycles / symbol, inner 9.2)
@@ -74,6 +76,8 @@ double output 8.1.
     ownership of the array's lines: ~300 -> 200 MB of DRAM traffic at Hurricane 1 t): identical, but 1 t x1.017..1.028
     (Hurricane / SCALE), 16 t x1.03..1.24 (the coarse levels' sweeps): streaming stores from row-wise passes lose on
     Zen 2 (as for x52 / Miranda's double output). Reverted.
+  - [-] x70: the lean16 steps' lane states in registers through a round (no store / reload per child step):
+    identical, 1 t x1.003..1.006 (leaf steps 108.8 -> 111.3 Mc at Hurricane 2^-16: register spills), 16 t noise.
   - [ ] B2. the gathers (7%): table size vs L2 (1087 contexts x 2 KB)
   - [ ] B3. the per-step context bookkeeping (effects): table-driven
 - [ ] C. Lifting (30-35% at 1 thread)
