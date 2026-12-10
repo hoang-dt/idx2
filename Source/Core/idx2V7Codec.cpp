@@ -3049,11 +3049,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                           K3 = _mm256_set1_epi32(3), K5 = _mm256_set1_epi32(5), KFF = _mm256_set1_epi32(0xFF),
                           K40 = _mm256_set1_epi32(0x40), K21 = _mm256_set1_epi32(0x21);
             __m256i Bad8 = Zero;
-            bool Lean = Leaf && Nc == 8 && NLn == NLanes; // (every lane: a full frame of 8 leaves)
+            bool Lean = Nc == 8 && NLn == NLanes; // (every lane: a full frame of 8 children)
             for (int L = 0; L < NLanes && Lean && !RUni; ++L)
               Lean = ExV[L] == 0xFFu;
             if (Lean && TbS * 24 < 65536)
-            { /* full leaf frames: no inactive lanes, the last child known by the step. The per-lane state (plane, the
+            { /* full frames: no inactive lanes, the last child known by the step. The per-lane state (plane, the
               child state times the table stride, the count at Ps) and the effects in 16-bit lanes, two vectors of 16:
               W = packus_epi32(V 2w, V 2w + 1) holds, per 128-bit half, 4 lanes of the first vector then 4 of the
               second; unpacklo / unpackhi_epi16 with zero give the 32-bit vectors back in lane order */
@@ -3137,7 +3137,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 for (int W = 0; W < 2; ++W)
                 {
                   const __m256i Sy = _mm256_packus_epi32(SyV[2 * W], SyV[2 * W + 1]);
-                  const __m256i Sv = _mm256_srli_epi16(Sy, 1);
+                  const __m256i Sv = Leaf ? _mm256_srli_epi16(Sy, 1) : Sy;
                   const __m256i Pc = _mm256_sub_epi16(PsW[W], Sv);
                   const __m256i Insig = _mm256_cmpgt_epi16(Z16, Pc);
                   Bad16 = _mm256_or_si256(Bad16, _mm256_cmpgt_epi16(Sv, Ps1W[W]));
@@ -3146,9 +3146,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   CnW[W] = Cn;
                   const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi16(Cn, One16), NlC, _mm256_cmpeq_epi16(Cn, Z16));
                   StT[W] = _mm256_mullo_epi16(_mm256_add_epi16(_mm256_slli_epi16(Pv, 2), Cs), KTbSw);
-                  const __m256i Add = _mm256_blendv_epi8(
-                    K21w, _mm256_or_si256(K40w, _mm256_slli_epi16(_mm256_and_si256(Sy, One16), 5)), _mm256_cmpgt_epi16(Pc, Z16));
-                  PcW[C][W] = _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFFw, Insig);
+                  if (Leaf)
+                  {
+                    const __m256i Add = _mm256_blendv_epi8(
+                      K21w, _mm256_or_si256(K40w, _mm256_slli_epi16(_mm256_and_si256(Sy, One16), 5)), _mm256_cmpgt_epi16(Pc, Z16));
+                    PcW[C][W] = _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFFw, Insig);
+                  }
+                  else
+                    PcW[C][W] = Pc; // (an internal child: its plane, negative if insignificant)
                 }
                 if (Ptr > NWd)
                 {
@@ -3157,13 +3162,19 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 }
               }
               WBad |= uint32_t(_mm256_movemask_epi8(Bad16) != 0);
-              if (!WBad) // (the leaf bytes back to 32-bit lanes in lane order, for the scatter below)
+              if (!WBad && Leaf) // (the leaf bytes back to 32-bit lanes in lane order, for the scatter below)
                 for (int C = 0; C < 8; ++C)
                   for (int V = 0; V < 4; ++V)
                     _mm256_store_si256((__m256i*)(PcV[C] + 8 * V), (V & 1) ? _mm256_unpackhi_epi16(PcW[C][V >> 1], Z16)
                                                                              : _mm256_unpacklo_epi16(PcW[C][V >> 1], Z16));
+              else if (!WBad) // (the children's planes, sign-extended, for the next frame list below)
+                for (int C = 0; C < 8; ++C)
+                  for (int V = 0; V < 4; ++V)
+                    _mm256_store_si256((__m256i*)(PcV[C] + 8 * V),
+                                       _mm256_srai_epi32((V & 1) ? _mm256_unpackhi_epi16(Z16, PcW[C][V >> 1])
+                                                                 : _mm256_unpacklo_epi16(Z16, PcW[C][V >> 1]), 16));
             }
-            else if (Lean)
+            else if (Lean && Leaf)
             { /* (the same with the state in 32-bit lanes: a table stride too large for 16-bit products) */
               alignas(32) uint32_t Ps1V[NLanes];
               for (int L = 0; L < NLanes; ++L)
@@ -3406,9 +3417,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 uint8_t* __restrict const LbP = LeafB.data();
                 const uinfo* __restrict const UiP = Ui.data();
                 const uint16_t* __restrict const MoR = MortR;
+                /* (a unit's frames are consecutive in the list: the round's first and last lanes in one unit, all are) */
+                const uint8_t* const Lb1 = NLn > 0 && FrU[0] == FrU[NLn - 1] ? LbP + UiP[FrU[0]].LeafOff : nullptr;
                 for (int L = 0; L < NLn; ++L)
                 {
-                  uint8_t* Lb = LbP + UiP[FrU[L]].LeafOff + MoR[FrN[L]];
+                  uint8_t* Lb = (Lb1 ? (uint8_t*)Lb1 : LbP + UiP[FrU[L]].LeafOff) + MoR[FrN[L]];
                   const uint64_t Bv = LB8[L];
                   const uint16_t B0 = uint16_t(Bv), B1 = uint16_t(Bv >> 16), B2 = uint16_t(Bv >> 32), B3 = uint16_t(Bv >> 48);
                   memcpy(Lb, &B0, 2);
