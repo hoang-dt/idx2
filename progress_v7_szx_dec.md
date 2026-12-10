@@ -75,6 +75,29 @@ double output 8.1.
   at 1 thread): from 4 threads only. Identical outputs (1 / 4 / 16 threads). Miranda decode vs master: 16 t x0.81
   (2^-8 20.6 -> 16.6 ms, 2^-12 21.6 -> 17.4), 1 t x0.99 (homer; marie 18.4 / 18.8 ms x0.81 ~ 14.9 / 15.2 vs
   SZx's 16.1 / 16.0).
+- [-] Passive wake-up cost: an empty 16-thread passive region ~100 us median (p90 130-220, max 1.3-2.8 ms) on homer
+  (one/ompwake.cpp); a short spin (GOMP_SPINCOUNT=20000 via an invalid OMP_WAIT_POLICY) is 1.07-1.7x SLOWER at 16 t
+  (as the earlier default-policy finding); finer Z tasks for small levels (1024 lanes) and small levels on 1 thread:
+  no gain within homer's 16-thread noise (+-10%).
+- Bit-exact fusions (1 thread, homer, each vs the previous build):
+  - 16^3 leaf byte scatter without per-lane reloads of the thread_local buffers' pointers + inverse X lifting: the
+    halves scaled in the deinterleave, the center added in the interleave: x0.967..0.973.
+  - inverse Y scale at row arrival (with the low pass insertion), inverse Z scale in the XY lifting's final
+    interleave (the Z pipe skips its scale stage): x0.91..0.99 (Nyx 2^-8 x0.91).
+  - leaf bytes W | lead << 5 (decoder internal; plane 0: 0x21): Vals8 ~53 -> ~44 instructions per 8 values,
+    x0.974..0.988.
+  - [-] software prefetch in Lift97Z (2..8 rows ahead) and 1024-lane chunks: no gain (the 1-thread Z is not DRAM
+    latency bound); [-] streaming stores for the placed values: 1 t ~-1.5%, 16 t within noise (as before).
+  - lean leaf step: per-lane state and effects in 16-bit lanes (two vectors of 16; the state times the table stride:
+    no vpmulld in the lookup index): x0.976..0.991 (less than its instruction count: the gathers and the X chains).
+  - partial units' existing children per shape (a byte per node) instead of ExistMask per frame: Hurricane / SCALE
+    x0.98..0.99.
+  Cumulative 1 thread (homer, ms, master -> now): Hurricane 2^-12 120 -> 107.6 (target 97), 2^-16 151.5 -> 133.4
+  (116); Nyx 2^-16 605 -> 563 (542); SCALE 2^-16 704 -> 637 (594); Hurricane 2^-8 83 -> 75 (82: won).
+  perf stat (Nyx 2^-16 1 t): IPC 1.76, ~34 instructions per value (Hurricane: 2.0, ~52); instruction bound.
 
 ## Summary (kept up to date)
-- (nothing yet)
+- Decoder only so far (no format change), every step with identical outputs at 1 / 16 threads. 1 thread vs master
+  (homer): x0.88 (Hurricane 2^-16) .. x0.93 (Nyx 2^-16); Miranda 16 threads x0.81 (output conversion fused).
+  Still behind SZx (estimated): 1 t Hurricane 2^-12 / 2^-16, Nyx 2^-16, SCALE 2^-16; 16 t most points but Miranda,
+  Nyx / SCALE 2^-8.
