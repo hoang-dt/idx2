@@ -4453,10 +4453,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   if (Slow)
                   {
                     ++NSlowVec;
-                    alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                    alignas(32) uint32_t SyT[8], SlT[8], CtT[8];
                     _mm256_store_si256((__m256i*)SyT, Sy);
-                    _mm256_store_si256((__m256i*)FqT, Fq);
-                    _mm256_store_si256((__m256i*)CmT, Cm0);
                     _mm256_store_si256((__m256i*)SlT, Slot);
                     _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(CbT[V], StT32[V])); // (the context times TbS)
                     for (uint32_t M = Slow; M; M &= M - 1)
@@ -4468,13 +4466,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                       Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
                       while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                         ++Sj;
-                      SyT[J] = Sj;
-                      CmT[J] = Cm[Sj];
-                      FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                      const __m256i Mj = _mm256_load_si256((const __m256i*)MaskLut[1u << J]); // (lane J)
+                      Sy = _mm256_blendv_epi8(Sy, _mm256_set1_epi32(int(Sj)), Mj);
+                      Cm0 = _mm256_blendv_epi8(Cm0, _mm256_set1_epi32(int(Cm[Sj])), Mj);
+                      Fq = _mm256_blendv_epi8(Fq, _mm256_set1_epi32(int(uint32_t(Cm[Sj + 1]) - Cm[Sj])), Mj);
                     }
-                    Sy = _mm256_load_si256((const __m256i*)SyT);
-                    Fq = _mm256_load_si256((const __m256i*)FqT);
-                    Cm0 = _mm256_load_si256((const __m256i*)CmT);
                   }
                   SyV[V] = Sy;
                   const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
@@ -4562,10 +4558,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   if (Slow)
                   {
                     ++NSlowVec;
-                    alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                    alignas(32) uint32_t SyT[8], SlT[8], CtT[8];
                     _mm256_store_si256((__m256i*)SyT, Sy);
-                    _mm256_store_si256((__m256i*)FqT, Fq);
-                    _mm256_store_si256((__m256i*)CmT, Cm0);
                     _mm256_store_si256((__m256i*)SlT, Slot);
                     _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
                                                                        _mm256_load_si256((const __m256i*)(StV + L0))));
@@ -4578,13 +4572,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                       Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
                       while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                         ++Sj;
-                      SyT[J] = Sj;
-                      CmT[J] = Cm[Sj];
-                      FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                      const __m256i Mj = _mm256_load_si256((const __m256i*)MaskLut[1u << J]); // (lane J)
+                      Sy = _mm256_blendv_epi8(Sy, _mm256_set1_epi32(int(Sj)), Mj);
+                      Cm0 = _mm256_blendv_epi8(Cm0, _mm256_set1_epi32(int(Cm[Sj])), Mj);
+                      Fq = _mm256_blendv_epi8(Fq, _mm256_set1_epi32(int(uint32_t(Cm[Sj + 1]) - Cm[Sj])), Mj);
                     }
-                    Sy = _mm256_load_si256((const __m256i*)SyT);
-                    Fq = _mm256_load_si256((const __m256i*)FqT);
-                    Cm0 = _mm256_load_si256((const __m256i*)CmT);
                   }
                   const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
                                                       _mm256_sub_epi32(Slot, Cm0));
@@ -4652,10 +4644,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                 if (Slow)
                 { // (lanes whose 32 slots hold several symbols)
                   ++NSlowVec;
-                  alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                  alignas(32) uint32_t SyT[8], SlT[8], CtT[8];
                   _mm256_store_si256((__m256i*)SyT, Sy);
-                  _mm256_store_si256((__m256i*)FqT, Fq);
-                  _mm256_store_si256((__m256i*)CmT, Cm0);
                   _mm256_store_si256((__m256i*)SlT, Slot);
                   _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
                                                                      _mm256_load_si256((const __m256i*)(StV + L0))));
@@ -4668,13 +4658,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                     Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
                     while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                       ++Sj;
-                    SyT[J] = Sj;
-                    CmT[J] = Cm[Sj];
-                    FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                    const __m256i Mj = _mm256_load_si256((const __m256i*)MaskLut[1u << J]); // (lane J)
+                    Sy = _mm256_blendv_epi8(Sy, _mm256_set1_epi32(int(Sj)), Mj);
+                    Cm0 = _mm256_blendv_epi8(Cm0, _mm256_set1_epi32(int(Cm[Sj])), Mj);
+                    Fq = _mm256_blendv_epi8(Fq, _mm256_set1_epi32(int(uint32_t(Cm[Sj + 1]) - Cm[Sj])), Mj);
                   }
-                  Sy = _mm256_load_si256((const __m256i*)SyT);
-                  Fq = _mm256_load_si256((const __m256i*)FqT);
-                  Cm0 = _mm256_load_si256((const __m256i*)CmT);
                 }
                 const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
                                                     _mm256_sub_epi32(Slot, Cm0));
