@@ -1,6 +1,6 @@
 ---
 name: idx2-omp-wait-policy
-description: How idx2 gets OMP_WAIT_POLICY=passive (the library's .preinit_array hook, Source/Core/idx2WaitPolicy.cpp) and how to check it. Use when 16-thread idx2 timings are slow or vary from run to run, when changing OpenMP setup / the hook / idx2App's re-exec, when a program linking idx2 seems to run with the default spinning policy, or when someone wants to set an environment variable for libgomp from library code.
+description: How idx2 gets OMP_WAIT_POLICY=passive (the library's .preinit_array hook, Source/Core/idx2WaitPolicy.cpp), how the v7 decoder pins its threads (thread_binding), and how to check both. Use when 16-thread idx2 timings are slow or vary from run to run, when comparing codecs' thread placement (OMP_PROC_BIND), when changing OpenMP setup / the hook / idx2App's re-exec, when a program linking idx2 seems to run with the default spinning policy, or when someone wants to set an environment variable for libgomp from library code.
 ---
 
 # idx2 OpenMP wait policy
@@ -32,3 +32,16 @@ idx2bench/hooktest` (CMake, `-DIDX2_SRC=<tree>`). Timing A/B of the hook: `bench
 <old idx2Bench> out.jsonl` + `bench/uni/waitpolicy_sum.py out.jsonl` (16 threads; new, old, old + passive; 3 rounds,
 cores picked per invocation). First result: progressive on 1552 / 1187 / 1599 MB/s, off 1450 / 1476 / 1485.
 - marie's clang++ cannot link C++ (no libstdc++ for it): the libomp path is untested.
+
+## Thread binding (v7 decoder, 2026-12-10)
+- With NT threads on exactly NT CPUs (taskset, as the benchmarks run), passive threads woken for a region are often
+  stacked two on a CPU until the scheduler moves one: a 16-thread warp phase's per-thread busy time x1.2..1.5, some
+  threads up to ms late (IDX2V7_TL=1 prints per region: wall, wake-up delays, busy, tail, idle). Spinning is worse
+  (GOMP_SPINCOUNT 300000: x1.2..2.3). OMP_PROC_BIND=close / spread (passive): 16-thread decodes x0.68..0.90, spread
+  of rounds ~2% instead of +-20% (homer, one/envmulti.sh).
+- SZx gains as much from OMP_PROC_BIND=close (Hurricane 15 -> 10.3 ms, Nyx 52-66 -> 41-49, SCALE 56-87 -> 53):
+  compare codecs under the same binding.
+- idx2V7Codec.cpp thread_binding: each decoder thread pinned to one CPU of the process's mask (distinct physical cores
+  first, sysfs core_id / package id; the plan cached per mask and thread count), the masks restored at the end of the
+  decode. Off when OMP_PROC_BIND / OMP_PLACES / GOMP_CPU_AFFINITY or IDX2_NO_BIND is set, or the mask has fewer CPUs
+  than threads. Same gain as OMP_PROC_BIND=close.

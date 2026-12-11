@@ -3,7 +3,7 @@
       compress (tolerance = rel tol x value range), decompress, print size, PSNR, times (best of reps) as JSON
   idx2V7Tool d <in.bin> <out.raw> [threads]   decompress a stream to a raw file
   idx2V7Tool dr <in.bin> [threads] [reps]   decompress repeatedly (best time)
-  idx2V7Tool lift nx ny nz f32|f64 [reps] [threads]   time the v7 lifting kernels (XY planes, Z) on random data */
+  idx2V7Tool lift nx ny nz f32|f64 [reps] [threads] [phase mask]   time the v7 lifting kernels (XY planes, Z) on random data */
 
 #include "../Core/idx2V7Codec.h"
 #include "../Core/idx2V7Lift.h"
@@ -66,7 +66,7 @@ Compare(const T* A, const T* B, size_t N, double* MaxErr, double* Psnr)
 }
 
 template <typename Real> static int
-LiftBench(int NX, int NY, int NZ, int Reps, int NT)
+LiftBench(int NX, int NY, int NZ, int Reps, int NT, int Ph = 15)
 {
   const int64_t NV = int64_t(NX) * NY * NZ, PS = int64_t(NX) * NY;
   std::vector<Real> A(static_cast<size_t>(NV)), Src(static_cast<size_t>(NV));
@@ -84,20 +84,20 @@ LiftBench(int NX, int NY, int NZ, int Reps, int NT)
   {
     double T[5];
     T[0] = NowS();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int Z = 0; Z < NZ; ++Z)
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1 && (Ph & 1))
+    for (int Z = 0; Z < ((Ph & 1) ? NZ : 0); ++Z)
       idx2v7::Lift97XY<Real>(true, A.data(), NX, NY, NX, PS, Z, Z + 1, Src.data(), sizeof(Real) == 8, 1000.0, 0);
     T[1] = NowS();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C)
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1 && (Ph & 2))
+    for (int64_t C = 0; C < ((Ph & 2) ? NCh : 0); ++C)
       idx2v7::Lift97Z<Real>(true, A.data(), NZ, PS, C * Ch, std::min(PS, (C + 1) * Ch), 0);
     T[2] = NowS();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int Z = 0; Z < NZ; ++Z)
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1 && (Ph & 4))
+    for (int Z = 0; Z < ((Ph & 4) ? NZ : 0); ++Z)
       idx2v7::Lift97XY<Real>(false, A.data(), NX, NY, NX, PS, Z, Z + 1, nullptr, false, 0, 0);
     T[3] = NowS();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C)
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1 && (Ph & 8))
+    for (int64_t C = 0; C < ((Ph & 8) ? NCh : 0); ++C)
       idx2v7::Lift97Z<Real>(false, A.data(), NZ, PS, C * Ch, std::min(PS, (C + 1) * Ch), 1000.0);
     T[4] = NowS();
     for (int K = 0; K < 4; ++K)
@@ -114,14 +114,76 @@ LiftBench(int NX, int NY, int NZ, int Reps, int NT)
   return 0;
 }
 
+/* the inverse separable Z sweep (Lift97ZSep, as the decoder's final sweep: chunks of lanes, NPasses passes) alone, best
+of Reps, per chunk size (0 = the codec's SepChunk); then an in-place read-modify-write pass over the same array (the
+memory ceiling of one pass) */
+static int
+ZSepBench(int NX, int NY, int NZ, int NPasses, int Reps, int NT, const std::vector<int>& Chunks)
+{
+  const int64_t PS = int64_t(NX) * NY, NV = PS * NZ;
+  std::vector<float> A(static_cast<size_t>(NV));
+  uint32_t R = 12345;
+  for (int64_t I = 0; I < NV; ++I)
+  {
+    R = R * 1664525u + 1013904223u;
+    A[size_t(I)] = float(double(R >> 8) / 16777216.0 * 100.0 - 50.0);
+  }
+  const double Mb = double(NV) * 4 / 1e6;
+  for (int Ck : Chunks)
+  {
+    const int64_t Ch = Ck > 0 ? Ck : idx2v7::SepChunk(NZ, 4);
+    const int64_t Task = NT > 1 ? std::max<int64_t>(Ch, 4096 / Ch * Ch) : PS;
+    const int64_t NTk = (PS + Task - 1) / Task;
+    double Best = 1e30;
+    for (int Rp = 0; Rp < Reps; ++Rp)
+    {
+      const double T0 = NowS();
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+      for (int64_t C = 0; C < NTk; ++C)
+        idx2v7::Lift97ZSep<float>(false, A.data(), NZ, PS, NPasses, C * Task, std::min(PS, (C + 1) * Task), nullptr, false,
+                                  0, 0, int(Ch));
+      Best = std::min(Best, NowS() - T0);
+    }
+    printf("{\"zsep\":\"%dx%dx%d\",\"passes\":%d,\"threads\":%d,\"chunk\":%d,\"ms\":%.2f,\"mbs\":%.0f}\n", NX, NY, NZ, NPasses,
+           NT, int(Ch), Best * 1e3, Mb / Best);
+  }
+  double Best = 1e30;
+  for (int Rp = 0; Rp < Reps; ++Rp)
+  {
+    const double T0 = NowS();
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+    for (int64_t I = 0; I < NV; ++I)
+      A[size_t(I)] = A[size_t(I)] * 0.999f;
+    Best = std::min(Best, NowS() - T0);
+  }
+  printf("{\"rmw\":\"%dx%dx%d\",\"threads\":%d,\"ms\":%.2f,\"mbs\":%.0f}\n", NX, NY, NZ, NT, Best * 1e3, Mb / Best);
+  return 0;
+}
+
 int
 main(int Argc, char** Argv)
 {
+  if (Argc >= 6 && !strcmp(Argv[1], "zsep"))
+  { // zsep nx ny nz passes [reps] [threads] [chunk,chunk,...]
+    const int NX = atoi(Argv[2]), NY = atoi(Argv[3]), NZ = atoi(Argv[4]), NP = atoi(Argv[5]);
+    const int Reps = Argc > 6 ? std::max(1, atoi(Argv[6])) : 3, NT = Argc > 7 ? std::max(1, atoi(Argv[7])) : 1;
+    std::vector<int> Ch;
+    for (const char* P = Argc > 8 ? Argv[8] : "0"; *P;)
+    {
+      Ch.push_back(atoi(P));
+      while (*P && *P != ',')
+        ++P;
+      if (*P == ',')
+        ++P;
+    }
+    return ZSepBench(NX, NY, NZ, NP, Reps, NT, Ch);
+  }
   if (Argc >= 6 && !strcmp(Argv[1], "lift"))
   {
     const int NX = atoi(Argv[2]), NY = atoi(Argv[3]), NZ = atoi(Argv[4]);
     const int Reps = Argc > 6 ? std::max(1, atoi(Argv[6])) : 3, NT = Argc > 7 ? std::max(1, atoi(Argv[7])) : 1;
-    return !strcmp(Argv[5], "f64") ? LiftBench<double>(NX, NY, NZ, Reps, NT) : LiftBench<float>(NX, NY, NZ, Reps, NT);
+    const int Ph = Argc > 8 ? atoi(Argv[8]) : 15; // (phases: 1 forward XY, 2 forward Z, 4 inverse XY, 8 inverse Z)
+    return !strcmp(Argv[5], "f64") ? LiftBench<double>(NX, NY, NZ, Reps, NT, Ph) : LiftBench<float>(NX, NY, NZ, Reps, NT, Ph);
   }
   if (Argc >= 8 && !strcmp(Argv[1], "c"))
   {
@@ -194,20 +256,27 @@ main(int Argc, char** Argv)
     if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
       return 1;
     const int NT = Argc > 3 ? atoi(Argv[3]) : 1, Reps = Argc > 4 ? std::max(1, atoi(Argv[4])) : 5;
-    std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
+    /* (the output: a std::vector, as idx2Bench: malloc's alignment, 16 bytes past a 64-byte line for large sizes;
+    IDX2V7_TOOL_OUTOFS=<bytes>: the output at that offset from a 64-byte boundary instead, an experiment) */
+    const char* OfsE = getenv("IDX2V7_TOOL_OUTOFS");
+    std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4) + (OfsE ? 128 : 0));
+    uint8_t* OutP = Out.data();
+    if (OfsE)
+      OutP = (uint8_t*)(((uintptr_t)Out.data() + 63) & ~uintptr_t(63)) + atoi(OfsE);
     std::string Err;
     double Td = 1e30;
     for (int R = 0; R < Reps; ++R)
     {
       const double T0 = NowS();
-      if (!idx2v7::Decompress(S.data(), S.size(), Out.data(), NT, &Err))
+      if (!idx2v7::Decompress(S.data(), S.size(), OutP, NT, &Err))
       {
         fprintf(stderr, "%s\n", Err.c_str());
         return 1;
       }
       Td = std::min(Td, NowS() - T0);
     }
-    printf("{\"dec_s\":%.6f,\"dec_mbs\":%.1f,\"threads\":%d}\n", Td, double(Out.size()) / 1e6 / Td, NT);
+    printf("{\"dec_s\":%.6f,\"dec_mbs\":%.1f,\"threads\":%d,\"out_ofs\":%d}\n", Td,
+           double(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4)) / 1e6 / Td, NT, int((uintptr_t)OutP & 63));
     return 0;
   }
   if (Argc >= 4 && !strcmp(Argv[1], "d"))

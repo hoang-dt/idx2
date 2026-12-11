@@ -59,6 +59,11 @@ template <> struct vt<float>
   static V Sub(V A, V B) { return _mm256_sub_ps(A, B); }
   static V Mul(V A, V B) { return _mm256_mul_ps(A, B); }
   static V Fma(V A, V B, V C) { return _mm256_add_ps(C, _mm256_mul_ps(A, B)); }
+  static V Last(V A, V B, int K)
+  {
+    alignas(32) static const int32_t M[16] = { 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1, -1, -1, -1 };
+    return _mm256_blendv_ps(A, B, _mm256_castsi256_ps(_mm256_loadu_si256((const __m256i*)(M + K))));
+  }
 };
 template <> struct vt<double>
 {
@@ -71,26 +76,47 @@ template <> struct vt<double>
   static V Sub(V A, V B) { return _mm256_sub_pd(A, B); }
   static V Mul(V A, V B) { return _mm256_mul_pd(A, B); }
   static V Fma(V A, V B, V C) { return _mm256_add_pd(C, _mm256_mul_pd(A, B)); }
+  static V Last(V A, V B, int K)
+  {
+    alignas(32) static const int64_t M[8] = { 0, 0, 0, 0, -1, -1, -1, -1 };
+    return _mm256_blendv_pd(A, B, _mm256_castsi256_pd(_mm256_loadu_si256((const __m256i*)(M + K))));
+  }
 };
 #endif
 
-/* X[a] += C (L[a] + R[a]), a < Na */
+/* (vector tails) a row whose length is not a multiple of the vector width ends with one full vector ending at Na,
+overlapping the last ones of the loop, after the loop (a row's first access at its end defeats the hardware
+prefetcher on rows that come from memory: x1.11 on a 500 x 500 x 100 XY lifting). Out of place kernels: recomputed;
+in place ones (the output none of their inputs, the lanes independent): the vector's lanes past the loop's end from
+their original values (StepRowV: loaded before the loop; others: blended with the updated ones). The same values as
+a scalar tail. */
+
+/* X[a] += C (L[a] + R[a]), a < Na (X none of L, R) */
 template <typename Real> inline void
 StepRowV(Real* X, const Real* L, const Real* R, int Na, Real C)
 {
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Cv = T::Set(C);
-  for (; A + 2 * T::W <= Na; A += 2 * T::W)
-  {
-    const typename T::V X0 = T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A));
-    const typename T::V X1 = T::Fma(Cv, T::Add(T::Ld(L + A + T::W), T::Ld(R + A + T::W)), T::Ld(X + A + T::W));
-    T::St(X + A, X0);
-    T::St(X + A + T::W, X1);
+  if (Na >= T::W)
+  { /* (the tail: X's original values loaded before the loop, L / R after it: their last samples are often just
+    written by a scalar boundary update, a vector load over them before the loop would stall on store forwarding) */
+    const typename T::V Cv = T::Set(C);
+    const int At = Na - T::W;
+    const typename T::V Xo = T::Ld(X + At);
+    for (; A + 2 * T::W <= Na; A += 2 * T::W)
+    {
+      const typename T::V X0 = T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A));
+      const typename T::V X1 = T::Fma(Cv, T::Add(T::Ld(L + A + T::W), T::Ld(R + A + T::W)), T::Ld(X + A + T::W));
+      T::St(X + A, X0);
+      T::St(X + A + T::W, X1);
+    }
+    for (; A + T::W <= Na; A += T::W)
+      T::St(X + A, T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A)));
+    if (A < Na)
+      T::St(X + At, T::Fma(Cv, T::Add(T::Ld(L + At), T::Ld(R + At)), Xo));
+    return;
   }
-  for (; A + T::W <= Na; A += T::W)
-    T::St(X + A, T::Fma(Cv, T::Add(T::Ld(L + A), T::Ld(R + A)), T::Ld(X + A)));
 #endif
   for (; A < Na; ++A)
     X[A] = FmaS(C, L[A] + R[A], X[A]);
@@ -102,51 +128,72 @@ ScaleRowV(Real* X, int Na, Real S)
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Sv = T::Set(S);
-  for (; A + T::W <= Na; A += T::W)
-    T::St(X + A, T::Mul(T::Ld(X + A), Sv));
+  if (Na >= T::W)
+  {
+    const typename T::V Sv = T::Set(S);
+    for (; A + T::W <= Na; A += T::W)
+      T::St(X + A, T::Mul(T::Ld(X + A), Sv));
+    if (A < Na)
+    {
+      const typename T::V Xc = T::Ld(X + Na - T::W);
+      T::St(X + Na - T::W, T::Last(Xc, T::Mul(Xc, Sv), Na - A));
+    }
+    return;
+  }
 #endif
   for (; A < Na; ++A)
     X[A] *= S;
 }
 
-/* Dst[a] = Src[a] S */
+/* Dst[a] = Src[a] S (Dst and Src apart) */
 template <typename Real> inline void
 ScaleToV(Real* Dst, const Real* Src, int Na, Real S)
 {
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Sv = T::Set(S);
-  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  if (Na >= T::W)
   {
-    const typename T::V X0 = T::Mul(T::Ld(Src + A), Sv), X1 = T::Mul(T::Ld(Src + A + T::W), Sv);
-    T::St(Dst + A, X0);
-    T::St(Dst + A + T::W, X1);
+    const typename T::V Sv = T::Set(S);
+    for (; A + 2 * T::W <= Na; A += 2 * T::W)
+    {
+      const typename T::V X0 = T::Mul(T::Ld(Src + A), Sv), X1 = T::Mul(T::Ld(Src + A + T::W), Sv);
+      T::St(Dst + A, X0);
+      T::St(Dst + A + T::W, X1);
+    }
+    for (; A + T::W <= Na; A += T::W)
+      T::St(Dst + A, T::Mul(T::Ld(Src + A), Sv));
+    if (A < Na)
+      T::St(Dst + Na - T::W, T::Mul(T::Ld(Src + Na - T::W), Sv));
+    return;
   }
-  for (; A + T::W <= Na; A += T::W)
-    T::St(Dst + A, T::Mul(T::Ld(Src + A), Sv));
 #endif
   for (; A < Na; ++A)
     Dst[A] = Src[A] * S;
 }
 
-/* Dst[a] = Src[a] + C */
+/* Dst[a] = Src[a] + C (Dst and Src apart) */
 template <typename Real> inline void
 AddToV(Real* Dst, const Real* Src, int Na, Real C)
 {
   int A = 0;
 #if defined(__AVX2__)
   using T = vt<Real>;
-  const typename T::V Cv = T::Set(C);
-  for (; A + 2 * T::W <= Na; A += 2 * T::W)
+  if (Na >= T::W)
   {
-    const typename T::V X0 = T::Add(T::Ld(Src + A), Cv), X1 = T::Add(T::Ld(Src + A + T::W), Cv);
-    T::St(Dst + A, X0);
-    T::St(Dst + A + T::W, X1);
+    const typename T::V Cv = T::Set(C);
+    for (; A + 2 * T::W <= Na; A += 2 * T::W)
+    {
+      const typename T::V X0 = T::Add(T::Ld(Src + A), Cv), X1 = T::Add(T::Ld(Src + A + T::W), Cv);
+      T::St(Dst + A, X0);
+      T::St(Dst + A + T::W, X1);
+    }
+    for (; A + T::W <= Na; A += T::W)
+      T::St(Dst + A, T::Add(T::Ld(Src + A), Cv));
+    if (A < Na)
+      T::St(Dst + Na - T::W, T::Add(T::Ld(Src + Na - T::W), Cv));
+    return;
   }
-  for (; A + T::W <= Na; A += T::W)
-    T::St(Dst + A, T::Add(T::Ld(Src + A), Cv));
 #endif
   for (; A < Na; ++A)
     Dst[A] = Src[A] + C;
@@ -164,6 +211,12 @@ ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
     const typename T::V K3 = T::Set(Real(3));
     for (; A + T::W <= Na; A += T::W)
       T::St(Out + A, T::Add(T::Sub(T::Mul(K3, T::Ld(P1 + A)), T::Mul(K3, T::Ld(P3 + A))), T::Ld(P5 + A)));
+    if (A < Na && Na >= T::W)
+    { // (vector tail: Out apart from P1, P3, P5)
+      A = Na - T::W;
+      T::St(Out + A, T::Add(T::Sub(T::Mul(K3, T::Ld(P1 + A)), T::Mul(K3, T::Ld(P3 + A))), T::Ld(P5 + A)));
+      A = Na;
+    }
 #endif
     for (; A < Na; ++A)
       Out[A] = 3 * P1[A] - 3 * P3[A] + P5[A];
@@ -173,6 +226,39 @@ ExtV(Real* Out, const Real* P1, const Real* P3, const Real* P5, int Na, int N)
       Out[A] = 2 * P1[A] - P3[A];
   else
     memcpy(Out, P1, size_t(Na) * sizeof(Real));
+}
+
+/* (inverse) the 4 lifting stages of an iteration of the lag-1 pipeline in one pass: rows R1 .. R6 = rows W - 1 .. W - 6,
+R2 += C1 (R3 + R1), R3 += C2 (R4 + R2), R4 += C3 (R5 + R3), R5 += C4 (R6 + R4), the same operations in the same order
+as the 4 StepRowV calls (6 loads instead of 12 per vector) */
+template <typename Real> inline void
+Step4V(const Real* R1, Real* R2, Real* R3, Real* R4, Real* R5, const Real* R6, int Na, Real C1, Real C2, Real C3, Real C4)
+{
+  int A = 0;
+#if defined(__AVX2__)
+  using T = vt<Real>;
+  const typename T::V V1 = T::Set(C1), V2 = T::Set(C2), V3 = T::Set(C3), V4 = T::Set(C4);
+  for (; A + T::W <= Na; A += T::W)
+  {
+    const typename T::V X1 = T::Ld(R1 + A), X6 = T::Ld(R6 + A);
+    typename T::V X2 = T::Ld(R2 + A), X3 = T::Ld(R3 + A), X4 = T::Ld(R4 + A), X5 = T::Ld(R5 + A);
+    X2 = T::Fma(V1, T::Add(X3, X1), X2);
+    X3 = T::Fma(V2, T::Add(X4, X2), X3);
+    X4 = T::Fma(V3, T::Add(X5, X3), X4);
+    X5 = T::Fma(V4, T::Add(X6, X4), X5);
+    T::St(R2 + A, X2);
+    T::St(R3 + A, X3);
+    T::St(R4 + A, X4);
+    T::St(R5 + A, X5);
+  }
+#endif
+  for (; A < Na; ++A)
+  {
+    R2[A] = FmaS(C1, R3[A] + R1[A], R2[A]);
+    R3[A] = FmaS(C2, R4[A] + R2[A], R3[A]);
+    R4[A] = FmaS(C3, R5[A] + R3[A], R4[A]);
+    R5[A] = FmaS(C4, R6[A] + R4[A], R5[A]);
+  }
 }
 
 /* Lifting of N rows (St elements apart) of Na contiguous lanes, in place. Arrive(r) runs before row r is first read
@@ -255,11 +341,21 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
     for (int F = 0; F < WP - NS - 1; ++F)
       Final(F);
     const int WE = N - 9; // (the last iteration of the pipeline: stage 0 at row N - 10)
+    /* (inverse without its scale stage: an iteration's stages all act when W - 2 is even (stage 1: the even rows), none
+    when it is odd: the even iterations in one pass, Step4V) */
+    const bool Fuse4 = !Forward && SkipScale && NS == 5 && S[1].Par == 0 && S[2].Par == 1 && S[3].Par == 0 && S[4].Par == 1;
     for (int W = WP; W <= WE; ++W)
     {
       Arrive(W);
-      for (int Sg = 0; Sg < NS; ++Sg)
-        Do(Sg, W - 1 - Sg);
+      if (Fuse4)
+      {
+        if (!(W & 1))
+          Step4V(Row(W - 1), Row(W - 2), Row(W - 3), Row(W - 4), Row(W - 5), Row(W - 6), Na, Real(S[1].C), Real(S[2].C),
+                 Real(S[3].C), Real(S[4].C));
+      }
+      else
+        for (int Sg = 0; Sg < NS; ++Sg)
+          Do(Sg, W - 1 - Sg);
       Final(W - NS - 1);
     }
     for (int R = WE + 1; R < N; ++R)
@@ -329,6 +425,15 @@ Deint(const float* X, int N, float* E, float* O)
     _mm256_storeu_ps(E + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)));
     _mm256_storeu_ps(O + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)));
   }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)));
+    _mm256_storeu_ps(O + K, _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)));
+    K = NO;
+  }
 #endif
   for (; K < NO; ++K)
   {
@@ -350,6 +455,14 @@ Deint(const double* X, int N, double* E, double* O)
     const __m256d A = _mm256_loadu_pd(X + 2 * K), B = _mm256_loadu_pd(X + 2 * K + 4);
     _mm256_storeu_pd(E + K, _mm256_permute4x64_pd(_mm256_unpacklo_pd(A, B), 0xD8));
     _mm256_storeu_pd(O + K, _mm256_permute4x64_pd(_mm256_unpackhi_pd(A, B), 0xD8));
+  }
+  if (K < NO && NO >= 4)
+  { // (vector tail: the output apart from the input)
+    K = NO - 4;
+    const __m256d A = _mm256_loadu_pd(X + 2 * K), B = _mm256_loadu_pd(X + 2 * K + 4);
+    _mm256_storeu_pd(E + K, _mm256_permute4x64_pd(_mm256_unpacklo_pd(A, B), 0xD8));
+    _mm256_storeu_pd(O + K, _mm256_permute4x64_pd(_mm256_unpackhi_pd(A, B), 0xD8));
+    K = NO;
   }
 #endif
   for (; K < NO; ++K)
@@ -374,6 +487,15 @@ Inter(const float* E, const float* O, int N, float* X)
     _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
     _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
   }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 Ev = _mm256_loadu_ps(E + K), Ov = _mm256_loadu_ps(O + K);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    K = NO;
+  }
 #endif
   for (; K < NO; ++K)
   {
@@ -397,6 +519,15 @@ Inter(const double* E, const double* O, int N, double* X)
     _mm256_storeu_pd(X + 2 * K, _mm256_permute2f128_pd(Lo, Hi, 0x20));
     _mm256_storeu_pd(X + 2 * K + 4, _mm256_permute2f128_pd(Lo, Hi, 0x31));
   }
+  if (K < NO && NO >= 4)
+  { // (vector tail: the output apart from the input)
+    K = NO - 4;
+    const __m256d Ev = _mm256_loadu_pd(E + K), Ov = _mm256_loadu_pd(O + K);
+    const __m256d Lo = _mm256_unpacklo_pd(Ev, Ov), Hi = _mm256_unpackhi_pd(Ev, Ov);
+    _mm256_storeu_pd(X + 2 * K, _mm256_permute2f128_pd(Lo, Hi, 0x20));
+    _mm256_storeu_pd(X + 2 * K + 4, _mm256_permute2f128_pd(Lo, Hi, 0x31));
+    K = NO;
+  }
 #endif
   for (; K < NO; ++K)
   {
@@ -407,32 +538,171 @@ Inter(const double* E, const double* O, int N, double* X)
     X[N - 1] = E[NO];
 }
 
+/* (inverse) Deint with the even / odd halves scaled (the same products as a scale pass after it) */
+inline void
+DeintScale(const float* X, int N, float* E, float* O, float SE, float SO)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  const __m256 Se = _mm256_set1_ps(SE), So = _mm256_set1_ps(SO);
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)), Se));
+    _mm256_storeu_ps(O + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)), So));
+  }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 A = _mm256_loadu_ps(X + 2 * K), B = _mm256_loadu_ps(X + 2 * K + 8);
+    const __m256 Ev = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(2, 0, 2, 0)), Ov = _mm256_shuffle_ps(A, B, _MM_SHUFFLE(3, 1, 3, 1));
+    _mm256_storeu_ps(E + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ev), 0xD8)), Se));
+    _mm256_storeu_ps(O + K, _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(Ov), 0xD8)), So));
+    K = NO;
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    E[K] = X[2 * K] * SE;
+    O[K] = X[2 * K + 1] * SO;
+  }
+  if (N & 1)
+    E[NO] = X[N - 1] * SE;
+}
+
+inline void
+DeintScale(const double* X, int N, double* E, double* O, double SE, double SO)
+{
+  Deint(X, N, E, O);
+  ScaleRowV(E, (N + 1) / 2, SE);
+  ScaleRowV(O, N / 2, SO);
+}
+
+/* (inverse) Inter with C added to every value (float rows: in float, as AddRowD) */
+inline void
+InterAdd(const float* E, const float* O, int N, float* X, float C)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  const __m256 Cv = _mm256_set1_ps(C);
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 Ev = _mm256_add_ps(_mm256_loadu_ps(E + K), Cv), Ov = _mm256_add_ps(_mm256_loadu_ps(O + K), Cv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 Ev = _mm256_add_ps(_mm256_loadu_ps(E + K), Cv), Ov = _mm256_add_ps(_mm256_loadu_ps(O + K), Cv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    K = NO;
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    X[2 * K] = E[K] + C;
+    X[2 * K + 1] = O[K] + C;
+  }
+  if (N & 1)
+    X[N - 1] = E[NO] + C;
+}
+
+inline void
+InterAdd(const double* E, const double* O, int N, double* X, double C)
+{
+  Inter(E, O, N, X);
+  for (int I = 0; I < N; ++I)
+    X[I] += C;
+}
+
+/* (inverse) Inter with every value multiplied by S (the next pass's scale of this line, as its scale stage would) */
+inline void
+InterScale(const float* E, const float* O, int N, float* X, float S)
+{
+  const int NO = N / 2;
+  int K = 0;
+#if defined(__AVX2__)
+  const __m256 Sv = _mm256_set1_ps(S);
+  for (; K + 8 <= NO; K += 8)
+  {
+    const __m256 Ev = _mm256_mul_ps(_mm256_loadu_ps(E + K), Sv), Ov = _mm256_mul_ps(_mm256_loadu_ps(O + K), Sv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+  if (K < NO && NO >= 8)
+  { // (vector tail: the output apart from the input)
+    K = NO - 8;
+    const __m256 Ev = _mm256_mul_ps(_mm256_loadu_ps(E + K), Sv), Ov = _mm256_mul_ps(_mm256_loadu_ps(O + K), Sv);
+    const __m256 Lo = _mm256_unpacklo_ps(Ev, Ov), Hi = _mm256_unpackhi_ps(Ev, Ov);
+    _mm256_storeu_ps(X + 2 * K, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(X + 2 * K + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+    K = NO;
+  }
+#endif
+  for (; K < NO; ++K)
+  {
+    X[2 * K] = E[K] * S;
+    X[2 * K + 1] = O[K] * S;
+  }
+  if (N & 1)
+    X[N - 1] = E[NO] * S;
+}
+
+inline void
+InterScale(const double* E, const double* O, int N, double* X, double S)
+{
+  Inter(E, O, N, X);
+  for (int I = 0; I < N; ++I)
+    X[I] *= S;
+}
+
+/* the X lifting of a row; inverse: AddC (when not 0) added to the final values (float rows: in float, as AddRowD), or
+(Scale != 1, AddC 0) the final values multiplied by Scale */
 template <typename Real> void
-LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O)
+LiftRowX(bool Forward, Real* X, int N, Real* E, Real* O, double AddC = 0, Real Scale = Real(1))
 {
   if (N < 2)
+  {
+    if (!Forward && AddC != 0)
+      for (int I = 0; I < N; ++I)
+        X[I] += Real(AddC);
+    else if (!Forward && Scale != Real(1))
+      for (int I = 0; I < N; ++I)
+        X[I] *= Scale;
     return;
+  }
   const int NE = (N + 1) / 2, NO = N / 2;
-  Deint(X, N, E, O);
   if (Forward)
   {
+    Deint(X, N, E, O);
     StepEOV(E, O, N, 1, Alpha97);
     StepEOV(E, O, N, 0, Beta97);
     StepEOV(E, O, N, 1, Gamma97);
     StepEOV(E, O, N, 0, Delta97);
     ScaleRowV(E, NE, Real(1.0 / K97));
     ScaleRowV(O, NO, Real(K97));
+    Inter(E, O, N, X);
+    return;
   }
+  DeintScale(X, N, E, O, Real(K97), Real(1.0 / K97));
+  StepEOV(E, O, N, 0, -Delta97);
+  StepEOV(E, O, N, 1, -Gamma97);
+  StepEOV(E, O, N, 0, -Beta97);
+  StepEOV(E, O, N, 1, -Alpha97);
+  if (AddC != 0)
+    InterAdd(E, O, N, X, Real(AddC));
+  else if (Scale != Real(1))
+    InterScale(E, O, N, X, Scale);
   else
-  {
-    ScaleRowV(E, NE, Real(K97));
-    ScaleRowV(O, NO, Real(1.0 / K97));
-    StepEOV(E, O, N, 0, -Delta97);
-    StepEOV(E, O, N, 1, -Gamma97);
-    StepEOV(E, O, N, 0, -Beta97);
-    StepEOV(E, O, N, 1, -Alpha97);
-  }
-  Inter(E, O, N, X);
+    Inter(E, O, N, X);
 }
 
 /* X[i] += C; float rows: in float (at most 1 ulp more error than in double) */
@@ -544,9 +814,59 @@ PutEven(double* Row, const double* L, int N)
     Row[2 * I] = L[I];
 }
 
+/* (inverse) PutEven, then the row (NX samples) scaled by S: the same products as a scale pass after it */
+inline void
+PutEvenScale(float* Row, const float* L, int N, int NX, float S)
+{
+  int I = 0;
+#if defined(__AVX2__)
+  const int M = std::min(N, NX / 2); // (pairs with a low-pass value)
+  if (M >= 8)
+  {
+    const __m256 Sv = _mm256_set1_ps(S);
+    auto Two = [&](int J, __m256* A, __m256* B) {
+      const __m256 R0 = _mm256_loadu_ps(Row + 2 * J), R1 = _mm256_loadu_ps(Row + 2 * J + 8);
+      const __m256 Lv = _mm256_mul_ps(_mm256_loadu_ps(L + J), Sv);
+      const __m256 Od = _mm256_mul_ps(_mm256_castpd_ps(_mm256_permute4x64_pd(
+                                        _mm256_castps_pd(_mm256_shuffle_ps(R0, R1, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8)),
+                                      Sv);
+      const __m256 Lo = _mm256_unpacklo_ps(Lv, Od), Hi = _mm256_unpackhi_ps(Lv, Od);
+      *A = _mm256_permute2f128_ps(Lo, Hi, 0x20);
+      *B = _mm256_permute2f128_ps(Lo, Hi, 0x31);
+    };
+    for (; I + 8 <= M; I += 8)
+    {
+      __m256 A, B;
+      Two(I, &A, &B);
+      _mm256_storeu_ps(Row + 2 * I, A);
+      _mm256_storeu_ps(Row + 2 * I + 8, B);
+    }
+    if (I < M)
+    { /* (the vector tail: its pairs below I already done, kept) */
+      __m256 A, B;
+      Two(M - 8, &A, &B);
+      const int K = 2 * (M - I); // (the last K of its 16 samples are new)
+      float* Q = Row + 2 * (M - 8);
+      _mm256_storeu_ps(Q, vt<float>::Last(_mm256_loadu_ps(Q), A, std::max(0, K - 8)));
+      _mm256_storeu_ps(Q + 8, vt<float>::Last(_mm256_loadu_ps(Q + 8), B, std::min(8, K)));
+      I = M;
+    }
+  }
+#endif
+  for (int X = 2 * I; X < NX; ++X)
+    Row[X] = (X & 1) || (X >> 1) >= N ? Row[X] * S : L[X >> 1] * S;
+}
+
+inline void
+PutEvenScale(double* Row, const double* L, int N, int NX, double S)
+{
+  PutEven(Row, L, N);
+  ScaleRowV(Row, NX, S);
+}
+
 template <typename Real> void
 Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, const void* Src,
-         bool SrcF64, double Center, double AddC, const low_pass<Real>* LL)
+         bool SrcF64, double Center, double AddC, const low_pass<Real>* LL, bool ZScale)
 {
   /* (the inverse X lifting in registers was 5% slower on Zen 2: the cross-lane neighbor shifts load the two shuffle
   pipes, while the passes over even / odd halves are cheap L1 loads) */
@@ -557,6 +877,7 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
   Real* E = EO.data();
   Real* O = E + Half;
   const Real C = Real(Center);
+  const bool YArrive = !Forward && NY >= 2; // (inverse: the Y scale as rows arrive; a single row: no Y lifting)
   for (int Z = Z0; Z < Z1; ++Z)
   {
     Real* P = A + int64_t(Z) * PlaneStride;
@@ -587,8 +908,18 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
             B = B1;
           }
         }
+        /* (the Y lifting's scale, its first stage, applied as the row arrives: the pipe skips that stage) */
+        Real* Rw = P + int64_t(R) * RowStride;
+        const Real Ys = Real((R & 1) ? InvSt[0].SO : InvSt[0].SE);
         if (Lp && !(R & 1) && (R >> 1) < LL->NY)
-          PutEven(P + int64_t(R) * RowStride, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX);
+        {
+          if (YArrive)
+            PutEvenScale(Rw, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX, NX, Ys);
+          else
+            PutEven(Rw, Lp + int64_t(R >> 1) * LL->RowStride, LL->NX);
+        }
+        else if (YArrive)
+          ScaleRowV(Rw, NX, Ys);
         return;
       }
       Real* Row = P + int64_t(R) * RowStride;
@@ -596,20 +927,59 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
         LoadRow(Row, Src, SrcF64, SrcOff + int64_t(R) * RowStride, NX, C);
       LiftRowX(true, Row, NX, E, O);
     };
+    /* (inverse, ZScale: the plane's scale of the inverse Z lifting, its first stage, applied as the final rows leave) */
+    const Real Zs = !Forward && ZScale ? Real((Z & 1) ? InvSt[0].SO : InvSt[0].SE) : Real(1);
     auto Final = [&](int R) {
       if (Forward)
         return;
-      Real* Row = P + int64_t(R) * RowStride;
-      LiftRowX(false, Row, NX, E, O);
-      if (AddC != 0)
-        AddRowD(Row, NX, AddC);
+      LiftRowX(false, P + int64_t(R) * RowStride, NX, E, O, AddC, Zs); // (AddC / the Z scale in the interleave)
     };
-    Pipe(Forward, P, NY, RowStride, NX, Arrive, Final);
+    Pipe(Forward, P, NY, RowStride, NX, Arrive, Final, YArrive);
   }
 }
 
+/* Dst[i] = double(Src[i]) + C (the float transform of float64 data: the output conversion). Stream: the output is
+written once and not read again, streaming stores (no read for ownership; the caller fences): with several threads
+(memory bound: -4..8% at 16 threads); 10% slower at 1 thread */
+inline void
+ToDoubleRow(double* Dst, const float* Src, int N, double C, bool Stream)
+{
+  int I = 0;
+#if defined(__AVX2__)
+  const __m256d Cv = _mm256_set1_pd(C);
+  if (Stream)
+  {
+    for (; I < N && (uintptr_t(Dst + I) & 31); ++I)
+      Dst[I] = double(Src[I]) + C;
+    for (; I + 8 <= N; I += 8)
+    {
+      const __m256 V = _mm256_loadu_ps(Src + I);
+      _mm256_stream_pd(Dst + I, _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(V)), Cv));
+      _mm256_stream_pd(Dst + I + 4, _mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(V, 1)), Cv));
+    }
+  }
+  else
+    for (; I + 8 <= N; I += 8)
+    {
+      const __m256 V = _mm256_loadu_ps(Src + I);
+      _mm256_storeu_pd(Dst + I, _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(V)), Cv));
+      _mm256_storeu_pd(Dst + I + 4, _mm256_add_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(V, 1)), Cv));
+    }
+#endif
+  for (; I < N; ++I)
+    Dst[I] = double(Src[I]) + C;
+}
+
+inline void
+ToDoubleRow(double* Dst, const double* Src, int N, double C, bool)
+{
+  for (int I = 0; I < N; ++I)
+    Dst[I] = Src[I] + C;
+}
+
 template <typename Real> void
-Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC)
+Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC, double* OutD, double OutC,
+        bool OutStream, bool PreScaled)
 {
   constexpr int Chunk = 512;
   for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
@@ -617,19 +987,27 @@ Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t 
     const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
     Real* P = A + C0;
     auto Final = [&](int R) {
-      if (AddC != 0)
+      if (OutD && !Forward)
+        ToDoubleRow(OutD + C0 + int64_t(R) * PlaneStride, P + int64_t(R) * PlaneStride, Na, OutC, OutStream);
+      else if (AddC != 0)
         AddRowD(P + int64_t(R) * PlaneStride, Na, AddC);
     };
-    Pipe(Forward, P, NZ, PlaneStride, Na, [](int) {}, Final);
+    Pipe(Forward, P, NZ, PlaneStride, Na, [](int) {}, Final, !Forward && PreScaled);
   }
+#if defined(__AVX2__)
+  if (OutD && !Forward && OutStream)
+    _mm_sfence(); // (the streaming stores of ToDoubleRow)
+#endif
 }
 
+#if !defined(IDX2V7_LIFT_SEG_TU)
 int
 SepChunk(int NZ, int RealBytes)
 {
   /* the chunk's two buffers (NZ rows each) in about half of L2 */
   return std::max(64, std::min(1024, int(int64_t(128 << 10) / (int64_t(std::max(NZ, 1)) * RealBytes) / 32 * 32)));
 }
+#endif
 
 /* chunks sized to L2, each pass a lag-1 pipeline over its working buffer, the scale fused into the arrival (inverse) /
 the final write (forward), the center add into the final write */
@@ -758,13 +1136,18 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
   }
 }
 
+#if !defined(IDX2V7_LIFT_SEG_TU)
 template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
-                              const low_pass<float>*);
+                              const low_pass<float>*, bool);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
-                               const low_pass<double>*);
-template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
-template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
+                               const low_pass<double>*, bool);
+template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double, double*, double, bool, bool);
+template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double, double*, double, bool, bool);
 template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
 template void Lift97ZSep<double>(bool, double*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
+#endif
+#if defined(IDX2V7_LIFT_SEG_TU)
+#include "idx2V7LiftSeg.inl"
+#endif
 
 } // namespace idx2v7

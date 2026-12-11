@@ -9,7 +9,7 @@
 #   rd         rate-distortion sweeps, 31 fields x 8 codecs (bench.py through run_jobs.py; many hours: tthresh and
 #              MGARD are slow; RD_CORES = number of cores, default 24)
 #   cpu        CPU timing in memory, every codec alike (bench/cbench/speed.sh): 1 thread, then 16 threads in 3
-#              rounds under both OpenMP wait policies (~5 h; run alone)
+#              rounds under 4 OpenMP settings: 2 wait policies, unbound and OMP_PROC_BIND=close (~9 h; run alone)
 #   gpu        GPU timing: idx2 and cuSZ in one session, 3 rounds (bench/gpu/session.sh; ~30 min; run alone)
 #   figures    export the CSVs and draw the figures into $RES/fig/out (bench/figures/make_figures.py)
 set -e

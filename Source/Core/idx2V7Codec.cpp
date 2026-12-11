@@ -47,6 +47,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,6 +57,8 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <immintrin.h>
 #endif
 #if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #endif
 #ifdef _OPENMP
@@ -446,6 +449,23 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
 
 
 std::vector<int>
+LevelStarts(const layout& Ly);
+
+/* the decoder's per-unit geometry, a function of the layout (kept with it across calls): per v7 unit the existing
+children of its nodes if partial (a byte per node at NodeBase[depth] + node, shared by the units of a shape: tree and
+valid extent), its brick's index in its level (x fastest), the levels' first units */
+struct dec_geo
+{
+  std::vector<std::vector<uint8_t>> ExTabs;
+  std::vector<const uint8_t*> UEx; // (nullptr: full, or no nodes)
+  std::vector<int32_t> BrickIx;
+  std::vector<int> ULo;
+};
+
+void
+BuildDecGeo(const layout& Ly, dec_geo* G);
+
+std::vector<int>
 LevelStarts(const layout& Ly)
 {
   const int NL = Ly.Plan.Desc.NLevels, NU = Ly.Plan.Desc.NUnits;
@@ -455,6 +475,44 @@ LevelStarts(const layout& Ly)
   for (int L = NL - 1; L >= 0; --L)
     S[size_t(L)] = std::min(S[size_t(L)], S[size_t(L) + 1]);
   return S;
+}
+
+void
+BuildDecGeo(const layout& Ly, dec_geo* G)
+{
+  const plan_desc& D = Ly.Plan.Desc;
+  const int NU = D.NUnits;
+  G->ULo = LevelStarts(Ly);
+  G->UEx.assign(size_t(NU), nullptr);
+  G->BrickIx.assign(size_t(NU), 0);
+  G->ExTabs.clear();
+  std::map<std::array<int, 4>, int> Shapes;
+  std::vector<int> TabOf(size_t(NU), -1);
+  for (int U = 0; U < NU; ++U)
+  {
+    const unit_geo& Ug = Ly.U[size_t(Ly.Ord[size_t(U)])];
+    const level_desc& Lv = D.Levels[Ug.Level];
+    const int Nb0 = (Lv.D[0] + D.BrickD[0] - 1) / D.BrickD[0], Nb1 = (Lv.D[1] + D.BrickD[1] - 1) / D.BrickD[1];
+    G->BrickIx[size_t(U)] = int32_t((int64_t(Ug.O[2] / D.BrickD[2]) * Nb1 + Ug.O[1] / D.BrickD[1]) * Nb0 + Ug.O[0] / D.BrickD[0]);
+    const tree_desc& T = Ly.Plan.Trees[size_t(Ug.Tree)];
+    if (Ug.Full || T.Height < 1)
+      continue;
+    const std::array<int, 4> K = { Ug.Tree, Ug.SbV[0], Ug.SbV[1], Ug.SbV[2] };
+    auto It = Shapes.find(K);
+    if (It == Shapes.end())
+    {
+      std::vector<uint8_t> Tab(size_t(T.NodeBase[T.Height]), 0);
+      for (int Dd = 0; Dd < T.Height; ++Dd)
+        for (int J = 0; J < T.NodeBase[Dd + 1] - T.NodeBase[Dd]; ++J)
+          Tab[size_t(T.NodeBase[Dd] + J)] = uint8_t(ExistMask(Ly, Ug, T, Dd, J));
+      It = Shapes.emplace(K, int(G->ExTabs.size())).first;
+      G->ExTabs.push_back(std::move(Tab));
+    }
+    TabOf[size_t(U)] = It->second;
+  }
+  for (int U = 0; U < NU; ++U) // (pointers once the tables stop moving)
+    if (TabOf[size_t(U)] >= 0)
+      G->UEx[size_t(U)] = G->ExTabs[size_t(TabOf[size_t(U)])].data();
 }
 
 
@@ -471,6 +529,243 @@ CyNow()
 #else
   return 0;
 #endif
+}
+
+/* (IDX2V7_TL=1) the decoder's parallel regions on a timeline: per region its start (the calling thread, before it),
+each thread's entry and exit (its share done, before the region's barrier); printed per decode: wall, the threads'
+wake-up delays, busy share, the tail after the median thread (TSC cycles at the TSC rate) */
+struct tl_region
+{
+  const char* Name = "";
+  uint64_t Start = 0;
+  uint64_t Enter[64], Exit[64];
+};
+struct tl_log
+{
+  bool On = getenv("IDX2V7_TL") != nullptr;
+  int NR = 0;
+  uint64_t T0 = 0;
+  std::chrono::steady_clock::time_point C0;
+  tl_region R[16];
+};
+inline tl_log&
+TL()
+{
+  static tl_log L;
+  return L;
+}
+/* (Linux, OpenMP) the decoder's threads on one CPU each for the decode: with as many threads as CPUs in the
+process's mask (taskset), threads woken from passive waits were stacked two on a CPU until the scheduler moved one
+(the busy time of a 16-thread warp phase x1.2..1.5, wake-ups up to ms late); pinned: x0.68..0.90 decodes. CPUs of the
+mask, distinct physical cores first; the threads' masks restored at the end. Not when OMP_PROC_BIND / OMP_PLACES /
+GOMP_CPU_AFFINITY is set (the runtime places the threads) or IDX2_NO_BIND is set, or when the mask has fewer CPUs
+than threads. */
+struct thread_binding
+{
+  int NT = 0;
+#if defined(__linux__) && defined(_OPENMP)
+  std::vector<int> Cpu;                // (per thread)
+  std::vector<pthread_t> Th;           // (per thread)
+  std::vector<cpu_set_t> Old;          // (per thread: its mask before)
+  std::vector<uint8_t> Bound;          // (per thread)
+#endif
+  bool On = false;
+  void Plan(int N)
+  {
+    NT = N;
+#if defined(__linux__) && defined(_OPENMP)
+    static const bool Allowed = !getenv("IDX2_NO_BIND") && !getenv("OMP_PROC_BIND") && !getenv("OMP_PLACES") &&
+                                !getenv("GOMP_CPU_AFFINITY");
+    On = false;
+    if (!Allowed || N < 2)
+      return;
+    cpu_set_t M;
+    CPU_ZERO(&M);
+    if (sched_getaffinity(0, sizeof(M), &M) || CPU_COUNT(&M) < N)
+      return;
+    /* (the plan of the last mask and thread count kept: sysfs reads cost ~10 us each) */
+    static std::mutex PlanMx;
+    static cpu_set_t PlanM;
+    static int PlanN = 0;
+    static std::vector<int> PlanCpu;
+    {
+      std::lock_guard<std::mutex> Lk(PlanMx);
+      if (PlanN == N && CPU_EQUAL(&PlanM, &M))
+      {
+        Cpu = PlanCpu;
+        Th.assign(size_t(N), pthread_t());
+        Old.assign(size_t(N), cpu_set_t());
+        Bound.assign(size_t(N), 0);
+        On = int(Cpu.size()) == N;
+        return;
+      }
+    }
+    /* distinct physical cores first (core id, package id from sysfs), then their siblings */
+    std::vector<std::pair<int, int>> Cores; // (cpu, core key)
+    for (int C = 0; C < CPU_SETSIZE; ++C)
+      if (CPU_ISSET(C, &M))
+      {
+        int Key = C;
+        char Pth[128];
+        int Core = -1, Pkg = 0;
+        snprintf(Pth, sizeof(Pth), "/sys/devices/system/cpu/cpu%d/topology/core_id", C);
+        if (FILE* F = fopen(Pth, "r"))
+        {
+          if (fscanf(F, "%d", &Core) != 1)
+            Core = -1;
+          fclose(F);
+        }
+        snprintf(Pth, sizeof(Pth), "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", C);
+        if (FILE* F = fopen(Pth, "r"))
+        {
+          if (fscanf(F, "%d", &Pkg) != 1)
+            Pkg = 0;
+          fclose(F);
+        }
+        if (Core >= 0)
+          Key = Pkg * 1000000 + Core;
+        Cores.push_back({ C, Key });
+      }
+    Cpu.clear();
+    std::vector<int> Seen;
+    for (int Pass = 0; Pass < 2 && int(Cpu.size()) < N; ++Pass)
+      for (const auto& X : Cores)
+      {
+        if (int(Cpu.size()) >= N)
+          break;
+        const bool New = std::find(Seen.begin(), Seen.end(), X.second) == Seen.end();
+        if ((Pass == 0) != New || std::find(Cpu.begin(), Cpu.end(), X.first) != Cpu.end())
+          continue;
+        Cpu.push_back(X.first);
+        Seen.push_back(X.second);
+      }
+    Th.assign(size_t(N), pthread_t());
+    Old.assign(size_t(N), cpu_set_t());
+    Bound.assign(size_t(N), 0);
+    On = int(Cpu.size()) == N;
+    std::lock_guard<std::mutex> Lk(PlanMx);
+    PlanM = M;
+    PlanN = N;
+    PlanCpu = Cpu;
+#endif
+  }
+  /* (in a parallel region) the calling thread to its CPU */
+  void Bind()
+  {
+#if defined(__linux__) && defined(_OPENMP)
+    if (!On)
+      return;
+    const int T = omp_get_thread_num();
+    if (T >= NT || Bound[size_t(T)])
+      return;
+    Th[size_t(T)] = pthread_self();
+    if (pthread_getaffinity_np(Th[size_t(T)], sizeof(cpu_set_t), &Old[size_t(T)]))
+      return;
+    cpu_set_t S;
+    CPU_ZERO(&S);
+    CPU_SET(Cpu[size_t(T)], &S);
+    Bound[size_t(T)] = pthread_setaffinity_np(Th[size_t(T)], sizeof(S), &S) == 0;
+#endif
+  }
+  /* (after the last region) the threads' masks back */
+  void Restore()
+  {
+#if defined(__linux__) && defined(_OPENMP)
+    if (!On)
+      return;
+    for (int T = 0; T < NT; ++T)
+      if (Bound[size_t(T)])
+      {
+        pthread_setaffinity_np(Th[size_t(T)], sizeof(cpu_set_t), &Old[size_t(T)]);
+        Bound[size_t(T)] = 0;
+      }
+#endif
+  }
+};
+
+inline int
+TlThread()
+{
+#ifdef _OPENMP
+  return omp_get_thread_num();
+#else
+  return 0;
+#endif
+}
+inline int
+TlBegin(const char* Name)
+{
+  tl_log& L = TL();
+  if (!L.On || L.NR >= 16)
+    return -1;
+  tl_region& R = L.R[L.NR];
+  R.Name = Name;
+  memset(R.Enter, 0, sizeof(R.Enter));
+  memset(R.Exit, 0, sizeof(R.Exit));
+  R.Start = CyNow();
+  return L.NR++;
+}
+inline void
+TlEnter(int I)
+{
+  if (I >= 0 && TlThread() < 64)
+    TL().R[I].Enter[TlThread()] = CyNow();
+}
+inline void
+TlExit(int I)
+{
+  if (I >= 0 && TlThread() < 64)
+    TL().R[I].Exit[TlThread()] = CyNow();
+}
+void
+TlReset()
+{
+  tl_log& L = TL();
+  L.NR = 0;
+  L.T0 = CyNow();
+  L.C0 = std::chrono::steady_clock::now();
+}
+void
+TlPrint(int NT)
+{
+  tl_log& L = TL();
+  if (!L.On)
+    return;
+  const double Ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - L.C0).count();
+  const double Us = Ns > 0 ? double(CyNow() - L.T0) / Ns * 1e3 : 3500; // (cycles per microsecond)
+  double SumWall = 0, SumIdle = 0;
+  std::string Out = "v7 tl (us):";
+  for (int I = 0; I < L.NR; ++I)
+  {
+    const tl_region& R = L.R[I];
+    std::vector<double> Wk, Bz, Ex;
+    for (int T = 0; T < std::min(NT, 64); ++T)
+      if (R.Enter[T] && R.Exit[T])
+      {
+        Wk.push_back(double(R.Enter[T] - R.Start) / Us);
+        Bz.push_back(double(R.Exit[T] - R.Enter[T]) / Us);
+        Ex.push_back(double(R.Exit[T] - R.Start) / Us);
+      }
+    if (Ex.empty())
+      continue;
+    std::sort(Wk.begin(), Wk.end());
+    std::sort(Ex.begin(), Ex.end());
+    double SB = 0;
+    for (double B : Bz)
+      SB += B;
+    const double Wall = Ex.back(), Idle = Wall * double(NT) - SB;
+    SumWall += Wall;
+    SumIdle += Idle;
+    char B[256];
+    snprintf(B, sizeof(B), " | %s wall %.0f threads %d wake med %.0f max %.0f busy avg %.0f tail %.0f idle %.0f%%", R.Name,
+             Wall, int(Ex.size()), Wk[Wk.size() / 2], Wk.back(), SB / double(Bz.size()), Ex.back() - Ex[Ex.size() / 2],
+             100.0 * Idle / (Wall * double(NT)));
+    Out += B;
+  }
+  char B[128];
+  snprintf(B, sizeof(B), " | regions %.0f us, idle %.0f thread-us (%.0f%%)", SumWall, SumIdle,
+           SumWall > 0 ? 100.0 * SumIdle / (SumWall * double(NT)) : 0.0);
+  fprintf(stderr, "%s%s\n", Out.c_str(), B);
 }
 
 
@@ -529,39 +824,82 @@ BuildModel(const std::vector<uint32_t>& Hist, model* M, bit_out* Out)
   idx2v7::BuildModel(Hist, &M->F, &M->Cum, Out);
 }
 
+/* the decoder's tables of the contexts, one by one (ParseModel with a model_fill: the caller fills them, e.g. in a
+parallel region it runs anyway) */
+struct model_fill
+{
+  uint32_t* E32 = nullptr;
+  uint8_t* InvalidP = nullptr;
+  const int16_t* CtxIx = nullptr;
+  const uint8_t *CodeQ = nullptr, *CodeA = nullptr;
+  int NBk = 0, BS = 0, Stride = 0;
+  void Fill(int C) const;
+};
+
 /* the decoder's tables */
 bool
-ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
+ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1, model_fill* Defer = nullptr)
 {
   M->BS = 3;
   M->NBk = 4096 >> 3;
   M->Stride = M->NBk + 64;
   static thread_local std::vector<uint32_t> E32B;
-  E32B.resize(size_t(NCtx + 1) * size_t(M->Stride));
+  /* (per context: its slot holds the invalid table already, from an earlier call on this thread: not written again) */
+  static thread_local std::vector<uint8_t> InvalidB;
+  if (E32B.size() != size_t(NCtx + 1) * size_t(M->Stride))
+  {
+    E32B.assign(size_t(NCtx + 1) * size_t(M->Stride), 0);
+    InvalidB.assign(size_t(NCtx + 1), 0);
+  }
   M->E32 = E32B.data();
+  uint8_t* InvalidP = InvalidB.data();
   /* the contexts' codes (sequential), then the tables (in parallel; contexts without a table decode symbol 127) */
   static thread_local model_codes Mc;
   if (!ParseModelCodes(Br, &Mc, Err))
     return false;
   if (getenv("IDX2V7_PROF"))
     fprintf(stderr, "v7 model: %u contexts used\n", Mc.NUsed);
-  const int NBk = M->NBk, BS = M->BS, Stride = M->Stride;
-  uint32_t* E32 = M->E32;
-  const int16_t* CtxIxP = Mc.CtxIx.data(); // (the thread-local buffers by pointer: the pool threads have their own)
-  const uint8_t *CodeQP = Mc.CodeQ.data(), *CodeAP = Mc.CodeA.data();
+  model_fill Mf; // (the thread-local buffers by pointer: the pool threads have their own)
+  Mf.E32 = M->E32;
+  Mf.InvalidP = InvalidP;
+  Mf.CtxIx = Mc.CtxIx.data();
+  Mf.CodeQ = Mc.CodeQ.data();
+  Mf.CodeA = Mc.CodeA.data();
+  Mf.NBk = M->NBk;
+  Mf.BS = M->BS;
+  Mf.Stride = M->Stride;
+  if (Defer)
+  {
+    *Defer = Mf;
+    return true;
+  }
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 32) if (NT > 1)
   for (int C = 0; C <= NCtx; ++C)
+    Mf.Fill(C);
+  return true;
+}
+
+void
+model_fill::Fill(int C) const
+{
   {
+    const int16_t* CtxIxP = CtxIx;
+    const uint8_t *CodeQP = CodeQ, *CodeAP = CodeA;
     uint32_t* Tb = E32 + size_t(C) * size_t(Stride);
     const int I = CtxIxP[size_t(C)];
     if (I < 0)
     {
-      for (int K = 0; K < NBk; ++K)
-        Tb[K] = 127u | (4096u << 7);
-      continue;
+      if (!InvalidP[C])
+      {
+        for (int K = 0; K < NBk; ++K)
+          Tb[K] = 127u | (4096u << 7);
+        InvalidP[C] = 1;
+      }
+      return;
     }
+    InvalidP[C] = 0;
     const int A = CodeAP[size_t(I)];
-    uint16_t F[128], Cum[132];
+    uint16_t F[128], Cum[136];
     NormCodes(CodeQP + size_t(I) * 128, A, F);
     uint16_t Cm = 0;
     for (int S = 0; S < A; ++S)
@@ -570,7 +908,7 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
       Cm = uint16_t(Cm + F[S]);
     }
     Cum[A] = 4096;
-    Cum[A + 1] = 0xFFFF;
+    Cum[A + 1] = Cum[A + 2] = Cum[A + 3] = 0xFFFF; // (sentinels: the searches read up to 3 entries ahead)
     int S = 0;
     for (int Bk = 0; Bk < NBk; ++Bk)
     {
@@ -579,9 +917,8 @@ ParseModel(bit_in& Br, model* M, std::string* Err, int NT = 1)
         ++S;
       Tb[Bk] = Cum[S + 1] > S1 ? uint32_t(S) | (uint32_t(F[S]) << 7) | (uint32_t(Cum[S]) << 20) : uint32_t(S);
     }
-    memcpy(Tb + NBk, Cum, size_t(A + 2) * 2);
+    memcpy(Tb + NBk, Cum, size_t(A + 4) * 2);
   }
-  return true;
 }
 
 /* AVX2 lane tables: per 8-bit mask the lanes as int32 masks, and the permutation that gives the k-th set lane the
@@ -629,9 +966,11 @@ static const bool LaneLutsInit = [] {
   return true;
 }();
 
-/* the effect of a decoded symbol, by (Ps, symbol), leaves and internal children: bits 0-7 the leaf byte (plane |
-refinement flag 0x40 | bit 0x20; 0xFF insignificant) or the child's plane (int8, -1 insignificant), bits 8-10 the
-previous-sibling state of the next child, bit 11 at Ps, bit 12 invalid */
+/* the effect of a decoded symbol, by (Ps, symbol), leaves and internal children: bits 0-7 the leaf byte or the child's
+plane (int8, -1 insignificant), bits 8-10 the previous-sibling state of the next child, bit 11 at Ps, bit 12 invalid.
+A leaf byte: W | lead << 5, W the tail bits of the leaf (the sign and the bits below the leading ones), lead its
+leading bits (plane Pc >= 1: W = Pc, lead = 2 + its refinement bit; plane 0: W = 1, lead = 1): magnitude
+(lead << W | tail) >> 1, the sign the tail's bit 0; 0xFF insignificant (bytes of significant leaves are below 0x80) */
 struct effect_tabs
 {
   uint16_t Leaf[32 * 128], Inner[32 * 128];
@@ -649,7 +988,7 @@ Effects()
         {
           const int Sv = Lf ? Sy >> 1 : Sy, Pc = Ps - Sv;
           const bool Bad = Sv > Ps + 1;
-          uint32_t B = Lf ? (Pc < 0 ? 0xFFu : uint32_t(Pc) | (Pc >= 1 ? 0x40u | (uint32_t(Sy & 1) << 5) : 0u))
+          uint32_t B = Lf ? (Pc < 0 ? 0xFFu : Pc >= 1 ? uint32_t(Pc) | 0x40u | (uint32_t(Sy & 1) << 5) : 0x21u)
                           : uint32_t(uint8_t(int8_t(std::max(Pc, -1))));
           if (Bad)
             B = Lf ? 0xFFu : 0xFFu;
@@ -663,8 +1002,8 @@ Effects()
   return *E;
 }
 
-/* per leaf byte (plane | refinement flag 0x40 | bit 0x20; 0xFF insignificant): the tail bits it takes (the sign and
-the bits below the refinement bit), its magnitude without them, the mask of those bits, all ones if significant */
+/* per leaf byte (W | lead << 5, see effect_tabs; 0xFF insignificant): the tail bits it takes (W: the sign and the bits
+below the leading ones), its magnitude without them, the mask of those bits, all ones if significant */
 struct leaf_tab
 {
   uint32_t Mg[256], Mk[256], Nb[256], Sg[256];
@@ -677,11 +1016,11 @@ LeafTab()
     leaf_tab* L = new leaf_tab;
     for (uint32_t B = 0; B < 256; ++B)
     {
-      const uint32_t Pl = B & 31u, Jr = (B >> 6) & 1u, JrB = (B >> 5) & 1u, Eb = Pl - Jr;
-      const bool Sig = B != 0xFFu && Pl >= Jr;
-      L->Mg[B] = Sig ? (1u << Pl) | ((Jr & JrB) << Eb) : 0u;
-      L->Mk[B] = Sig ? (1u << Eb) - 1u : 0u;
-      L->Nb[B] = Sig ? 1u + Eb : 0u;
+      const uint32_t W = B & 31u, Ld = B >> 5;
+      const bool Sig = B < 0x80u && W >= 1 && Ld >= 1;
+      L->Mg[B] = Sig ? Ld << (W - 1) : 0u;
+      L->Mk[B] = Sig ? (1u << (W - 1)) - 1u : 0u;
+      L->Nb[B] = Sig ? W : 0u;
       L->Sg[B] = Sig ? 0xFFFFFFFFu : 0u;
     }
     return L;
@@ -1586,7 +1925,7 @@ struct prof
       return;
     const auto T1 = std::chrono::steady_clock::now();
     char B[64];
-    snprintf(B, sizeof(B), " %s %.1f", Name, std::chrono::duration<double, std::milli>(T1 - T0).count());
+    snprintf(B, sizeof(B), " %s %.2f", Name, std::chrono::duration<double, std::milli>(T1 - T0).count());
     Line += B;
     T0 = T1;
   }
@@ -1612,41 +1951,71 @@ SepLiftZ(bool Forward, Real* A, const int* N3, int NPasses, int NT, const void* 
   const int64_t PS = int64_t(N3[0]) * N3[1];
   const int64_t Ch = 4 * int64_t(SepChunk(N3[2], int(sizeof(Real)))); // (a task: whole chunks)
   const int64_t NCh = (PS + Ch - 1) / Ch;
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-  for (int64_t C = 0; C < NCh; ++C)
-    Lift97ZSep<Real>(Forward, A, N3[2], PS, NPasses, C * Ch, std::min(PS, (C + 1) * Ch), Src, SrcF64, Center, AddC);
+  const int Ts = Forward ? -1 : TlBegin("sepz");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+  {
+    TlEnter(Ts);
+#pragma omp for schedule(dynamic, 1) nowait
+    for (int64_t C = 0; C < NCh; ++C)
+      Lift97ZSep<Real>(Forward, A, N3[2], PS, NPasses, C * Ch, std::min(PS, (C + 1) * Ch), Src, SrcF64, Center, AddC);
+    TlExit(Ts);
+  }
 }
 
-/* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end) */
+/* XY planes, then Z (when lifted): forward (from Src minus Center when not null) or inverse (+ AddC at the end; with
+OutD, Z lifted: the final values to OutD as double(value) + OutC) */
 template <typename Real> void
 LiftLevel(bool Forward, Real* A, const int* LD, int Axes, int NT, const void* Src, bool SrcF64, double Center, double AddC,
-          const low_pass<Real>* LL = nullptr)
+          const low_pass<Real>* LL = nullptr, double* OutD = nullptr, double OutC = 0)
 {
   const int64_t PS = int64_t(LD[0]) * LD[1];
   const bool HasZ = (Axes & 4) && LD[2] > 1;
   /* lanes per Z task (4096: smaller tasks were slower, e.g. 256^3 at 16 threads 2.3 ms with 512 vs 1.3) */
   const int64_t Ch = 4096;
   const int64_t NCh = (PS + Ch - 1) / Ch;
+  if (!Forward && HasZ && NT == 1 && LD[2] >= 32)
+  { // (inverse, one thread: XY then Z in one sweep over z, the same values)
+    Lift97XYZInv1<Real>(A, LD, LL, AddC, OutD, OutC);
+    return;
+  }
   if (!Forward && HasZ)
   { // (inverse: XY first, then Z with the center)
     const uint64_t T0 = CyNow();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int Z = 0; Z < LD[2]; ++Z)
-      Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0, LL);
+    const int Ta = TlBegin("xy");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+    {
+      TlEnter(Ta);
+#pragma omp for schedule(dynamic, 1) nowait
+      for (int Z = 0; Z < LD[2]; ++Z)
+        Lift97XY<Real>(false, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, nullptr, false, 0, 0, LL, true);
+      TlExit(Ta);
+    }
     const uint64_t T1 = CyNow();
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-    for (int64_t C = 0; C < NCh; ++C)
-      Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC);
+    const int Tb = TlBegin("z");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+    {
+      TlEnter(Tb);
+#pragma omp for schedule(dynamic, 1) nowait
+      for (int64_t C = 0; C < NCh; ++C) // (the planes scaled by the XY lifting's last writes)
+        Lift97Z<Real>(false, A, LD[2], PS, C * Ch, std::min(PS, (C + 1) * Ch), AddC, OutD, OutC, NT >= 4, true);
+      TlExit(Tb);
+    }
     static const bool Prof = getenv("IDX2V7_PROF") != nullptr;
     if (Prof)
       fprintf(stderr, "v7 lift inv %dx%dx%d Mcycles: xy %.1f z %.1f\n", LD[0], LD[1], LD[2], (T1 - T0) / 1e6,
               (CyNow() - T1) / 1e6);
     return;
   }
-#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
-  for (int Z = 0; Z < LD[2]; ++Z)
-    Lift97XY<Real>(Forward, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, Src, SrcF64, Center, Forward ? 0 : AddC,
-                   Forward ? nullptr : LL);
+  const int Tx = Forward ? -1 : TlBegin("xy");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+  {
+    TlEnter(Tx);
+#pragma omp for schedule(dynamic, 1) nowait
+    for (int Z = 0; Z < LD[2]; ++Z)
+      Lift97XY<Real>(Forward, A, LD[0], LD[1], LD[0], PS, Z, Z + 1, Src, SrcF64, Center, Forward ? 0 : AddC,
+                     Forward ? nullptr : LL);
+    TlExit(Tx);
+  }
   if (HasZ)
   {
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
@@ -2214,18 +2583,16 @@ struct dframe
 };
 
 #if defined(__AVX2__)
-/* the tail bits of N (a multiple of 32) leaf bytes: per significant leaf (byte != 0xFF) plane - refinement flag + 1 */
+/* the tail bits of N (a multiple of 32) leaf bytes: per significant leaf (byte != 0xFF) its W (bits 0-4) */
 inline uint64_t
 LeafTailBits(const uint8_t* L, int N)
 {
-  const __m256i KFF = _mm256_set1_epi8(-1), K31 = _mm256_set1_epi8(31), K1 = _mm256_set1_epi8(1);
+  const __m256i KFF = _mm256_set1_epi8(-1), K31 = _mm256_set1_epi8(31);
   __m256i Acc = _mm256_setzero_si256();
   for (int I = 0; I < N; I += 32)
   {
     const __m256i B = _mm256_loadu_si256((const __m256i*)(L + I));
-    const __m256i Jr = _mm256_and_si256(_mm256_srli_epi16(B, 6), K1); // (bit 6 of each byte)
-    const __m256i W = _mm256_andnot_si256(_mm256_cmpeq_epi8(B, KFF),
-                                          _mm256_add_epi8(_mm256_sub_epi8(_mm256_and_si256(B, K31), Jr), K1));
+    const __m256i W = _mm256_andnot_si256(_mm256_cmpeq_epi8(B, KFF), _mm256_and_si256(B, K31));
     Acc = _mm256_add_epi64(Acc, _mm256_sad_epu8(W, _mm256_setzero_si256()));
   }
   alignas(32) uint64_t T[4];
@@ -2233,18 +2600,37 @@ LeafTailBits(const uint8_t* L, int N)
   return T[0] + T[1] + T[2] + T[3];
 }
 
-/* 8 values of a row of 16-leaf units (magnitudes below 2^31) from their leaf bytes and the tails at bit Pr */
+/* 8 table entries T[Ix] for the symbol steps, by 8 scalar loads: AVX2's gather (vpgatherdd) is microcoded on Zen 2,
+and the steps are bound by their micro-ops more than by the lookups' latency (two hardware threads on one core:
+x1.15..1.19 the leaf steps' throughput; two warps' steps interleaved in one thread: slower). 1 thread x0.976..0.989,
+leaf steps x0.94..0.96 */
+inline __m256i
+Gather8(const uint32_t* T, __m256i Ix)
+{
+  const __m128i Lo = _mm256_castsi256_si128(Ix), Hi = _mm256_extracti128_si256(Ix, 1);
+  const uint64_t A = uint64_t(_mm_cvtsi128_si64(Lo)), B = uint64_t(_mm_extract_epi64(Lo, 1)),
+                 C = uint64_t(_mm_cvtsi128_si64(Hi)), D = uint64_t(_mm_extract_epi64(Hi, 1));
+  __m128i R0 = _mm_cvtsi32_si128(int(T[uint32_t(A)]));
+  R0 = _mm_insert_epi32(R0, int(T[A >> 32]), 1);
+  R0 = _mm_insert_epi32(R0, int(T[uint32_t(B)]), 2);
+  R0 = _mm_insert_epi32(R0, int(T[B >> 32]), 3);
+  __m128i R1 = _mm_cvtsi32_si128(int(T[uint32_t(C)]));
+  R1 = _mm_insert_epi32(R1, int(T[C >> 32]), 1);
+  R1 = _mm_insert_epi32(R1, int(T[uint32_t(D)]), 2);
+  R1 = _mm_insert_epi32(R1, int(T[D >> 32]), 3);
+  return _mm256_inserti128_si256(_mm256_castsi128_si256(R0), R1, 1);
+}
+
+/* 8 values of a row of 16-leaf units (magnitudes below 2^31) from their leaf bytes (W | lead << 5, 0xFF
+insignificant) and the tails at bit Pr: magnitude (lead << W | tail) >> 1, the sign the tail's bit 0 */
 inline __m256
 Vals8(const uint8_t* L8, __m256 Wv, uint64_t& Pr, const uint8_t* Tp, __m256 BiasV)
 {
   const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
-                KFF = _mm256_set1_epi32(0xFF), K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32);
+                K32 = _mm256_set1_epi32(32), K80 = _mm256_set1_epi32(0x80);
   const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
-  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
-  const __m256i Pl = _mm256_and_si256(Bb, K31);
-  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-  const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
-  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
+  const __m256i Sig = _mm256_cmpgt_epi32(K80, Bb);
+  const __m256i Wd = _mm256_and_si256(_mm256_and_si256(Bb, K31), Sig);
   __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
   Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
   Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
@@ -2256,11 +2642,9 @@ Vals8(const uint8_t* L8, __m256 Wv, uint64_t& Pr, const uint8_t* Tp, __m256 Bias
                                 _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
   Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
   Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-  const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
-                                     _mm256_srli_epi32(Val, 1));
+  const __m256i Mg = _mm256_srli_epi32(_mm256_or_si256(_mm256_sllv_epi32(_mm256_srli_epi32(Bb, 5), Wd), Val), 1);
   const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
-  return _mm256_castsi256_ps(
-    _mm256_and_si256(_mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+  return _mm256_castsi256_ps(_mm256_and_si256(_mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(Val, 31)), Sig));
 }
 #endif
 
@@ -2269,6 +2653,7 @@ struct uinfo
   const unit_geo* G;
   const tree_desc* T;
   const uint16_t* LeafR;
+  const uint8_t* Ex; // (a partial unit: its existing children per node, at T->NodeBase[depth] + node; null if full)
   uint32_t LeafOff;
 };
 
@@ -2295,15 +2680,28 @@ ThreadId()
 }
 
 template <typename Real> bool
-DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly, void* OutV, int NT, std::string* Err)
+DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layout& Ly, const dec_geo& DG, void* OutV, int NT,
+            std::string* Err)
 {
   const plan_desc& D = Ly.Plan.Desc;
   const int NU = D.NUnits;
   const int64_t NV = int64_t(Hd.Dims[0]) * Hd.Dims[1] * Hd.Dims[2];
   const int N3[3] = { Hd.Dims[0], Hd.Dims[1], Hd.Dims[2] };
   prof Pf;
-  /* the unit exponents */
+  TlReset();
+  thread_binding Tb; // (the decoder's threads one per CPU during the decode)
+  Tb.Plan(NT);
+  struct restore_binding
+  {
+    thread_binding* B;
+    ~restore_binding() { B->Restore(); }
+  } RestoreTb{ &Tb };
+  /* the unit exponents (their segments' offsets here, the segments decoded in parallel with the model's tables) */
   std::vector<uint8_t> Exps(size_t(NU), 0);
+  bit_in ExpTb{ nullptr, 0, 0 };
+  uint64_t ExpTop = 0;
+  int ExpNSeg = 0;
+  std::vector<uint64_t> ExpSegOff;
   {
     bit_in Tb{ In + Hd.TableOffset, std::min<size_t>(size_t((Hd.TableBits + 7) / 8), Bytes - size_t(Hd.TableOffset)), 0 };
     const int NSeg = (NU + SegUnits - 1) / SegUnits;
@@ -2312,16 +2710,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     std::vector<uint64_t> SegOff(size_t(NSeg) + 1, 0);
     for (int Sg = 0; Sg < NSeg; ++Sg)
       SegOff[size_t(Sg) + 1] = SegOff[size_t(Sg)] + (T[size_t(NSeg - 1 + Sg)] - 1);
-    const uint64_t Top = Tb.Pos;
-    std::vector<uint32_t> Ts(2 * SegUnits);
-    for (int Sg = 0; Sg < NSeg; ++Sg)
-    {
-      bit_in S{ Tb.B, Tb.Size, Top + SegOff[size_t(Sg)] };
-      const int U0 = Sg * SegUnits, N = std::min(SegUnits, NU - U0);
-      BicGet(S, Ts, N);
-      for (int I = 0; I < N; ++I)
-        Exps[size_t(U0 + I)] = uint8_t(std::min<uint32_t>(33, Ts[size_t(N - 1 + I)] - 1));
-    }
+    ExpTop = Tb.Pos;
+    ExpTb = Tb;
+    ExpNSeg = NSeg;
+    ExpSegOff.swap(SegOff);
   }
   Pf.Mark("exps");
   /* the directory, the model */
@@ -2349,32 +2741,47 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   Pf.Mark("dir");
   model Mo;
+  model_fill Mf;
   {
     bit_in Br{ Mr + Pos, size_t(Hd.ModelBytes) - Pos, 0 };
-    if (!ParseModel(Br, &Mo, Err, NT))
+    if (!ParseModel(Br, &Mo, Err, NT, &Mf))
       return false;
   }
   Pf.Mark("model");
+  /* (one parallel region: the exponent segments, the contexts' tables) */
+  const int Tm = TlBegin("expmodel");
+#pragma omp parallel num_threads(NT) if (NT > 1)
+  {
+    Tb.Bind();
+    TlEnter(Tm);
+    std::vector<uint32_t> Ts(2 * SegUnits);
+#pragma omp for schedule(dynamic, 1) nowait
+    for (int Sg = 0; Sg < ExpNSeg; ++Sg)
+    {
+      bit_in S{ ExpTb.B, ExpTb.Size, ExpTop + ExpSegOff[size_t(Sg)] };
+      const int U0 = Sg * SegUnits, N = std::min(SegUnits, NU - U0);
+      BicGet(S, Ts, N);
+      for (int I = 0; I < N; ++I)
+        Exps[size_t(U0 + I)] = uint8_t(std::min<uint32_t>(33, Ts[size_t(N - 1 + I)] - 1));
+    }
+#pragma omp for schedule(dynamic, 32) nowait
+    for (int C = 0; C <= NCtx; ++C)
+      Mf.Fill(C);
+    TlExit(Tm);
+  }
+  Pf.Mark("expmodel");
+  /* the warps' segments from the directory (the state words: 32 lanes of 16 .. 31 bits; each warp checks its own
+  against its lanes' bit counts, in parallel: reading them here, a cache miss per warp, was 0.4 ms of serial work at
+  3214 warps) */
   std::vector<uint64_t> SegOff(size_t(NW) + 1, 0), PayOff(size_t(NW) + 1, 0);
-  std::vector<uint32_t> StateBits(static_cast<size_t>(NW), 0);
   for (int W = 0; W < NW; ++W)
   {
-    if (Hd.SymOffset + SegOff[size_t(W)] + 16 > Bytes)
-    {
-      *Err = "v7 stream: truncated";
-      return false;
-    }
-    const uint8_t* Sg = In + Hd.SymOffset + SegOff[size_t(W)];
-    uint32_t Sb = 0;
-    for (int L = 0; L < NLanes; ++L)
-      Sb += uint32_t(16 + ((Sg[L >> 1] >> (4 * (L & 1))) & 15));
-    StateBits[size_t(W)] = Sb;
-    if (SWords[size_t(W)] != (Sb + 31) / 32)
+    if (SWords[size_t(W)] < 16 || SWords[size_t(W)] > 31)
     {
       *Err = "v7 stream: bad warp directory (state words)";
       return false;
     }
-    SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t((Sb + 31) / 32) * 4 + uint64_t((NWords[size_t(W)] + 1) / 2) * 4;
+    SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t(SWords[size_t(W)]) * 4 + uint64_t((NWords[size_t(W)] + 1) / 2) * 4;
     PayOff[size_t(W) + 1] = PayOff[size_t(W)] + (TailB[size_t(W)] - std::min<uint32_t>(TailB[size_t(W)], CarryBytes));
   }
   if (Hd.SymOffset + SegOff[size_t(NW)] > Bytes || Hd.PayloadOffset + PayOff[size_t(NW)] > Bytes)
@@ -2393,12 +2800,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             "x" + std::to_string(D.Levels[L].D[2]) + " p" + std::to_string(D.Levels[L].Passes);
     fprintf(stderr, "%s\n", Pl.c_str());
   }
-  /* the arrays: level 0 is the output array (a scratch one for a double transform of float32 data; a float
-  transform of float64 data uses the output's first half), the coarser levels two scratch arrays */
+  /* the arrays: level 0 is the output array (a scratch one when the transform's precision differs from the data's:
+  a float transform of float64 data converts as level 0's Z lifting writes its final rows, OutZ, else in a last
+  pass), the coarser levels scratch arrays */
   const int NLv = D.NLevels;
   auto LevelN = [&](int L) { return L < NLv ? size_t(D.Levels[L].D[0]) * D.Levels[L].D[1] * D.Levels[L].D[2] : size_t(0); };
-  scratch TmpS(sizeof(Real) == 8 && !Hd.F64Input ? size_t(NV) * sizeof(Real) : 0);
+  const bool F32of64 = sizeof(Real) == 4 && Hd.F64Input;
+  scratch TmpS((sizeof(Real) == 8) != (Hd.F64Input != 0) ? size_t(NV) * sizeof(Real) : 0);
   Real* Ar = TmpS.P ? TmpS.As<Real>() : (Real*)OutV;
+  const bool OutZ = F32of64 && !D.SepAxes && NLv > 0 && NewLiftLevel(D, 0) && (D.Axes & 4) && D.Levels[0].D[2] > 1;
   /* every level its array (all levels are decoded first, then lifted coarse to fine) */
   std::vector<std::unique_ptr<scratch>> LvS(static_cast<size_t>(NLv));
   std::vector<Real*> LvA(static_cast<size_t>(NLv), nullptr);
@@ -2408,8 +2818,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     LvS[size_t(L)].reset(new scratch(LevelN(L) * sizeof(Real)));
     LvA[size_t(L)] = LvS[size_t(L)]->As<Real>();
   }
+  Pf.Mark("arrays");
   /* the warps of each level (a warp never straddles levels) */
-  const std::vector<int> ULo = LevelStarts(Ly);
+  const std::vector<int>& ULo = DG.ULo;
   std::vector<int> WLo(size_t(NLv) + 1, NW);
   for (int W = NW - 1; W >= 0; --W)
   {
@@ -2494,6 +2905,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   for (int Lev = 0; Lev < NLv; ++Lev)
     for (int W = WLo[size_t(Lev)]; W < WLo[size_t(Lev) + 1]; ++W)
       WLev[size_t(W)] = Lev;
+  Pf.Mark("misc");
+  /* the existing children of the nodes of partial units (dec_geo: the warps look them up instead of testing the
+  children's positions per frame) */
+  const std::vector<const uint8_t*>& UEx = DG.UEx;
+  Pf.Mark("shapes");
   /* empty bricks of brick-path levels lifted by Lift97XY first (no separable Z before it): not written by the warps,
   zero-filled by the XY lifting as their rows enter */
   std::vector<std::vector<uint8_t>> EmptyM(static_cast<size_t>(NLv));
@@ -2513,10 +2929,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       Em.assign(size_t(Nb[0]) * size_t(Nb[1]) * size_t(Nb[2]), 1);
       for (int U = ULo[size_t(Lev)]; U < ULo[size_t(Lev) + 1]; ++U)
         if (Exps[size_t(U)])
-        {
-          const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
-          Em[(size_t(G.O[2] / BD[2]) * size_t(Nb[1]) + size_t(G.O[1] / BD[1])) * size_t(Nb[0]) + size_t(G.O[0] / BD[0])] = 0;
-        }
+          Em[size_t(DG.BrickIx[size_t(U)])] = 0;
       if (PerLevelZ)
       { /* (its separable Z in the warps' columns) a brick counts as empty when its whole column is */
         const size_t NC = size_t(Nb[0]) * size_t(Nb[1]);
@@ -2571,7 +2984,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     if (NewLiftLevel(D, Lev))
     {
       const low_pass<Real> Lp = MakeLp(Lev);
-      LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, Lev == 0 && FuseCenter ? Hd.Center : 0, &Lp);
+      LiftLevel<Real>(false, LA, LD, D.Axes, NT, nullptr, false, 0, Lev == 0 && FuseCenter ? Hd.Center : 0, &Lp,
+                      Lev == 0 && OutZ ? (double*)OutV : nullptr, Hd.Center);
     }
     else
     {
@@ -2592,6 +3006,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   static const char* WStatF = getenv("IDX2V7_WARPSTAT");
   std::vector<std::array<uint64_t, 6>> WStat(WStatF ? size_t(NW) : 0);
   std::atomic<int> NextW(0);
+  Pf.Mark("empty");
   /* the warps handed out by decreasing estimated work (largest first: less imbalance at the end; the estimate: words +
   tail bytes / 2 + units x 64) */
   std::vector<int> WOrd;
@@ -2604,8 +3019,124 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       WOrd[size_t(W)] = W;
       Ce[size_t(W)] = uint64_t(NWords[size_t(W)]) + TailB[size_t(W)] / 2 + uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]) * 64u;
     }
-    std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) { return Ce[size_t(A)] > Ce[size_t(B)]; });
+    /* (the coarse levels' warps first: their lifting then runs as work items during level 0's warps) */
+    std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) {
+      const bool Ca = WLev[size_t(A)] > 0, Cb = WLev[size_t(B)] > 0;
+      return Ca != Cb ? Ca : Ce[size_t(A)] > Ce[size_t(B)];
+    });
   }
+  /* with several threads, the lifting of the coarse levels (1 .. NLv - 1) runs inside the warp phase as work items
+  (XY planes, Z / separable Z chunks of lanes, low pass planes, the old path's whole level), taken ahead of level 0's
+  warps once ready: a level's first items after its warps and the next coarser level's lifting, the others after the
+  level's previous kind of item (each item: the work of one iteration of the parallel loops of LiftOne: the same
+  results). Level 0 is lifted after the warp phase. */
+  const bool Overlap = NT > 1 && NLv > 1;
+  struct lphase
+  {
+    int Lev = 0, Kind = 0, N = 0;
+    bool First = false;
+    std::atomic<int> Next{ 0 }, Done{ 0 };
+  };
+  std::vector<std::unique_ptr<lphase>> Ph;
+  std::vector<int> LastPh(static_cast<size_t>(NLv), -1);
+  std::vector<low_pass<Real>> LpOf(static_cast<size_t>(NLv));
+  std::unique_ptr<std::atomic<int>[]> LevLeft(new std::atomic<int>[size_t(NLv)]);
+  for (int Lev = 0; Lev < NLv; ++Lev)
+    LevLeft[size_t(Lev)] = WLo[size_t(Lev) + 1] - WLo[size_t(Lev)];
+  auto SepCh = [&](const int* LD) { return 4 * int64_t(SepChunk(LD[2], int(sizeof(Real)))); };
+  auto HasZOf = [&](int Lev) { return (D.Axes & 4) && D.Levels[Lev].D[2] > 1; };
+  if (Overlap)
+    for (int Lev = NLv - 1; Lev >= 1; --Lev)
+    {
+      const int* LD = D.Levels[Lev].D;
+      const int64_t PS = int64_t(LD[0]) * LD[1];
+      bool FirstOfLev = true;
+      auto AddPh = [&](int Kind, int64_t N) {
+        if (N <= 0)
+          return;
+        std::unique_ptr<lphase> P(new lphase);
+        P->Lev = Lev;
+        P->Kind = Kind;
+        P->N = int(N);
+        P->First = FirstOfLev;
+        FirstOfLev = false;
+        Ph.push_back(std::move(P));
+      };
+      const bool ZBefore = PerLevelZ && D.Levels[Lev].Passes == 1;
+      if (ZBefore && !LvBrick[size_t(Lev)])
+        AddPh(0, (PS + SepCh(LD) - 1) / SepCh(LD));
+      const bool Fused = Lev + 1 < NLv && LvBrick[size_t(Lev)] && NewLiftLevel(D, Lev);
+      if (Lev + 1 < NLv && !Fused)
+        AddPh(1, D.Levels[Lev + 1].D[2]);
+      if (NewLiftLevel(D, Lev))
+      {
+        LpOf[size_t(Lev)] = MakeLp(Lev);
+        AddPh(2, LD[2]);
+        if (HasZOf(Lev))
+          AddPh(3, (PS + 4095) / 4096);
+      }
+      else
+        AddPh(4, 1);
+      if (PerLevelZ && !ZBefore)
+        AddPh(5, (PS + SepCh(LD) - 1) / SepCh(LD));
+      LastPh[size_t(Lev)] = int(Ph.size()) - 1;
+    }
+  const int NPh = int(Ph.size());
+  auto PhReady = [&](int P) {
+    const lphase& X = *Ph[size_t(P)];
+    if (!X.First)
+      return Ph[size_t(P) - 1]->Done.load(std::memory_order_acquire) == Ph[size_t(P) - 1]->N;
+    if (LevLeft[size_t(X.Lev)].load(std::memory_order_acquire) != 0)
+      return false;
+    if (X.Lev + 1 >= NLv)
+      return true;
+    const lphase& Y = *Ph[size_t(LastPh[size_t(X.Lev) + 1])];
+    return Y.Done.load(std::memory_order_acquire) == Y.N;
+  };
+  auto RunItem = [&](int P, int I) {
+    const lphase& X = *Ph[size_t(P)];
+    const int Lev = X.Lev;
+    Real* LA = LvA[size_t(Lev)];
+    const int* LD = D.Levels[Lev].D;
+    const int64_t PS = int64_t(LD[0]) * LD[1];
+    switch (X.Kind)
+    {
+      case 0:
+      case 5:
+      {
+        const int64_t Ch = SepCh(LD);
+        Lift97ZSep<Real>(false, LA, LD[2], PS, D.SepPasses, I * Ch, std::min(PS, (I + 1) * Ch), nullptr, false, 0, 0);
+        break;
+      }
+      case 1:
+      { // (InsertLow, plane I of the next level's array)
+        const int* Dn = D.Levels[Lev + 1].D;
+        const Real* B = LvA[size_t(Lev) + 1];
+        const int S0 = (D.Axes & 1) ? 2 : 1, S1 = (D.Axes & 2) ? 2 : 1, S2 = (D.Axes & 4) ? 2 : 1;
+        for (int Y = 0; Y < Dn[1]; ++Y)
+        {
+          Real* Dst = LA + (int64_t(I * S2) * LD[1] + Y * S1) * LD[0];
+          const Real* Src = B + (int64_t(I) * Dn[1] + Y) * Dn[0];
+          for (int Xx = 0; Xx < Dn[0]; ++Xx)
+            Dst[Xx * S0] = Src[Xx];
+        }
+        break;
+      }
+      case 2:
+        Lift97XY<Real>(false, LA, LD[0], LD[1], LD[0], PS, I, I + 1, nullptr, false, 0, 0, &LpOf[size_t(Lev)], HasZOf(Lev));
+        break;
+      case 3:
+        Lift97Z<Real>(false, LA, LD[2], PS, int64_t(I) * 4096, std::min(PS, int64_t(I + 1) * 4096), 0, nullptr, 0, false, true);
+        break;
+      default:
+      {
+        idx2::volume Vl(idx2::buffer((const idx2::byte*)LA, int64_t(LevelN(Lev) * sizeof(Real))), v3i(LD[0], LD[1], LD[2]), Dt);
+        idx2::InverseBrickLift(&Vl, v3i(LD[0], LD[1], LD[2]), D.Levels[Lev].Passes, D.Axes);
+        break;
+      }
+    }
+  };
+  Pf.Mark("order");
   /* value chunks: the value placement (the coefficients to their places) is most of a warp's decoding work at low
   rates, where the warps are few. With several threads, a warp whose value work exceeds twice the total / (4 x
   threads) is cut into chunks of about that much work, at the starts of its groups (columns in column order, bricks
@@ -2668,8 +3199,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     ChLo[size_t(NW)] = int(ChU.size());
     ChU.push_back(NU);
   }
+  Pf.Mark("setup");
+  const int Tw = TlBegin("warps");
 #pragma omp parallel num_threads(NT) if (NT > 1)
   {
+    Tb.Bind();
+    TlEnter(Tw);
     uint64_t ThrBusy = 0, ThrWarps = 0;
     auto NextWarp = [&]() -> int {
       if (NextW.load(std::memory_order_relaxed) < NW)
@@ -2685,8 +3220,52 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     dframes &FA = Dw.FA, &FB = Dw.FB;
     std::vector<uint8_t>&LeafB = Dw.LeafB, &Tails = Dw.Tails;
     std::vector<uint16_t>& Wpad = Dw.Wpad;
-    for (int W; (W = NextWarp()) >= 0;)
+    for (int FirstOpen = 0;;)
     {
+      int W = -1;
+      if (Overlap)
+      { /* a ready lifting item first, else a warp, else wait for the lifting items left */
+        while (FirstOpen < NPh && Ph[size_t(FirstOpen)]->Next.load(std::memory_order_relaxed) >= Ph[size_t(FirstOpen)]->N)
+          ++FirstOpen;
+        int Pi = -1, It = -1;
+        for (int P = FirstOpen; P < NPh && Pi < 0 && !Bad; ++P)
+        {
+          lphase& X = *Ph[size_t(P)];
+          if (X.Next.load(std::memory_order_relaxed) >= X.N)
+            continue;
+          if (!PhReady(P))
+            break;
+          const int I = X.Next.fetch_add(1, std::memory_order_relaxed);
+          if (I < X.N)
+          {
+            Pi = P;
+            It = I;
+          }
+        }
+        if (Pi >= 0)
+        {
+          RunItem(Pi, It);
+          Ph[size_t(Pi)]->Done.fetch_add(1, std::memory_order_release);
+          continue;
+        }
+        W = NextWarp();
+        if (W < 0)
+        {
+          if (FirstOpen >= NPh || Bad)
+            break;
+#if defined(__AVX2__)
+          _mm_pause();
+#endif
+          continue;
+        }
+      }
+      else if ((W = NextWarp()) < 0)
+        break;
+      struct warp_done // (the warp's level counts it done on every way out of the body)
+      {
+        std::atomic<int>* C;
+        ~warp_done() { C->fetch_sub(1, std::memory_order_release); }
+      } WDone{ &LevLeft[size_t(WLev[size_t(W)])] };
       const int Lev = WLev[size_t(W)];
       Real* LA = LvA[size_t(Lev)];
       const int* LD = D.Levels[Lev].D;
@@ -2697,8 +3276,16 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       uint64_t NVecAll = 0, CyLSetup = 0, CyLSteps = 0, CySym = 0, CyVal = 0, NSlowAll = 0, CyLeaf = 0, CyInner = 0, CyGen = 0, NLeafS = 0, NInnerS = 0, NGenS = 0;
       uint32_t X[NLanes];
       {
+        uint32_t Sb = 0; // (the lanes' state bits: the directory's state words checked)
+        for (int L = 0; L < NLanes; ++L)
+          Sb += uint32_t(16 + ((Sg[L >> 1] >> (4 * (L & 1))) & 15));
+        if ((Sb + 31) / 32 != SWords[size_t(W)])
+        {
+          Bad = 1;
+          continue;
+        }
         uint8_t Sp[128 + 16] = {}; // (the packed states, with slack)
-        memcpy(Sp, Sg + 16, size_t((StateBits[size_t(W)] + 31) / 32) * 4);
+        memcpy(Sp, Sg + 16, size_t(SWords[size_t(W)]) * 4);
         uint64_t SbO = 0;
         for (int L = 0; L < NLanes; ++L)
         {
@@ -2710,7 +3297,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       const uint64_t Cy0 = CyP();
       static const uint16_t Zero16[1] = { 0 };
       const uint32_t NWd = NWords[size_t(W)];
-      const uint16_t* Wd = NWd ? (const uint16_t*)(Sg + 16 + (StateBits[size_t(W)] + 31) / 32 * 4) : Zero16;
+      const uint16_t* Wd = NWd ? (const uint16_t*)(Sg + 16 + SWords[size_t(W)] * 4) : Zero16;
       uint32_t Ptr = 0;
       /* the warp's units; the leaf bytes of the non-empty ones in raster order (0xFF: insignificant) */
       Ui.resize(size_t(NWu));
@@ -2729,6 +3316,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         I.G = &Ly.U[size_t(Ly.Ord[size_t(U0 + U)])];
         I.T = &Ly.Plan.Trees[size_t(I.G->Tree)];
         I.LeafR = Ly.LeafR[size_t(I.G->Tree)].data();
+        I.Ex = UEx[size_t(U0 + U)];
         I.LeafOff = LeafN;
         if (Exps[size_t(U0 + U)] && I.T->Height >= 1)
         {
@@ -2776,6 +3364,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         if (Fq == 0)
         { // (the bucket's slots hold several symbols)
           const uint16_t* Cm = (const uint16_t*)(Tb + TbN);
+          Sy += uint32_t(Cm[Sy + 1] <= Slot) + uint32_t(Cm[Sy + 2] <= Slot) + uint32_t(Cm[Sy + 3] <= Slot);
           while (Cm[Sy + 1] <= Slot)
             ++Sy;
           Cm0 = Cm[Sy];
@@ -2842,7 +3431,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 CbV[L] = uint32_t(CtxOf(Hc, PsClass(FrP[L]), 0));
                 PsV[L] = uint32_t(FrP[L]);
                 const uinfo& I = Ui[size_t(FrU[L])];
-                ExV[L] = AllFull || I.G->Full ? FullEx : ExistMask(Ly, *I.G, T, Dp, FrN[L]);
+                ExV[L] = AllFull || !I.Ex ? FullEx : uint32_t(I.Ex[T.NodeBase[Dp] + FrN[L]]);
               }
               else
               {
@@ -2858,13 +3447,133 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K4095 = _mm256_set1_epi32(4095),
                           K127 = _mm256_set1_epi32(127), K1FFF = _mm256_set1_epi32(0x1FFF), K2 = _mm256_set1_epi32(2),
                           K3 = _mm256_set1_epi32(3), K5 = _mm256_set1_epi32(5), KFF = _mm256_set1_epi32(0xFF),
-                          K40 = _mm256_set1_epi32(0x40);
+                          K40 = _mm256_set1_epi32(0x40), K21 = _mm256_set1_epi32(0x21);
             __m256i Bad8 = Zero;
-            bool Lean = Leaf && Nc == 8 && NLn == NLanes; // (every lane: a full frame of 8 leaves)
+            bool Lean = Nc == 8 && NLn == NLanes; // (every lane: a full frame of 8 children)
             for (int L = 0; L < NLanes && Lean && !RUni; ++L)
               Lean = ExV[L] == 0xFFu;
-            if (Lean)
-            { /* full leaf frames: no inactive lanes, the last child known by the step */
+            if (Lean && TbS * 24 < 65536)
+            { /* full frames: no inactive lanes, the last child known by the step. The per-lane state (plane, the
+              child state times the table stride, the count at Ps) and the effects in 16-bit lanes, two vectors of 16:
+              W = packus_epi32(V 2w, V 2w + 1) holds, per 128-bit half, 4 lanes of the first vector then 4 of the
+              second; unpacklo / unpackhi_epi16 with zero give the 32-bit vectors back in lane order */
+              const __m256i KTbS = _mm256_set1_epi32(TbS);
+              const __m128i KBs = _mm_cvtsi32_si128(TbB);
+              const __m256i Z16 = _mm256_setzero_si256(), One16 = _mm256_set1_epi16(1), K2w = _mm256_set1_epi16(2),
+                            K3w = _mm256_set1_epi16(3), K5w = _mm256_set1_epi16(5), KFFw = _mm256_set1_epi16(0xFF),
+                            K40w = _mm256_set1_epi16(0x40), K21w = _mm256_set1_epi16(0x21), KTbSw = _mm256_set1_epi16(int16_t(TbS));
+              __m256i CbT[4];
+              for (int V = 0; V < 4; ++V)
+                CbT[V] = _mm256_mullo_epi32(_mm256_load_si256((const __m256i*)(CbV + 8 * V)), KTbS);
+              __m256i PsW[2], Ps1W[2], CnW[2], StT[2], Bad16 = Z16;
+              for (int W = 0; W < 2; ++W)
+              {
+                PsW[W] = _mm256_packus_epi32(_mm256_load_si256((const __m256i*)(PsV + 16 * W)),
+                                             _mm256_load_si256((const __m256i*)(PsV + 16 * W + 8)));
+                Ps1W[W] = _mm256_add_epi16(PsW[W], One16);
+                CnW[W] = Z16;
+                StT[W] = Z16; // (every lane: 8 existing children, the first not forced: state 0)
+              }
+              __m256i PcW[8][2];
+              for (int C = 0; C < 8; ++C)
+              {
+                __m256i Ev[4], StT32[4];
+                for (int V = 0; V < 4; ++V)
+                {
+                  StT32[V] = (V & 1) ? _mm256_unpackhi_epi16(StT[V >> 1], Z16) : _mm256_unpacklo_epi16(StT[V >> 1], Z16);
+                  const __m256i Ix = _mm256_add_epi32(
+                    _mm256_add_epi32(CbT[V], StT32[V]),
+                    _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + 8 * V)), K4095), KBs));
+                  Ev[V] = Gather8(E32, Ix);
+                }
+                __m256i SyV[4];
+                for (int V = 0; V < 4; ++V)
+                {
+                  const int L0 = 8 * V;
+                  const __m256i E = Ev[V], Xv = _mm256_loadu_si256((const __m256i*)(X + L0)), Slot = _mm256_and_si256(Xv, K4095);
+                  __m256i Sy = _mm256_and_si256(E, K127);
+                  __m256i Fq = _mm256_and_si256(_mm256_srli_epi32(E, 7), K1FFF);
+                  __m256i Cm0 = _mm256_srli_epi32(E, 20);
+                  const uint32_t Slow = uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(Fq, Zero))));
+                  ++NVecSteps;
+                  if (Slow)
+                  {
+                    ++NSlowVec;
+                    alignas(32) uint32_t SyT[8], SlT[8], CtT[8];
+                    _mm256_store_si256((__m256i*)SyT, Sy);
+                    _mm256_store_si256((__m256i*)SlT, Slot);
+                    _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(CbT[V], StT32[V])); // (the context times TbS)
+                    for (uint32_t M = Slow; M; M &= M - 1)
+                    {
+                      const int J = __builtin_ctz(M);
+                      const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) + TbN);
+                      uint32_t Sj = SyT[J];
+                      const uint32_t Sl = SlT[J]; // (Cum ascending: the boundaries within reach counted, no branches)
+                      Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
+                      while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
+                        ++Sj;
+                      const __m256i Mj = _mm256_load_si256((const __m256i*)MaskLut[1u << J]); // (lane J)
+                      Sy = _mm256_blendv_epi8(Sy, _mm256_set1_epi32(int(Sj)), Mj);
+                      Cm0 = _mm256_blendv_epi8(Cm0, _mm256_set1_epi32(int(Cm[Sj])), Mj);
+                      Fq = _mm256_blendv_epi8(Fq, _mm256_set1_epi32(int(uint32_t(Cm[Sj + 1]) - Cm[Sj])), Mj);
+                    }
+                  }
+                  SyV[V] = Sy;
+                  const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
+                                                      _mm256_sub_epi32(Slot, Cm0));
+                  const uint32_t Rm =
+                    uint32_t(_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_srli_epi32(Xn, 16), Zero))));
+                  const __m256i Wv = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(Wp + Ptr)));
+                  const __m256i Pw = _mm256_permutevar8x32_epi32(Wv, _mm256_load_si256((const __m256i*)PermLut[Rm]));
+                  _mm256_storeu_si256((__m256i*)(X + L0),
+                                      _mm256_blendv_epi8(Xn, _mm256_or_si256(_mm256_slli_epi32(Xn, 16), Pw),
+                                                         _mm256_load_si256((const __m256i*)MaskLut[Rm])));
+                  Ptr += uint32_t(__builtin_popcount(Rm));
+                }
+                /* the effects (leaves), 16 lanes per vector */
+                const __m256i NlC = C == 6 ? One16 : Z16; // (child 7 is the last: forced when none at Ps so far)
+                for (int W = 0; W < 2; ++W)
+                {
+                  const __m256i Sy = _mm256_packus_epi32(SyV[2 * W], SyV[2 * W + 1]);
+                  const __m256i Sv = Leaf ? _mm256_srli_epi16(Sy, 1) : Sy;
+                  const __m256i Pc = _mm256_sub_epi16(PsW[W], Sv);
+                  const __m256i Insig = _mm256_cmpgt_epi16(Z16, Pc);
+                  Bad16 = _mm256_or_si256(Bad16, _mm256_cmpgt_epi16(Sv, Ps1W[W]));
+                  const __m256i Pv = _mm256_blendv_epi8(_mm256_add_epi16(_mm256_min_epu16(Sv, K3w), One16), K5w, Insig);
+                  const __m256i Cn = _mm256_min_epu16(_mm256_sub_epi16(CnW[W], _mm256_cmpeq_epi16(Sv, Z16)), K2w);
+                  CnW[W] = Cn;
+                  const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi16(Cn, One16), NlC, _mm256_cmpeq_epi16(Cn, Z16));
+                  StT[W] = _mm256_mullo_epi16(_mm256_add_epi16(_mm256_slli_epi16(Pv, 2), Cs), KTbSw);
+                  if (Leaf)
+                  {
+                    const __m256i Add = _mm256_blendv_epi8(
+                      K21w, _mm256_or_si256(K40w, _mm256_slli_epi16(_mm256_and_si256(Sy, One16), 5)), _mm256_cmpgt_epi16(Pc, Z16));
+                    PcW[C][W] = _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFFw, Insig);
+                  }
+                  else
+                    PcW[C][W] = Pc; // (an internal child: its plane, negative if insignificant)
+                }
+                if (Ptr > NWd)
+                {
+                  WBad = 1;
+                  break;
+                }
+              }
+              WBad |= uint32_t(_mm256_movemask_epi8(Bad16) != 0);
+              if (!WBad && Leaf) // (the leaf bytes back to 32-bit lanes in lane order, for the scatter below)
+                for (int C = 0; C < 8; ++C)
+                  for (int V = 0; V < 4; ++V)
+                    _mm256_store_si256((__m256i*)(PcV[C] + 8 * V), (V & 1) ? _mm256_unpackhi_epi16(PcW[C][V >> 1], Z16)
+                                                                             : _mm256_unpacklo_epi16(PcW[C][V >> 1], Z16));
+              else if (!WBad) // (the children's planes, sign-extended, for the next frame list below)
+                for (int C = 0; C < 8; ++C)
+                  for (int V = 0; V < 4; ++V)
+                    _mm256_store_si256((__m256i*)(PcV[C] + 8 * V),
+                                       _mm256_srai_epi32((V & 1) ? _mm256_unpackhi_epi16(Z16, PcW[C][V >> 1])
+                                                                 : _mm256_unpacklo_epi16(Z16, PcW[C][V >> 1]), 16));
+            }
+            else if (Lean && Leaf)
+            { /* (the same with the state in 32-bit lanes: a table stride too large for 16-bit products) */
               alignas(32) uint32_t Ps1V[NLanes];
               for (int L = 0; L < NLanes; ++L)
                 Ps1V[L] = PsV[L] + 1u;
@@ -2880,7 +3589,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   const __m256i Ix = _mm256_add_epi32(
                     _mm256_mullo_epi32(Ctx, KTbS),
                     _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + 8 * V)), K4095), KBs));
-                  Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                  Ev[V] = Gather8(E32, Ix);
                 }
                 const __m256i NlC = C == 6 ? One : Zero; // (child 7 is the last: forced when none at Ps so far)
                 for (int V = 0; V < 4; ++V)
@@ -2895,10 +3604,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   if (Slow)
                   {
                     ++NSlowVec;
-                    alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                    alignas(32) uint32_t SyT[8], SlT[8], CtT[8];
                     _mm256_store_si256((__m256i*)SyT, Sy);
-                    _mm256_store_si256((__m256i*)FqT, Fq);
-                    _mm256_store_si256((__m256i*)CmT, Cm0);
                     _mm256_store_si256((__m256i*)SlT, Slot);
                     _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
                                                                        _mm256_load_si256((const __m256i*)(StV + L0))));
@@ -2907,15 +3614,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       const int J = __builtin_ctz(M);
                       const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * size_t(TbS) + TbN);
                       uint32_t Sj = SyT[J];
-                      while (Cm[Sj + 1] <= SlT[J])
+                      const uint32_t Sl = SlT[J]; // (Cum ascending: the boundaries within reach counted, no branches)
+                      Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
+                      while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                         ++Sj;
-                      SyT[J] = Sj;
-                      CmT[J] = Cm[Sj];
-                      FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                      const __m256i Mj = _mm256_load_si256((const __m256i*)MaskLut[1u << J]); // (lane J)
+                      Sy = _mm256_blendv_epi8(Sy, _mm256_set1_epi32(int(Sj)), Mj);
+                      Cm0 = _mm256_blendv_epi8(Cm0, _mm256_set1_epi32(int(Cm[Sj])), Mj);
+                      Fq = _mm256_blendv_epi8(Fq, _mm256_set1_epi32(int(uint32_t(Cm[Sj + 1]) - Cm[Sj])), Mj);
                     }
-                    Sy = _mm256_load_si256((const __m256i*)SyT);
-                    Fq = _mm256_load_si256((const __m256i*)FqT);
-                    Cm0 = _mm256_load_si256((const __m256i*)CmT);
                   }
                   const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
                                                       _mm256_sub_epi32(Slot, Cm0));
@@ -2939,8 +3646,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   _mm256_store_si256((__m256i*)(CnV + L0), Cn);
                   const __m256i Cs = _mm256_blendv_epi8(_mm256_add_epi32(Cn, One), NlC, _mm256_cmpeq_epi32(Cn, Zero));
                   _mm256_store_si256((__m256i*)(StV + L0), _mm256_add_epi32(_mm256_slli_epi32(Pv, 2), Cs));
-                  const __m256i Add = _mm256_and_si256(
-                    _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
+                  const __m256i Add = _mm256_blendv_epi8(
+                    K21, _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
                   _mm256_store_si256((__m256i*)(PcV[C] + L0), _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFF, Insig));
                 }
                 if (Ptr > NWd)
@@ -2963,7 +3670,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 const __m256i Ix = _mm256_add_epi32(
                   _mm256_mullo_epi32(Ctx, _mm256_set1_epi32(TbS)),
                   _mm256_srl_epi32(_mm256_and_si256(_mm256_loadu_si256((const __m256i*)(X + L0)), K4095), _mm_cvtsi32_si128(TbB)));
-                Ev[V] = _mm256_i32gather_epi32((const int*)E32, Ix, 4);
+                Ev[V] = Gather8(E32, Ix);
               }
               /* (B) per vector in lane order: the next states with their renormalization, then (C) the effects */
               for (int V = 0; V < NV; ++V)
@@ -2983,10 +3690,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 if (Slow)
                 { // (lanes whose 32 slots hold several symbols)
                   ++NSlowVec;
-                  alignas(32) uint32_t SyT[8], FqT[8], CmT[8], SlT[8], CtT[8];
+                  alignas(32) uint32_t SyT[8], SlT[8], CtT[8];
                   _mm256_store_si256((__m256i*)SyT, Sy);
-                  _mm256_store_si256((__m256i*)FqT, Fq);
-                  _mm256_store_si256((__m256i*)CmT, Cm0);
                   _mm256_store_si256((__m256i*)SlT, Slot);
                   _mm256_store_si256((__m256i*)CtT, _mm256_add_epi32(_mm256_load_si256((const __m256i*)(CbV + L0)),
                                                                      _mm256_load_si256((const __m256i*)(StV + L0))));
@@ -2995,15 +3700,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     const int J = __builtin_ctz(M);
                     const uint16_t* Cm = (const uint16_t*)(E32 + size_t(CtT[J]) * size_t(TbS) + TbN);
                     uint32_t Sj = SyT[J];
-                    while (Cm[Sj + 1] <= SlT[J])
+                    const uint32_t Sl = SlT[J]; // (Cum ascending: the boundaries within reach counted, no branches)
+                    Sj += uint32_t(Cm[Sj + 1] <= Sl) + uint32_t(Cm[Sj + 2] <= Sl) + uint32_t(Cm[Sj + 3] <= Sl);
+                    while (Cm[Sj + 1] <= Sl) // (a bucket of more than 4 symbols)
                       ++Sj;
-                    SyT[J] = Sj;
-                    CmT[J] = Cm[Sj];
-                    FqT[J] = uint32_t(Cm[Sj + 1]) - Cm[Sj];
+                    const __m256i Mj = _mm256_load_si256((const __m256i*)MaskLut[1u << J]); // (lane J)
+                    Sy = _mm256_blendv_epi8(Sy, _mm256_set1_epi32(int(Sj)), Mj);
+                    Cm0 = _mm256_blendv_epi8(Cm0, _mm256_set1_epi32(int(Cm[Sj])), Mj);
+                    Fq = _mm256_blendv_epi8(Fq, _mm256_set1_epi32(int(uint32_t(Cm[Sj + 1]) - Cm[Sj])), Mj);
                   }
-                  Sy = _mm256_load_si256((const __m256i*)SyT);
-                  Fq = _mm256_load_si256((const __m256i*)FqT);
-                  Cm0 = _mm256_load_si256((const __m256i*)CmT);
                 }
                 const __m256i Xn = _mm256_add_epi32(_mm256_mullo_epi32(Fq, _mm256_srli_epi32(Xv, RansQ)),
                                                     _mm256_sub_epi32(Slot, Cm0));
@@ -3049,8 +3754,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 }
                 if (Leaf)
                 {
-                  const __m256i Add = _mm256_and_si256(
-                    _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
+                  const __m256i Add = _mm256_blendv_epi8(
+                    K21, _mm256_or_si256(K40, _mm256_slli_epi32(_mm256_and_si256(Sy, One), 5)), _mm256_cmpgt_epi32(Pc, Zero));
                   _mm256_store_si256((__m256i*)(PcV[C] + L0),
                                      _mm256_blendv_epi8(_mm256_or_si256(Pc, Add), KFF, _mm256_or_si256(Insig, _mm256_xor_si256(ActV, _mm256_set1_epi32(-1)))));
                 }
@@ -3101,23 +3806,56 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   _mm256_store_si256((__m256i*)(LB8 + 8 * V), _mm256_permute2x128_si256(U0, U1, 0x20));
                   _mm256_store_si256((__m256i*)(LB8 + 8 * V + 4), _mm256_permute2x128_si256(U0, U1, 0x31));
                 }
+                /* (the buffers' pointers in locals: the byte stores could alias the thread_local vectors, whose data
+                pointers were otherwise reloaded per lane) */
+                uint8_t* __restrict const LbP = LeafB.data();
+                const uinfo* __restrict const UiP = Ui.data();
+                const uint16_t* __restrict const MoR = MortR;
+                /* (a unit's frames are consecutive in the list: the round's first and last lanes in one unit, all are) */
+                const uint8_t* const Lb1 = NLn > 0 && FrU[0] == FrU[NLn - 1] ? LbP + UiP[FrU[0]].LeafOff : nullptr;
+                if (Lb1 && NLn == NLanes && FrN[NLanes - 1] == FrN[0] + NLanes - 1 && !(FrN[0] & 31))
+                { /* 32 consecutive nodes from a multiple of 32: a 4 x 4 x 2 block of nodes (Morton bits x0 y0 z0 x1 y1), 8 x 8 x 4
+                  leaves. Per node row (y, z) of the block, its 4 nodes along x hold 4 pairs of bytes each (pair p: the leaves at
+                  y + (p & 1), z + (p >> 1)): a 4 x 4 transpose of the pairs gives the 4 leaf row segments of 8 bytes */
+                  uint8_t* const Bo = (uint8_t*)Lb1 + MoR[FrN[0]];
+                  for (int Zn = 0; Zn < 2; ++Zn)
+                    for (int Yn = 0; Yn < 4; ++Yn)
+                    {
+                      const int J = ((Yn & 1) << 1) | (Zn << 2) | ((Yn >> 1) << 4); // (the node at x 0; x 1: J + 1, 2: + 8, 3: + 9)
+                      const __m128i A = _mm_set_epi64x(int64_t(LB8[J + 1]), int64_t(LB8[J]));
+                      const __m128i B = _mm_set_epi64x(int64_t(LB8[J + 9]), int64_t(LB8[J + 8]));
+                      const __m128i T0 = _mm_unpacklo_epi16(A, _mm_srli_si128(A, 8)), T1 = _mm_unpacklo_epi16(B, _mm_srli_si128(B, 8));
+                      const __m128i U0 = _mm_unpacklo_epi32(T0, T1), U1 = _mm_unpackhi_epi32(T0, T1); // (pairs 0, 1 | 2, 3)
+                      uint8_t* Q = Bo + (2 * Yn) * 16 + (2 * Zn) * 256;
+                      _mm_storel_epi64((__m128i*)Q, U0);
+                      _mm_storel_epi64((__m128i*)(Q + 16), _mm_srli_si128(U0, 8));
+                      _mm_storel_epi64((__m128i*)(Q + 256), U1);
+                      _mm_storel_epi64((__m128i*)(Q + 272), _mm_srli_si128(U1, 8));
+                    }
+                }
+                else
                 for (int L = 0; L < NLn; ++L)
                 {
-                  uint8_t* Lb = LeafB.data() + Ui[size_t(FrU[L])].LeafOff + MortR[FrN[L]];
+                  uint8_t* Lb = (Lb1 ? (uint8_t*)Lb1 : LbP + UiP[FrU[L]].LeafOff) + MoR[FrN[L]];
                   const uint64_t Bv = LB8[L];
-                  memcpy(Lb, &Bv, 2);
-                  memcpy(Lb + 16, (const uint8_t*)&Bv + 2, 2);
-                  memcpy(Lb + 256, (const uint8_t*)&Bv + 4, 2);
-                  memcpy(Lb + 272, (const uint8_t*)&Bv + 6, 2);
+                  const uint16_t B0 = uint16_t(Bv), B1 = uint16_t(Bv >> 16), B2 = uint16_t(Bv >> 32), B3 = uint16_t(Bv >> 48);
+                  memcpy(Lb, &B0, 2);
+                  memcpy(Lb + 16, &B1, 2);
+                  memcpy(Lb + 256, &B2, 2);
+                  memcpy(Lb + 272, &B3, 2);
                 }
               }
               else if (Leaf)
-              for (int L = 0; L < NLn; ++L)
-              { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
-                uint8_t* Lb = LeafB.data() + Ui[size_t(FrU[L])].LeafOff;
-                const uint16_t* Lr = Ui[size_t(FrU[L])].LeafR + size_t(FrN[L]) * size_t(Nc);
-                for (int C = 0; C < Nc; ++C)
-                  Lb[Lr[C]] = uint8_t(PcV[C][L]);
+              {
+                uint8_t* __restrict const LbP = LeafB.data();
+                const uinfo* __restrict const UiP = Ui.data();
+                for (int L = 0; L < NLn; ++L)
+                { // (the leaf bytes to their raster places; nonexistent children: 0xFF, as the buffer's fill)
+                  uint8_t* Lb = LbP + UiP[FrU[L]].LeafOff;
+                  const uint16_t* Lr = UiP[FrU[L]].LeafR + size_t(FrN[L]) * size_t(Nc);
+                  for (int C = 0; C < Nc; ++C)
+                    Lb[Lr[C]] = uint8_t(PcV[C][L]);
+                }
               }
             else if (Nc == 8)
             { /* per lane its 8 children (an 8 x 8 transpose of the planes), the significant ones compressed by a
@@ -3196,7 +3934,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const tree_desc& T = *I.T;
             const int N = T.NChildren[Dp];
             Nc[L] = N;
-            Ex[L] = I.G->Full ? (1u << N) - 1u : ExistMask(Ly, *I.G, T, Dp, FrN[L]);
+            Ex[L] = !I.Ex ? (1u << N) - 1u : uint32_t(I.Ex[T.NodeBase[Dp] + FrN[L]]);
             AllEx |= Ex[L];
             Lf[L] = Dp + 1 == T.Height;
             AnyInner |= !Lf[L];
@@ -3287,6 +4025,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       (the scratch buffers are the running thread's; the leaf bytes and the tails the warp's, read only) */
       const uint8_t* Tp = Tails.data();
       const leaf_tab& Lt = LeafTab();
+      /* the values go to the level array by streaming stores (written once, read again only by the lifting after all
+      the warps: no read for ownership, no cache pollution): 1 thread x0.92..0.99, the caller's output buffer on 16-byte
+      alignment too (16-byte streaming stores) */
+      constexpr bool VStream = true;
       auto Values = [&](const int UA, const int UB, const uint64_t Pr0) {
         std::vector<float>& BrickBuf = Dw.BrickBuf; // (the running thread's)
         std::vector<float>& ColBuf = Dw.ColBuf;
@@ -3346,8 +4088,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const bool Split = SplitOK && V0x == 32 && V0y == 32;
             /* (the brick's rows of the level array prefetched for writing before its values are computed: their reads for
             ownership overlap; from 4 threads: +5% at 16 threads, -2% at 1) */
-            if (NT >= 4 && !Cols)
-            { // (the brick's rows of the level array, for writing: their lines arrive while its values are computed)
+            if (NT >= 4 && !Cols && !VStream)
+            { // (without streaming stores: the brick's rows of the level array prefetched for writing)
               for (int Z = 0; Z < V0z; ++Z)
                 for (int Y = 0; Y < V0y; ++Y)
                 {
@@ -3356,11 +4098,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     __builtin_prefetch(Dr + B8, 1, 3);
                 }
             }
-            /* full bricks of 16-wide units with magnitudes below 2^31: the x-low / x-high units of each (y, z) parity
-            decoded row by row together (their tails' starts from the leaf bytes), interleaved in registers, stored to
-            the level array (or the column buffer): no brick buffer */
+            /* bricks full in x and y (z: any valid planes) of 16-wide units with magnitudes below 2^31: the x-low /
+            x-high units of each (y, z) parity decoded row by row together (their tails' starts from the leaf bytes),
+            interleaved in registers, stored to the level array (or the column buffer): no brick buffer. (A unit cut in
+            z keeps its subband's tree: the leaf bytes past its valid planes are 0xFF, no tail bits) */
             bool PairDone = false;
-            if (Tx && SB0 == 16 && V0x == BD[0] && V0y == BD[1] && V0z == BD[2] && NSubL <= 8)
+            if (Tx && SB0 == 16 && V0x == BD[0] && V0y == BD[1] && NSubL <= 8)
             {
               int USb[8];
               uint64_t PrU[8];
@@ -3375,7 +4118,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 const tree_desc& T = *I.T;
                 const subband_desc& S = Ly.Plan.Subbands[size_t(Ly.Plan.Chunks[size_t(G.Chunk)].Sub)];
                 const int E = Exps[size_t(U0 + U)];
-                Ok = G.Full && G.SbV[0] == 16 && G.SbV[1] == SB1 && G.SbV[2] == SB2 && E <= 31 &&
+                Ok = G.SbV[0] == 16 && G.SbV[1] == SB1 && G.SbV[2] <= SB2 && E <= 31 &&
                      (E == 0 || (T.Height >= 1 && T.D[0] == 16 && T.D[1] == SB1 && T.D[2] == SB2));
                 const int Sb = (S.From[0] & Tx) | ((S.From[1] & Ty) << 1) | ((S.From[2] & Tz) << 2);
                 USb[Sb] = U;
@@ -3393,6 +4136,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   const int UA = USb[Sp], UB = USb[Sp | 1];
                   if (UA < 0 && UB < 0)
                     continue;
+                  const int NZu = Ui[size_t(UA >= 0 ? UA : UB)].G->SbV[2]; // (the pair's valid planes)
                   const int Sy = (Sp >> 1) & 1, Sz = (Sp >> 2) & 1;
                   struct side
                   {
@@ -3428,7 +4172,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   };
                   Init(A, UA, Sp);
                   Init(Bq, UB, Sp | 1);
-                  for (int Zu = 0; Zu < SB2; ++Zu)
+                  for (int Zu = 0; Zu < NZu; ++Zu)
                   {
                     const int Zb = Tz ? 2 * Zu + Sz : Zu;
                     for (int Yu = 0; Yu < SB1; ++Yu)
@@ -3462,13 +4206,37 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                                          : DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
                       const __m256 L0 = _mm256_unpacklo_ps(A0, B0), H0 = _mm256_unpackhi_ps(A0, B0);
                       const __m256 L1 = _mm256_unpacklo_ps(A1, B1), H1 = _mm256_unpackhi_ps(A1, B1);
+                      if (VStream && !Cols && !(uintptr_t(Dst) & 15))
+                      { // (to the level array: streaming stores, 16-byte ones on a 16-byte aligned row)
+                        const __m256 S0 = _mm256_permute2f128_ps(L0, H0, 0x20), S1 = _mm256_permute2f128_ps(L0, H0, 0x31),
+                                     S2 = _mm256_permute2f128_ps(L1, H1, 0x20), S3 = _mm256_permute2f128_ps(L1, H1, 0x31);
+                        if (!(uintptr_t(Dst) & 31))
+                        {
+                          _mm256_stream_ps(Dst, S0);
+                          _mm256_stream_ps(Dst + 8, S1);
+                          _mm256_stream_ps(Dst + 16, S2);
+                          _mm256_stream_ps(Dst + 24, S3);
+                        }
+                        else
+                        {
+                          _mm_stream_ps(Dst, _mm256_castps256_ps128(S0));
+                          _mm_stream_ps(Dst + 4, _mm256_extractf128_ps(S0, 1));
+                          _mm_stream_ps(Dst + 8, _mm256_castps256_ps128(S1));
+                          _mm_stream_ps(Dst + 12, _mm256_extractf128_ps(S1, 1));
+                          _mm_stream_ps(Dst + 16, _mm256_castps256_ps128(S2));
+                          _mm_stream_ps(Dst + 20, _mm256_extractf128_ps(S2, 1));
+                          _mm_stream_ps(Dst + 24, _mm256_castps256_ps128(S3));
+                          _mm_stream_ps(Dst + 28, _mm256_extractf128_ps(S3, 1));
+                        }
+                        continue;
+                      }
                       _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
                       _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
                       _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
                       _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
                     }
                   }
-                  NRowVec += uint64_t(SB1) * SB2 * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
+                  NRowVec += uint64_t(SB1) * NZu * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
                 }
                 Pr = P;
                 PairDone = true;
@@ -3514,38 +4282,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               }
               for (int Xx = 0; Xx < Nx; ++Xx)
                 Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
-              /* (rows of any width in vectors of 8 with a masked partial last vector were 5% slower on Hurricane's 10-wide
-              edge rows than one value at a time) */
-              const bool Vec = (Nx & 7) == 0;
+              /* rows in vectors of 8, the rest (Nx not a multiple of 8, magnitudes below 2^31: the same floats either
+              way) one value at a time (a masked partial last vector was 5% slower on Hurricane's 10-wide edge rows than
+              all ten one at a time) */
+              const int NxV = (Nx & 7) == 0 || E <= 31 ? Nx & ~7 : 0;
               if (Nx == 16 && T.D[0] == 16 && E <= 31)
               { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
                 const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
-                const __m256i K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32), KM1 = _mm256_set1_epi32(-1);
-                auto Vals8 = [&](const uint8_t* L8, __m256 Wv) -> __m256 {
-                  const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
-                  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), KM1);
-                  const __m256i Pl = _mm256_and_si256(Bb, K31);
-                  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-                  const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One); // (set only with Jr)
-                  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
-                  __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
-                  Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
-                  Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
-                  const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
-                  const uint8_t* Wb = Tp + (Pr >> 3);
-                  const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
-                  const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
-                  __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
-                                                _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
-                  Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
-                  Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                  /* the magnitude: (2 + r) << Pl >> 1 (Pl = 0: 1), then the bits below r */
-                  const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
-                                                     _mm256_srli_epi32(Val, 1));
-                  const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
-                  return _mm256_castsi256_ps(_mm256_and_si256(
-                    _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
-                };
+                auto Vals8L = [&](const uint8_t* L8, __m256 Wv) -> __m256 { return Vals8(L8, Wv, Pr, Tp, BiasV); };
                 const uint8_t* Lb = LeafB.data() + I.LeafOff;
                 for (int Z = 0; Z < G.SbV[2]; ++Z)
                 {
@@ -3556,8 +4300,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   for (int Y = 0; Y < G.SbV[1]; ++Y, Row += SB0, Lz += 16)
                   {
                     const __m256 FyzV = _mm256_set1_ps(float(Wyp[Y * S.Strd[1]] * Wz));
-                    const __m256 A0 = Vals8(Lz, _mm256_mul_ps(Wx0, FyzV));
-                    const __m256 A1 = Vals8(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
+                    const __m256 A0 = Vals8L(Lz, _mm256_mul_ps(Wx0, FyzV));
+                    const __m256 A1 = Vals8L(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
                     _mm256_storeu_ps(Row, A0);
                     _mm256_storeu_ps(Row + 8, A1);
                   }
@@ -3574,19 +4318,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   float* Row = B + (int64_t(Z) * SB1 + Y) * SB0;
                   const float Fyz = float(RWy[Py] * RWz[Pz]);
                   const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
-                  if (Vec)
+                  if (NxV)
                   {
                     ++NRowVec;
                     const __m256 FyzV = _mm256_set1_ps(Fyz);
-                    for (int X0 = 0; X0 < Nx; X0 += 8)
+                    for (int X0 = 0; X0 < NxV; X0 += 8)
                     {
                       const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
-                      const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
-                      const __m256i Pl = _mm256_and_si256(Bb, K31);
-                      const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-                      const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
-                      const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
-                      const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                      const __m256i Sig = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x80), Bb); // (leaf bytes W | lead << 5, 0xFF)
+                      const __m256i Wd = _mm256_and_si256(_mm256_and_si256(Bb, K31), Sig);
                       __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
                       Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
                       Sm = _mm256_add_epi32(
@@ -3600,9 +4340,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                                                                       _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
                       Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
                       Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                      const __m256i Mg = _mm256_or_si256(
-                        _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
-                        _mm256_srli_epi32(Val, 1));
+                      const __m256i Mg = _mm256_or_si256( // (lead << (W - 1): below 2^32 for W <= 31)
+                        _mm256_sllv_epi32(_mm256_srli_epi32(Bb, 5), _mm256_sub_epi32(Wd, One)), _mm256_srli_epi32(Val, 1));
                       __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
                       F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
                       F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
@@ -3611,10 +4350,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       _mm256_storeu_ps(Row + X0, F);
                     }
                   }
-                  else
+                  if (NxV < Nx)
                   {
                     ++NRowScal;
-                    for (int Xx = 0; Xx < Nx; ++Xx)
+                    for (int Xx = NxV; Xx < Nx; ++Xx)
                     {
                       const uint32_t Bb = Lb[Xx];
                       uint64_t Wv;
@@ -3677,11 +4416,23 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               const uint64_t CyZ1 = CyP();
               CyColZ += CyZ1 - CyZ0;
               /* (the rows of plane Z + ColPf prefetched for writing while plane Z is copied: their reads for ownership
-              overlap) */
+              overlap; with streaming stores (VStream) no reads for ownership: no prefetch) */
               constexpr int ColPf = 2;
+              /* 8 values to the level array: streaming stores (Al 2: 32-byte aligned, 1: 16-byte) or plain ones */
+              auto St8 = [](float* Q, __m256 V, int Al) {
+                if (Al == 2)
+                  _mm256_stream_ps(Q, V);
+                else if (Al == 1)
+                {
+                  _mm_stream_ps(Q, _mm256_castps256_ps128(V));
+                  _mm_stream_ps(Q + 4, _mm256_extractf128_ps(V, 1));
+                }
+                else
+                  _mm256_storeu_ps(Q, V);
+              };
               for (int Z = 0; Z < LD[2]; ++Z)
               {
-                if (Z + ColPf < LD[2])
+                if (!VStream && Z + ColPf < LD[2])
                   for (int Y = 0; Y < V0y; ++Y)
                   {
                     const char* Pq = (const char*)((float*)LA + int64_t(Z + ColPf) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0]);
@@ -3693,6 +4444,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 for (int Y = 0; Y < V0y; ++Y)
                 {
                   float* Dr = (float*)LA + int64_t(Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0];
+                  const int Al = !VStream ? 0 : !(uintptr_t(Dr) & 31) ? 2 : !(uintptr_t(Dr) & 15) ? 1 : 0;
                   if (Split)
                   { // (split column: an even row interleaved from its LL block and odd-x values, an odd row as is)
                     const float* Pl = CB + Z * CPl;
@@ -3700,7 +4452,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                     {
                       const float* Sr = Pl + 48 * (Y >> 1) + 16;
                       for (int I = 0; I < 32; I += 8)
-                        _mm256_storeu_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                        St8(Dr + I, _mm256_loadu_ps(Sr + I), Al);
                     }
                     else
                     {
@@ -3709,8 +4461,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                       {
                         const __m256 E0 = _mm256_loadu_ps(Ev + I), O0 = _mm256_loadu_ps(Od + I);
                         const __m256 Lo = _mm256_unpacklo_ps(E0, O0), Hi = _mm256_unpackhi_ps(E0, O0);
-                        _mm256_storeu_ps(Dr + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
-                        _mm256_storeu_ps(Dr + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+                        St8(Dr + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20), Al);
+                        St8(Dr + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31), Al);
                       }
                     }
                     continue;
@@ -3719,7 +4471,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   if (V0x == 32)
                   {
                     for (int I = 0; I < 32; I += 8)
-                      _mm256_storeu_ps(Dr + I, _mm256_loadu_ps(Sr + I));
+                      St8(Dr + I, _mm256_loadu_ps(Sr + I), Al);
                   }
                   else
                     memcpy(Dr, Sr, size_t(V0x) * 4);
@@ -3798,12 +4550,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 for (int X0 = 0; X0 < Nx; X0 += 8)
                 {
                   const __m256i B = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
-                  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(B, KFF), _mm256_set1_epi32(-1));
-                  const __m256i Pl = _mm256_and_si256(B, K31);
-                  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(B, 6), One);
-                  const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(B, 5), One);
-                  const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
-                  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                  const __m256i Sig = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x80), B); // (leaf bytes W | lead << 5, 0xFF)
+                  const __m256i Wd = _mm256_and_si256(_mm256_and_si256(B, K31), Sig);
                   __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
                   Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
                   Sm = _mm256_add_epi32(
@@ -3817,9 +4565,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                                                                   _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
                   Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
                   Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                  const __m256i Mg = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
-                    _mm256_srli_epi32(Val, 1));
+                  const __m256i Mg = _mm256_or_si256( // (lead << (W - 1): below 2^32 for W <= 31)
+                    _mm256_sllv_epi32(_mm256_srli_epi32(B, 5), _mm256_sub_epi32(Wd, One)), _mm256_srli_epi32(Val, 1));
                   __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
                   F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
                   F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
@@ -3863,6 +4610,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         }
         if (Pr > uint64_t(TB) * 8)
           Bad = 1;
+#if defined(__AVX2__)
+        if (VStream)
+          _mm_sfence();
+#endif
         if (ProfOn)
         {
           ANRowVecAll += NRowVec;
@@ -3953,6 +4704,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         }
       }
     }
+    TlExit(Tw);
     if (ProfOn)
     {
 #ifdef _OPENMP
@@ -3993,7 +4745,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   Pf.Mark("decode");
   /* the lifting, coarse to fine (the low pass of a brick-path level inserted as its rows enter the XY lifting) */
-  for (int Lev = NLv - 1; Lev >= 0 && !Bad; --Lev)
+  for (int Lev = Overlap ? 0 : NLv - 1; Lev >= 0 && !Bad; --Lev)
     LiftOne(Lev);
   if (Bad)
   {
@@ -4031,24 +4783,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     }
   Pf.Mark("lift");
   const double C0 = Hd.Center;
-  if (sizeof(Real) == 4 && Hd.F64Input)
-  { /* float transform of float64 data: expand in place from the end, in halving ranges (each range reads floats the
-    previous ranges did not overwrite) */
-    double* Od = (double*)OutV;
-    const float* Fs = (const float*)OutV;
-    int64_t Hi = NV;
-    while (Hi > 1)
-    { // (range [Lo, Hi) writes the float slots [2 Lo, 2 Hi), all >= Hi: read already or unused)
-      const int64_t Lo = (Hi + 1) / 2;
-#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1 && Hi - Lo > 65536)
-      for (int64_t I = Lo; I < Hi; ++I)
-        Od[I] = double(Fs[I]) + C0;
-      Hi = Lo;
-    }
-    if (NV > 0)
+  if (F32of64)
+  { /* float transform of float64 data: converted by level 0's Z lifting (OutZ), else from the scratch array here */
+    if (!OutZ)
     {
-      const float F0 = Fs[0];
-      Od[0] = double(F0) + C0;
+      double* Od = (double*)OutV;
+      const float* Fs = (const float*)Ar;
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (int64_t I = 0; I < NV; ++I)
+        Od[I] = double(Fs[I]) + C0;
     }
   }
   else if (sizeof(Real) == 8 && !Hd.F64Input)
@@ -4065,6 +4808,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   }
   Pf.Mark("out");
   Pf.Print("v7 dec");
+  TlPrint(NT);
   return true;
 }
 
@@ -4240,15 +4984,50 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
     *Err = "not a v7 stream";
     return false;
   }
-  layout Ly;
-  if (!BuildLayout(Hd.Dims, Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels, Hd.Reserved6[1], &Ly))
+  /* the layout (a function of the stream's shape parameters; BuildLayout took 0.4 ms (500 x 500 x 100) .. 3 ms
+  (512^3) per call, serial, 5-10% of a 16-thread decode): kept for the last few shapes */
+  prof Pf;
+  struct dec_layout
   {
-    *Err = "BuildPlan failed";
-    return false;
+    layout Ly;
+    dec_geo DG;
+  };
+  std::shared_ptr<const dec_layout> Ly;
+  {
+    static std::mutex Mx;
+    static std::vector<std::pair<std::array<int, 7>, std::shared_ptr<const dec_layout>>> Cache; // (most recent last)
+    const std::array<int, 7> Key = { Hd.Dims[0], Hd.Dims[1], Hd.Dims[2], Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels,
+                                     Hd.Reserved6[1] };
+    {
+      std::lock_guard<std::mutex> Lk(Mx);
+      for (size_t I = 0; I < Cache.size() && !Ly; ++I)
+        if (Cache[I].first == Key)
+        {
+          Ly = Cache[I].second;
+          std::rotate(Cache.begin() + I, Cache.begin() + I + 1, Cache.end());
+        }
+    }
+    if (!Ly)
+    {
+      std::shared_ptr<dec_layout> L(new dec_layout);
+      if (!BuildLayout(Hd.Dims, Hd.F64Input != 0, Hd.SepAxes, Hd.NLevels, Hd.Reserved6[1], &L->Ly))
+      {
+        *Err = "BuildPlan failed";
+        return false;
+      }
+      BuildDecGeo(L->Ly, &L->DG);
+      Ly = L;
+      std::lock_guard<std::mutex> Lk(Mx);
+      Cache.emplace_back(Key, Ly);
+      if (Cache.size() > 4)
+        Cache.erase(Cache.begin());
+    }
   }
+  Pf.Mark("layout");
+  Pf.Print("v7 dec pre");
   const int NT = std::max(1, NThreads);
-  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, Ly, Out, NT, Err)
-                         : DecompressT<double>(In, Bytes, Hd, Ly, Out, NT, Err);
+  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, Ly->Ly, Ly->DG, Out, NT, Err)
+                         : DecompressT<double>(In, Bytes, Hd, Ly->Ly, Ly->DG, Out, NT, Err);
 }
 
 } // namespace idx2v7
