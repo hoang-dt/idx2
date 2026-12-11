@@ -320,6 +320,14 @@ double output 8.1.
   2^-12 98.8 -> 97.5 ms, 2^-16 123.5 -> 121.8, Nyx 2^-16 503 -> 496, SCALE 2^-16 608 -> 598; Miranda 2^-8 x0.998),
   16 t x0.979..0.997 (Hurricane 2^-16 10.8 -> 10.5, Nyx 2^-16 45.6 -> 44.5, SCALE 2^-16 49.0 -> 47.7). Kept. [-] x62 = x61 with the lean steps' odd vectors by vpgatherdd (microcode
   sequencer and decoders in parallel?): vs x61 1 t x1.003..1.009: all scalar.
+- PR sessions (marie, 2026-12-10 19:16-19:39, load 5-8, one/vs3.sh + vs4.sh -> results/szx/vs3.jsonl, vs4.jsonl; master
+  b3f54d4 = idx2Bench-cpu, branch 59b5abd = idx2Bench-szx82 (built on homer, same binary as x82), every program bound,
+  3 rounds each). Branch vs master (best of both sessions): decode 1 t x1.15..1.33 faster (median x1.26), 16 t
+  x1.21..1.52 (median x1.37); encode x0.95..1.08 (same code: noise). Branch vs SZx, per session vs3 / vs4: 1 t wins 9 / 8
+  of 11 (Hurricane 2^-12 x0.97 / 0.99, 2^-16 x0.94 / 0.95, SCALE 2^-16 x1.02 / 0.99), 16 t wins 10 / 10 (SCALE 2^-16
+  x0.94 / 0.96; Nyx 2^-16 x1.06 / 1.08). SZx was faster than in the morning's vs2 (1 t Hurricane +5 %, 16 t SCALE
+  +14 %): the close points flip with SZx's session-to-session swing. Identity (homer, one/t83id.sh, szx0 = master vs
+  szx82): 12 streams byte-identical, 36 decodes (12 points x 1 / 4 / 16 threads) byte-identical.
 
 ## Summary (kept up to date)
 - Decoder only (no format change: streams byte-identical to master's), every step with identical decoded outputs at
@@ -332,7 +340,11 @@ double output 8.1.
 - Against SZx, marie session vs2 (every program bound, results/szx/vs2.jsonl; 4465ba9): 1 t wins 10 / 11 (median
   x1.35; behind: Hurricane 2^-16 x0.96; close: Hurricane 2^-12 x1.02, SCALE 2^-16 x1.01), 16 t wins 10 / 11 (median
   x1.30; behind: Nyx 2^-16 x0.90; close: SCALE 2^-16 x1.04). 59b5abd since: 1 t Nyx x0.96..0.99, Miranda x0.89 (won
-  points). Left: Hurricane 2^-16 1 t (~4 %: no cheap idea left, the profile is flat) and Nyx 2^-16 16 t (~10 %: level
+  points). PR sessions vs3 / vs4 at 59b5abd (evening, SZx faster than in vs2): 1 t wins 9 / 8 of 11 (Hurricane 2^-12
+  x0.97 / 0.99, 2^-16 x0.94 / 0.95, SCALE 2^-16 x1.02 / 0.99), 16 t 10 / 10 (SCALE 2^-16 x0.94 / 0.96, Nyx 2^-16 x1.06 /
+  1.08); vs master decode x1.15..1.33 (1 t), x1.21..1.52 (16 t), encode unchanged, streams and decodes identical.
+  Left (behind in some or all sessions): Hurricane 2^-16 1 t (x0.94..0.96: no cheap idea left, the profile is flat),
+  Hurricane 2^-12 1 t (x0.97..1.02), SCALE 2^-16 (1 t x0.99..1.02, 16 t x0.94..1.04), Nyx 2^-16 16 t (x0.90..1.08: level
   0's two lifting passes are DRAM bound; fusing them or overlapping them with the warps loses at 16 threads; option:
   column-ordered units for 3D plans with level 0's Z lifted in the warps' columns, as for separable-Z plans: a format
   change for the CPU and GPU codecs, the decoded output's last bits change).
