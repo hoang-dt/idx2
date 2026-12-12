@@ -530,6 +530,7 @@ ParseEncodeOptions(int Argc, cstr* Argv, params* P)
   OptVal(Argc, Argv, "--bit_planes_per_chunk", &P->BitPlanesPerChunk);
   OptVal(Argc, Argv, "--bit_planes_per_file", &P->BitPlanesPerFile);
   OptVal(Argc, Argv, "--bricks_per_chunk", &P->BricksPerChunk);
+  OptVal(Argc, Argv, "--brick_group", &P->BrickGroup); // bricks per size entry of a v1.2 chunk (default 8)
   OptVal(Argc, Argv, "--chunks_per_file", &P->ChunksPerFile);
   OptVal(Argc, Argv, "--files_per_dir", &P->FilesPerDir);
 

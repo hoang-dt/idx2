@@ -30,10 +30,18 @@ One format per mode, no variant switches (progress_idx2_cleanup.md, progress_idx
   --first / --last (cut from the decoded level: the whole level is still decoded). The output is Dims(GetGrid(Idx2,
   P.DecodeExtent)), as the CPU's. Check: `bench/gpures.sh <idx2App> [fields] [rel tols]` (CPU vs GPU decodes of each
   option, max |cpu - gpu| / range, times). Stage times: `IDX2GPU_V12PROF=1 IDX2GPU_V12REPS=3 idx2App --decode ... --gpu`.
-- GPU v1.2 decode floor: KDecode12 is one warp per brick group (its <= 8 bricks serially: a brick's plane-stream
-  offsets are known only after the previous brick), all tasks in one wave, so its time is one task's latency (1e-4:
-  ~7 ms Nyx, ~11 SCALE, ~20 Hurricane) whatever the task count. Downsampling saves chunk I/O, memsets and the inverse,
-  not that latency (Hurricane: 23.5 -> 20.9 ms GPU at any downsampling).
+- GPU v1.2 decode floor: KDecode12 is one warp per brick group; lane V decodes plane KeyHi - V and the tree items of
+  the group's bricks stream through the lanes in order (a brick's plane-stream offsets are known only after the
+  previous brick), so a task is (bricks per group x tree items) + 32 steps. When the tasks fit in one wave the kernel
+  time is that latency (1e-4, groups of 8: ~7 ms Nyx, ~21 SCALE, ~20 Hurricane) whatever the task count, and
+  downsampling does not shorten it. Smaller groups do: `idx2App --encode ... --brick_group 2` (the decoders read the
+  group size from the metadata; same brick streams, byte-identical decodes) cuts Hurricane 1e-4 KDecode12 20 -> 6.7 ms
+  (1: 5.0) for +0.1-1.4% bytes (most at 1e-2). `bench/brickgroup.sh <idx2App> [fields] [rel tols] [groups] [gpu]`
+  (bytes + GPU / CPU decode times per group size, outputs checked identical to groups of 8), `bench/bgprof.sh
+  <idx2App> [field] [tol] [groups] [decode options]` (host job phases, KDecode12, inverse per group size).
+- V12DecodeJob (host) looks a chunk's exponents and plane-chunk ids up once per chunk, not per group: its time no
+  longer grows with smaller groups (Nyx 1e-4 tasks phase 13.3 -> 5.3 ms at groups of 1). What is left of the host time
+  (~5-11 ms) is the tasks phase's fixed part (exponent reads) and the chunk reads.
 - Check matrix (marie, Z:/idx2bench/one): `one/appmat.sh [fields] [rel tols]` (env NEWAPP): v1.2 CPU and GPU files
   byte-identical to one/ref/idx2App, CPU / GPU decodes identical, cross decodes (PSNR + max |cpu - gpu|), v7 CPU and
   GPU streams each decoded on both, a v6 file refused. `python3 one/psnr.py <orig> <dec> f32|f64 [dec2]`.

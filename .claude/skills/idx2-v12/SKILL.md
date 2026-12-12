@@ -46,7 +46,8 @@ Pass binaries as absolute paths (`$S/bin/idx2App-<tag>`): the scripts `cd` into 
 - Stage profiles: `IDX2_PROF=1` (encoder `prof:` + `sigprof:`, decoder `dprof:`), 1 thread, pinned.
 
 ## Knobs (env): diagnostics and training only
-No tuning knobs (constants: the model sample 1/16 of the bricks, at most 4096; brick groups of 8; Z lifting chunks of
+No tuning knobs (constants: the model sample 1/16 of the bricks, at most 4096; brick groups of 8 (format option
+`idx2App --encode --brick_group N`, kept in the metadata; skill idx2-unified for its GPU effect); Z lifting chunks of
 32 KB). IDX2_PROF (stage times), IDX2_SIG_DUMP=<file> (training dumps; counts every brick) / IDX2_SIG_TRAIN (training
 the default model, below).
 

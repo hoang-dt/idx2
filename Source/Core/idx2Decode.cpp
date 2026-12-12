@@ -847,15 +847,26 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
     {
       if (Sb == 0 && L != Lc)
         continue;
+      /* the groups of a chunk are consecutive: its exponents and its plane chunks' ids are looked up once per chunk
+      (CurC[Key & 127]: the id of plane key CurKey[Key & 127] of the current chunk, -1: not looked up yet) */
+      u64 CurChunk = ~u64(0);
+      const u16* Ex = nullptr;
+      int CurC[128], CurKey[128];
       for (size_t I = 0; I < Bricks.size();)
       {
         size_t E = I + 1;
         while (E < Bricks.size() && Gid(E) == Gid(I))
           ++E;
-        auto Er = ReadChunkExponents(Idx2, &D, Bricks[I].Brick, L, Sb);
-        if (!Er)
-          return Error(Er);
-        const u16* Ex = (const u16*)Value(Er)->ChunkExpStream.Stream.Data;
+        if ((Bricks[I].Brick >> Lbpc) != CurChunk)
+        {
+          auto Er = ReadChunkExponents(Idx2, &D, Bricks[I].Brick, L, Sb);
+          if (!Er)
+            return Error(Er);
+          Ex = (const u16*)Value(Er)->ChunkExpStream.Stream.Data;
+          CurChunk = Bricks[I].Brick >> Lbpc;
+          for (int K = 0; K < 128; ++K)
+            CurC[K] = -1;
+        }
         int KeyHi = -32768, KeyLo = 32767;
         bool Need[128] = {};
         for (size_t K = I; K < E; ++K)
@@ -887,9 +898,11 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
         for (int Key = KeyHi; Key >= KeyLo; --Key)
         {
           int C = -1;
-          if (Need[Key & 127])
+          if (Need[Key & 127] && CurC[Key & 127] >= 0 && CurKey[Key & 127] == Key)
+            C = CurC[Key & 127];
+          else if (Need[Key & 127])
           {
-            const auto Id = std::make_tuple(int(L), int(Sb), Key, Bricks[I].Brick >> Lbpc);
+            const auto Id = std::make_tuple(int(L), int(Sb), Key, CurChunk);
             auto It = ChunkId.find(Id);
             if (It == ChunkId.end())
             {
@@ -904,6 +917,8 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
             }
             else
               C = It->second;
+            CurC[Key & 127] = C;
+            CurKey[Key & 127] = Key;
           }
           EntryChunk.push_back(C);
           EntryGroup.push_back(Bricks[I].BrickInChunk / Gs);
