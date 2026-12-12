@@ -6,12 +6,16 @@ see idx2BrickCoder.h for the coder):
 - Exponent chunk (level, subband, BricksPerChunk bricks): varint N, then the N exponents (one per brick, in
   brick order) coded with an adaptive binary range coder.
 - Bit plane chunk (level, subband, plane key, BricksPerChunk bricks): a marker byte (1; a zstd-compressed chunk
-  starts with 0 instead), the bit offsets of the brick groups, then the streams of the bricks, bit-packed, in
-  brick order. Which bricks have a stream in the chunk follows from their exponents (a brick subband with
-  exponent V codes every plane group from its top plane down to its lowest plane), so the chunk stores neither
-  the brick list nor per-brick sizes: only the size in bits of each group of BrickGroup consecutive bricks that
-  has at least one stream in the chunk (Rice code, best parameter per chunk), except the last one. A decoder
-  decodes the bricks of a group in order (a brick's stream starts where the previous one ended).
+  starts with 0 instead), the sizes of the pairs of brick streams, then the pairs. Which bricks have a stream in
+  the chunk follows from their exponents (a brick subband with exponent V codes every plane group from its top
+  plane down to its lowest plane), so the chunk stores neither the brick list nor per-brick sizes. The streams, in
+  brick order, form pairs (streams 0 and 1, 2 and 3, ...; the last pair may have one stream); the chunk stores the
+  size in bits of every pair but the last (Rice code, best parameter per chunk). From the next byte on, the pairs
+  follow each other bit-packed; in a pair the first stream is written forward from the pair's start and the second
+  bit-reversed from the pair's end (its first bit is the pair's last bit), so every stream starts at a known
+  position: a decoder reads any brick without the others. The last pair ends at the chunk's last bit (padding bits
+  go between its two streams). Metadata `(brick-pairs 1)`; files of the older layout (groups of bricks decoded in
+  order, `(brick-group N)`) are refused.
 */
 
 #include "Common.h"
@@ -33,12 +37,28 @@ void
 DecodeExponentChunk12(const u8* In, i64 Bytes, bitstream* Out);
 
 
-/* Rice code of the group sizes (all but the last group, which is implied) */
+/* Rice code of the pair sizes (all but the last pair, which is implied) */
 void
-WriteGroupSizes12(bitstream* Bs, const u64* Sizes, int N);
+WritePairSizes12(bitstream* Bs, const u64* Sizes, int N);
 
 void
-ReadGroupSizes12(bitstream* Bs, u64* Sizes, int N);
+ReadPairSizes12(bitstream* Bs, u64* Sizes, int N);
+
+
+/* A bit plane chunk's body after its marker byte: the pair sizes, then (from the next byte) the pairs (see above).
+Streams: N streams bit-packed back to back, Bits[I] bits each (readable 8 bytes past their end). Out must have room
+for the sizes; it is grown for the streams. */
+void
+WritePairs12(bitstream* Out, const u8* Streams, const u64* Bits, i64 N);
+
+/* Where the N streams of a chunk are (Bs: after the marker byte; ChunkBits: the chunk's size in bits): Pos[I] >= 0:
+stream I starts at bit Pos[I]; < 0: it ends at bit ~Pos[I] (its first bit is bit ~Pos[I] - 1, read downwards). False
+if the sizes do not fit in the chunk. */
+bool
+LocatePairs12(bitstream* Bs, i64 ChunkBits, i64 N, i64* Pos);
+
+/* (a brick position of no stream) */
+constexpr i64 NoStream12 = i64(~(u64(~0ull) >> 1)); // INT64_MIN
 
 
 /* Whether a brick subband with exponent V (0 = empty) has a stream in the chunk of plane key Key */
@@ -51,6 +71,38 @@ HasPlaneStream12(int V, int MinBitPlane, int Bpc, int Key)
   const int CutAbs = TopAbs - 61 > MinBitPlane ? TopAbs - 61 : MinBitPlane;
   const int TopKey = (TopAbs + 1024) / Bpc, LowKey = (CutAbs + 1024) / Bpc;
   return LowKey <= Key && Key <= TopKey;
+}
+
+/* The exponents V that have a stream in the chunk of plane key Key (HasPlaneStream12) are those of [*Lo, *Hi] (none
+if *Lo > *Hi): a brick's top key and its lowest key both grow with V */
+idx2_Inline void
+PlaneStreamRange12(int MinBitPlane, int Bpc, int Key, int* Lo, int* Hi)
+{
+  auto TopKey = [&](int V) { return (MinBitPlane - 1 + V + 1024) / Bpc; };
+  auto LowKey = [&](int V) {
+    const int TopAbs = MinBitPlane - 1 + V;
+    return ((TopAbs - 61 > MinBitPlane ? TopAbs - 61 : MinBitPlane) + 1024) / Bpc;
+  };
+  int A = 1, B = 65536; // the first V >= 1 whose top key is >= Key (65536: none)
+  while (A < B)
+  {
+    const int M = (A + B) / 2;
+    if (TopKey(M) >= Key)
+      B = M;
+    else
+      A = M + 1;
+  }
+  *Lo = A;
+  A = 0, B = 65535; // the last V <= 65535 whose lowest key is <= Key (0: none)
+  while (A < B)
+  {
+    const int M = (A + B + 1) / 2;
+    if (LowKey(M) <= Key)
+      A = M;
+    else
+      B = M - 1;
+  }
+  *Hi = A;
 }
 
 
@@ -66,6 +118,10 @@ DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior =
 /* Append NBits bits (LSB first) from Data to a bitstream (which must have room) */
 void
 AppendBits(bitstream* Bs, const u8* Data, i64 NBits);
+
+/* Append the bits [From, From + NBits) of Data (readable 8 bytes past them), in order or reversed (the last first) */
+void
+AppendBitRange(bitstream* Bs, const u8* Data, i64 From, i64 NBits, bool Reversed);
 
 
 } // namespace idx2

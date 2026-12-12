@@ -11,12 +11,19 @@ still writes `(version 1 2)`, `(wavelet 1)`, `(transform-domain 1)`, `(sig-coder
 - **Transform** (idx2BrickCoder.cpp): CDF 9/7 lifting of each whole level (quadratic boundary extrapolation),
   separable axes decomposed first (Mallat order); bricks only partition the coefficients.
 - **Container** (idx2Container12.{h,cpp}): bit plane chunk = marker byte 1 (zstd level 1 when it saves >= 2%: 0),
-  Rice-coded bit sizes of the groups of `(brick-group 8)` bricks that have streams, then the brick streams
-  bit-packed. The brick list comes from the exponents (a brick subband with exponent V has a stream in every plane
-  group from its top to its cut). Exponent chunk = varint N + LZMA-style adaptive binary range coding.
-- **Decoder brick groups**: bricks of a group are decoded in order; per-thread cursors (idx2Decode.cpp
-  `group_cursor`) keep where each brick's stream ends in each plane chunk; a brick further in its group first
-  decodes the earlier ones (region decoding); the multi-thread decoder never splits a group between tasks.
+  Rice-coded sizes of the brick pairs (all but the last), then from the next byte the pairs: streams 2k and 2k+1 of
+  the bricks that have streams; the first written forward from the pair's start, the second bit-reversed from the
+  pair's end (WritePairs12 / LocatePairs12; the last pair ends at the chunk's last bit, padding in its middle).
+  Metadata `(brick-pairs 1)`; files with `(brick-group N)` (the older layout, groups decoded in order) are refused.
+  The brick list comes from the exponents (a brick subband with exponent V has a stream in every plane group from
+  its top to its cut). Exponent chunk = varint N + LZMA-style adaptive binary range coding.
+- **Decoder**: chunk_cache.BrickPos per brick of a chunk (>= 0: forward from that bit; < 0: backward from bit ~P;
+  NoStream12); any brick decodes alone (no cursors, tasks split anywhere). bit_reader backward mode (InitReadBackAt):
+  only Refill's slow path knows it (End = Lo makes the inline fast path fail), so the forward hot loop is unchanged.
+- **Size coder choice**: Rice decodes 2-3x faster than BIC (new-codec's binary interpolative coding, also tried with
+  delta + zigzag leaves) on real pair sizes for the same bits within ~0.2% of the data: `bench/sizecoder_bench.cpp`
+  (header has the g++ line; input = study dumps of the brick-offset-study branch). ReadPairSizes12 counts the unary
+  ones with one ctz (2x the bit-at-a-time loop).
 - **Significance** (idx2BrickCoder.cpp "Joint significance coding"): per node and plane one mask of the candidate
   children, Huffman code per context (child height, Ps-B, candidates, Ps bucket); leaf groups add joint first
   refinement symbols at Ps - 1 and (when they pay) sign symbols. Leaf groups are bit-sliced (8x8 transposes) and use
@@ -42,13 +49,15 @@ Pass binaries as absolute paths (`$S/bin/idx2App-<tag>`): the scripts `cd` into 
   writes them (master 27e766e), files of the removed variants must be refused.
 - `bench/sizes.sh <bin> "tag:ENV=1,ENV2=3" ...`: sizes per env variant; `bench/psnr_ab.sh`: PSNR/size/time per
   variant; `bench/abtime.sh "tag:bin:args"`: 1-thread enc/dec best of 3 (pick an idle core with pick_cores.sh).
-- Unit test of the container pieces: `bench/test_container12.cpp` (see its header for the g++ line).
+- Unit test of the container pieces (exponents, pair sizes, pair chunks read forward / backward):
+  `bench/test_container12.cpp` (see its header for the g++ line).
+- Brick pairs vs the older brick groups (an old build with `--brick_group`, e.g. d2def42 = /tmp/idx2bench/bin/idx2App-bg
+  on marie): `bench/brickpairs.sh <new idx2App> <old idx2App> [fields] [rel tols] [old groups] [gpu]` (bytes, GPU /
+  CPU decode times, every decode byte-identical to the old groups of 8, GPU-encoded files too).
 - Stage profiles: `IDX2_PROF=1` (encoder `prof:` + `sigprof:`, decoder `dprof:`), 1 thread, pinned.
 
 ## Knobs (env): diagnostics and training only
-No tuning knobs (constants: the model sample 1/16 of the bricks, at most 4096; brick groups of 8 (format option
-`idx2App --encode --brick_group N`, kept in the metadata; skill idx2-unified for its GPU effect); Z lifting chunks of
-32 KB). IDX2_PROF (stage times), IDX2_SIG_DUMP=<file> (training dumps; counts every brick) / IDX2_SIG_TRAIN (training
+No tuning knobs (constants: the model sample 1/16 of the bricks, at most 4096; Z lifting chunks of 32 KB). IDX2_PROF (stage times), IDX2_SIG_DUMP=<file> (training dumps; counts every brick) / IDX2_SIG_TRAIN (training
 the default model, below).
 
 ## Retraining the default significance model (changes the format: model files record its hash)
@@ -64,6 +73,16 @@ the default model, below).
    (each build decodes its own files: identical data).
 
 ## Pitfalls seen
+- A bit plane chunk's exact byte size matters (the last pair's second stream ends at its last bit): ReadChunk /
+  ParallelReadChunk use ReadExactChunk (InitWrite allocates 8 more bytes; they are zeroed, not part of the chunk).
+- The encoder's brick list per chunk (BrickBits, in brick order) must be exactly the bricks HasPlaneStream12 gives the
+  decoder: pairs are formed by position in that list.
+- Per-chunk scans over every brick add up (bricks-per-chunk 4096, one chunk per plane key: Nyx 1e-6 ~10M tests, ~2%
+  of a 1-thread decode): DecompressChunk12 compares the exponents with PlaneStreamRange12's interval instead.
+- A 16-thread decode of few bricks (region, coarse levels) gets slower when every brick is its own task (each thread's
+  first brick pays its workspace set-up; the chunk cache lock): Decode's tasks have at least 4 bricks (with brick
+  groups the group size set it; 4 beat 1 and 8 on regions). Compare 16-thread decodes interleaved on a quiet host
+  (homer when marie runs sweeps); `IDX2_PROF=1` dprof stage times are summed over threads.
 - Bit reader positions: a reader must keep advancing its pointer past the end of its buffer (zeros), else the end
   of a brick's stream is computed wrong near the end of an exactly-sized (zstd) chunk.
 - Huffman length limiting by flattening all weights cost 2-5% of the mask bits; raise only the rare symbols.

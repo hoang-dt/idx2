@@ -1317,6 +1317,42 @@ InitRead(bit_reader* Br, const u8* Begin, const u8* End)
   Br->End = End;
   Br->Buf = 0;
   Br->NBits = 0;
+  Br->Lo = nullptr;
+}
+
+
+/* Refill's other cases: a forward reader near or past the end of its stream, a backward reader */
+static void
+RefillSlow(bit_reader* R)
+{
+  if (!R->Lo)
+  { // past the end, Ptr keeps advancing (never dereferenced) so that ReaderBitPos stays exact
+    while (R->NBits <= 56)
+    {
+      u64 B = R->Ptr < R->End ? *R->Ptr : 0;
+      ++R->Ptr;
+      R->Buf |= B << R->NBits;
+      R->NBits += 8;
+    }
+  }
+  else if (R->Ptr - R->Lo >= 8)
+  { // the 8 bytes below Ptr, the highest bit first
+    u64 W;
+    memcpy(&W, R->Ptr - 8, 8);
+    R->Buf |= BitReverse64(W) << R->NBits;
+    int Bytes = (63 - R->NBits) >> 3;
+    R->Ptr -= Bytes;
+    R->NBits += Bytes * 8;
+  }
+  else
+  { // zeros below Lo
+    while (R->NBits <= 56)
+    {
+      u64 B = R->Ptr > R->Lo ? BitReverse64(*--R->Ptr) >> 56 : 0;
+      R->Buf |= B << R->NBits;
+      R->NBits += 8;
+    }
+  }
 }
 
 
@@ -1324,7 +1360,7 @@ InitRead(bit_reader* Br, const u8* Begin, const u8* End)
 static idx2_Inline void
 Refill(bit_reader* R)
 {
-  if (R->Ptr + 8 <= R->End)
+  if (R->Ptr + 8 <= R->End) // (never for a backward reader: End = Lo <= Ptr)
   {
     u64 W;
     memcpy(&W, R->Ptr, 8);
@@ -1334,14 +1370,23 @@ Refill(bit_reader* R)
     R->NBits += Bytes * 8;
   }
   else
-  { // past the end, Ptr keeps advancing (never dereferenced) so that ReaderBitPos stays exact
-    while (R->NBits <= 56)
-    {
-      u64 B = R->Ptr < R->End ? *R->Ptr : 0;
-      ++R->Ptr;
-      R->Buf |= B << R->NBits;
-      R->NBits += 8;
-    }
+    RefillSlow(R);
+}
+
+
+void
+InitReadBackAt(bit_reader* Br, const u8* Base, i64 EndBitPos)
+{
+  Br->Ptr = Base + ((EndBitPos + 7) >> 3);
+  Br->End = Base;
+  Br->Buf = 0;
+  Br->NBits = 0;
+  Br->Lo = Base;
+  if (int Skip = int((8 - (EndBitPos & 7)) & 7))
+  { // the bits of the top byte above EndBitPos
+    RefillSlow(Br);
+    Br->Buf >>= Skip;
+    Br->NBits -= Skip;
   }
 }
 

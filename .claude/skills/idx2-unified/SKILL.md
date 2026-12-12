@@ -30,18 +30,15 @@ One format per mode, no variant switches (progress_idx2_cleanup.md, progress_idx
   --first / --last (cut from the decoded level: the whole level is still decoded). The output is Dims(GetGrid(Idx2,
   P.DecodeExtent)), as the CPU's. Check: `bench/gpures.sh <idx2App> [fields] [rel tols]` (CPU vs GPU decodes of each
   option, max |cpu - gpu| / range, times). Stage times: `IDX2GPU_V12PROF=1 IDX2GPU_V12REPS=3 idx2App --decode ... --gpu`.
-- GPU v1.2 decode floor: KDecode12 is one warp per brick group; lane V decodes plane KeyHi - V and the tree items of
-  the group's bricks stream through the lanes in order (a brick's plane-stream offsets are known only after the
-  previous brick), so a task is (bricks per group x tree items) + 32 steps. When the tasks fit in one wave the kernel
-  time is that latency (1e-4, groups of 8: ~7 ms Nyx, ~21 SCALE, ~20 Hurricane) whatever the task count, and
-  downsampling does not shorten it. Smaller groups do: `idx2App --encode ... --brick_group 2` (the decoders read the
-  group size from the metadata; same brick streams, byte-identical decodes) cuts Hurricane 1e-4 KDecode12 20 -> 6.7 ms
-  (1: 5.0) for +0.1-1.4% bytes (most at 1e-2). `bench/brickgroup.sh <idx2App> [fields] [rel tols] [groups] [gpu]`
-  (bytes + GPU / CPU decode times per group size, outputs checked identical to groups of 8), `bench/bgprof.sh
-  <idx2App> [field] [tol] [groups] [decode options]` (host job phases, KDecode12, inverse per group size).
-- V12DecodeJob (host) looks a chunk's exponents and plane-chunk ids up once per chunk, not per group: its time no
-  longer grows with smaller groups (Nyx 1e-4 tasks phase 13.3 -> 5.3 ms at groups of 1). What is left of the host time
-  (~5-11 ms) is the tasks phase's fixed part (exponent reads) and the chunk reads.
+- GPU v1.2 decode: KDecode12 is one warp per task; lane V decodes plane KeyHi - V and the tree items stream through
+  the lanes (a task is tree items + 32 steps). With the brick pair layout (skill idx2-v12) every brick's plane
+  streams start at a known position (the second brick of a pair is read backward: d12_reader Back, __brev on
+  refill; the job's buffer has 16 zero bytes before the first chunk), so a task is one brick: KDecode12 1e-4 full
+  Hurricane 22 -> 5.3 ms, SCALE 26 -> 13.5, Nyx 13 -> 7, Miranda 7 -> 1.4 vs the older groups of 8 (= groups of 1's
+  speed, for +0.1-0.8% bytes, less than groups of 2). When the tasks fit in one wave the kernel time is that latency.
+  Units / tasks only for bricks with planes to decode (the levels are memset). `bench/brickpairs.sh` (skill idx2-v12).
+- V12DecodeJob (host) looks a chunk's exponents and plane-chunk ids up once per chunk. Its time (~5-11 ms: the tasks
+  phase's exponent reads and the chunk reads) now dominates partial (downsampled) GPU decodes.
 - Check matrix (marie, Z:/idx2bench/one): `one/appmat.sh [fields] [rel tols]` (env NEWAPP): v1.2 CPU and GPU files
   byte-identical to one/ref/idx2App, CPU / GPU decodes identical, cross decodes (PSNR + max |cpu - gpu|), v7 CPU and
   GPU streams each decoded on both, a v6 file refused. `python3 one/psnr.py <orig> <dec> f32|f64 [dec2]`.

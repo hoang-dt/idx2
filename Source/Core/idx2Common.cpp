@@ -172,7 +172,7 @@ WriteMetaFile(const idx2_file& Idx2, const params& P, cstr FileName)
   fprintf(Fp, "    (separable-axes %d)\n", int(Idx2.SeparableAxes));
   fprintf(Fp, "    (separable-passes %d)\n", Idx2.SeparablePasses);
   fprintf(Fp, "    (rounding-64ths %d)\n", Idx2.Rounding64);
-  fprintf(Fp, "    (brick-group %d)\n", Idx2.BrickGroup);
+  fprintf(Fp, "    (brick-pairs 1)\n"); // the chunk layout (idx2Container12.h)
   fprintf(Fp, "    (sig-coder 2)\n");
   { // the center is an f32 value: its bits (the metadata parser reads floats in f32 and no exponents)
     f32 Cf = f32(Idx2.Center);
@@ -212,7 +212,7 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
     /* the format: version 1.2 with the CDF 9/7 wavelet, the whole-level transform and the Huffman-coded joint
     significance masks (older files and other choices are not supported) */
     v2i Version(0, 0);
-    int Wavelet = -1, Domain = -1, SigCoder = -1;
+    int Wavelet = -1, Domain = -1, SigCoder = -1, BrickPairs = 0;
     bool GotId = false;
     SExpr* LastExpr = nullptr;
     while (Size(Stack) > 0)
@@ -366,10 +366,10 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
           idx2_Assert(Expr->type == SE_INT);
           Idx2->MinBitPlane = int(Expr->i);
         }
-        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "brick-group"))
+        else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "brick-pairs"))
         {
           idx2_Assert(Expr->type == SE_INT);
-          Idx2->BrickGroup = Max(1, int(Expr->i));
+          BrickPairs = int(Expr->i);
         }
         else if (SExprStringEqual((cstr)Buf.Data, &(LastExpr->s), "sig-coder"))
         {
@@ -410,6 +410,9 @@ ReadMetaFileFromBuffer(idx2_file* Idx2, buffer& Buf)
                         "only format 1.2 (CDF 9/7, whole-level transform, sig-coder 2) is supported; the file: version "
                         "%d.%d, wavelet %d, transform-domain %d, sig-coder %d\n",
                         Version[0], Version[1], Wavelet, Domain, SigCoder);
+    if (BrickPairs != 1)
+      return idx2_Error(idx2_err_code::NotSupportedInVersion,
+                        "the file's bit plane chunks use brick groups (an older 1.2 layout): re-encode it\n");
   }
   return idx2_Error(idx2_err_code::NoError);
 }
@@ -794,11 +797,8 @@ Finalize(idx2_file* Idx2, params* P)
   if (Idx2->MinBitPlane == idx2_file::UnsetBitPlane) // quantization step = largest power of two <= tolerance
     Idx2->MinBitPlane = Exponent(Idx2->Tolerance) - 1;
   if (P->Action == action::Encode)
-  { /* the quantizer rounding offset (21/64 ~ 1/3 of the step: about -1.4% bits at equal PSNR); bricks per group of
-    the chunk offset tables (the decoder decodes a group's bricks in order: region decoding decodes the earlier
-    bricks of the group too) */
+  { /* the quantizer rounding offset (21/64 ~ 1/3 of the step: about -1.4% bits at equal PSNR) */
     Idx2->Rounding64 = 21;
-    Idx2->BrickGroup = P->BrickGroup > 0 ? P->BrickGroup : 8;
   }
 
   return idx2_Error(idx2_err_code::NoError);

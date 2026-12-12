@@ -399,14 +399,15 @@ DecodeSigModel12(const u8* In, i64 Bytes, sig_model* M, const sig_model* Prior, 
 
 
 /* ------------------------------------------------------------------------------------------------
-Group sizes: Rice code with the best parameter K for the list (5 bits); quotients >= 20 escape to 20 ones
-followed by the value in 48 bits
+Pair sizes: Rice code with the best parameter K for the list (5 bits); quotients >= 20 escape to 20 ones
+followed by the value in 48 bits. (Rice decodes 2-3x faster than binary interpolative coding of the same sizes,
+bench/sizecoder_bench.cpp, for about the same bits.)
 ------------------------------------------------------------------------------------------------ */
 static constexpr int RiceEscape12 = 20;
 
 
 void
-WriteGroupSizes12(bitstream* Bs, const u64* Sizes, int N)
+WritePairSizes12(bitstream* Bs, const u64* Sizes, int N)
 {
   if (N <= 0)
     return;
@@ -447,23 +448,110 @@ WriteGroupSizes12(bitstream* Bs, const u64* Sizes, int N)
 
 
 void
-ReadGroupSizes12(bitstream* Bs, u64* Sizes, int N)
+ReadPairSizes12(bitstream* Bs, u64* Sizes, int N)
 {
   if (N <= 0)
     return;
-  int K = int(Read(Bs, 5));
+  const int K = int(Read(Bs, 5)); // (<= 31)
+  const u64 Mk = (u64(1) << K) - 1;
   for (int I = 0; I < N; ++I)
   {
-    u64 Q = 0;
-    while (Q < RiceEscape12 && Read(Bs, 1))
-      ++Q;
+    if (Bs->BitPos + RiceEscape12 + 1 + K > 64)
+      Refill(Bs); // (BitPos < 8 after a refill: the unary part and the low bits are in the buffer)
+    const u64 X = Bs->BitBuf >> Bs->BitPos;
+    const int Q = Lsb(~X, 64); // the ones before the first zero
     if (Q < RiceEscape12)
-      Sizes[I] = (Q << K) | (K ? Read(Bs, K) : 0);
+    {
+      Sizes[I] = (u64(Q) << K) | ((X >> (Q + 1)) & Mk);
+      Bs->BitPos += Q + 1 + K;
+    }
     else
     {
+      Bs->BitPos += RiceEscape12;
       Refill(Bs);
       Sizes[I] = ReadLong(Bs, 48);
     }
+  }
+}
+
+
+void
+WritePairs12(bitstream* Out, const u8* Streams, const u64* Bits, i64 N)
+{
+  const i64 NP = (N + 1) / 2;
+  std::vector<u64> Sizes(size_t(NP > 0 ? NP - 1 : 0));
+  i64 Total = 0;
+  for (i64 I = 0; I < N; ++I)
+  {
+    if (I / 2 < NP - 1)
+      Sizes[size_t(I / 2)] += Bits[I];
+    Total += i64(Bits[I]);
+  }
+  WritePairSizes12(Out, Sizes.data(), int(Sizes.size()));
+  FlushAndMoveToNextByte(Out); // the pairs start at the next byte
+  GrowToAccomodate(Out, (Total + 7) / 8 + 24);
+  i64 From = 0;
+  for (i64 I = 0; I < N; I += 2)
+  {
+    AppendBitRange(Out, Streams, From, i64(Bits[I]), false);
+    From += i64(Bits[I]);
+    if (I + 1 < N)
+    {
+      const i64 Nb = i64(Bits[I + 1]);
+      if (I + 2 >= N) // the last pair ends at the chunk's last bit
+        Write(Out, 0, int((8 - ((BitSize(*Out) + Nb) & 7)) & 7));
+      AppendBitRange(Out, Streams, From, Nb, true);
+      From += Nb;
+    }
+  }
+  Flush(Out);
+}
+
+
+bool
+LocatePairs12(bitstream* Bs, i64 ChunkBits, i64 N, i64* Pos)
+{
+  const i64 NP = (N + 1) / 2;
+  static thread_local std::vector<u64> Sizes;
+  Sizes.resize(size_t(NP > 0 ? NP - 1 : 0));
+  ReadPairSizes12(Bs, Sizes.data(), int(Sizes.size()));
+  i64 Start = ((BitSize(*Bs) + 7) / 8) * 8; // the pairs start at the next byte
+  for (i64 I = 0; I < N; I += 2)
+  {
+    const i64 P = I / 2;
+    const i64 End = P + 1 < NP ? Start + i64(Sizes[size_t(P)]) : ChunkBits;
+    if (End > ChunkBits || End < Start)
+      return false;
+    Pos[I] = Start;
+    if (I + 1 < N)
+      Pos[I + 1] = ~End;
+    Start = End;
+  }
+  return Start <= ChunkBits;
+}
+
+
+void
+AppendBitRange(bitstream* Bs, const u8* Data, i64 From, i64 NBits, bool Reversed)
+{
+  auto Bits = [&](i64 At, int M) { // bits [At, At + M) of Data, M <= 56
+    u64 W;
+    memcpy(&W, Data + (At >> 3), 8);
+    return (W >> (At & 7)) & ((u64(1) << M) - 1);
+  };
+  if (!Reversed)
+  {
+    for (i64 K = 0; K < NBits; K += 56)
+    {
+      const int M = int(Min(i64(56), NBits - K));
+      Write(Bs, Bits(From + K, M), M);
+    }
+    return;
+  }
+  for (i64 K = 0; K < NBits; K += 56) // the last bits first, each piece reversed
+  {
+    const int M = int(Min(i64(56), NBits - K));
+    Write(Bs, BitReverse64(Bits(From + NBits - K - M, M)) >> (64 - M), M);
   }
 }
 

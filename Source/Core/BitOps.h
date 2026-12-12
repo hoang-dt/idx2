@@ -402,6 +402,20 @@ HighBits64(u64 V)
 //
 
 
+/* Reverse the bits of a 64-bit word (bit 0 <-> bit 63) */
+idx2_Inline u64
+BitReverse64(u64 X)
+{
+  X = (X >> 32) | (X << 32);
+  X = ((X >> 16) & 0x0000FFFF0000FFFFull) | ((X & 0x0000FFFF0000FFFFull) << 16);
+  X = ((X >> 8) & 0x00FF00FF00FF00FFull) | ((X & 0x00FF00FF00FF00FFull) << 8);
+  X = ((X >> 4) & 0x0F0F0F0F0F0F0F0Full) | ((X & 0x0F0F0F0F0F0F0F0Full) << 4);
+  X = ((X >> 2) & 0x3333333333333333ull) | ((X & 0x3333333333333333ull) << 2);
+  X = ((X >> 1) & 0x5555555555555555ull) | ((X & 0x5555555555555555ull) << 1);
+  return X;
+}
+
+
 /* Reverse the bits in the input */
 idx2_Inline u32
 BitReverse(u32 a)

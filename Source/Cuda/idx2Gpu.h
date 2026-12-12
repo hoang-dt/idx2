@@ -24,8 +24,8 @@ namespace idx2gpu
 struct codec_impl;
 
 /* progressive (v1.2) decoding (DecodeV12 in idx2GpuV12.h builds it from the files): the layout, the
-dequantization, the significance model and the work (v12_decode_job of idx2Decode.h: tasks = brick groups whose
-bricks continue each other's plane streams) */
+dequantization, the significance model and the work (v12_decode_job of idx2Decode.h: a task per brick subband, its
+plane streams read forward or, the second brick of a pair, backward) */
 struct v12_dec_desc
 {
   int Dims[3] = { 0, 0, 0 };

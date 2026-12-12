@@ -5488,7 +5488,7 @@ struct codec_impl
         T2.push_back(T);
       else
       {
-        Err = "v1.2 decoding: a brick group spans more than 64 bit planes";
+        Err = "v1.2 decoding: a brick spans more than 64 bit planes";
         return false;
       }
     }

@@ -121,9 +121,10 @@ struct bit_writer
 struct bit_reader
 {
   const u8* Ptr = nullptr;
-  const u8* End = nullptr;
+  const u8* End = nullptr; // (a backward reader: Lo, so that Ptr + 8 <= End never holds)
   u64 Buf = 0;
   int NBits = 0;
+  const u8* Lo = nullptr; // a backward reader: the stream's first byte (it reads the bytes below Ptr, down to Lo)
 };
 
 
@@ -134,7 +135,12 @@ InitRead(bit_reader* Br, const u8* Begin, const u8* End);
 void
 InitReadAt(bit_reader* Br, const u8* Base, const u8* End, i64 BitPos);
 
-/* Number of bits consumed from the stream that begins at Base */
+/* Read the bits of the stream that begins at Base backward: bit EndBitPos - 1 first, then EndBitPos - 2, ... (then
+zeros below bit 0); the second brick of a pair is written that way (idx2Container12.h) */
+void
+InitReadBackAt(bit_reader* Br, const u8* Base, i64 EndBitPos);
+
+/* Number of bits consumed from the stream that begins at Base (a forward reader) */
 idx2_Inline i64
 ReaderBitPos(const bit_reader& Br, const u8* Base)
 {
