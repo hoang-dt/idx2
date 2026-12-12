@@ -14,7 +14,7 @@ namespace idx2
 void
 Dealloc(chunk_cache* ChunkCache)
 {
-  Dealloc(&ChunkCache->GroupBits);
+  Dealloc(&ChunkCache->BrickPos);
   Dealloc(&ChunkCache->ChunkStream);
 }
 
@@ -231,7 +231,7 @@ ReadChunk(const idx2_file& Idx2, decode_data* D, u64 Brick, i8 Level, i8 Subband
     bitstream ChunkStream;
     // NOTE: not a memory leak since we will keep track of this in ChunkCache
     InitWrite(&ChunkStream, ChunkSize);
-    ReadBuffer(Fp, &ChunkStream.Stream);
+    ReadExactChunk(Fp, &ChunkStream, ChunkSize);
     D->BytesData_ += Size(ChunkStream.Stream);
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);
     // TODO: check for error

@@ -153,31 +153,27 @@ DecompressChunk12(const idx2_file& Idx2, const chunk_exp_cache& Exps, i16 BpKey,
   UnzstdChunk(ChunkStream);
   idx2_Assert(Size(ChunkStream->Stream) > 0 && ChunkStream->Stream.Data[0] == 1);
   const u16* E = (const u16*)Exps.ChunkExpStream.Stream.Data;
-  const int N = Exps.NExps, G = Idx2.BrickGroup, NG = (N + G - 1) / G;
-  /* the groups that have streams in this chunk */
-  std::vector<int> Present;
-  for (int Gr = 0; Gr < NG; ++Gr)
-    for (int I = Gr * G; I < Min(N, (Gr + 1) * G); ++I)
-      if (HasPlaneStream12(E[I], Idx2.MinBitPlane, Idx2.BitPlanesPerChunk, BpKey))
-      {
-        Present.push_back(Gr);
-        break;
-      }
-  std::vector<u64> Sizes(Present.empty() ? 0 : Present.size() - 1);
+  const int N = Exps.NExps;
+  /* the bricks with streams in this chunk (from the exponents), in order, form the pairs */
+  static thread_local std::vector<int> With;
+  static thread_local std::vector<i64> Pos;
+  With.clear();
+  Resize(&Cc->BrickPos, N);
+  int Va = 1, Vb = 0; // (HasPlaneStream12: Va <= exponent <= Vb)
+  PlaneStreamRange12(Idx2.MinBitPlane, Idx2.BitPlanesPerChunk, BpKey, &Va, &Vb);
+  for (int I = 0; I < N; ++I)
+  {
+    Cc->BrickPos[I] = NoStream12;
+    if (Va <= int(E[I]) && int(E[I]) <= Vb)
+      With.push_back(I);
+  }
+  Pos.resize(With.size());
   bitstream Bs;
   InitRead(&Bs, ChunkStream->Stream);
   Read(&Bs, 8); // marker
-  ReadGroupSizes12(&Bs, Sizes.data(), int(Sizes.size()));
-  i64 Pos = ((BitSize(Bs) + 7) / 8) * 8; // the streams start at the next byte
-  Resize(&Cc->GroupBits, NG);
-  for (int Gr = 0; Gr < NG; ++Gr)
-    Cc->GroupBits[Gr] = -1;
-  for (size_t J = 0; J < Present.size(); ++J)
-  {
-    Cc->GroupBits[Present[J]] = Pos;
-    if (J < Sizes.size())
-      Pos += i64(Sizes[J]);
-  }
+  if (LocatePairs12(&Bs, Size(ChunkStream->Stream) * 8, i64(With.size()), Pos.data())) // (a corrupt chunk: none)
+    for (size_t J = 0; J < With.size(); ++J)
+      Cc->BrickPos[With[J]] = Pos[J];
   Cc->ChunkStream = *ChunkStream;
 }
 
@@ -202,7 +198,7 @@ struct dprof_scope
   dprof_scope(f64* A) : Acc(A), T0(std::chrono::steady_clock::now()) {}
   ~dprof_scope() { *Acc += std::chrono::duration<f64>(std::chrono::steady_clock::now() - T0).count(); }
 };
-static f64 DProfExp_ = 0, DProfLocate_ = 0, DProfTree_ = 0, DProfScatter_ = 0, DProfLift_ = 0,
+static f64 DProfExp_ = 0, DProfTree_ = 0, DProfScatter_ = 0, DProfLift_ = 0,
            DProfParent_ = 0, DProfBrick_ = 0, DProfOut_ = 0;
 
 
@@ -232,43 +228,11 @@ DecodeOutputLevel(const idx2_file& Idx2, const grid& OutGrid)
 }
 
 
-/* Per thread: where the next brick of a brick group continues in each bit plane chunk of a
-subband. Bricks of a group must be decoded in order; a brick further in the group first decodes the bricks
-before it (region decoding), a brick before the cursor restarts the group. */
-struct group_cursor
-{
-  i32 Next = -1;       // index in the chunk of the next brick to decode (-1: not started)
-  u64 PrevLinear = 0;  // linear index of the brick before it (the next one is the next existing brick)
-  i16 Tag[128];        // the plane key whose position is in Pos[Key & 127] (the keys of a group span < 128)
-  i64 Pos[128];
-  void Reset()
-  {
-    for (i16& T : Tag)
-      T = -32768;
-  }
-};
-
-struct cursor_table
-{
-  u64 Epoch = ~u64(0);
-  std::unordered_map<u64, group_cursor> Map;
-};
-
-static thread_local cursor_table Cursors_;
-static std::atomic<u64> CursorEpoch_{ 0 };
-
-void
-NewDecodeEpoch12()
-{
-  ++CursorEpoch_;
-}
-
-
-/* decode the subband S of a brick (exponent V > 0), whose streams continue at the cursor (or
-start at its group's offset) in each bit plane chunk; updates the cursor. The result is in Ws->Vals. */
+/* decode the subband S of a brick (exponent V > 0) from its stream in each bit plane chunk (forward from its start,
+or, the second brick of a pair, backward from its end). The result is in Ws->Vals. */
 static expected<bool, idx2_err_code>
-DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 ChunkBrick, int CutDec,
-             const subband& S, int V, const v3i& Valid3, bool Parallel, group_cursor* Cur, brick_coder_ws* Ws)
+DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int CutDec, const subband& S, int V,
+             const v3i& Valid3, bool Parallel, brick_coder_ws* Ws)
 {
   const int TopAbs = Idx2.MinBitPlane - 1 + V;
   const int CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
@@ -279,9 +243,6 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
     return false;
   const int TopKey = PlaneKey(TopAbs, Bpc);
   const int NGroups = TopKey - LowKey + 1;
-  const int Gi = Ds.BrickInChunk / Idx2.BrickGroup;
-  const u8* Bases[64];
-  i16 Keys[64];
   chunk_cache LocalCaches[64]; // keeps the (shared) chunk buffers referenced in the parallel path
   for (int Gr = 0; Gr < NGroups; ++Gr)
   {
@@ -289,7 +250,7 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
     const chunk_cache* Cc = nullptr;
     if (Parallel)
     {
-      auto ReadChunkResult = ParallelReadChunk(Idx2, D, ChunkBrick, Ds.Level, Ds.Subband, Key);
+      auto ReadChunkResult = ParallelReadChunk(Idx2, D, Ds.Brick, Ds.Level, Ds.Subband, Key);
       if (!ReadChunkResult)
         return Error(ReadChunkResult);
       LocalCaches[Gr] = Value(ReadChunkResult);
@@ -297,22 +258,19 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
     }
     else
     {
-      auto ReadChunkResult = ReadChunk(Idx2, D, ChunkBrick, Ds.Level, Ds.Subband, Key);
+      auto ReadChunkResult = ReadChunk(Idx2, D, Ds.Brick, Ds.Level, Ds.Subband, Key);
       if (!ReadChunkResult)
         return Error(ReadChunkResult);
       Cc = Value(ReadChunkResult);
     }
-    i64 Pos = Cur->Tag[Key & 127] == Key ? Cur->Pos[Key & 127] : -1;
-    if (Pos < 0)
-    {
-      if (Gi >= Size(Cc->GroupBits) || Cc->GroupBits[Gi] < 0)
-        return idx2_Error(idx2_err_code::BrickNotFound);
-      Pos = Cc->GroupBits[Gi];
-    }
+    const i64 Pos = Ds.BrickInChunk < Size(Cc->BrickPos) ? Cc->BrickPos[Ds.BrickInChunk] : NoStream12;
+    if (Pos == NoStream12)
+      return idx2_Error(idx2_err_code::BrickNotFound);
     const u8* Base = Cc->ChunkStream.Stream.Data;
-    InitReadAt(&Ws->Readers[Gr], Base, Base + Size(Cc->ChunkStream.Stream), Pos);
-    Bases[Gr] = Base;
-    Keys[Gr] = Key;
+    if (Pos >= 0)
+      InitReadAt(&Ws->Readers[Gr], Base, Base + Size(Cc->ChunkStream.Stream), Pos);
+    else
+      InitReadBackAt(&Ws->Readers[Gr], Base, ~Pos);
   }
   const v3i D3 = Dims(S.Grid);
   const subband_tree* T = GetSubbandTree(D3);
@@ -322,19 +280,12 @@ DecodeTree12(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, u64 
     DecodeSubbandTree(Ws, *T, SbValid3, i16(TopAbs), i16(CutAbs), i16(LowAbs), Bpc, Idx2.RecOffset,
                       Idx2.Rounding64 / 64.0, *Idx2.SigModel);
   }
-  for (int Gr = 0; Gr < NGroups; ++Gr)
-  {
-    const int Slot = Keys[Gr] & 127;
-    Cur->Tag[Slot] = Keys[Gr];
-    Cur->Pos[Slot] = ReaderBitPos(Ws->Readers[Gr], Bases[Gr]);
-  }
   return true;
 }
 
 
 /* Decode one subband of a brick into the decoding window BVol of its level (the brick starts at Origin3 in BVol,
-at GlobalOrigin3 in the level array of dims LevelDims3). The bricks of a group are decoded in order: those before
-this one are decoded (and dropped) first. Returns whether anything was decoded. */
+at GlobalOrigin3 in the level array of dims LevelDims3). Returns whether anything was decoded. */
 static expected<bool, idx2_err_code>
 DecodeSubband(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int CutDec, const subband& S, volume* BVol,
               const v3i& Valid3, bool Parallel, const v3i& Origin3, const v3i& LevelDims3, const v3i& GlobalOrigin3)
@@ -344,7 +295,6 @@ DecodeSubband(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int
 
   /* read the exponent (top bit plane) of the brick subband */
   int V = 0;
-  const u16* ExpArr = nullptr; // the exponents of the chunk (16 bits each)
   dprof_scope* ExpScope = new dprof_scope(&DProfExp_);
   if (Parallel)
   {
@@ -353,7 +303,6 @@ DecodeSubband(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int
       return Error(ReadChunkExpResult);
     chunk_exp_cache Cec = Value(ReadChunkExpResult);
     bitstream Es = Cec.ChunkExpStream;
-    ExpArr = (const u16*)Es.Stream.Data;
     SeekToByte(&Es, i64(Ds.BrickInChunk) * 2);
     V = int(Read(&Es, 16));
   }
@@ -363,7 +312,6 @@ DecodeSubband(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int
     if (!ReadChunkExpResult)
       return Error(ReadChunkExpResult);
     bitstream Es = Value(ReadChunkExpResult)->ChunkExpStream;
-    ExpArr = (const u16*)Es.Stream.Data;
     SeekToByte(&Es, i64(Ds.BrickInChunk) * 2);
     V = int(Read(&Es, 16));
   }
@@ -371,61 +319,10 @@ DecodeSubband(const idx2_file& Idx2, decode_data* D, const decode_state& Ds, int
   if (V == 0)
     return false;
 
-  { /* the bricks of a group are decoded in order: decode (and drop) those before this one first */
-    dprof_scope* LocScope = new dprof_scope(&DProfLocate_);
-    const int Gs = Idx2.BrickGroup;
-    const v3i BD3 = Idx2.BrickDims3;
-    const v3i NB3 = (LevelDims3 + BD3 - 1) / BD3;
-    auto Exists = [&](u64 Lin) {
-      v3i B3 = GetSpatialBrick(Idx2, Ds.Level, Lin);
-      return B3.X < NB3.X && B3.Y < NB3.Y && B3.Z < NB3.Z;
-    };
-    const i32 Bi = Ds.BrickInChunk, G0 = (Bi / Gs) * Gs;
-    const int Lbpc = Log2Ceil(Idx2.BricksPerChunk[Ds.Level]);
-    const u64 Key = (u64(u8(Ds.Level)) << 56) | (u64(u8(Ds.Subband)) << 48) | ((Brick >> Lbpc) << 20) | u64(Bi / Gs);
-    const u64 Epoch = CursorEpoch_.load();
-    if (Cursors_.Epoch != Epoch)
-    {
-      Cursors_.Map.clear();
-      Cursors_.Epoch = Epoch;
-    }
-    group_cursor& Cur = Cursors_.Map[Key];
-    if (Cur.Next < 0 || Cur.Next > Bi)
-    { // (re)start the group: the linear index of its first brick
-      u64 Lin = Brick;
-      for (i32 Cnt = Bi; Cnt > G0;)
-        if (Exists(--Lin))
-          --Cnt;
-      Cur.Next = G0;
-      Cur.PrevLinear = Lin - 1;
-      Cur.Reset();
-    }
-    while (Cur.Next < Bi)
-    {
-      u64 Lin = Cur.PrevLinear + 1;
-      while (!Exists(Lin))
-        ++Lin;
-      const int Vj = ExpArr[Cur.Next];
-      if (Vj > 0)
-      {
-        decode_state Dj = Ds;
-        Dj.BrickInChunk = Cur.Next;
-        Dj.Brick = Lin;
-        Dj.Brick3 = GetSpatialBrick(Idx2, Ds.Level, Lin);
-        const v3i Valid3j = Min(BD3, LevelDims3 - Dj.Brick3 * BD3);
-        auto R = DecodeTree12(Idx2, D, Dj, Brick, CutDec, S, Vj, Valid3j, Parallel, &Cur, Ws);
-        if (!R)
-          return Error(R);
-      }
-      ++Cur.Next;
-      Cur.PrevLinear = Lin;
-    }
-    delete LocScope;
-    auto R = DecodeTree12(Idx2, D, Ds, Brick, CutDec, S, V, Valid3, Parallel, &Cur, Ws);
+  {
+    auto R = DecodeTree12(Idx2, D, Ds, CutDec, S, V, Valid3, Parallel, Ws);
     if (!R)
       return Error(R);
-    Cur.Next = Bi + 1;
-    Cur.PrevLinear = Brick;
     if (!Value(R))
       return false;
   }
@@ -527,7 +424,6 @@ CollectBricks(const idx2_file& Idx2, i8 Level, const extent& BrickExt, std::vect
 error<idx2_err_code>
 Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 {
-  NewDecodeEpoch12();
   idx2_PropagateIfError(LoadSigModel(Idx2));
   timer DecodeTimer;
   StartTimer(&DecodeTimer);
@@ -700,25 +596,15 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
     };
     {
       dprof_scope Ps(&DProfBrick_);
-      NewDecodeEpoch12();
       if (Parallel)
       {
         const i64 NB = i64(Bricks.size());
-        const i64 Group = Max(i64(1), NB / (8 * i64(P.NThreads)));
-        /* a task does not split a brick group (whose bricks are decoded in order) */
-        const int Lbpc = Log2Ceil(Idx2.BricksPerChunk[L]), Gs = Idx2.BrickGroup;
-        auto GroupId = [&](i64 I) {
-          return std::make_pair(Bricks[I].Brick >> Lbpc, Bricks[I].BrickInChunk / Gs);
-        };
+        /* at least 4 bricks per task: a small decode (a region, a coarse level) on all threads costs more in set-up
+        (each thread's first brick) and chunk cache contention than it gains (4 did better than 1 and 8) */
+        const i64 Group = Max(i64(4), NB / (8 * i64(P.NThreads)));
         std::vector<i64> Starts;
-        for (i64 G = 0; G < NB;)
-        {
+        for (i64 G = 0; G < NB; G += Group)
           Starts.push_back(G);
-          i64 E = Min(NB, G + Group);
-          while (E < NB && GroupId(E) == GroupId(E - 1))
-            ++E;
-          G = E;
-        }
         Starts.push_back(NB);
         std::vector<std::future<void>> Futures;
         for (size_t T = 0; T + 1 < Starts.size(); ++T)
@@ -791,8 +677,8 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
   Dealloc(&Prev);
 
   if (getenv("IDX2_PROF"))
-    printf("dprof: exp %.3f locate %.3f tree %.3f scatter %.3f lift %.3f parent %.3f brick %.3f out %.3f\n",
-           DProfExp_, DProfLocate_, DProfTree_, DProfScatter_, DProfLift_, DProfParent_, DProfBrick_, DProfOut_);
+    printf("dprof: exp %.3f tree %.3f scatter %.3f lift %.3f parent %.3f brick %.3f out %.3f\n",
+           DProfExp_, DProfTree_, DProfScatter_, DProfLift_, DProfParent_, DProfBrick_, DProfOut_);
   printf("total decode time   = %f\n", Seconds(ElapsedTime(&DecodeTimer)));
   printf("total bytes decoded = %" PRIi64 "\n", D.BytesDecoded_.load() / 8);
   return idx2_Error(err_code::NoError);
@@ -812,7 +698,7 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
   J->CutDec = DecodeCut(Idx2, Tolerance);
   const extent Ext = Dims(P.DecodeExtent) == v3i(0) ? extent(Idx2.Dims3) : P.DecodeExtent;
   J->OutLevel = DecodeOutputLevel(Idx2, GetGrid(Idx2, Ext));
-  const int Bpc = Idx2.BitPlanesPerChunk, Gs = Idx2.BrickGroup;
+  const int Bpc = Idx2.BitPlanesPerChunk;
   const i8 Lc = Idx2.NLevels - 1;
   J->Bytes.clear();
   J->Units.clear();
@@ -830,66 +716,61 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
     u64 Brick;
     const u8* Data = nullptr;
     i64 Bytes = 0;
-    std::vector<i64> GroupBits;
+    std::vector<i64> BrickPos;
     u64 Off = 0;
   };
   std::vector<chunk_ref> Chunks;
   std::map<std::tuple<int, int, int, u64>, int> ChunkId; // (level, subband, key, chunk)
-  std::vector<int> EntryChunk, EntryGroup;              // per key entry: the chunk (-1: none), the brick group
+  std::vector<int> EntryChunk, EntryBrick;              // per key entry: the chunk, the brick in the chunk
   for (i8 L = i8(J->OutLevel); L <= Lc; ++L) // (the finer levels are not needed at the output resolution)
   {
     std::vector<decode_state> Bricks;
     CollectBricks(Idx2, L, extent(v3i(0), Idx2.NBricks3[L]), &Bricks);
     const int Lbpc = Log2Ceil(Idx2.BricksPerChunk[L]);
     const array<subband>& Sbs = LevelSubbands(Idx2, L);
-    auto Gid = [&](size_t K) { return std::make_pair(Bricks[K].Brick >> Lbpc, Bricks[K].BrickInChunk / Gs); };
     for (i8 Sb = 0; Sb < (i8)Size(Sbs); ++Sb)
     {
       if (Sb == 0 && L != Lc)
         continue;
-      for (size_t I = 0; I < Bricks.size();)
+      /* the bricks of a chunk are consecutive: its exponents and its plane chunks' ids are looked up once per chunk
+      (CurC[Key & 127]: the id of plane key CurKey[Key & 127] of the current chunk, -1: not looked up yet) */
+      u64 CurChunk = ~u64(0);
+      const u16* Ex = nullptr;
+      int CurC[128], CurKey[128];
+      for (size_t I = 0; I < Bricks.size(); ++I)
       {
-        size_t E = I + 1;
-        while (E < Bricks.size() && Gid(E) == Gid(I))
-          ++E;
-        auto Er = ReadChunkExponents(Idx2, &D, Bricks[I].Brick, L, Sb);
-        if (!Er)
-          return Error(Er);
-        const u16* Ex = (const u16*)Value(Er)->ChunkExpStream.Stream.Data;
-        int KeyHi = -32768, KeyLo = 32767;
-        bool Need[128] = {};
-        for (size_t K = I; K < E; ++K)
+        if ((Bricks[I].Brick >> Lbpc) != CurChunk)
         {
-          v12_decode_job::unit Un;
-          Un.Level = L;
-          Un.Subband = Sb;
-          Un.Brick3 = Bricks[K].Brick3;
-          Un.V = Ex[Bricks[K].BrickInChunk];
-          J->Units.push_back(Un);
-          if (!Un.V)
-            continue;
-          const int TopAbs = Idx2.MinBitPlane - 1 + Un.V, CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
-          const int LowKey = PlaneKey(Max(J->CutDec, CutAbs), Bpc), LowAbs = Max(CutAbs, LowKey * Bpc - 1024);
-          if (LowAbs > TopAbs)
-            continue;
-          const int TopKey = PlaneKey(TopAbs, Bpc);
-          KeyHi = Max(KeyHi, TopKey);
-          KeyLo = Min(KeyLo, LowKey);
-          for (int Key = LowKey; Key <= TopKey; ++Key)
-            Need[Key & 127] = true;
+          auto Er = ReadChunkExponents(Idx2, &D, Bricks[I].Brick, L, Sb);
+          if (!Er)
+            return Error(Er);
+          Ex = (const u16*)Value(Er)->ChunkExpStream.Stream.Data;
+          CurChunk = Bricks[I].Brick >> Lbpc;
+          for (int K = 0; K < 128; ++K)
+            CurC[K] = -1;
         }
-        if (KeyHi < KeyLo)
-          KeyHi = KeyLo = 0;
-        else if (KeyHi - KeyLo >= 128)
-          return idx2_Error(idx2_err_code::NotSupportedInVersion, "a brick group spans more than 128 plane keys\n");
-        J->TaskKeyHi.push_back(i16(KeyHi));
-        J->TaskKeyLo.push_back(i16(KeyLo));
-        for (int Key = KeyHi; Key >= KeyLo; --Key)
+        /* a task: the brick, if it has planes to decode (the others stay zero) */
+        v12_decode_job::unit Un;
+        Un.Level = L;
+        Un.Subband = Sb;
+        Un.Brick3 = Bricks[I].Brick3;
+        Un.V = Ex[Bricks[I].BrickInChunk];
+        if (!Un.V)
+          continue;
+        const int TopAbs = Idx2.MinBitPlane - 1 + Un.V, CutAbs = Max(Idx2.MinBitPlane, TopAbs - 61);
+        const int LowKey = PlaneKey(Max(J->CutDec, CutAbs), Bpc), LowAbs = Max(CutAbs, LowKey * Bpc - 1024);
+        if (LowAbs > TopAbs)
+          continue;
+        const int TopKey = PlaneKey(TopAbs, Bpc);
+        J->Units.push_back(Un);
+        J->TaskKeyHi.push_back(i16(TopKey));
+        J->TaskKeyLo.push_back(i16(LowKey));
+        for (int Key = TopKey; Key >= LowKey; --Key)
         {
-          int C = -1;
-          if (Need[Key & 127])
+          int C = CurC[Key & 127];
+          if (C < 0 || CurKey[Key & 127] != Key)
           {
-            const auto Id = std::make_tuple(int(L), int(Sb), Key, Bricks[I].Brick >> Lbpc);
+            const auto Id = std::make_tuple(int(L), int(Sb), Key, CurChunk);
             auto It = ChunkId.find(Id);
             if (It == ChunkId.end())
             {
@@ -904,13 +785,14 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
             }
             else
               C = It->second;
+            CurC[Key & 127] = C;
+            CurKey[Key & 127] = Key;
           }
           EntryChunk.push_back(C);
-          EntryGroup.push_back(Bricks[I].BrickInChunk / Gs);
+          EntryBrick.push_back(Bricks[I].BrickInChunk);
         }
         J->TaskUnit0.push_back(i32(J->Units.size()));
         J->TaskKey0.push_back(i32(EntryChunk.size()));
-        I = E;
       }
     }
   }
@@ -931,13 +813,14 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
     const chunk_cache Cc = Value(Rr);
     Cr.Data = Cc.ChunkStream.Stream.Data;
     Cr.Bytes = Size(Cc.ChunkStream.Stream);
-    Cr.GroupBits.assign(Begin(Cc.GroupBits), End(Cc.GroupBits));
+    Cr.BrickPos.assign(Begin(Cc.BrickPos), End(Cc.BrickPos));
   }
   if (Failed >= 0)
     return idx2_Error(idx2_err_code::ChunkNotFound);
   const auto T2 = std::chrono::steady_clock::now();
-  /* 3. the chunks' bytes in one buffer (8-aligned, zeros at the end); the entries */
-  u64 Tot = 0;
+  /* 3. the chunks' bytes in one buffer (8-aligned; 16 zero bytes before the first chunk and after the last: the
+  readers load words ahead, backward ones below the chunk); the entries */
+  u64 Tot = 16;
   for (chunk_ref& Cr : Chunks)
   {
     Cr.Off = Tot;
@@ -953,6 +836,7 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
   }
   if (!J->BytesPtr)
     return idx2_Error(idx2_err_code::OutOfMemory);
+  memset(J->BytesPtr, 0, 16);
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 4) if (NT > 1)
   for (int C = 0; C < int(Chunks.size()); ++C)
   {
@@ -967,11 +851,12 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
   J->KeyBit.resize(EntryChunk.size());
   for (size_t K = 0; K < EntryChunk.size(); ++K)
   {
-    const int C = EntryChunk[K];
-    J->KeyOff[K] = C >= 0 ? Chunks[size_t(C)].Off : 0;
-    J->KeyBit[K] = -1;
-    if (C >= 0 && EntryGroup[K] < int(Chunks[size_t(C)].GroupBits.size()))
-      J->KeyBit[K] = Chunks[size_t(C)].GroupBits[size_t(EntryGroup[K])];
+    const chunk_ref& Cr = Chunks[size_t(EntryChunk[K])];
+    J->KeyOff[K] = Cr.Off;
+    const int B = EntryBrick[K];
+    J->KeyBit[K] = B < int(Cr.BrickPos.size()) ? Cr.BrickPos[size_t(B)] : NoStream12;
+    if (J->KeyBit[K] == NoStream12)
+      return idx2_Error(idx2_err_code::BrickNotFound);
   }
   if (getenv("IDX2GPU_V12PROF"))
   {

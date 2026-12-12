@@ -264,26 +264,13 @@ MaybeCompressChunk(const buffer& Raw)
 static void
 AssembleChunk(const idx2_file& Idx2, channel* C, bitstream* Out)
 {
-  const u32 G = u32(Idx2.BrickGroup);
-  std::vector<u64> Sizes; // bits of each group that has streams in this chunk (in brick order)
-  u32 LastGroup = ~u32(0);
-  for (i64 I = 0; I < Size(C->BrickIdx); ++I)
-  {
-    u32 Gr = C->BrickIdx[I] / G;
-    if (Gr != LastGroup)
-    {
-      Sizes.push_back(0);
-      LastGroup = Gr;
-    }
-    Sizes.back() += C->BrickBits[I];
-  }
+  (void)Idx2;
+  const i64 N = Size(C->BrickBits); // the bricks with streams in this chunk (in brick order)
   Rewind(Out);
-  GrowToAccomodate(Out, Size(C->BrickStream) + i64(Sizes.size()) * 8 + 64);
+  GrowToAccomodate(Out, Size(C->BrickStream) + N * 8 + 64);
   Write(Out, 1, 8); // a raw chunk starts with 1 (a zstd-compressed one with 0)
-  WriteGroupSizes12(Out, Sizes.data(), int(Sizes.size()) - 1);
-  GrowToAccomodate(Out, Size(C->BrickStream) + 16);
-  WriteStream(Out, &C->BrickStream); // starts at the next byte
-  Flush(Out);
+  Flush(&C->BrickStream);
+  WritePairs12(Out, C->BrickStream.Stream.Data, Begin(C->BrickBits), N);
 }
 
 

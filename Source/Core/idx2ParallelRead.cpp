@@ -203,7 +203,7 @@ Retry:
       idx2_FSeek(Fp, ChunkOffset, SEEK_SET);
       // NOTE: not a memory leak since we will keep track of this in ChunkCache
       InitWrite(&ChunkStream, ChunkSize);
-      ReadBuffer(Fp, &ChunkStream.Stream);
+      ReadExactChunk(Fp, &ChunkStream, ChunkSize);
     }
     D->BytesData_ += Size(ChunkStream.Stream);
     D->DecodeIOTime_ += ElapsedTime(&IOTimer);

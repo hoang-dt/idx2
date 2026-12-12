@@ -68,7 +68,6 @@ struct params
   volume NasaMask;
   action Action = action::__Invalid__;
   metadata Meta;
-  int BrickGroup = 0;      // bricks per group in the chunk offset tables (0 = automatic)
   int SeparableAxes = -1;  // mask of separable axes (-1 = automatic)
   // v3i Dims3 = v3i(256);
   v3i BrickDims3 = v3i(32);
@@ -167,7 +166,6 @@ struct idx2_file
   u8 SeparableAxes = 0;          // axes fully decomposed (1D, before the level hierarchy) instead of by levels
   int Rounding64 = 0;            // quantizer rounding offset, in 1/64 of the step (0 = truncation)
   int SeparablePasses = 0;       // number of 1D transform passes along the separable axes
-  int BrickGroup = 1;            // bricks per group in the bit plane chunk offset tables
   f64 Center = 0;                // subtracted from the data before the transform, added back after
   i8 F32Transform = -1;          // whether the encoder transformed in f32 (-1: unknown)
   mutable const sig_model* SigModel = nullptr; // the Huffman codes of the significance masks (model.bin)

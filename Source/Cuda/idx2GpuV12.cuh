@@ -441,14 +441,15 @@ KCode12(v12_args A)
 }
 
 /* ------------------------------------------------------------------------------------------------
-Progressive (v1.2) decoding (the CPU's DecodeTree12 / DecNodeJ / DecPlaneJ). A warp per task: a brick group of one
-(level, subband, chunk), whose bricks continue each other's plane streams. A lane per plane stream (key; NV keys per
-lane: virtual lanes v = lane + 32 r). The items are the bricks' internal nodes in preorder, concatenated over the
-task: virtual lane v decodes plane KeyHi - v of item i at step i + v, so the node's state after the plane above
-(significant children, the group's last sign) comes from lane v - 1 at the previous step by a shuffle. A node's
-significance plane: a ring of R bytes by item, written by the parent's lane. Leaf groups: each lane's bits of the
-group in a ring of bytes; when the last lane is past the item, ballots give the leaves' magnitudes (dequantized,
-weighted and written to the level arrays by lanes 0 .. 7).
+Progressive (v1.2) decoding (the CPU's DecodeTree12 / DecNodeJ / DecPlaneJ). A warp per task: a brick subband (the
+job's tasks have one brick; the kernel decodes the bricks of a task in order, each continuing the plane streams of the
+one before). A lane per plane stream (key; NV keys per lane: virtual lanes v = lane + 32 r), read forward or (the
+second brick of a pair, idx2Container12.h) backward. The items are the bricks' internal nodes in preorder,
+concatenated over the task: virtual lane v decodes plane KeyHi - v of item i at step i + v, so the node's state
+after the plane above (significant children, the group's last sign) comes from lane v - 1 at the previous step by a
+shuffle. A node's significance plane: a ring of R bytes by item, written by the parent's lane. Leaf groups: each
+lane's bits of the group in a ring of bytes; when the last lane is past the item, ballots give the leaves' magnitudes
+(dequantized, weighted and written to the level arrays by lanes 0 .. 7).
 ------------------------------------------------------------------------------------------------ */
 
 struct d12_unit
@@ -525,8 +526,10 @@ struct d12_reader
   uint64_t Buf;
   int N;
   uint32_t Next; // the next word (prefetched)
+  int Back;      // a backward reader (the second brick of a pair): the words below, bit-reversed
 };
 
+/* a forward reader from bit Bit of the stream at Base */
 __device__ __forceinline__ void
 D12Init(d12_reader& R, const uint8_t* Base, int64_t Bit)
 {
@@ -536,6 +539,21 @@ D12Init(d12_reader& R, const uint8_t* Base, int64_t Bit)
   R.N = 32 - Sh;
   ++R.W;
   R.Next = __ldg(R.W);
+  R.Back = 0;
+}
+
+/* a backward reader: the bits End - 1, End - 2, ... of the stream at Base (End >= 1; the words below are readable) */
+__device__ __forceinline__ void
+D12InitBack(d12_reader& R, const uint8_t* Base, int64_t End)
+{
+  const int64_t Last = End - 1;
+  R.W = (const uint32_t*)Base + (Last >> 5);
+  const int Sh = 31 - int(Last & 31);
+  R.Buf = uint64_t(__brev(__ldg(R.W))) >> Sh;
+  R.N = 32 - Sh;
+  --R.W;
+  R.Next = __brev(__ldg(R.W));
+  R.Back = 1;
 }
 
 __device__ __forceinline__ void
@@ -545,8 +563,9 @@ D12Ensure(d12_reader& R, int N)
   {
     R.Buf |= uint64_t(R.Next) << R.N;
     R.N += 32;
-    ++R.W;
-    R.Next = __ldg(R.W);
+    R.W += R.Back ? -1 : 1;
+    const uint32_t X = __ldg(R.W);
+    R.Next = R.Back ? __brev(X) : X;
   }
 }
 
@@ -910,13 +929,16 @@ KDecode12(d12_args A)
   for (int Rr = 0; Rr < NV; ++Rr)
   {
     const int V = Lane + 32 * Rr, Key = KeyHi - V;
-    int64_t Bit = -1;
     if (Key >= KeyLo)
-      Bit = A.KeyBit[K0 + V];
-    if (Bit >= 0)
-      D12Init(Rd[Rr], A.Bytes + A.KeyOff[K0 + V], Bit);
+    { // the brick's stream: forward from its start (>= 0) or backward from its end (~Bit)
+      const int64_t Bit = A.KeyBit[K0 + V];
+      if (Bit >= 0)
+        D12Init(Rd[Rr], A.Bytes + A.KeyOff[K0 + V], Bit);
+      else
+        D12InitBack(Rd[Rr], A.Bytes + A.KeyOff[K0 + V], ~Bit);
+    }
     else
-      D12Init(Rd[Rr], A.Bytes + (A.NBytes - 16), 0); // (zeros; never read in a valid file)
+      D12Init(Rd[Rr], A.Bytes + (A.NBytes - 16), 0); // (zeros; never read)
     StIn[Rr] = 0;
     D12Load(Br, 0, Cu[Rr]);
   }

@@ -4,6 +4,8 @@
 #include "Expected.h"
 #include "HashTable.h"
 #include "idx2Common.h"
+#include "InputOutput.h"
+#include <string.h>
 
 
 namespace idx2
@@ -16,11 +18,21 @@ struct chunk_cache
   bitstream ChunkStream;
   bool Ready = false;
   bool Loading = false; // (parallel decode) a thread is decompressing this chunk
-  array<i64> GroupBits; // bit offset in ChunkStream of each brick group's streams (-1: none)
+  array<i64> BrickPos; // per brick of the chunk: its stream (idx2Container12.h LocatePairs12; NoStream12: none)
 };
 
 void
 Dealloc(chunk_cache* ChunkCache);
+
+/* Read a chunk of Size bytes into Bs (InitWrite(Bs, Size): Size + 8 bytes), whose size becomes exactly Size (the last
+brick pair of a bit plane chunk ends at its last bit); the 8 bytes after it are zeros (the bit readers load words) */
+idx2_Inline void
+ReadExactChunk(FILE* Fp, bitstream* Bs, i64 Size)
+{
+  ReadBuffer(Fp, &Bs->Stream, Size);
+  memset(Bs->Stream.Data + Size, 0, sizeof(Bs->BitBuf));
+  Bs->Stream.Bytes = Size;
+}
 
 
 struct chunk_exp_cache
@@ -68,7 +80,7 @@ DeallocFileCacheTable(file_cache_table* FileCacheTable);
 idx2_Inline i64
 Size(const chunk_cache& C)
 {
-  return Size(C.GroupBits) * sizeof(i64) + sizeof(C.ChunkPos) + Size(C.ChunkStream.Stream);
+  return Size(C.BrickPos) * sizeof(i64) + sizeof(C.ChunkPos) + Size(C.ChunkStream.Stream);
 }
 
 

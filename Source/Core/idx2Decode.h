@@ -89,9 +89,9 @@ DecodeOutputLevel(const idx2_file& Idx2, const grid& OutGrid);
 
 /* (with an external decoder, e.g. the GPU) the work of a decode of the whole volume at precision P.DecodeTolerance
 and at the resolution of the downsampling (Idx2.DownsamplingFactor3): the levels OutLevel .. coarsest. A task is a
-brick group of one (level, subband, chunk): its bricks are decoded in order, each continuing the streams where the
-previous one ended. Per task: its bricks (Units) and, per plane key KeyHi .. KeyLo that one of them has, the chunk
-(decompressed, at KeyOff in Bytes) and the group's first bit (KeyBit, -1: no brick of the group has that key). */
+brick subband with planes to decode (the others are zero): its unit (Units[TaskUnit0[T]], one per task) and, per plane
+key KeyHi .. KeyLo, the chunk (decompressed, at KeyOff in Bytes) and the brick's stream in it (KeyBit >= 0: it starts
+at that bit; < 0: it ends at bit ~KeyBit and is read backward, the second brick of a pair). */
 struct v12_decode_job
 {
   struct unit
@@ -100,7 +100,7 @@ struct v12_decode_job
     v3i Brick3 = v3i(0);
     u16 V = 0; // exponent (0: empty)
   };
-  std::vector<u8> Bytes; // the chunks (each 8-aligned), 16 zero bytes at the end (unless AllocBytes is set)
+  std::vector<u8> Bytes; // 16 zero bytes, the chunks (each 8-aligned), 16 zero bytes (unless AllocBytes is set)
   std::function<u8*(size_t)> AllocBytes; // (optional, set by the caller) the buffer of the chunks, e.g. pinned memory
   u8* BytesPtr = nullptr;                // the chunks (Bytes or AllocBytes's buffer)
   size_t NBytes = 0;
@@ -116,9 +116,5 @@ struct v12_decode_job
 
 error<idx2_err_code>
 V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J);
-
-/* start a new decoding pass: the per-thread brick group cursors are reset */
-void
-NewDecodeEpoch12();
 
 } // namespace idx2
