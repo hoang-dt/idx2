@@ -81,10 +81,17 @@ LoadSigModel(const idx2_file& Idx2);
 void
 ClearSigModels();
 
-/* (with an external decoder, e.g. the GPU) the work of a whole-volume decode. A task is a brick group of one
-(level, subband, chunk): its bricks are decoded in order, each continuing the streams where the previous one ended.
-Per task: its bricks (Units) and, per plane key KeyHi .. KeyLo that one of them has, the chunk (decompressed, at
-KeyOff in Bytes) and the group's first bit (KeyBit, -1: no brick of the group has that key). */
+/* The level whose reconstruction a decode on the output grid OutGrid (GetGrid of the decode extent) samples: the
+smallest downsampling (log2 of the stride) along the transform axes, at most the coarsest level. The finer levels
+are not decoded. */
+int
+DecodeOutputLevel(const idx2_file& Idx2, const grid& OutGrid);
+
+/* (with an external decoder, e.g. the GPU) the work of a decode of the whole volume at precision P.DecodeTolerance
+and at the resolution of the downsampling (Idx2.DownsamplingFactor3): the levels OutLevel .. coarsest. A task is a
+brick group of one (level, subband, chunk): its bricks are decoded in order, each continuing the streams where the
+previous one ended. Per task: its bricks (Units) and, per plane key KeyHi .. KeyLo that one of them has, the chunk
+(decompressed, at KeyOff in Bytes) and the group's first bit (KeyBit, -1: no brick of the group has that key). */
 struct v12_decode_job
 {
   struct unit
@@ -104,6 +111,7 @@ struct v12_decode_job
   std::vector<u64> KeyOff;
   std::vector<i64> KeyBit;
   int CutDec = 0;
+  int OutLevel = 0; // the finest level decoded (DecodeOutputLevel)
 };
 
 error<idx2_err_code>

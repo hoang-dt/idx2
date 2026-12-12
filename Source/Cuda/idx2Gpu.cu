@@ -549,6 +549,20 @@ KConvert(To* Dst, const Ti* Src, int64_t N, double Off = 0)
     Dst[I] = AddOff<To, Ti>(Src[I], Off);
 }
 
+/* the output grid of a downsampled or region decode: Out[x, y, z] (dims N) = Src[F + (x, y, z) * St] + Off (Src: dims D) */
+template <typename To, typename Ti> __global__ void
+KSample(To* Out, const int3 N, const Ti* Src, const int3 D, const int3 F, const int3 St, double Off)
+{
+  const int64_t Total = int64_t(N.x) * N.y * N.z;
+  for (int64_t I = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; I < Total; I += int64_t(gridDim.x) * blockDim.x)
+  {
+    const int X = int(I % N.x);
+    const int64_t R = I / N.x;
+    const int Y = int(R % N.y), Z = int(R / N.y);
+    Out[I] = AddOff<To, Ti>(Src[(int64_t(F.z + Z * St.z) * D.y + (F.y + Y * St.y)) * D.x + F.x + int64_t(X) * St.x], Off);
+  }
+}
+
 
 /* ------------------------------------------------------------------------------------------------
 Fused one-level 3D lifting (single pass per level). A block owns an XY tile (TX x TY interior, 4-sample
@@ -3466,6 +3480,7 @@ struct codec_impl
     cudaFree(DList);
     cudaFree(DListCnt);
     cudaFree(DBandCnt);
+    cudaFree(DSample);
     for (int L = 0; L < MaxLevels; ++L)
       cudaFree(DDenseL[L]);
     cudaFree(DUMax);
@@ -4425,26 +4440,71 @@ struct codec_impl
     return true;
   }
 
-  template <typename Real> bool DecodeFused(void* DOutV, cudaStream_t S, const dec_in& In)
+  /* the output of a decode: level Level's reconstruction (after the inverse along the separable axes) sampled at From +
+  i * Strd (that level's coordinates), Dims samples; the finer levels are not reconstructed */
+  struct out_grid
+  {
+    int Level = 0;
+    int From[3] = { 0, 0, 0 }, Dims[3] = { 0, 0, 0 }, Strd[3] = { 1, 1, 1 };
+  };
+  void* DSample = nullptr; // a sampled level-0 output: the whole volume first
+  size_t SampleBytes = 0;
+
+  template <typename Real> bool DecodeFused(void* DOutV, cudaStream_t S, const dec_in& In, const out_grid* G = nullptr)
   {
     const plan_desc& D = Plan.Desc;
     const double C0 = Hdr.Center;
     const int64_t NVals = int64_t(D.Dims[0]) * D.Dims[1] * D.Dims[2];
     const Real* Low = nullptr;
     const int* LL = nullptr;
+    const int Lo = G ? G->Level : 0; // the finest level reconstructed
+    bool Whole = Lo == 0;            // the output is the volume
+    if (G)
+    {
+      if (Lo < 0 || Lo >= D.NLevels)
+      {
+        Err = "decoding: the output level is not a level of the layout";
+        return false;
+      }
+      const int* OD = D.Levels[Lo].D;
+      for (int A = 0; A < 3; ++A)
+      {
+        if (G->Dims[A] < 1 || G->Strd[A] < 1 || G->From[A] < 0 ||
+            int64_t(G->From[A]) + int64_t(G->Dims[A] - 1) * G->Strd[A] >= OD[A])
+        {
+          Err = "decoding: the output grid is outside the level";
+          return false;
+        }
+        Whole = Whole && G->From[A] == 0 && G->Strd[A] == 1 && G->Dims[A] == D.Dims[A];
+      }
+    }
+    void* DOutG = DOutV; // the caller's output (the grid)
+    if (!Whole && Lo == 0)
+    { // full resolution along the transform axes, sampled along another one or cut (a region): the volume first
+      const size_t B = size_t(NVals) * (D.F64Input ? 8 : 4);
+      if (B > SampleBytes)
+      {
+        cudaFree(DSample);
+        DSample = nullptr;
+        SampleBytes = 0;
+        CK(cudaMalloc(&DSample, B));
+        SampleBytes = B;
+      }
+      DOutV = DSample;
+    }
     const bool Ovl = !V12Dec && OvlInit();
     if (Ovl)
     { // the per-level reconstructions (coarse to fine) on the second stream, overlapping the lifting
       CK(cudaEventRecord(EvJoin, S));
       CK(cudaStreamWaitEvent(SEnc, EvJoin, 0));
-      for (int L = D.NLevels - 1; L >= 0; --L)
+      for (int L = D.NLevels - 1; L >= Lo; --L)
       {
         if (!DecodeLevel<Real>(L, (Real*)Levels[L], In, SEnc))
           return false;
         CK(cudaEventRecord(EvLev[L], SEnc));
       }
     }
-    for (int L = D.NLevels - 1; L >= 0; --L)
+    for (int L = D.NLevels - 1; L >= Lo; --L)
     {
       const level_desc& Lv = D.Levels[L];
       Real* A = (Real*)Levels[L];
@@ -4588,6 +4648,33 @@ struct codec_impl
       }
       else if (!Lift3I<float, Real>(A, Low, LL, (float*)DOutV, Lv.D, D.Axes, S, C0))
         return false;
+    }
+    if (!Whole)
+    {
+      const int3 N = make_int3(G->Dims[0], G->Dims[1], G->Dims[2]);
+      const int3 F = make_int3(G->From[0], G->From[1], G->From[2]), St = make_int3(G->Strd[0], G->Strd[1], G->Strd[2]);
+      if (Lo > 0)
+      { // level Lo's reconstruction (Low, dims LL; a scratch array): the inverse along the separable axes (the
+        // decomposition's last step: it commutes with the levels' axes), then the grid's samples
+        Real* Lw = const_cast<Real*>(Low);
+        for (int Ax = 2; Ax >= 0; --Ax)
+          if (D.SepAxes & (1 << Ax))
+            if (!SeparableLift(Lw, LL, Ax, D.SepPasses, false, S))
+              return false;
+        const int3 Ld = make_int3(LL[0], LL[1], LL[2]);
+        if (D.F64Input)
+          KSample<double, Real><<<1024, 256, 0, S>>>((double*)DOutG, N, Lw, Ld, F, St, C0);
+        else
+          KSample<float, Real><<<1024, 256, 0, S>>>((float*)DOutG, N, Lw, Ld, F, St, C0);
+      }
+      else
+      {
+        const int3 Vd = make_int3(D.Dims[0], D.Dims[1], D.Dims[2]);
+        if (D.F64Input)
+          KSample<double, double><<<1024, 256, 0, S>>>((double*)DOutG, N, (const double*)DOutV, Vd, F, St, 0.0);
+        else
+          KSample<float, float><<<1024, 256, 0, S>>>((float*)DOutG, N, (const float*)DOutV, Vd, F, St, 0.0);
+      }
     }
     CK(cudaGetLastError());
     return true;
@@ -5502,10 +5589,12 @@ struct codec_impl
         cudaEventCreate(&Ev[K]);
       cudaEventRecord(Ev[0], S);
     }
+    const int Lo = std::max(0, std::min(J.OutLevel, D.NLevels - 1)); // (the finer levels are not decoded)
     for (int L = 0; L < D.NLevels; ++L)
     { // (units without data stay zero)
       const int* LD = D.Levels[L].D;
-      CK(cudaMemsetAsync(Levels[L], 0, size_t(LD[0]) * LD[1] * LD[2] * sizeof(Real), S));
+      if (L >= Lo)
+        CK(cudaMemsetAsync(Levels[L], 0, size_t(LD[0]) * LD[1] * LD[2] * sizeof(Real), S));
       LvDense[L] = false;
     }
     d12_args A = {};
@@ -5564,7 +5653,7 @@ struct codec_impl
     }
     if (const char* Dump = getenv("IDX2GPU_DUMP_LEVELS"))
     { // debug: the decoded coefficients of each level
-      for (int L = 0; L < D.NLevels; ++L)
+      for (int L = Lo; L < D.NLevels; ++L)
       {
         const int* LD = D.Levels[L].D;
         const size_t Nl = size_t(LD[0]) * LD[1] * LD[2];
@@ -5583,7 +5672,15 @@ struct codec_impl
       cudaEventRecord(Ev[2], S);
     V12Dec = true;
     dec_in In = {};
-    const bool Ok = DecodeFused<Real>(DOut, S, In);
+    out_grid G;
+    G.Level = J.OutLevel;
+    for (int K = 0; K < 3; ++K)
+    {
+      G.From[K] = J.OutFrom[K];
+      G.Dims[K] = J.OutDims[K];
+      G.Strd[K] = J.OutStrd[K];
+    }
+    const bool Ok = DecodeFused<Real>(DOut, S, In, &G);
     V12Dec = false;
     if (Prof)
     {

@@ -39,6 +39,8 @@ The outputs will be multiple files written to the `out_dir/Name` directory, and 
 
 Each format has exactly one variant. `--threads N` encodes / decodes with N CPU threads; in builds with the CUDA codec
 (`-DIDX2_CUDA=ON`), `--gpu` encodes or decodes on the GPU (either format; the CPU and the GPU read each other's files).
+A progressive decode on the GPU takes the same `--tolerance`, `--downsampling` and `--first` / `--last` options as on
+the CPU; a coarser resolution reads and decodes only the levels it needs, while a region is cut from the decoded data.
 Files written by earlier versions of idx2 (formats 1.0 and 1.1, streams v6 and older) cannot be read.
 
 # Using the `idx2App` command line tool to decode idx2 to raw

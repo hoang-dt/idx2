@@ -24,6 +24,16 @@ One format per mode, no variant switches (progress_idx2_cleanup.md, progress_idx
 - `idx2App --decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw [--gpu] [--threads N]`: a file starting with
   "IDX2" is a stream (v7 checked by idx2v7::Peek: other versions are refused with "not a v7 stream", no crash),
   anything else v1.2 metadata. Progressive off ignores --tolerance / --first / --last / --downsampling.
+- Progressive on with `--gpu` takes the CPU decoder's options: --tolerance (cut plane), --downsampling (only the levels
+  from `DecodeOutputLevel` (idx2Decode.cpp, shared by Decode and V12DecodeJob) to the coarsest are read and decoded;
+  DecodeFused stops there, runs the separable-axis inverse on that level and samples the grid: KSample) and
+  --first / --last (cut from the decoded level: the whole level is still decoded). The output is Dims(GetGrid(Idx2,
+  P.DecodeExtent)), as the CPU's. Check: `bench/gpures.sh <idx2App> [fields] [rel tols]` (CPU vs GPU decodes of each
+  option, max |cpu - gpu| / range, times). Stage times: `IDX2GPU_V12PROF=1 IDX2GPU_V12REPS=3 idx2App --decode ... --gpu`.
+- GPU v1.2 decode floor: KDecode12 is one warp per brick group (its <= 8 bricks serially: a brick's plane-stream
+  offsets are known only after the previous brick), all tasks in one wave, so its time is one task's latency (1e-4:
+  ~7 ms Nyx, ~11 SCALE, ~20 Hurricane) whatever the task count. Downsampling saves chunk I/O, memsets and the inverse,
+  not that latency (Hurricane: 23.5 -> 20.9 ms GPU at any downsampling).
 - Check matrix (marie, Z:/idx2bench/one): `one/appmat.sh [fields] [rel tols]` (env NEWAPP): v1.2 CPU and GPU files
   byte-identical to one/ref/idx2App, CPU / GPU decodes identical, cross decodes (PSNR + max |cpu - gpu|), v7 CPU and
   GPU streams each decoded on both, a v6 file refused. `python3 one/psnr.py <orig> <dec> f32|f64 [dec2]`.
