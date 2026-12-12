@@ -22,8 +22,11 @@ namespace idx2gpu
 bool
 EncodeV12(codec& C, const void* DIn, idx2::idx2_file* Idx2, const idx2::params& P, cudaStream_t S, std::string* Err);
 
-/* Idx2 read from the metadata (Init); decodes the whole volume (P.DecodeTolerance: coarser precision) into DOut
-(device, Idx2->DType samples). Times (ms, optional): reading the chunks on the host, the GPU work. */
+/* Idx2 read from the metadata (Init); decodes the output grid of P (GetGrid(Idx2, P.DecodeExtent): the volume or a
+region, at the resolution of the downsampling Init took from P) at precision P.DecodeTolerance into DOut (device,
+Idx2->DType samples, Dims of the grid), as the CPU's Decode. A coarser resolution reads and decodes only the levels
+it needs; a region is cut from the decoded level (the whole level is decoded). Times (ms, optional): reading the
+chunks on the host, the GPU work. */
 bool
 DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DOut, cudaStream_t S, std::string* Err,
           double* HostMs = nullptr, double* GpuMs = nullptr);

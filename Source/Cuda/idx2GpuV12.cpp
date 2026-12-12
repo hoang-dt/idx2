@@ -282,6 +282,18 @@ DecodeV12(codec& C, const idx2::idx2_file& Idx2, const idx2::params& P, void* DO
   J.KeyOff = Jb.KeyOff.data();
   J.KeyBit = Jb.KeyBit.data();
   J.NKeys = int(Jb.KeyOff.size());
+  /* the output grid (as the CPU decoder's: GetGrid of the decode extent) in the coordinates of the output level (the
+  levels halve the transform axes) */
+  const grid G = GetGrid(Idx2, Dims(P.DecodeExtent) == v3i(0) ? extent(Idx2.Dims3) : P.DecodeExtent);
+  const int Axes = TransformAxes(Idx2);
+  J.OutLevel = Jb.OutLevel;
+  for (int A = 0; A < 3; ++A)
+  {
+    const int Sh = (Axes & (1 << A)) ? J.OutLevel : 0;
+    J.OutFrom[A] = From(G)[A] >> Sh;
+    J.OutStrd[A] = Max(1, Strd(G)[A] >> Sh);
+    J.OutDims[A] = Dims(G)[A];
+  }
   const auto T1 = std::chrono::steady_clock::now();
   const bool Ok = C.V12Decode(J, DOut, S);
   cudaStreamSynchronize(S);

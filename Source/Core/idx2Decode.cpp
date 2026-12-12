@@ -217,6 +217,21 @@ DecodeCut(const idx2_file& Idx2, f64 Tolerance)
 }
 
 
+int
+DecodeOutputLevel(const idx2_file& Idx2, const grid& OutGrid)
+{
+  const int Axes = TransformAxes(Idx2);
+  const v3i Strd3 = Strd(OutGrid);
+  int Sl = 31;
+  for (int A = 0; A < 3; ++A)
+    if (Axes & (1 << A))
+      Sl = Min(Sl, int(Log2Floor(Strd3[A])));
+  if (Sl == 31)
+    Sl = 0;
+  return Min(Sl, int(Idx2.NLevels) - 1);
+}
+
+
 /* Per thread: where the next brick of a brick group continues in each bit plane chunk of a
 subband. Bricks of a group must be decoded in order; a brick further in the group first decodes the bricks
 before it (region decoding), a brick before the cursor restarts the group. */
@@ -570,13 +585,7 @@ Decode(const idx2_file& Idx2, const params& P, buffer* OutBuf)
 
   /* the output level (resolution) */
   v3i Strd3 = Strd(OutGrid);
-  int Sl = 31;
-  for (int A = 0; A < 3; ++A)
-    if (Axes & (1 << A))
-      Sl = Min(Sl, int(Log2Floor(Strd3[A])));
-  if (Sl == 31)
-    Sl = 0;
-  Sl = Min(Sl, int(Lc));
+  const int Sl = DecodeOutputLevel(Idx2, OutGrid);
   auto Shift = [&](int A, int L) { return (Axes & (1 << A)) ? L : 0; };
 
   /* exact regions and decoding windows, per level */
@@ -801,6 +810,8 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
   idx2_PropagateIfError(LoadSigModel(Idx2));
   const f64 Tolerance = Max(Idx2.Tolerance, P.DecodeTolerance);
   J->CutDec = DecodeCut(Idx2, Tolerance);
+  const extent Ext = Dims(P.DecodeExtent) == v3i(0) ? extent(Idx2.Dims3) : P.DecodeExtent;
+  J->OutLevel = DecodeOutputLevel(Idx2, GetGrid(Idx2, Ext));
   const int Bpc = Idx2.BitPlanesPerChunk, Gs = Idx2.BrickGroup;
   const i8 Lc = Idx2.NLevels - 1;
   J->Bytes.clear();
@@ -825,7 +836,7 @@ V12DecodeJob(const idx2_file& Idx2, const params& P, v12_decode_job* J)
   std::vector<chunk_ref> Chunks;
   std::map<std::tuple<int, int, int, u64>, int> ChunkId; // (level, subband, key, chunk)
   std::vector<int> EntryChunk, EntryGroup;              // per key entry: the chunk (-1: none), the brick group
-  for (i8 L = 0; L <= Lc; ++L)
+  for (i8 L = i8(J->OutLevel); L <= Lc; ++L) // (the finer levels are not needed at the output resolution)
   {
     std::vector<decode_state> Bricks;
     CollectBricks(Idx2, L, extent(v3i(0), Idx2.NBricks3[L]), &Bricks);

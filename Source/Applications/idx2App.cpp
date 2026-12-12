@@ -207,7 +207,7 @@ WriteGpuOutput(const void* DOut, const v3i& Dims3, dtype DType, cstr OutFile)
   return Ok ? 0 : 1;
 }
 
-/* --gpu --decode, progressive on: v1.2 files decoded on the GPU (whole volume) */
+/* --gpu --decode, progressive on: v1.2 files decoded on the GPU (the CPU decoder's output grid: region, downsampling) */
 static int
 DecodeGpuV12(const idx2_file& Idx2, const params& P)
 {
@@ -216,9 +216,7 @@ DecodeGpuV12(const idx2_file& Idx2, const params& P)
     fprintf(stderr, "--gpu decoding writes a raw file only\n");
     return 1;
   }
-  const v3i D3 = Idx2.Dims3;
-  if (P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
-    fprintf(stderr, "--gpu: --downsampling is ignored (full resolution)\n");
+  const v3i D3 = Dims(GetGrid(Idx2, P.DecodeExtent));
   const size_t Bytes = size_t(Prod<i64>(D3)) * size_t(SizeOf(Idx2.DType));
   void* DOut = nullptr;
   if (cudaMalloc(&DOut, Bytes) != cudaSuccess)

@@ -61,6 +61,10 @@ struct v12_dec_desc
   const uint64_t* KeyOff = nullptr;
   const int64_t* KeyBit = nullptr;
   int NKeys = 0;
+  /* the output (DOut: OutDims samples): level OutLevel's reconstruction (the tasks hold no finer level), sampled at
+  OutFrom + i * OutStrd (coordinates of that level; the full resolution along the axes the levels do not halve) */
+  int OutLevel = 0;
+  int OutFrom[3] = { 0, 0, 0 }, OutDims[3] = { 0, 0, 0 }, OutStrd[3] = { 1, 1, 1 };
 };
 
 class codec
