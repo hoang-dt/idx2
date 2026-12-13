@@ -73,9 +73,17 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   fz lx ly lz dx dy dz [threads] [reps]` prints the grid and the best time.
 - Plan (idx2V7Format.h, shared with the GPU): `PlanPart` = v1.2's Decode windows (output level Sl = least downsampling
   of the halved axes, capped at the coarsest; per level the exact positions Ex, whole along separable axes; the
-  lifting box B = Ex +- PartMargin 12, first position even: B / 2 is exactly the coarser level's Ex; the window = the
-  bricks meeting B; the coarsest level whole); `PartWarps` = the warps with a unit whose brick meets its level's
-  window. Warps never straddle levels.
+  lifting box B = [Ex's first even - 4, Ex's last rounded up to even + 3] (PartMargin 4, the least that is exact:
+  the inverse 9/7 = 4 steps of radius 1), a box at a face reaching 7 / starting at (LD - 9) & ~1 at most (the
+  order-2 extrapolation reads 1, 3, 5 samples in); the coarser level's Ex = B's even positions but its first; the
+  window = the bricks meeting B; the coarsest level whole); `PartWarps` = the warps with a unit whose brick meets its
+  level's window. Warps never straddle levels. Margin 12 (until progress_v7_margin.md) gave boxes ~4x larger at the
+  coarse levels and up to 2.5x slower small parts (1 thread). `bench/v7partstress.py` (random regions at faces /
+  corners, CPU bit for bit vs the whole decode, GPU vs the CPU and vs another build's GPU) caught margin 3 and every
+  face constant minus one: run it after any change to PlanPart, FinishPart, LiftBox or DecodeWindows.
+- Where a small part's time goes now (homer perf, 1 thread): decode 42-55% (symbols ~half, value placement ~half:
+  `IDX2V7_PROF=1` prints "v7 dec part units Mcycles"), per-call setup 25-30% (BuildLayout, ParseModel, the coarsest
+  level's whole multi-pass lifting), box lifting ~15%. At 16 threads / on the GPU, small parts are mostly fixed cost.
 - CPU (DecompressT with a part_plan): window-sized level arrays; the warps address them through a shifted base
   (`LvA` = window - offset of its first position) and the window's strides (`LvRow`), so the placement paths are
   unchanged; per decoded warp only the runs of in-window units are placed (their first tail bit = the tail bits of

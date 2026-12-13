@@ -500,26 +500,20 @@ PlanPart(const plan_desc& D, const part& P, part_plan* Pp, std::string* Err)
     Pp->LFrom[A] = Pp->From[A] >> Shift(A, Sl);
     Pp->LStrd[A] = std::max(1, Pp->Strd[A] >> Shift(A, Sl));
   }
-  /* the exact positions per level (the output's; on coarser levels widened by the margin), the windows */
-  int ELo[idx2gpu::MaxLevels][3], EHi[idx2gpu::MaxLevels][3];
+  /* per level from Sl: the lifting box from the exact positions (the output's on Sl), the coarser level's exact
+  positions from the box (part_plan), the window */
+  int ELo[3], EHi[3];
   for (int A = 0; A < 3; ++A)
   {
     const int* LD = D.Levels[Sl].D;
-    ELo[Sl][A] = Pp->LFrom[A];
-    EHi[Sl][A] = std::min(LD[A] - 1, Pp->LFrom[A] + (Pp->Dims[A] - 1) * Pp->LStrd[A]);
+    ELo[A] = Pp->LFrom[A];
+    EHi[A] = std::min(LD[A] - 1, Pp->LFrom[A] + (Pp->Dims[A] - 1) * Pp->LStrd[A]);
     if ((D.SepAxes >> A) & 1) // (the 1D transform along a separable axis needs the whole axis)
     {
-      ELo[Sl][A] = 0;
-      EHi[Sl][A] = LD[A] - 1;
+      ELo[A] = 0;
+      EHi[A] = LD[A] - 1;
     }
   }
-  for (int L = Sl + 1; L <= Lc; ++L)
-    for (int A = 0; A < 3; ++A)
-    {
-      const int S = Shift(A, 1);
-      ELo[L][A] = std::max(0, (ELo[L - 1][A] - PartMargin) >> S);
-      EHi[L][A] = std::min(D.Levels[L].D[A] - 1, (EHi[L - 1][A] + PartMargin + S) >> S);
-    }
   for (int L = 0; L < NL; ++L)
     for (int A = 0; A < 3; ++A)
     {
@@ -535,11 +529,24 @@ PlanPart(const plan_desc& D, const part& P, part_plan* Pp, std::string* Err)
         Pp->Hi[L][A] = Pp->BHi[L][A] = LD - 1;
       }
       else
-      { /* (B / 2 = the coarser level's Ex: its first position (Ex - Margin) >> 1, its last (Ex + Margin) >> 1) */
-        Pp->BLo[L][A] = std::max(0, ELo[L][A] - PartMargin) & ~1;
-        Pp->BHi[L][A] = std::min(LD - 1, EHi[L][A] + PartMargin);
-        Pp->Lo[L][A] = Pp->BLo[L][A] / BD * BD;
-        Pp->Hi[L][A] = std::min(LD - 1, (Pp->BHi[L][A] / BD + 1) * BD - 1);
+      {
+        int B0 = ELo[A], B1 = EHi[A];
+        if (Shift(A, 1))
+        { // (a lifted axis)
+          B0 = std::max(0, (B0 & ~1) - PartMargin);
+          B1 = std::min(LD - 1, ((B1 + 1) & ~1) + PartMargin - 1);
+          if (B0 == 0 && B1 < LD - 1) // (the faces' extrapolation)
+            B1 = std::min(LD - 1, std::max(B1, 7));
+          if (B1 == LD - 1 && B0 > 0)
+            B0 = std::max(0, std::min(B0, (LD - 9) & ~1));
+          const int LC = D.Levels[L + 1].D[A];
+          EHi[A] = std::min(LC - 1, B1 >> 1);
+          ELo[A] = std::min(EHi[A], B0 == 0 ? 0 : (B0 >> 1) + 1);
+        }
+        Pp->BLo[L][A] = B0;
+        Pp->BHi[L][A] = B1;
+        Pp->Lo[L][A] = B0 / BD * BD;
+        Pp->Hi[L][A] = std::min(LD - 1, (B1 / BD + 1) * BD - 1);
       }
     }
   return true;
@@ -4339,6 +4346,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     FinishPart<Real>(D, Hd, *Pp, LvW, WinD, OutV, NT);
     Pf.Mark("lift+out");
     Pf.Print("v7 dec part");
+    if (Pf.On)
+      fprintf(stderr, "v7 dec part units Mcycles (all threads): symbols %.1f values %.1f; value rows: vector %.2f M scalar %.2f M\n",
+              double(ACySym) / 1e6, double(ACyVal) / 1e6, double(ANRowVecAll) / 1e6, double(ANRowScalAll) / 1e6);
     return true;
   }
   /* the lifting, coarse to fine (the low pass of a brick-path level inserted as its rows enter the XY lifting) */
