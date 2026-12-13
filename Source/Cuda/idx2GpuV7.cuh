@@ -28,8 +28,9 @@ struct bfs7_args
   int8_t* V;              // node planes (KEncode5 layout)
   const uint32_t* LeafPos;
   const tree_desc* Trees;
-  int NTrees, NU, NW, MaxFr;
-  const int* WarpU;       // [NW + 1] first v7 unit of each warp
+  int NTrees, NU, NW, MaxFr; // (NW: the CUDA warps, one per decoded stream warp)
+  const int* WList;       // (a part) the stream warps decoded, [NW]; null: all
+  const int* WarpU;       // [stream warps + 1] first v7 unit of each warp
   const int* Ord;         // v7 unit -> plan unit
   uint64_t* Front;        // [2][NU * MaxFr] frames (plan unit << 32 | node << 8 | plane)
   const uint8_t* Region;  // the symbol segments
@@ -116,9 +117,10 @@ KBfs7(bfs7_args B, dec7_tabs Tb)
   __syncthreads();
   const int Lane = threadIdx.x & 31;
   const unsigned LtM = (1u << Lane) - 1u;
-  const int Wp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (Wp >= B.NW)
+  const int Wi = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (Wi >= B.NW)
     return;
+  const int Wp = B.WList ? B.WList[Wi] : Wi;
   const int U0 = B.WarpU[Wp], U1 = B.WarpU[Wp + 1];
   const long long Clk0 = Dbg ? clock64() : 0;
   unsigned long long NRounds = 0, NSteps = 0, NAct = 0, NSearch = 0, NFrames = 0;
@@ -418,6 +420,19 @@ KSegTablesDec7(const uint32_t* In, const uint64_t* TopBits, const uint64_t* SegO
   }
   if (Sg == NSeg - 1)
     NEFlag[NU] = 0u;
+}
+
+/* (a part) the units of the warps not decoded (List: NL warps) made empty: their exponents 0 (the reconstruction
+writes zeros) */
+__global__ void
+KZeroWarps7(const int* List, int NL, const int* WarpU, const int* Ord, uint8_t* Exps)
+{
+  for (int K = blockIdx.x; K < NL; K += gridDim.x)
+  {
+    const int W = List[K];
+    for (int U = WarpU[W] + threadIdx.x; U < WarpU[W + 1]; U += blockDim.x)
+      Exps[Ord[U]] = 0;
+  }
 }
 
 /* the non-empty units' v7 positions, in order */

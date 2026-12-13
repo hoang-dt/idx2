@@ -6,6 +6,7 @@ decoding tables) and the layout (the v7 order of the plan's units, the trees' le
 compile for the device too (nvcc). The format has one variant: header Version 7, Flags 7 (StreamFlags). */
 
 #include "idx2Plan.h"
+#include "idx2V7Codec.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -275,5 +276,46 @@ ExistMask(const layout& Ly, const unit_geo& G, const idx2gpu::tree_desc& T, int 
 /* the first v7 unit of each level (units are level-major) */
 std::vector<int>
 LevelStarts(const layout& Ly);
+
+/* ---------------- partial decoding (a part: idx2V7Codec.h) ---------------- */
+
+/* The decoding of a part, as the v1.2 decoder's: the finest level decoded Sl (the least downsampling of the axes the
+levels halve, at most the coarsest level), the output grid in level Sl's coordinates (From + i * Strd, i < Dims; the
+full resolution along the axes the levels do not halve), and per level L >= Sl (level coordinates, inclusive):
+- the exact positions Ex: the output's on level Sl (whole along the separable axes), on a coarser level those the
+  finer level's lifting box reads as its low pass;
+- the lifting box B = Ex widened by the inverse 9/7's support (PartMargin; its first position even): lifted with
+  boundary extension at its ends, it is exact on Ex; B / 2 is the coarser level's Ex;
+- the window (Lo, Hi) = the bricks meeting B: what the warps decode;
+the coarsest level whole (lifted whole). A warp is decoded when one of its units' bricks meets its level's window. */
+struct part_plan
+{
+  int From[3], Dims[3], Strd[3];   // the output grid, full-resolution coordinates (PartGrid)
+  int Sl;
+  int LFrom[3], LStrd[3];          // the output grid in level Sl's coordinates
+  int Lo[idx2gpu::MaxLevels][3], Hi[idx2gpu::MaxLevels][3];   // windows (whole bricks)
+  int BLo[idx2gpu::MaxLevels][3], BHi[idx2gpu::MaxLevels][3]; // lifting boxes
+  bool Whole;                      // the whole volume at full resolution
+};
+constexpr int PartMargin = 12;
+
+bool
+PlanPart(const idx2gpu::plan_desc& D, const part& P, part_plan* Pp, std::string* Err);
+
+/* whether a part needs a unit: its brick (origin O in its level's array) meets its level's window */
+inline bool
+PartNeeds(const part_plan& Pp, const int BrickD[3], int Level, const int O[3])
+{
+  if (Level < Pp.Sl)
+    return false;
+  for (int A = 0; A < 3; ++A)
+    if (O[A] > Pp.Hi[Level][A] || O[A] + BrickD[A] - 1 < Pp.Lo[Level][A])
+      return false;
+  return true;
+}
+
+/* per warp (WarpU: [NW + 1] first v7 unit of each warp): whether a part needs one of its units */
+std::vector<uint8_t>
+PartWarps(const layout& Ly, const part_plan& Pp, const int* WarpU, int NW);
 
 } // namespace idx2v7

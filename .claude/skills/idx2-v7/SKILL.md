@@ -66,6 +66,36 @@ overlapped level-0 lift, inverse Z first, the old separable Z / register X lifti
 (idx2v7::StreamFlags) only; Decompress / Peek refuse anything else. New experiments: a branch + an A/B of two
 builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longer has).
 
+## Parts (region / resolution decoding, progress_v7_partial.md)
+- API (idx2V7Codec.h): `part` {First, Last (inclusive), Down (levels per axis)}, `PartGrid` (the v1.2 decoder's
+  output grid: GetGrid's rounding), `DecompressPart` (the whole volume at full resolution goes to `Decompress`).
+  idx2App --decode takes --first / --last / --downsampling for v7 (CPU and --gpu); `idx2V7Tool p <bin> <out|-> fx fy
+  fz lx ly lz dx dy dz [threads] [reps]` prints the grid and the best time.
+- Plan (idx2V7Format.h, shared with the GPU): `PlanPart` = v1.2's Decode windows (output level Sl = least downsampling
+  of the halved axes, capped at the coarsest; per level the exact positions Ex, whole along separable axes; the
+  lifting box B = Ex +- PartMargin 12, first position even: B / 2 is exactly the coarser level's Ex; the window = the
+  bricks meeting B; the coarsest level whole); `PartWarps` = the warps with a unit whose brick meets its level's
+  window. Warps never straddle levels.
+- CPU (DecompressT with a part_plan): window-sized level arrays; the warps address them through a shifted base
+  (`LvA` = window - offset of its first position) and the window's strides (`LvRow`), so the placement paths are
+  unchanged; per decoded warp only the runs of in-window units are placed (their first tail bit = the tail bits of
+  the units before, as the value chunks compute them; runs cut at the chunk starts, run as tasks); FinishPart lifts
+  each level's box in place in its window (LiftBox: Lift97XY per plane of the box, Lift97Z over the lanes from the
+  box's first to its last row in 4096-lane chunks: one call per row was +18% on small boxes), the separable Z the same
+  way (Lift97ZSep chunks), then samples the grid. Column-order Z (PerLevelZ), the fused center and the empty-brick
+  skips are off for parts.
+  A full-resolution part equals the whole decoding's samples bit for bit (decodes below 4 threads on separable-Z
+  fields; at 4+ threads the whole decoder lifts Z per level: last-bit differences); a coarser part equals the whole
+  volume's part at the same downsampling.
+- Check: `bench/v7part.sh <idx2App> <idx2V7Tool> [fields] [tols] [gpu]` (fields also `path:nx:ny:nz:f32|f64`;
+  V7PART_DIR work dir; GPUENC=1 GPU-encoded streams): 708 / 708 "same" on 4 fields x 3 tolerances, 249 on 2D / odd
+  sizes. Times: `bench/v7parttime.sh <idx2App> <idx2V7Tool> [fields] [tols] [cpu|gpu|both] [reps]` (env
+  V7PART_STREAMS, PIN="taskset -c 32-47"; CPU A/Bs on homer: stage binaries and streams on the shared scratch).
+  Homer, best of 5, ratio to the whole decoding: 64^3 box 0.03-0.16x (1 thread) / 0.05-0.34x (16), eighth
+  0.28-0.64x / 0.33-0.79x, ds 1 1 1 0.15-0.50x / 0.25-0.61x; basilisk 6.3 GB 1e-4: whole 298 ms (16 threads), one
+  z-slice 40 ms, 64^3 box 20 ms (2856 / 149 / 28 ms at 1 thread). Small parts of 1e-2 streams decode most of their
+  few, large warps.
+
 ## Pitfalls
 - thread_local buffers read inside an OpenMP region are the WORKER's (empty) copies: pass raw pointers in.
 - Shared std::atomic profile counters updated per round cost 1.5x at 16 threads: count per warp, publish once.

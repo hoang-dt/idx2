@@ -457,6 +457,108 @@ LevelStarts(const layout& Ly)
   return S;
 }
 
+bool
+PlanPart(const plan_desc& D, const part& P, part_plan* Pp, std::string* Err)
+{
+  const int NL = D.NLevels, Lc = NL - 1;
+  const int Axes = D.Axes;
+  auto Shift = [&](int A, int L) { return ((Axes >> A) & 1) ? L : 0; };
+  /* the output grid (the v1.2 decoder's GetGrid: the box clipped to the volume, its ends moved outward to multiples
+  of the strides, no sample past the volume's end) */
+  Pp->Whole = true;
+  for (int A = 0; A < 3; ++A)
+  {
+    if (P.Down[A] < 0 || P.Down[A] > 30)
+    {
+      *Err = "downsampling must be 0..30";
+      return false;
+    }
+    const int N = D.Dims[A], St = 1 << P.Down[A];
+    const int F = std::max(0, P.First[A]), L = std::min(N - 1, P.Last[A]);
+    if (F > L)
+    {
+      *Err = "the region is outside the volume (or empty)";
+      return false;
+    }
+    const int64_t Lr = std::min<int64_t>((int64_t(L) + St - 1) / St * St, int64_t((N - 1) / St) * St);
+    Pp->From[A] = F / St * St;
+    Pp->Strd[A] = St;
+    Pp->Dims[A] = int((Lr - Pp->From[A]) / St) + 1;
+    Pp->Whole = Pp->Whole && Pp->From[A] == 0 && St == 1 && Pp->Dims[A] == N;
+  }
+  /* the finest level decoded: the least downsampling of the transformed axes, at most the coarsest level */
+  int Sl = 31;
+  for (int A = 0; A < 3; ++A)
+    if ((Axes >> A) & 1)
+      Sl = std::min(Sl, P.Down[A]);
+  if (Sl == 31)
+    Sl = 0;
+  Sl = std::min(Sl, Lc);
+  Pp->Sl = Sl;
+  for (int A = 0; A < 3; ++A)
+  {
+    Pp->LFrom[A] = Pp->From[A] >> Shift(A, Sl);
+    Pp->LStrd[A] = std::max(1, Pp->Strd[A] >> Shift(A, Sl));
+  }
+  /* the exact positions per level (the output's; on coarser levels widened by the margin), the windows */
+  int ELo[idx2gpu::MaxLevels][3], EHi[idx2gpu::MaxLevels][3];
+  for (int A = 0; A < 3; ++A)
+  {
+    const int* LD = D.Levels[Sl].D;
+    ELo[Sl][A] = Pp->LFrom[A];
+    EHi[Sl][A] = std::min(LD[A] - 1, Pp->LFrom[A] + (Pp->Dims[A] - 1) * Pp->LStrd[A]);
+    if ((D.SepAxes >> A) & 1) // (the 1D transform along a separable axis needs the whole axis)
+    {
+      ELo[Sl][A] = 0;
+      EHi[Sl][A] = LD[A] - 1;
+    }
+  }
+  for (int L = Sl + 1; L <= Lc; ++L)
+    for (int A = 0; A < 3; ++A)
+    {
+      const int S = Shift(A, 1);
+      ELo[L][A] = std::max(0, (ELo[L - 1][A] - PartMargin) >> S);
+      EHi[L][A] = std::min(D.Levels[L].D[A] - 1, (EHi[L - 1][A] + PartMargin + S) >> S);
+    }
+  for (int L = 0; L < NL; ++L)
+    for (int A = 0; A < 3; ++A)
+    {
+      const int LD = D.Levels[L].D[A], BD = D.BrickD[A];
+      if (L < Sl)
+      { // (not decoded)
+        Pp->Lo[L][A] = Pp->BLo[L][A] = 0;
+        Pp->Hi[L][A] = Pp->BHi[L][A] = -1;
+      }
+      else if (L == Lc)
+      {
+        Pp->Lo[L][A] = Pp->BLo[L][A] = 0;
+        Pp->Hi[L][A] = Pp->BHi[L][A] = LD - 1;
+      }
+      else
+      { /* (B / 2 = the coarser level's Ex: its first position (Ex - Margin) >> 1, its last (Ex + Margin) >> 1) */
+        Pp->BLo[L][A] = std::max(0, ELo[L][A] - PartMargin) & ~1;
+        Pp->BHi[L][A] = std::min(LD - 1, EHi[L][A] + PartMargin);
+        Pp->Lo[L][A] = Pp->BLo[L][A] / BD * BD;
+        Pp->Hi[L][A] = std::min(LD - 1, (Pp->BHi[L][A] / BD + 1) * BD - 1);
+      }
+    }
+  return true;
+}
+
+std::vector<uint8_t>
+PartWarps(const layout& Ly, const part_plan& Pp, const int* WarpU, int NW)
+{
+  std::vector<uint8_t> Need(size_t(std::max(NW, 0)), 0);
+  const int* BD = Ly.Plan.Desc.BrickD;
+  for (int W = 0; W < NW; ++W)
+    for (int U = WarpU[W]; U < WarpU[W + 1] && !Need[size_t(W)]; ++U)
+    {
+      const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
+      Need[size_t(W)] = PartNeeds(Pp, BD, G.Level, G.O) ? 1 : 0;
+    }
+  return Need;
+}
+
 
 namespace
 {
@@ -2294,8 +2396,148 @@ ThreadId()
 #endif
 }
 
+/* the inverse XY then Z lifting (LiftLevel's) of a box of N samples inside an array (rows RowS, planes PlS apart).
+The Z lifting takes the lanes from the box's first to its last (with the array's columns between the box's rows: in
+chunks of 4096 as LiftLevel's; one call per row of a small box was slower), lanes being independent */
+template <typename Real> void
+LiftBox(Real* A, const int* N, int64_t RowS, int64_t PlS, int Axes, int NT, double AddC)
+{
+  const bool HasZ = (Axes & 4) && N[2] > 1;
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+  for (int Z = 0; Z < N[2]; ++Z)
+    Lift97XY<Real>(false, A, N[0], N[1], RowS, PlS, Z, Z + 1, nullptr, false, 0, HasZ ? 0 : AddC, nullptr);
+  if (HasZ)
+  {
+    const int64_t NL = int64_t(N[1] - 1) * RowS + N[0], Ch = 4096, NCh = (NL + Ch - 1) / Ch;
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+    for (int64_t C = 0; C < NCh; ++C)
+      Lift97Z<Real>(false, A, N[2], PlS, C * Ch, std::min(NL, (C + 1) * Ch), AddC);
+  }
+}
+
+/* a part's windows (decoded), coarse to fine (part_plan): per level the low pass of its lifting box from the coarser
+level's box (exact there), the box's inverse lifting with the whole level's kernels (levels LiftLevel does not lift:
+the whole window, InverseBrickLift, the low pass zero past the coarser box), then the separable axes and the output
+grid's samples. The center is added where the whole decoder adds it at full resolution (level 0's lifting without
+separable axes, else the last separable sweep, for an output of the transform's type), so a full-resolution part
+equals the whole decoding's samples when that one lifts the separable Z at the end (fewer than 4 threads); else at
+the output, in double. */
+template <typename Real> void
+FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, const std::vector<Real*>& LvW,
+           const std::vector<std::array<int, 3>>& WinD, void* OutV, int NT)
+{
+  const int NLv = D.NLevels, Sl = Pp.Sl;
+  const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
+  const bool Direct = (sizeof(Real) == 8) == (Hd.F64Input != 0); // (the output has the transform's type)
+  int LastSep = -1;
+  for (int Ax = 0; Ax < 3 && LastSep < 0; ++Ax)
+    if (D.SepAxes & (1 << Ax))
+      LastSep = Ax;
+  const bool CLift = Direct && Sl == 0 && LastSep < 0 && NewLiftLevel(D, 0);
+  const bool CSep = Direct && Sl == 0 && LastSep >= 0;
+  const int S0 = (D.Axes & 1) ? 2 : 1, S1 = (D.Axes & 2) ? 2 : 1, S2 = (D.Axes & 4) ? 2 : 1;
+  int R0[3] = { 0, 0, 0 }, RN[3] = { 0, 0, 0 }; // (the lifted region of the level, window coordinates)
+  for (int L = NLv - 1; L >= Sl; --L)
+  {
+    Real* A = LvW[size_t(L)];
+    const int* WD = WinD[size_t(L)].data();
+    const int* Lo = Pp.Lo[L];
+    const bool Box = NewLiftLevel(D, L);
+    for (int Ax = 0; Ax < 3; ++Ax)
+    {
+      R0[Ax] = Box ? Pp.BLo[L][Ax] - Lo[Ax] : 0;
+      RN[Ax] = Box ? Pp.BHi[L][Ax] - Pp.BLo[L][Ax] + 1 : WD[Ax];
+    }
+    const int64_t RowS = WD[0], PlS = int64_t(WD[0]) * WD[1];
+    Real* B0 = A + int64_t(R0[2]) * PlS + int64_t(R0[1]) * RowS + R0[0];
+    if (L + 1 < NLv)
+    { /* the low pass (the even positions along the transformed axes: the region starts even) */
+      const Real* P = LvW[size_t(L) + 1];
+      const int* PD = WinD[size_t(L) + 1].data();
+      const int *PLo = Pp.Lo[L + 1], *QLo = Pp.BLo[L + 1], *QHi = Pp.BHi[L + 1];
+      const int NZ = (RN[2] + S2 - 1) / S2;
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+      for (int Zi = 0; Zi < NZ; ++Zi)
+      {
+        const int Z = Zi * S2, Cz = (Lo[2] + R0[2] + Z) / S2;
+        for (int Y = 0; Y < RN[1]; Y += S1)
+        {
+          const int Cy = (Lo[1] + R0[1] + Y) / S1;
+          Real* Row = B0 + int64_t(Z) * PlS + int64_t(Y) * RowS;
+          const bool In = Cz >= QLo[2] && Cz <= QHi[2] && Cy >= QLo[1] && Cy <= QHi[1];
+          const Real* PRow = In ? P + (int64_t(Cz - PLo[2]) * PD[1] + (Cy - PLo[1])) * PD[0] : nullptr;
+          for (int X = 0; X < RN[0]; X += S0)
+          {
+            const int Cx = (Lo[0] + R0[0] + X) / S0;
+            Row[X] = In && Cx >= QLo[0] && Cx <= QHi[0] ? PRow[Cx - PLo[0]] : Real(0);
+          }
+        }
+      }
+    }
+    if (Box)
+      LiftBox<Real>(B0, RN, RowS, PlS, D.Axes, NT, L == 0 && CLift ? Hd.Center : 0);
+    else
+    {
+      const v3i W3(WD[0], WD[1], WD[2]);
+      idx2::volume Vl(idx2::buffer((const idx2::byte*)A, int64_t(WD[0]) * WD[1] * WD[2] * int64_t(sizeof(Real))), W3, Dt);
+      idx2::InverseBrickLift(&Vl, W3, D.Levels[L].Passes, D.Axes);
+    }
+  }
+  /* the separable axes (whole in the region): Z by rows of the region, the others over the whole window; the last
+  sweep with the center */
+  Real* A = LvW[size_t(Sl)];
+  const int* WD = WinD[size_t(Sl)].data();
+  {
+    const int64_t RowS = WD[0], PlS = int64_t(WD[0]) * WD[1];
+    Real* B0 = A + int64_t(R0[2]) * PlS + int64_t(R0[1]) * RowS + R0[0];
+    const v3i W3(WD[0], WD[1], WD[2]);
+    idx2::volume Vol(idx2::buffer((const idx2::byte*)A, int64_t(WD[0]) * WD[1] * WD[2] * int64_t(sizeof(Real))), W3, Dt);
+    for (int Ax = 2; Ax >= 0; --Ax)
+      if (D.SepAxes & (1 << Ax))
+      {
+        const double Ac = CSep && Ax == LastSep ? Hd.Center : 0;
+        if (Ax == 2)
+        { // (the lanes from the region's first to its last, in SepLiftZ's chunks)
+          const int64_t NL = int64_t(RN[1] - 1) * RowS + RN[0], Ch = 4 * int64_t(SepChunk(RN[2], int(sizeof(Real))));
+          const int64_t NCh = (NL + Ch - 1) / Ch;
+#pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
+          for (int64_t C = 0; C < NCh; ++C)
+            Lift97ZSep<Real>(false, B0, RN[2], PlS, D.SepPasses, C * Ch, std::min(NL, (C + 1) * Ch), nullptr, false, 0, Ac);
+        }
+        else
+          idx2::SeparableLiftSweep(false, &Vol, Ax, D.SepPasses, nullptr, false, 0, Ac);
+      }
+  }
+  /* the output grid */
+  const bool Added = CLift || CSep;
+  const double C0 = Hd.Center;
+  const int* N = Pp.Dims;
+  const int F0 = Pp.LFrom[0] - Pp.Lo[Sl][0], F1 = Pp.LFrom[1] - Pp.Lo[Sl][1], F2 = Pp.LFrom[2] - Pp.Lo[Sl][2];
+  const int T0 = Pp.LStrd[0], T1 = Pp.LStrd[1], T2 = Pp.LStrd[2];
+#pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
+  for (int Z = 0; Z < N[2]; ++Z)
+    for (int Y = 0; Y < N[1]; ++Y)
+    {
+      const Real* Src = A + (int64_t(F2 + Z * T2) * WD[1] + (F1 + Y * T1)) * WD[0] + F0;
+      const int64_t O = (int64_t(Z) * N[1] + Y) * N[0];
+      if (Hd.F64Input)
+      {
+        double* Dst = (double*)OutV + O;
+        for (int X = 0; X < N[0]; ++X)
+          Dst[X] = Added ? double(Src[int64_t(X) * T0]) : double(Src[int64_t(X) * T0]) + C0;
+      }
+      else
+      {
+        float* Dst = (float*)OutV + O;
+        for (int X = 0; X < N[0]; ++X)
+          Dst[X] = Added ? float(Src[int64_t(X) * T0]) : float(double(Src[int64_t(X) * T0]) + C0);
+      }
+    }
+}
+
 template <typename Real> bool
-DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly, void* OutV, int NT, std::string* Err)
+DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly, void* OutV, int NT, std::string* Err,
+            const part_plan* Pp = nullptr)
 {
   const plan_desc& D = Ly.Plan.Desc;
   const int NU = D.NUnits;
@@ -2397,16 +2639,37 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   transform of float64 data uses the output's first half), the coarser levels two scratch arrays */
   const int NLv = D.NLevels;
   auto LevelN = [&](int L) { return L < NLv ? size_t(D.Levels[L].D[0]) * D.Levels[L].D[1] * D.Levels[L].D[2] : size_t(0); };
-  scratch TmpS(sizeof(Real) == 8 && !Hd.F64Input ? size_t(NV) * sizeof(Real) : 0);
-  Real* Ar = TmpS.P ? TmpS.As<Real>() : (Real*)OutV;
-  /* every level its array (all levels are decoded first, then lifted coarse to fine) */
+  scratch TmpS(!Pp && sizeof(Real) == 8 && !Hd.F64Input ? size_t(NV) * sizeof(Real) : 0);
+  Real* Ar = Pp ? nullptr : TmpS.P ? TmpS.As<Real>() : (Real*)OutV;
+  /* every level its array (all levels are decoded first, then lifted coarse to fine); LvRow: per level the row and
+  plane strides of its array. A part: the levels it decodes, their windows only (LvA: the base the warps address
+  with level coordinates, LvW: the window's first sample) */
   std::vector<std::unique_ptr<scratch>> LvS(static_cast<size_t>(NLv));
-  std::vector<Real*> LvA(static_cast<size_t>(NLv), nullptr);
-  LvA[0] = Ar;
-  for (int L = 1; L < NLv; ++L)
+  std::vector<Real*> LvA(static_cast<size_t>(NLv), nullptr), LvW(static_cast<size_t>(NLv), nullptr);
+  std::vector<std::array<int64_t, 2>> LvRow(static_cast<size_t>(NLv));
+  std::vector<std::array<int, 3>> WinD(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
+  for (int L = 0; L < NLv; ++L)
+    LvRow[size_t(L)] = { int64_t(D.Levels[L].D[0]), int64_t(D.Levels[L].D[0]) * D.Levels[L].D[1] };
+  if (Pp)
+    for (int L = Pp->Sl; L < NLv; ++L)
+    {
+      std::array<int, 3>& Wd = WinD[size_t(L)];
+      for (int A = 0; A < 3; ++A)
+        Wd[size_t(A)] = Pp->Hi[L][A] - Pp->Lo[L][A] + 1;
+      LvS[size_t(L)].reset(new scratch(size_t(Wd[0]) * size_t(Wd[1]) * size_t(Wd[2]) * sizeof(Real)));
+      LvW[size_t(L)] = LvS[size_t(L)]->As<Real>();
+      LvRow[size_t(L)] = { int64_t(Wd[0]), int64_t(Wd[0]) * Wd[1] };
+      const int64_t Off = int64_t(Pp->Lo[L][2]) * LvRow[size_t(L)][1] + int64_t(Pp->Lo[L][1]) * Wd[0] + Pp->Lo[L][0];
+      LvA[size_t(L)] = (Real*)(uintptr_t(LvW[size_t(L)]) - uintptr_t(Off) * sizeof(Real));
+    }
+  else
   {
-    LvS[size_t(L)].reset(new scratch(LevelN(L) * sizeof(Real)));
-    LvA[size_t(L)] = LvS[size_t(L)]->As<Real>();
+    LvA[0] = Ar;
+    for (int L = 1; L < NLv; ++L)
+    {
+      LvS[size_t(L)].reset(new scratch(LevelN(L) * sizeof(Real)));
+      LvA[size_t(L)] = LvS[size_t(L)]->As<Real>();
+    }
   }
   /* the warps of each level (a warp never straddles levels) */
   const std::vector<int> ULo = LevelStarts(Ly);
@@ -2455,13 +2718,13 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
       Ne += Exps[size_t(U)] != 0;
     Fill0 = double(Ne) / double(std::max(1, ULo[1] - ULo[0]));
   }
-  const bool PerLevelZ = Ly.ColOrder && D.SepAxes && NT >= ColThreads && Fill0 >= ColFill;
+  const bool PerLevelZ = !Pp && Ly.ColOrder && D.SepAxes && NT >= ColThreads && Fill0 >= ColFill;
   if (ProfOn)
     fprintf(stderr, "v7 dec level 0: %.3f of the units non-empty; separable Z %s\n", Fill0,
             !D.SepAxes ? "none" : PerLevelZ ? "per level (columns)" : "final sweep");
   /* the center added by level 0's last lifting pass (the output is the transform's array; no separable axes, or a
   separable Z lifted per level in column order) */
-  const bool FuseCenter = ((sizeof(Real) == 8) == (Hd.F64Input != 0)) && (!D.SepAxes || PerLevelZ) && NewLiftLevel(D, 0);
+  const bool FuseCenter = !Pp && ((sizeof(Real) == 8) == (Hd.F64Input != 0)) && (!D.SepAxes || PerLevelZ) && NewLiftLevel(D, 0);
   /* per level: bricks assembled in a buffer (the subband units of a brick decoded into blocks of contiguous rows, the
   brick interleaved into the level array row by row: no read-modify-write) for float arrays, single-pass levels whose
   subbands sit at strides 1 / 2 with offsets 0 / 1, every warp made of whole bricks; their low pass (the next level)
@@ -2503,8 +2766,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
     const int* BD = D.BrickD;
     for (int Lev = 0; Lev < NLv; ++Lev)
     {
-      if (!LvBrick[size_t(Lev)] || !NewLiftLevel(D, Lev) || (PerLevelZ && D.Levels[Lev].Passes != 1))
-        continue;
+      if (Pp || !LvBrick[size_t(Lev)] || !NewLiftLevel(D, Lev) || (PerLevelZ && D.Levels[Lev].Passes != 1))
+        continue; // (a part: every brick of its windows written, empty ones as zeros)
       const int* LD = D.Levels[Lev].D;
       std::array<int, 3>& Nb = NBv[size_t(Lev)];
       for (int A = 0; A < 3; ++A)
@@ -2595,16 +2858,30 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   /* the warps handed out by decreasing estimated work (largest first: less imbalance at the end; the estimate: words +
   tail bytes / 2 + units x 64) */
   std::vector<int> WOrd;
-  if (NT > 1)
+  std::vector<uint8_t> WNeed; // (a part: the warps holding a unit of a window, the others not decoded)
+  if (Pp)
+    WNeed = PartWarps(Ly, *Pp, WarpU.data(), NW);
+  if (NT > 1 || Pp)
   {
-    WOrd.resize(size_t(NW));
     std::vector<uint64_t> Ce(static_cast<size_t>(NW));
     for (int W = 0; W < NW; ++W)
     {
-      WOrd[size_t(W)] = W;
+      if (!Pp || WNeed[size_t(W)])
+        WOrd.push_back(W);
       Ce[size_t(W)] = uint64_t(NWords[size_t(W)]) + TailB[size_t(W)] / 2 + uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]) * 64u;
     }
-    std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) { return Ce[size_t(A)] > Ce[size_t(B)]; });
+    if (NT > 1)
+      std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) { return Ce[size_t(A)] > Ce[size_t(B)]; });
+  }
+  const int NHand = Pp ? int(WOrd.size()) : NW; // (the warps handed out)
+  if (Pp && ProfOn)
+  {
+    std::string Wl;
+    for (int L = Pp->Sl; L < NLv; ++L)
+      Wl += " L" + std::to_string(L) + " [" + std::to_string(Pp->Lo[L][0]) + "-" + std::to_string(Pp->Hi[L][0]) + "]x[" +
+            std::to_string(Pp->Lo[L][1]) + "-" + std::to_string(Pp->Hi[L][1]) + "]x[" + std::to_string(Pp->Lo[L][2]) +
+            "-" + std::to_string(Pp->Hi[L][2]) + "]";
+    fprintf(stderr, "v7 dec part: %d of %d warps, finest level %d, windows%s\n", NHand, NW, Pp->Sl, Wl.c_str());
   }
   /* value chunks: the value placement (the coefficients to their places) is most of a warp's decoding work at low
   rates, where the warps are few. With several threads, a warp whose value work exceeds twice the total / (4 x
@@ -2672,10 +2949,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   {
     uint64_t ThrBusy = 0, ThrWarps = 0;
     auto NextWarp = [&]() -> int {
-      if (NextW.load(std::memory_order_relaxed) < NW)
+      if (NextW.load(std::memory_order_relaxed) < NHand)
       {
         const int W = NextW.fetch_add(1, std::memory_order_relaxed);
-        if (W < NW)
+        if (W < NHand)
           return WOrd.empty() ? W : WOrd[size_t(W)];
       }
       return -1;
@@ -3308,7 +3585,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const int64_t BlkN = int64_t(SB0) * SB1 * SB2;
           BrickBuf.resize(size_t(BlkN) * 8 + 16);
           float* Blk = (float*)(((uintptr_t)BrickBuf.data() + 31) & ~uintptr_t(31));
-          const int64_t RowY = LD[0], RowZ = int64_t(LD[0]) * LD[1];
+          const int64_t RowY = LvRow[size_t(Lev)][0], RowZ = LvRow[size_t(Lev)][1];
           const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
                         KFF = _mm256_set1_epi32(0xFF);
           const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f);
@@ -3743,7 +4020,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const Real* RWy = RW.data() + Cd.WBase[1];
           const Real* RWz = RW.data() + Cd.WBase[2];
           const int Sx = S.Strd[0], Nx = G.SbV[0], Px0 = G.O[0] + S.From[0];
-          const int64_t RowY = LD[0], RowZ = int64_t(LD[0]) * LD[1];
+          const int64_t RowY = LvRow[size_t(Lev)][0], RowZ = LvRow[size_t(Lev)][1];
           if (!E)
           {
             for (int Z = 0; Z < G.SbV[2]; ++Z)
@@ -3872,7 +4149,67 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
         }
       };
       const int Ch0 = ChLo[size_t(W)], Ch1 = ChLo[size_t(W) + 1];
-      if (Ch1 - Ch0 <= 1)
+      if (Pp)
+      { /* a part: the runs of units whose bricks meet their level's window (cut at the warp's chunk starts), each from
+        its first tail bit (the tail bits of the units before it); the first run here, the others as tasks */
+        std::vector<std::array<uint64_t, 3>> Rn; // (first unit, end, first tail bit)
+        uint64_t P = 0, PA = 0;
+        int A = -1, K = Ch0 + 1;
+        for (int U = 0; U < NWu; ++U)
+        {
+          const uinfo& I = Ui[size_t(U)];
+          const bool Cut = K < Ch1 && U0 + U == ChU[size_t(K)];
+          K += Cut ? 1 : 0;
+          const bool InW = PartNeeds(*Pp, D.BrickD, I.G->Level, I.G->O);
+          if (A >= 0 && (!InW || Cut))
+          {
+            Rn.push_back({ { uint64_t(A), uint64_t(U), PA } });
+            A = -1;
+          }
+          if (InW && A < 0)
+          {
+            A = U;
+            PA = P;
+          }
+          const int E = Exps[size_t(U0 + U)];
+          if (!E)
+            continue;
+          if (I.T->Height == 0)
+          { // (a single coefficient: its sign and Pc bits)
+            P += uint64_t(E);
+            continue;
+          }
+          const uint8_t* Lb = LeafB.data() + I.LeafOff;
+          const int N = I.T->NLeaves;
+          int J = 0;
+#if defined(__AVX2__)
+          J = N & ~31;
+          if (J)
+            P += LeafTailBits(Lb, J);
+#endif
+          for (; J < N; ++J)
+            P += Lt.Nb[Lb[J]];
+        }
+        if (A >= 0)
+          Rn.push_back({ { uint64_t(A), uint64_t(NWu), PA } });
+        if (P > uint64_t(TB) * 8)
+          Bad = 1;
+        else if (Rn.size() == 1)
+          Values(int(Rn[0][0]), int(Rn[0][1]), Rn[0][2]);
+        else if (Rn.size() > 1)
+        {
+#pragma omp taskgroup
+          {
+            for (size_t R = 1; R < Rn.size(); ++R)
+            {
+#pragma omp task default(shared) firstprivate(R)
+              Values(int(Rn[R][0]), int(Rn[R][1]), Rn[R][2]);
+            }
+            Values(int(Rn[0][0]), int(Rn[0][1]), Rn[0][2]);
+          }
+        }
+      }
+      else if (Ch1 - Ch0 <= 1)
         Values(0, NWu, 0);
       else
       { /* a large warp: the tail offsets of its chunks (the tail bits of the units before them), its first chunk here,
@@ -3992,6 +4329,18 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               double(Mx) / 1e6, double(Sm) / 1e6 / Nt, double(Mn) / 1e6);
   }
   Pf.Mark("decode");
+  if (Pp)
+  {
+    if (Bad)
+    {
+      *Err = "v7 stream: corrupt symbols or tails";
+      return false;
+    }
+    FinishPart<Real>(D, Hd, *Pp, LvW, WinD, OutV, NT);
+    Pf.Mark("lift+out");
+    Pf.Print("v7 dec part");
+    return true;
+  }
   /* the lifting, coarse to fine (the low pass of a brick-path level inserted as its rows enter the XY lifting) */
   for (int Lev = NLv - 1; Lev >= 0 && !Bad; --Lev)
     LiftOne(Lev);
@@ -4249,6 +4598,60 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
   const int NT = std::max(1, NThreads);
   return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, Ly, Out, NT, Err)
                          : DecompressT<double>(In, Bytes, Hd, Ly, Out, NT, Err);
+}
+
+/* a stream's header and layout */
+static bool
+OpenStream(const uint8_t* In, size_t Bytes, stream_header* Hd, layout* Ly, std::string* Err)
+{
+  if (Bytes < sizeof(stream_header))
+  {
+    *Err = "truncated stream";
+    return false;
+  }
+  memcpy(Hd, In, sizeof(*Hd));
+  if (!ValidHeader(*Hd, Bytes))
+  {
+    *Err = "not a v7 stream";
+    return false;
+  }
+  if (!BuildLayout(Hd->Dims, Hd->F64Input != 0, Hd->SepAxes, Hd->NLevels, Hd->Reserved6[1], Ly))
+  {
+    *Err = "BuildPlan failed";
+    return false;
+  }
+  return true;
+}
+
+bool
+PartGrid(const uint8_t* In, size_t Bytes, const part& P, int From[3], int Dims[3], int Strd[3], std::string* Err)
+{
+  stream_header Hd;
+  layout Ly;
+  part_plan Pp;
+  if (!OpenStream(In, Bytes, &Hd, &Ly, Err) || !PlanPart(Ly.Plan.Desc, P, &Pp, Err))
+    return false;
+  for (int A = 0; A < 3; ++A)
+  {
+    From[A] = Pp.From[A];
+    Dims[A] = Pp.Dims[A];
+    Strd[A] = Pp.Strd[A];
+  }
+  return true;
+}
+
+bool
+DecompressPart(const uint8_t* In, size_t Bytes, const part& P, void* Out, int NThreads, std::string* Err)
+{
+  stream_header Hd;
+  layout Ly;
+  part_plan Pp;
+  if (!OpenStream(In, Bytes, &Hd, &Ly, Err) || !PlanPart(Ly.Plan.Desc, P, &Pp, Err))
+    return false;
+  const int NT = std::max(1, NThreads);
+  const part_plan* Q = Pp.Whole ? nullptr : &Pp; // (the whole volume: the whole decoder)
+  return Hd.F32Transform ? DecompressT<float>(In, Bytes, Hd, Ly, Out, NT, Err, Q)
+                         : DecompressT<double>(In, Bytes, Hd, Ly, Out, NT, Err, Q);
 }
 
 } // namespace idx2v7
