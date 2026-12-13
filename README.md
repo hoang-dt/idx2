@@ -35,12 +35,16 @@ The outputs will be multiple files written to the `out_dir/Name` directory, and 
   joint significance masks, CDF 9/7 transform of whole levels). Decoding can stop at a coarser precision
   (`--tolerance`), resolution (`--downsampling`) or region (`--first` / `--last`).
 - `--progressive 0`: one stream file (stream v7: rANS-coded significance symbols in warps of 32 lanes, raw leaf
-  tails), the fastest to encode and decode, always decoded whole.
+  tails), the fastest to encode and decode, always at the encoded precision. Decoding can stop at a coarser
+  resolution (`--downsampling`) or a region (`--first` / `--last`): only the warps holding the needed bricks are
+  decoded (a warp codes many bricks together, so a small region still decodes whole warps) and only the needed
+  part of each level is inverse transformed (C++: `idx2v7::DecompressPart`).
 
 Each format has exactly one variant. `--threads N` encodes / decodes with N CPU threads; in builds with the CUDA codec
 (`-DIDX2_CUDA=ON`), `--gpu` encodes or decodes on the GPU (either format; the CPU and the GPU read each other's files).
 A progressive decode on the GPU takes the same `--tolerance`, `--downsampling` and `--first` / `--last` options as on
 the CPU; a coarser resolution reads and decodes only the levels it needs, while a region is cut from the decoded data.
+A stream (`--progressive 0`) decoded on the GPU takes `--downsampling` and `--first` / `--last` as on the CPU.
 Files written by earlier versions of idx2 (formats 1.0 and 1.1, streams v6 and older) cannot be read.
 
 # Using the `idx2App` command line tool to decode idx2 to raw

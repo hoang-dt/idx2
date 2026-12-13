@@ -564,6 +564,33 @@ KSample(To* Out, const int3 N, const Ti* Src, const int3 D, const int3 F, const 
 }
 
 
+/* (a part) a level's window W (dims WD, first position WLo of the level) gathered into a compact array: the positions
+from the level array A (dims LD), the low pass (the positions even along the halved axes: Sd = 2 there) from the
+coarser level's lifted window P (dims PD, first position PLo; zero past it); P null (the coarsest level): all from A */
+template <typename Real> __global__ void
+KWinGather(Real* W, const int3 WD, const int3 WLo, const Real* A, const int3 LD, const Real* P, const int3 PD,
+           const int3 PLo, const int3 Sd)
+{
+  const int64_t Total = int64_t(WD.x) * WD.y * WD.z;
+  for (int64_t I = blockIdx.x * int64_t(blockDim.x) + threadIdx.x; I < Total; I += int64_t(gridDim.x) * blockDim.x)
+  {
+    const int X = int(I % WD.x);
+    const int64_t R = I / WD.x;
+    const int Y = int(R % WD.y), Z = int(R / WD.y);
+    const int Gx = WLo.x + X, Gy = WLo.y + Y, Gz = WLo.z + Z;
+    if (P && Gx % Sd.x == 0 && Gy % Sd.y == 0 && Gz % Sd.z == 0)
+    {
+      const int Px = Gx / Sd.x - PLo.x, Py = Gy / Sd.y - PLo.y, Pz = Gz / Sd.z - PLo.z;
+      W[I] = (Px >= 0 && Px < PD.x && Py >= 0 && Py < PD.y && Pz >= 0 && Pz < PD.z)
+               ? P[(int64_t(Pz) * PD.y + Py) * PD.x + Px]
+               : Real(0);
+    }
+    else
+      W[I] = A[(int64_t(Gz) * LD.y + Gy) * LD.x + Gx];
+  }
+}
+
+
 /* ------------------------------------------------------------------------------------------------
 Fused one-level 3D lifting (single pass per level). A block owns an XY tile (TX x TY interior, 4-sample
 halo on the lifted axes) and streams through z. Forward: per z-slice, X then Y lifting in shared memory,
@@ -3481,6 +3508,8 @@ struct codec_impl
     cudaFree(DListCnt);
     cudaFree(DBandCnt);
     cudaFree(DSample);
+    cudaFree(DWin);
+    cudaFree(DWinList);
     for (int L = 0; L < MaxLevels; ++L)
       cudaFree(DDenseL[L]);
     cudaFree(DUMax);
@@ -4680,6 +4709,109 @@ struct codec_impl
     return true;
   }
 
+  /* (a part whose lifting boxes are a small share of the levels) the boxes only (idx2V7Format.h: part_plan): per
+  level the units of the window's bricks (those meeting the box) reconstructed into the level array (KRecon over a
+  list; the others are not written), the box gathered into a compact array with the coarser box's low pass
+  (KWinGather), lifted there by the per-axis kernels (LiftLevel); then the separable axes on the finest box and the
+  output grid's samples with the center (KSample) */
+  void* DWin = nullptr;
+  size_t WinBytes = 0;
+  int* DWinList = nullptr;
+  size_t WinListCap = 0;
+  template <typename Real> bool DecodeWindows(void* DOut, cudaStream_t S, const dec_in& In, const idx2v7::part_plan& Pp)
+  {
+    const plan_desc& D = Plan.Desc;
+    const int NL = D.NLevels, Sl = Pp.Sl;
+    int WD[MaxLevels][3];
+    size_t WOff[MaxLevels] = {}, Tot = 0;
+    std::vector<int> Li;
+    int LOff[MaxLevels + 1] = {};
+    for (int L = Sl; L < NL; ++L)
+    {
+      for (int A = 0; A < 3; ++A)
+        WD[L][A] = Pp.BHi[L][A] - Pp.BLo[L][A] + 1;
+      WOff[L] = Tot;
+      Tot += size_t(WD[L][0]) * WD[L][1] * WD[L][2];
+      /* the window's units: block indices brick x subbands + subband (KRecon's), bricks x fastest */
+      const level_args La = LevelArgs(L);
+      LOff[L] = int(Li.size());
+      for (int Bz = Pp.Lo[L][2] / La.BD.z; Bz <= Pp.Hi[L][2] / La.BD.z; ++Bz)
+        for (int By = Pp.Lo[L][1] / La.BD.y; By <= Pp.Hi[L][1] / La.BD.y; ++By)
+          for (int Bx = Pp.Lo[L][0] / La.BD.x; Bx <= Pp.Hi[L][0] / La.BD.x; ++Bx)
+          {
+            const int Bk = (Bz * La.NB.y + By) * La.NB.x + Bx;
+            for (int Sb = 0; Sb < La.NSub; ++Sb)
+              Li.push_back(Bk * La.NSub + Sb);
+          }
+    }
+    const int NLi = int(Li.size());
+    for (int L = Sl; L < NL; ++L) // (the counts after the lists)
+      Li.push_back((L + 1 < NL ? LOff[L + 1] : NLi) - LOff[L]);
+    if (Tot * sizeof(Real) > WinBytes)
+    {
+      cudaFree(DWin);
+      DWin = nullptr;
+      WinBytes = 0;
+      CK(cudaMalloc(&DWin, Tot * sizeof(Real)));
+      WinBytes = Tot * sizeof(Real);
+    }
+    if (Li.size() > WinListCap)
+    {
+      cudaFree(DWinList);
+      DWinList = nullptr;
+      WinListCap = 0;
+      CK(cudaMalloc(&DWinList, Li.size() * 4));
+      WinListCap = Li.size();
+    }
+    CK(cudaMemcpyAsync(DWinList, Li.data(), Li.size() * 4, cudaMemcpyHostToDevice, S));
+    static int NSM = 0;
+    if (!NSM)
+    {
+      int Dev = 0;
+      cudaGetDevice(&Dev);
+      cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
+    }
+    const size_t SmR = sizeof(Real) * (size_t(D.MaxLeaves) + D.MaxLeaves / 32 + 32);
+    CK(cudaFuncSetAttribute(KRecon<Real>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(std::max<size_t>(SmR, 1))));
+    Real* W = (Real*)DWin;
+    const int3 Sd = make_int3((D.Axes & 1) ? 2 : 1, (D.Axes & 2) ? 2 : 1, (D.Axes & 4) ? 2 : 1);
+    for (int L = NL - 1; L >= Sl; --L)
+    {
+      const level_args La = LevelArgs(L);
+      int BS;
+      size_t Smem;
+      CoderLaunch(L, &BS, &Smem);
+      const int N = (L + 1 < NL ? LOff[L + 1] : NLi) - LOff[L];
+      if (N > 0)
+        KRecon<Real><<<unsigned(std::min(N, 8 * NSM)), BS, SmR, S>>>((Real*)Levels[L], Tables(), La, Hdr.Cut,
+                                                                     Hdr.Rounding64 / 64.0, In, DV, 0, nullptr, 0,
+                                                                     DWinList + LOff[L], DWinList + NLi + (L - Sl));
+      const int3 Wd = make_int3(WD[L][0], WD[L][1], WD[L][2]), WLo = make_int3(Pp.BLo[L][0], Pp.BLo[L][1], Pp.BLo[L][2]);
+      const bool Coarsest = L + 1 == NL;
+      const int3 Pd = Coarsest ? make_int3(1, 1, 1) : make_int3(WD[L + 1][0], WD[L + 1][1], WD[L + 1][2]);
+      const int3 PLo = Coarsest ? make_int3(0, 0, 0) : make_int3(Pp.BLo[L + 1][0], Pp.BLo[L + 1][1], Pp.BLo[L + 1][2]);
+      const int64_t NW = int64_t(Wd.x) * Wd.y * Wd.z;
+      KWinGather<Real><<<unsigned(std::min<int64_t>((NW + 255) / 256, 8192)), 256, 0, S>>>(
+        W + WOff[L], Wd, WLo, (const Real*)Levels[L], La.LD, Coarsest ? nullptr : W + WOff[L + 1], Pd, PLo, Sd);
+      if (!LiftLevel(W + WOff[L], WD[L], D.Levels[L].Passes, D.Axes, false, S))
+        return false;
+    }
+    Real* Ws = W + WOff[Sl];
+    for (int Ax = 2; Ax >= 0; --Ax) // (all passes of an axis in one kernel, as the whole decoding's level 0)
+      if (D.SepAxes & (1 << Ax))
+        if (!SepAll<Real, Real, Real>(Ws, Ws, WD[Sl], Ax, D.SepPasses, false, S))
+          return false;
+    const int3 N = make_int3(Pp.Dims[0], Pp.Dims[1], Pp.Dims[2]);
+    const int3 F = make_int3(Pp.LFrom[0] - Pp.BLo[Sl][0], Pp.LFrom[1] - Pp.BLo[Sl][1], Pp.LFrom[2] - Pp.BLo[Sl][2]);
+    const int3 St = make_int3(Pp.LStrd[0], Pp.LStrd[1], Pp.LStrd[2]), Wd = make_int3(WD[Sl][0], WD[Sl][1], WD[Sl][2]);
+    if (D.F64Input)
+      KSample<double, Real><<<1024, 256, 0, S>>>((double*)DOut, N, Ws, Wd, F, St, Hdr.Center);
+    else
+      KSample<float, Real><<<1024, 256, 0, S>>>((float*)DOut, N, Ws, Wd, F, St, Hdr.Center);
+    CK(cudaGetLastError());
+    return true;
+  }
+
   /* level 0 coded band by band inside EncodeBands (stream SEnc, after the band's XY lifting: its units and maxima are
   complete, the coefficients still in L2); EncodeLevel(0) then does nothing */
   bool BandEnc = false;   // armed by EncodeFused for EncodeBands
@@ -5749,8 +5881,10 @@ struct codec_impl
   int *DCuts7 = nullptr, *DLvStart7 = nullptr, *DLvCut7 = nullptr, *DKBase7 = nullptr, *DFullPre7 = nullptr;
   int NLv7 = 0, NCuts7 = 0;
   uint64_t FramesMax7 = 0;
+  idx2v7::layout Ly7; // (per plan, host) the v7 layout: the units' bricks for parts
   void FreeV7Plan()
   {
+    Ly7 = idx2v7::layout();
     cudaFree(DOrd7); cudaFree(DFull7); cudaFree(DCuts7); cudaFree(DLvStart7); cudaFree(DLvCut7); cudaFree(DFullPre7);
     cudaFree(DNEFlag7); cudaFree(DNEPre7); cudaFree(DNEList7); cudaFree(DCubD7);
     DNEFlag7 = nullptr; DNEPre7 = nullptr; DNEList7 = nullptr; DCubD7 = nullptr; CubD7Bytes = 0;
@@ -5811,6 +5945,7 @@ struct codec_impl
       if (!Upload(&DKBase7, Kt.Base))
         return false;
     }
+    Ly7 = std::move(Ly);
     return true;
   }
   /* ---------------- stream v7 (encoder) ---------------- */
@@ -6161,7 +6296,12 @@ struct codec_impl
       cudaFreeHost(HPin7);
     HPin7 = nullptr; HPin7Cap = 0;
   }
-  bool Decompress7(const uint8_t* DComp, const stream_header& Hd, void* DOut, cudaStream_t S)
+  /* Part (not null): a part of the volume (idx2V7Format.h: PlanPart), into DOut's output grid: only the warps
+  holding a unit of a window decode (a list for KBfs7), the others' units are made empty (KZeroWarps7); then either
+  the lifting boxes only (DecodeWindows: a small part) or the levels from the finest one decoded up reconstructed and
+  lifted whole (DecodeFused's grid) */
+  bool Decompress7(const uint8_t* DComp, const stream_header& Hd, void* DOut, cudaStream_t S,
+                   const idx2v7::part* Part = nullptr)
   {
     static const bool HostT = getenv("IDX2GPU_HOSTT") != nullptr;
     const double T0 = HostT ? NowS() : 0;
@@ -6172,6 +6312,11 @@ struct codec_impl
     const int NU = D.NUnits, NSeg = (NU + SegUnits - 1) / SegUnits;
     if (!SetupV7Plan(Hd))
       return false;
+    idx2v7::part_plan Pp;
+    if (Part && !idx2v7::PlanPart(D, *Part, &Pp, &Err))
+      return false;
+    if (Part && Pp.Whole)
+      Part = nullptr;
     /* the model bytes to the host (parsed while the exponent table decodes) */
     if (!CopyModel(DComp + Hd.ModelOffset, size_t(Hd.ModelBytes), S))
       return false;
@@ -6228,7 +6373,8 @@ struct codec_impl
     upload of the used bytes) */
     const size_t OOff = 0, OWu = Pad16(size_t(NC) * 4), OSeg = OWu + Pad16(size_t(NW + 1) * 4);
     const size_t OPay = OSeg + Pad16(size_t(NW + 1) * 8), OTb = OPay + Pad16(size_t(NW) * 8);
-    const size_t ODesc = OTb + Pad16(size_t(NW) * 4), OCodes = ODesc + Pad16(size_t(NC) * 16);
+    const size_t OWl = OTb + Pad16(size_t(NW) * 4); // (a part: the decoded warps, then the others)
+    const size_t ODesc = OWl + (Part ? Pad16(size_t(NW) * 4) : 0), OCodes = ODesc + Pad16(size_t(NC) * 16);
     const size_t Need = OCodes + Pad16(size_t(NC) * 66) + Pad16(CumMax * 2) + Pad16(LutMax) + 64;
     if (EvPin7)
       CK(cudaEventSynchronize(EvPin7)); // (the previous upload from the staging area)
@@ -6277,6 +6423,21 @@ struct codec_impl
     {
       Err = "v7 stream: bad warp directory";
       return false;
+    }
+    int NWd = NW; // (the warps decoded: a part's list WL[0 .. NWd), the others after it)
+    int* WL = (int*)(HPin7 + OWl);
+    if (Part)
+    {
+      const std::vector<uint8_t> Need = idx2v7::PartWarps(Ly7, Pp, Wu, NW);
+      NWd = 0;
+      for (int W = 0; W < NW; ++W)
+        if (Need[size_t(W)])
+          WL[NWd++] = W;
+      for (int W = 0, K = NWd; W < NW; ++W)
+        if (!Need[size_t(W)])
+          WL[K++] = W;
+      if (HostT)
+        fprintf(stderr, "v7 part: %d of %d warps, finest level %d\n", NWd, NW, Pp.Sl);
     }
     /* the model: the used contexts' codes (a fast reader), their places in the cumulative and LUT tables (the LUT
     bits per context within the shared-memory budget); the frequencies, cumulative tables and LUTs by K7DTabs */
@@ -6448,7 +6609,7 @@ struct codec_impl
     }
     /* one block per SM (the tables in shared memory): every warp in one wave (a 143rd block of 2273 warps ran alone,
     doubling the kernel) */
-    const int WPB = std::min(32, std::max(4, (NW + NSM - 1) / NSM));
+    const int WPB = std::min(32, std::max(4, (NWd + NSM - 1) / NSM));
     const size_t SmTab = Pad16(size_t(NC) * 4) + Pad16(size_t((DecTabs7.CumN + 1) / 2) * 4) +
                          Pad16(size_t((DecTabs7.LutN + 3) / 4) * 4);
     const size_t SmFix = Pad16(TS) + size_t(WPB) * Ring7 * 2;
@@ -6469,6 +6630,10 @@ struct codec_impl
       bfs_args Ba = BfsArgs();
       KClearLP<<<unsigned((int64_t(NU) * 32 + 255) / 256), 256, 0, S>>>(Ba);
     }
+    const int* DWL = (const int*)(DTabs7 + OWl);
+    if (Part && NWd < NW) // (the warps not decoded: empty units)
+      KZeroWarps7<<<unsigned(std::min(NW - NWd, 4096)), 128, 0, S>>>(DWL + NWd, NW - NWd, (const int*)(DTabs7 + OWu),
+                                                                       DOrd7, DExps);
     bfs7_args B7 = {};
     B7.UI = DUI;
     B7.Exps = DExps;
@@ -6477,7 +6642,8 @@ struct codec_impl
     B7.Trees = DTrees;
     B7.NTrees = int(Plan.Trees.size());
     B7.NU = NU;
-    B7.NW = NW;
+    B7.NW = NWd;
+    B7.WList = Part ? DWL : nullptr;
     B7.MaxFr = MaxFr;
     B7.WarpU = (const int*)(DTabs7 + OWu);
     B7.Ord = DOrd7;
@@ -6502,7 +6668,8 @@ struct codec_impl
     auto* KB = DStat ? (DecTabs7.InShared ? KBfs7<true, true> : KBfs7<false, true>)
                      : (DecTabs7.InShared ? KBfs7<true, false> : KBfs7<false, false>);
     CK(cudaFuncSetAttribute(KB, cudaFuncAttributeMaxDynamicSharedMemorySize, SmBfs7));
-    KB<<<unsigned((NW + WPB - 1) / WPB), 32 * WPB, SmBfs7, S>>>(B7, DecTabs7);
+    if (NWd)
+      KB<<<unsigned((NWd + WPB - 1) / WPB), 32 * WPB, SmBfs7, S>>>(B7, DecTabs7);
     CK(cudaGetLastError());
     if (DStat)
     { /* debug: per warp rounds, steps, active lane steps, searches, clocks, units, frames */
@@ -6527,9 +6694,37 @@ struct codec_impl
     In.Carry7 = (const uint32_t*)DRaw;
     In.Pay7 = Pay4;
     In.PayBit7 = (const uint64_t*)(DTabs7 + OPay);
-    return Hd.F32Transform ? DecodeFused<float>(DOut, S, In)
-         : UseDf64()       ? DecodeFused<df64>(DOut, S, In)
-                           : DecodeFused<double>(DOut, S, In);
+    out_grid G;
+    if (Part)
+    {
+      G.Level = Pp.Sl;
+      for (int A = 0; A < 3; ++A)
+      {
+        G.From[A] = Pp.LFrom[A];
+        G.Dims[A] = Pp.Dims[A];
+        G.Strd[A] = Pp.LStrd[A];
+      }
+    }
+    const out_grid* Gp = Part ? &G : nullptr;
+    if (Part)
+    { /* the lifting boxes only when the output level's box is under 0.4 of that level, else the whole levels' fused
+      kernels (RTX 6000 Ada, Nyx / Hurricane / SCALE / Miranda 1e-4 / 1e-6: boxes -25..-74% at 0.005-0.1 of the level,
+      -3..-42% at 0.13-0.36 (SCALE's eighth at 0.27: +2%), -15..+49% at 0.51-0.53: the per-axis kernels pass over a
+      box once per axis and pass) */
+      const int* LDs = D.Levels[Pp.Sl].D;
+      const double Fr = double(Pp.BHi[Pp.Sl][0] - Pp.BLo[Pp.Sl][0] + 1) * (Pp.BHi[Pp.Sl][1] - Pp.BLo[Pp.Sl][1] + 1) *
+                        (Pp.BHi[Pp.Sl][2] - Pp.BLo[Pp.Sl][2] + 1) / (double(LDs[0]) * LDs[1] * LDs[2]);
+      const bool Win = Fr < 0.4;
+      if (HostT)
+        fprintf(stderr, "v7 part: output level box %.3f of the level: %s\n", Fr, Win ? "boxes" : "whole levels");
+      if (Win)
+        return Hd.F32Transform ? DecodeWindows<float>(DOut, S, In, Pp)
+             : UseDf64()       ? DecodeWindows<df64>(DOut, S, In, Pp)
+                               : DecodeWindows<double>(DOut, S, In, Pp);
+    }
+    return Hd.F32Transform ? DecodeFused<float>(DOut, S, In, Gp)
+         : UseDf64()       ? DecodeFused<df64>(DOut, S, In, Gp)
+                           : DecodeFused<double>(DOut, S, In, Gp);
   }
 };
 
@@ -6678,6 +6873,29 @@ codec::Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S
     return false;
   }
   return C.Decompress7(DComp, Hd, DOut, S);
+}
+
+bool
+codec::DecompressPart(const uint8_t* DComp, size_t Bytes, const idx2v7::part& P, void* DOut, cudaStream_t S,
+                      const stream_header* Header)
+{
+  codec_impl& C = *I;
+  stream_header Hd;
+  if (Header)
+    Hd = *Header;
+  else if (cudaMemcpy(&Hd, DComp, sizeof(Hd), cudaMemcpyDeviceToHost) != cudaSuccess)
+    return false;
+  if (Hd.Magic != stream_header().Magic || Hd.TotalBytes > Bytes)
+  {
+    C.Err = "bad header";
+    return false;
+  }
+  if (Hd.Version != 7 || Hd.Flags != idx2v7::StreamFlags)
+  {
+    C.Err = "unsupported stream (only version 7, flags 7)";
+    return false;
+  }
+  return C.Decompress7(DComp, Hd, DOut, S, &P);
 }
 
 } // namespace idx2gpu

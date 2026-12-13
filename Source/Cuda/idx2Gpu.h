@@ -15,6 +15,7 @@ Decompress the reverse. */
 #include <cuda_runtime.h>
 #include "../Core/idx2Stream.h"
 #include "../Core/idx2Plan.h"
+#include "../Core/idx2V7Codec.h"
 
 namespace idx2gpu
 {
@@ -80,6 +81,10 @@ public:
   /* Decompress a buffer produced by Compress (the header is read from the device unless given) */
   bool Decompress(const uint8_t* DComp, size_t Bytes, void* DOut, cudaStream_t S,
                   const stream_header* Header = nullptr);
+  /* Decompress a part of the volume (idx2V7Codec.h: a region at a resolution) into DOut, its output grid
+  (idx2v7::PartGrid's dims): only the warps holding a brick of the part's windows are decoded */
+  bool DecompressPart(const uint8_t* DComp, size_t Bytes, const idx2v7::part& P, void* DOut, cudaStream_t S,
+                      const stream_header* Header = nullptr);
   const stream_header& Header() const;
   std::string Stats() const;
   std::string Error() const;

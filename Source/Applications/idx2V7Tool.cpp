@@ -3,6 +3,9 @@
       compress (tolerance = rel tol x value range), decompress, print size, PSNR, times (best of reps) as JSON
   idx2V7Tool d <in.bin> <out.raw> [threads]   decompress a stream to a raw file
   idx2V7Tool dr <in.bin> [threads] [reps]   decompress repeatedly (best time)
+  idx2V7Tool p <in.bin> <out.raw|-> fx fy fz lx ly lz dx dy dz [threads] [reps]   decompress a part (the box
+      [f, l], inclusive, sampled every 2^d along each axis; idx2App's --first / --last / --downsampling) repeatedly:
+      its grid and the best time as JSON, the samples to out.raw unless "-"
   idx2V7Tool lift nx ny nz f32|f64 [reps] [threads]   time the v7 lifting kernels (XY planes, Z) on random data */
 
 #include "../Core/idx2V7Codec.h"
@@ -210,6 +213,46 @@ main(int Argc, char** Argv)
     printf("{\"dec_s\":%.6f,\"dec_mbs\":%.1f,\"threads\":%d}\n", Td, double(Out.size()) / 1e6 / Td, NT);
     return 0;
   }
+  if (Argc >= 13 && !strcmp(Argv[1], "p"))
+  {
+    std::vector<uint8_t> S;
+    if (!ReadFile(Argv[2], &S))
+      return 1;
+    int Dims[3];
+    bool F64 = false;
+    if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+      return 1;
+    idx2v7::part P;
+    for (int A = 0; A < 3; ++A)
+    {
+      P.First[A] = atoi(Argv[4 + A]);
+      P.Last[A] = atoi(Argv[7 + A]);
+      P.Down[A] = atoi(Argv[10 + A]);
+    }
+    const int NT = Argc > 13 ? atoi(Argv[13]) : 1, Reps = Argc > 14 ? std::max(1, atoi(Argv[14])) : 1;
+    int From[3], N[3], St[3];
+    std::string Err;
+    if (!idx2v7::PartGrid(S.data(), S.size(), P, From, N, St, &Err))
+    {
+      fprintf(stderr, "%s\n", Err.c_str());
+      return 1;
+    }
+    std::vector<uint8_t> Out(size_t(N[0]) * N[1] * N[2] * (F64 ? 8 : 4));
+    double Td = 1e30;
+    for (int R = 0; R < Reps; ++R)
+    {
+      const double T0 = NowS();
+      if (!idx2v7::DecompressPart(S.data(), S.size(), P, Out.data(), NT, &Err))
+      {
+        fprintf(stderr, "%s\n", Err.c_str());
+        return 1;
+      }
+      Td = std::min(Td, NowS() - T0);
+    }
+    printf("{\"from\":[%d,%d,%d],\"dims\":[%d,%d,%d],\"strd\":[%d,%d,%d],\"dec_s\":%.6f,\"threads\":%d}\n", From[0], From[1],
+           From[2], N[0], N[1], N[2], St[0], St[1], St[2], Td, NT);
+    return strcmp(Argv[3], "-") ? (WriteFile(Argv[3], Out.data(), Out.size()) ? 0 : 1) : 0;
+  }
   if (Argc >= 4 && !strcmp(Argv[1], "d"))
   {
     std::vector<uint8_t> S;
@@ -234,6 +277,7 @@ main(int Argc, char** Argv)
   fprintf(stderr, "usage: idx2V7Tool c <in.raw> nx ny nz f32|f64 <rel tol> [out.bin] [threads] [reps]\n"
                   "       idx2V7Tool d <in.bin> <out.raw> [threads]\n"
                   "       idx2V7Tool dr <in.bin> [threads] [reps]\n"
+                  "       idx2V7Tool p <in.bin> <out.raw|-> fx fy fz lx ly lz dx dy dz [threads] [reps]\n"
                   "       idx2V7Tool lift nx ny nz f32|f64 [reps] [threads]\n");
   return 1;
 }

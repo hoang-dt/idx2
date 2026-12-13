@@ -40,6 +40,23 @@ Stream: header | payload (224) | exponent table | model (directory + model bits)
 Decoder (Decompress7): KTopTableDec + KSegTablesDec7 (+ non-empty flags) -> scan + KNEList7 -> host: directory +
 model codes (fast bit reader) -> K7DTabs (frequencies / cumulative / LUTs) -> KClearLP -> KBfs7 -> KRecon<Real>.
 
+Parts (`codec::DecompressPart`, a region / resolution: skill idx2-v7 "Parts" for the shared PlanPart / PartWarps):
+the host lists the warps to decode (`bfs7_args::WList`, KBfs7 over NWd CUDA warps), KZeroWarps7 empties the units of
+the others (exponent 0: KRecon writes zeros), then by the output level's lifting-box share of its level: < 0.4 ->
+DecodeWindows (per level KRecon over a list of the window's units into the level array, KWinGather into a compact
+box with the coarser box's low pass, the per-axis LiftLevel, SepAll for the separable axes, KSample), else
+DecodeFused with an out_grid (PR #14's path: levels from the output level up lifted whole, sampled). Parts on the
+fused path equal the GPU's whole part's samples bit for bit; the box path rounds differently (per-axis KLift vs fused
+kernels: ~1e-6 of the range; the check compares it with the CPU's part by PSNR >= 110 dB).
+- Box path vs whole levels (RTX 6000 Ada, IDX2GPU_V7WIN-style forced A/B, best of 20): -25..-81% at 0.005-0.1 of the
+  level, -3..-42% at 0.13-0.36, -15..+65% at 0.51-0.53 (the per-axis kernels pass over the box once per axis and
+  pass). SeparableLift (a kernel per pass) on SCALE's boxes cost +8% at 0.27: use SepAll.
+- KBfs7's time is the slowest decoded warp's: a full-resolution region that keeps a long warp saves little there
+  (1e-2 streams have 23-76 warps in all; SCALE 1e-2's eighth is ~5% slower than its whole decoding); the box path
+  removes the whole-volume lifting (Nyx 1e-6 64^3 box 5.6 -> 0.68 ms, SCALE 1e-6 11.0 -> 1.4 ms).
+- To re-tune the 0.4 switch, add a temporary env override of `Win` in Decompress7 in a scratch tree (never commit a
+  behaviour knob) and run forced A/Bs over boxes of 64..256, eighths, halves, with and without downsampling.
+
 ## Pitfalls
 - KBfs7 / KRansEnc7 are latency-bound per warp: balance warps on lane steps, and allow cuts inside bricks (a dense
   coarse brick holds ~1000 steps).

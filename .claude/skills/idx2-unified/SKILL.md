@@ -23,7 +23,8 @@ One format per mode, no variant switches (progress_idx2_cleanup.md, progress_idx
   D/<name>/ (default) or the v7 stream D/<name>/<field>.idx2 (`--progressive 0`); `--gpu` encodes on the GPU.
 - `idx2App --decode D/<name>/<field>.idx2 --out_dir O --out_file f.raw [--gpu] [--threads N]`: a file starting with
   "IDX2" is a stream (v7 checked by idx2v7::Peek: other versions are refused with "not a v7 stream", no crash),
-  anything else v1.2 metadata. Progressive off ignores --tolerance / --first / --last / --downsampling.
+  anything else v1.2 metadata. Progressive off takes --first / --last / --downsampling (a part: the v1.2 decoder's
+  output grid, skill idx2-v7 "Parts"; CPU and --gpu) and ignores --tolerance (no bit planes).
 - Progressive on with `--gpu` takes the CPU decoder's options: --tolerance (cut plane), --downsampling (only the levels
   from `DecodeOutputLevel` (idx2Decode.cpp, shared by Decode and V12DecodeJob) to the coarsest are read and decoded;
   DecodeFused stops there, runs the separable-axis inverse on that level and samples the grid: KSample) and

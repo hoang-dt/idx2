@@ -33,4 +33,24 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
 bool
 Peek(const uint8_t* In, size_t Bytes, int Dims[3], bool* F64Input);
 
+/* A part of the volume to decode (idx2App's --first / --last / --downsampling, as the v1.2 decoder reads them): the
+box [First, Last] (inclusive, full-resolution coordinates, clipped to the volume) sampled every 2^Down[a] samples
+along axis a. The output grid (PartGrid) is the v1.2 decoder's: the box's ends rounded outward to multiples of the
+strides, within the volume. The coarsest resolution the levels give is 2^(levels - 1); stronger downsampling samples
+that level. Only the warps holding a brick of a level's window are decoded (idx2V7Format.h: PlanPart). */
+struct part
+{
+  int First[3] = { 0, 0, 0 };
+  int Last[3] = { 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF };
+  int Down[3] = { 0, 0, 0 };
+};
+
+/* The output grid of a part of a stream's volume: samples From + i * Strd (i < Dims, full-resolution coordinates) */
+bool
+PartGrid(const uint8_t* In, size_t Bytes, const part& P, int From[3], int Dims[3], int Strd[3], std::string* Err);
+
+/* Decompress a part into a host array of the stream's input type holding its output grid (x fastest) */
+bool
+DecompressPart(const uint8_t* In, size_t Bytes, const part& P, void* Out, int NThreads, std::string* Err);
+
 } // namespace idx2v7

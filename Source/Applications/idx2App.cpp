@@ -189,6 +189,25 @@ EncodeGpuV12(idx2_file* Idx2, params P)
 }
 #endif
 
+/* progressive off: the part of the volume --first / --last / --downsampling ask for (the whole volume by default) */
+static idx2v7::part
+PartOfParams(const params& P)
+{
+  idx2v7::part Pt;
+  if (!(Dims(P.DecodeExtent) == v3i(0)))
+  {
+    const v3i F3 = From(P.DecodeExtent), L3 = Last(P.DecodeExtent);
+    for (int A = 0; A < 3; ++A)
+    {
+      Pt.First[A] = F3[A];
+      Pt.Last[A] = L3[A];
+    }
+  }
+  for (int A = 0; A < 3; ++A)
+    Pt.Down[A] = P.DownsamplingFactor3[A];
+  return Pt;
+}
+
 #if IDX2_HAVE_GPU
 /* --gpu --decode: device output -> the file of the CPU decoder (OutFile) */
 static int
@@ -272,7 +291,17 @@ DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
     return 1;
   }
   const dtype DType = F64 ? dtype::float64 : dtype::float32;
-  const size_t Bytes = size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4);
+  if (P.DecodeTolerance > 0)
+    fprintf(stderr, "progressive off (stream v7): --tolerance is ignored\n");
+  const idx2v7::part Pt = PartOfParams(P);
+  int GF[3], GN[3], GS[3];
+  std::string PErr;
+  if (!idx2v7::PartGrid(Sb.data(), Sb.size(), Pt, GF, GN, GS, &PErr))
+  {
+    fprintf(stderr, "GPU decompress: %s\n", PErr.c_str());
+    return 1;
+  }
+  const size_t Bytes = size_t(GN[0]) * GN[1] * GN[2] * (F64 ? 8 : 4);
   uint8_t* DComp = nullptr;
   void* DOut = nullptr;
   if (cudaMalloc(&DComp, Sb.size()) != cudaSuccess || cudaMalloc(&DOut, Bytes) != cudaSuccess ||
@@ -284,7 +313,7 @@ DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
   idx2gpu::codec C;
   cudaStream_t S;
   cudaStreamCreate(&S);
-  const bool Ok = C.Decompress(DComp, Sb.size(), DOut, S);
+  const bool Ok = C.DecompressPart(DComp, Sb.size(), Pt, DOut, S);
   cudaStreamSynchronize(S);
   if (Ok && getenv("IDX2GPU_V7REPS"))
   { // timing (as idx2Bench's gpu7 decode: device stream to device array): decode again, best and median of the reps
@@ -293,7 +322,7 @@ DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
     {
       cudaDeviceSynchronize();
       const auto T0 = std::chrono::steady_clock::now();
-      C.Decompress(DComp, Sb.size(), DOut, S);
+      C.DecompressPart(DComp, Sb.size(), Pt, DOut, S);
       cudaStreamSynchronize(S);
       Ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - T0).count());
     }
@@ -312,9 +341,9 @@ DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
   const size_t Sl = Stem.find_last_of("/\\"), Dt = Stem.rfind('.');
   Stem = Stem.substr(Sl == std::string::npos ? 0 : Sl + 1, Dt == std::string::npos || (Sl != std::string::npos && Dt < Sl) ? std::string::npos : Dt - (Sl == std::string::npos ? 0 : Sl + 1));
   cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
-                           : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), Dims[0], Dims[1], Dims[2],
+                           : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), GN[0], GN[1], GN[2],
                                                F64 ? "Float64" : "Float32");
-  const int Rc = WriteGpuOutput(DOut, v3i(Dims[0], Dims[1], Dims[2]), DType, OutFile);
+  const int Rc = WriteGpuOutput(DOut, v3i(GN[0], GN[1], GN[2]), DType, OutFile);
   cudaFree(DOut);
   return Rc;
 }
@@ -352,26 +381,34 @@ DecodeV7(const params& P, const std::vector<uint8_t>& S)
     fprintf(stderr, "not a v7 stream\n");
     return 1;
   }
-  if (P.DecodeTolerance > 0 || P.DownsamplingFactor3.X || P.DownsamplingFactor3.Y || P.DownsamplingFactor3.Z)
-    fprintf(stderr, "progressive off (stream v7): --tolerance / --first / --last / --downsampling are ignored\n");
+  if (P.DecodeTolerance > 0)
+    fprintf(stderr, "progressive off (stream v7): --tolerance is ignored\n");
   const dtype DType = F64 ? dtype::float64 : dtype::float32;
   std::string Err;
+  const idx2v7::part Pt = PartOfParams(P);
+  int GF[3], GN[3], GS[3];
+  if (!idx2v7::PartGrid(S.data(), S.size(), Pt, GF, GN, GS, &Err))
+  {
+    fprintf(stderr, "decompress: %s\n", Err.c_str());
+    return 1;
+  }
+  const int NT = P.NThreads > 1 ? P.NThreads : 1;
   if (P.OutMode == params::out_mode::RegularGridFile)
   {
     std::string Stem = P.InputFile;
     const size_t Sl = Stem.find_last_of("/\\"), Dt = Stem.rfind('.');
     Stem = Stem.substr(Sl == std::string::npos ? 0 : Sl + 1, Dt == std::string::npos || (Sl != std::string::npos && Dt < Sl) ? std::string::npos : Dt - (Sl == std::string::npos ? 0 : Sl + 1));
     cstr OutFile = P.OutFile ? idx2_PrintScratch("%s/%s", P.OutDir, P.OutFile)
-                             : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), Dims[0], Dims[1], Dims[2],
+                             : idx2_PrintScratch("%s/%s-[%d-%d-%d]-%s.raw", P.OutDir, Stem.c_str(), GN[0], GN[1], GN[2],
                                                  F64 ? "Float64" : "Float32");
     mmap_volume OutVol;
-    if (ErrorExists(MapVolume(OutFile, v3i(Dims[0], Dims[1], Dims[2]), DType, &OutVol, map_mode::Write)))
+    if (ErrorExists(MapVolume(OutFile, v3i(GN[0], GN[1], GN[2]), DType, &OutVol, map_mode::Write)))
     {
       fprintf(stderr, "cannot map %s\n", OutFile);
       return 1;
     }
     printf("writing output volume to %s\n", OutFile);
-    const bool Ok = idx2v7::Decompress(S.data(), S.size(), OutVol.Vol.Buffer.Data, P.NThreads > 1 ? P.NThreads : 1, &Err);
+    const bool Ok = idx2v7::DecompressPart(S.data(), S.size(), Pt, OutVol.Vol.Buffer.Data, NT, &Err);
     Unmap(&OutVol);
     if (!Ok)
     {
@@ -380,8 +417,8 @@ DecodeV7(const params& P, const std::vector<uint8_t>& S)
     }
     return 0;
   }
-  std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
-  if (!idx2v7::Decompress(S.data(), S.size(), Out.data(), P.NThreads > 1 ? P.NThreads : 1, &Err))
+  std::vector<uint8_t> Out(size_t(GN[0]) * GN[1] * GN[2] * (F64 ? 8 : 4));
+  if (!idx2v7::DecompressPart(S.data(), S.size(), Pt, Out.data(), NT, &Err))
   {
     fprintf(stderr, "decompress: %s\n", Err.c_str());
     return 1;
