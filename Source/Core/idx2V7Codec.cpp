@@ -939,6 +939,8 @@ void
 TlReset()
 {
   tl_log& L = TL();
+  if (!L.On) // (diagnostic only: concurrent decodes would race on the shared log)
+    return;
   L.NR = 0;
   L.T0 = CyNow();
   L.C0 = std::chrono::steady_clock::now();
