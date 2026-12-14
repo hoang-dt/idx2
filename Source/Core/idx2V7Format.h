@@ -282,12 +282,21 @@ LevelStarts(const layout& Ly);
 /* The decoding of a part, as the v1.2 decoder's: the finest level decoded Sl (the least downsampling of the axes the
 levels halve, at most the coarsest level), the output grid in level Sl's coordinates (From + i * Strd, i < Dims; the
 full resolution along the axes the levels do not halve), and per level L >= Sl (level coordinates, inclusive):
-- the exact positions Ex: the output's on level Sl (whole along the separable axes), on a coarser level those the
-  finer level's lifting box reads as its low pass;
-- the lifting box B = Ex widened by the inverse 9/7's support (PartMargin; its first position even): lifted with
-  boundary extension at its ends, it is exact on Ex; B / 2 is the coarser level's Ex;
+- the exact positions Ex: the output's on level Sl (whole along the separable axes), on a coarser level the low pass
+  the finer level's lifting box needs exact;
+- the lifting box B = Ex widened by the inverse 9/7's reach (PartMargin; its first position even): lifted with
+  boundary extension at its ends, it is exact on Ex;
 - the window (Lo, Hi) = the bricks meeting B: what the warps decode;
-the coarsest level whole (lifted whole). A warp is decoded when one of its units' bricks meets its level's window. */
+the coarsest level whole (lifted whole). A warp is decoded when one of its units' bricks meets its level's window.
+The reach (idx2V7Lift: the scale, then 4 steps reading the neighbors of the other parity, the ends extended by an
+order-2 extrapolation from the 3 nearest samples of the other parity): a box [b, e] (b even) lifted alone is wrong
+on [b, b + 3] and on (e - 3, e] ((e - 2, e] when e is odd), the error of a step's input reaching one sample further
+per step; so B = [Ex's first even - 4, Ex's last rounded up to even + 3], and the coarser level's Ex is B's even
+positions but its first (that one's error stays in [b, b + 3]), all of them from the volume's first sample. At a face
+the extrapolation reads the samples 1, 3 and 5 away from the face, which must be right then: a box from the low face
+(read before the steps 1 and 3; the input of step 3 wrong on (e - 2, e]) reaches sample 7 at least, a box to the high
+face (LD odd: before the steps 1 and 3; LD even: before 2 and 4, the input of step 4 wrong on [b, b + 2]) starts at
+LD - 9 (LD odd) / LD - 10 (LD even) at most. */
 struct part_plan
 {
   int From[3], Dims[3], Strd[3];   // the output grid, full-resolution coordinates (PartGrid)
@@ -297,7 +306,7 @@ struct part_plan
   int BLo[idx2gpu::MaxLevels][3], BHi[idx2gpu::MaxLevels][3]; // lifting boxes
   bool Whole;                      // the whole volume at full resolution
 };
-constexpr int PartMargin = 12;
+constexpr int PartMargin = 4;
 
 bool
 PlanPart(const idx2gpu::plan_desc& D, const part& P, part_plan* Pp, std::string* Err);
