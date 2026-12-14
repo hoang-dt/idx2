@@ -98,6 +98,7 @@ set(IDX2_CORE_SOURCE_FILES
   String.cpp
   Utilities.cpp
   VarInt.cpp
+  idx2V7LiftSeg.cpp
   Volume.cpp
   nd_volume.cpp
   Wavelet.cpp
@@ -143,10 +144,12 @@ elseif (UNIX)
   target_compile_options(idx2Core PUBLIC -Wno-format-zero-length -mavx2)
   # stream v7 only (not the rest of the library, nor its users such as the GPU library's host code): BMI2 / LZCNT /
   # PREFETCHW; its lifting: FMA available to explicit intrinsics only (no contraction of mul + add: same bits by default),
-  # its functions 64-byte aligned (their hot loops' alignment set by this file alone: a change to the codec before it
-  # in the link moved them and swung whole decodes by +-2-3.5% at 1 thread)
-  set_source_files_properties(idx2V7Codec.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw")
+  # its functions 64-byte aligned (their hot loops' alignment set by each file alone: a change to the codec before the
+  # lifting in the link moved it and swung whole decodes by +-2-3.5% at 1 thread). idx2V7LiftSeg.cpp: the 1-thread
+  # single-sweep lifting in its own translation unit (in idx2V7Lift.cpp it changed gcc's inlining of the other kernels)
+  set_source_files_properties(idx2V7Codec.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw;-falign-functions=64")
   set_source_files_properties(idx2V7Lift.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw;-mfma;-ffp-contract=off;-falign-functions=64")
+  set_source_files_properties(idx2V7LiftSeg.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw;-mfma;-ffp-contract=off;-falign-functions=64")
 endif()
 
 #export(TARGETS faster idx2Core NAMESPACE idx2CoreConfig:: FILE idx2CoreConfig.cmake)

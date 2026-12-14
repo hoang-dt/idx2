@@ -6,8 +6,9 @@ speed.csv: one row per timing run: codec, threads, field, PSNR, bits/value, enco
 Usage: python3 -I export_csv.py <results dir> <out dir> [speed jsonl in the results dir ...]
        (default fig/cpu_mem.jsonl: master's two idx2 modes, the original idx2 and the other codecs timed in memory,
        bench/cbench/speed.sh: library calls only, no file I/O, the same rules for every codec; its 16-thread points,
-       timed in rounds under two OpenMP wait policies, keep the best over the rounds, then each codec its faster
-       policy (speed_policy.json: the policy scores and the spread of the rounds). Earlier whole-command sessions
+       timed in rounds under several OpenMP settings (wait policy, optionally + thread binding: "passive+close"),
+       keep the best over the rounds, then each codec its fastest setting (speed_policy.json: the settings' scores
+       and the spread of the rounds). Earlier whole-command sessions
        (bench/run_speed.sh, incl. I/O and process start): speed_v12.jsonl (idx2 v1.2), speed_final.jsonl (v1.1))
 idx2 is master's: progressive on (format 1.2) and progressive off (stream v7; sessions before it: stream v6, idx2Bench
 mode cpu6), swept with IDX2_BENCH_META=1 (rows with "incl_meta": the bytes already include the .idx2 file).
@@ -150,7 +151,7 @@ def mbs(v, k):
 
 
 def pick_policies(best):
-  """best: {(omp policy, (codec, threads, field, setting)): value}. A codec timed under several OpenMP wait policies
+  """best: {(omp setting, (codec, threads, field, setting)): value}. A codec timed under several OpenMP settings
   (16-thread runs) keeps the points of its faster one: the larger geometric mean of sqrt(encode MB/s x decode MB/s)
   over the points timed under every policy. Returns (rows, {"codec threads": {policy: score, "chosen": policy}})."""
   by = collections.defaultdict(dict)  # (codec, threads) -> policy -> {(field, setting): value}
@@ -204,7 +205,7 @@ with open(os.path.join(OUT, "speed.csv"), "w", newline="") as fo:
     with open(os.path.join(OUT, "speed_policy.json"), "w") as fp:
       json.dump(dict(notes, rounds=spread), fp, indent=1)
     for k, v in notes.items():
-      print("OpenMP wait policy", k, v)
+      print("OpenMP setting", k, v)
     for k, v in spread.items():
       print("rounds", k, v)
   print("speed rows", n)
