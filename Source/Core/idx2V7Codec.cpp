@@ -587,6 +587,64 @@ PlanPart(const plan_desc& D, const part& P, part_plan* Pp, std::string* Err)
         Pp->Hi[L][A] = std::min(LD - 1, (B1 / BD + 1) * BD - 1);
       }
     }
+  /* the coarsest level's passes (a multi-pass level; ELo / EHi: its exact positions): per pass, from the finest, its
+  box as a level's along the axes it lifts (the margin and face rules on its lattice, the next pass's exact positions
+  the box's evens but its first, halved), its exact positions along the others (the next: their evens, halved) */
+  Pp->CPasses = 0;
+  if (D.Levels[Lc].Passes > 1 && D.Levels[Lc].Passes <= part_plan::MaxCPasses)
+  {
+    const int* LDc = D.Levels[Lc].D;
+    const int P = D.Levels[Lc].Passes;
+    Pp->CPasses = P;
+    bool Empty = false;
+    for (int A = 0; A < 3; ++A)
+    {
+      Pp->CULo[A] = LDc[A];
+      Pp->CUHi[A] = -1;
+    }
+    for (int K = 0; K < P; ++K)
+    {
+      for (int A = 0; A < 3; ++A)
+        Empty = Empty || ELo[A] > EHi[A];
+      for (int A = 0; A < 3; ++A)
+      {
+        if (Empty)
+        {
+          Pp->CBLo[K][A] = 0;
+          Pp->CBHi[K][A] = -1;
+          continue;
+        }
+        const int N = (LDc[A] + (1 << K) - 1) >> K, Nn = (LDc[A] + (2 << K) - 1) >> (K + 1);
+        int B0 = ELo[A], B1 = EHi[A];
+        if (((Axes >> A) & 1) && LDc[A] > 1)
+        {
+          B0 = std::max(0, (B0 & ~1) - PartMargin);
+          B1 = std::min(N - 1, ((B1 + 1) & ~1) + PartMargin - 1);
+          if (B0 == 0 && B1 < N - 1)
+            B1 = std::min(N - 1, std::max(B1, 7));
+          if (B1 == N - 1 && B0 > 0)
+            B0 = std::max(0, std::min(B0, (N - 9) & ~1));
+          EHi[A] = std::min(Nn - 1, B1 >> 1);
+          ELo[A] = std::min(EHi[A], B0 == 0 ? 0 : (B0 >> 1) + 1);
+        }
+        else
+        {
+          ELo[A] = (B0 + 1) >> 1;
+          EHi[A] = std::min(Nn - 1, B1 >> 1);
+        }
+        Pp->CBLo[K][A] = B0;
+        Pp->CBHi[K][A] = B1;
+        Pp->CULo[A] = std::min(Pp->CULo[A], B0 << K);
+        Pp->CUHi[A] = std::max(Pp->CUHi[A], B1 << K);
+      }
+    }
+    for (int A = 0; A < 3; ++A)
+    {
+      const int BD = D.BrickD[A];
+      Pp->CWLo[A] = Pp->CULo[A] / BD * BD;
+      Pp->CWHi[A] = std::min(LDc[A] - 1, (Pp->CUHi[A] / BD + 1) * BD - 1);
+    }
+  }
   return true;
 }
 
@@ -2578,40 +2636,45 @@ struct coarse_entry
   std::vector<uint8_t> Key[5];
   int RealBytes = 0;
   size_t ArrBytes = 0;
-  std::unique_ptr<scratch> Arr; // (the part's own array of the level, handed over: no copy)
+  std::unique_ptr<scratch> Arr; // (the part's own array of the level, handed over: no copy; none: a stream seen once,
+                                // whose first part lifted the level by boxes)
 };
 static std::mutex CoarseM;
 static std::vector<std::shared_ptr<const coarse_entry>> CoarseC; // (the most recent last)
 constexpr size_t CoarseMaxBytes = size_t(256) << 20;             // (an entry's key + samples at most)
+
+static bool
+CoarseSame(const coarse_entry& E, const coarse_view& V)
+{
+  bool Same = E.RealBytes == V.RealBytes && E.ArrBytes == V.ArrBytes;
+  for (int K = 0; K < 5 && Same; ++K)
+    Same = E.Key[K].size() == V.N[K] && (V.N[K] == 0 || !memcmp(E.Key[K].data(), V.P[K], V.N[K]));
+  return Same;
+}
 
 static std::shared_ptr<const coarse_entry>
 CoarseFind(const coarse_view& V)
 {
   std::lock_guard<std::mutex> G(CoarseM);
   for (size_t I = 0; I < CoarseC.size(); ++I)
-  {
-    const coarse_entry& E = *CoarseC[I];
-    bool Same = E.RealBytes == V.RealBytes && E.ArrBytes == V.ArrBytes;
-    for (int K = 0; K < 5 && Same; ++K)
-      Same = E.Key[K].size() == V.N[K] && (V.N[K] == 0 || !memcmp(E.Key[K].data(), V.P[K], V.N[K]));
-    if (Same)
+    if (CoarseSame(*CoarseC[I], V))
     {
       std::shared_ptr<const coarse_entry> H = CoarseC[I];
       CoarseC.erase(CoarseC.begin() + std::ptrdiff_t(I));
       CoarseC.push_back(H);
       return H;
     }
-  }
   return nullptr;
 }
 
+/* an entry (Arr: the lifted level; none: the stream marked as seen), in place of one with the same key */
 static void
 CoarseStore(const coarse_view& V, std::unique_ptr<scratch> Arr)
 {
   size_t Tot = V.ArrBytes;
   for (int K = 0; K < 5; ++K)
     Tot += V.N[K];
-  if (Tot > CoarseMaxBytes || !Arr)
+  if (Tot > CoarseMaxBytes)
     return;
   std::shared_ptr<coarse_entry> E = std::make_shared<coarse_entry>();
   for (int K = 0; K < 5; ++K)
@@ -2620,6 +2683,12 @@ CoarseStore(const coarse_view& V, std::unique_ptr<scratch> Arr)
   E->ArrBytes = V.ArrBytes;
   E->Arr = std::move(Arr);
   std::lock_guard<std::mutex> G(CoarseM);
+  for (size_t I = 0; I < CoarseC.size(); ++I)
+    if (CoarseSame(*CoarseC[I], V))
+    {
+      CoarseC.erase(CoarseC.begin() + std::ptrdiff_t(I));
+      break;
+    }
   constexpr size_t MaxEntries = 2;
   if (CoarseC.size() >= MaxEntries)
     CoarseC.erase(CoarseC.begin());
@@ -2629,7 +2698,7 @@ CoarseStore(const coarse_view& V, std::unique_ptr<scratch> Arr)
 template <typename Real> void
 FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, const std::vector<Real*>& LvW,
            const std::vector<std::array<int, 3>>& WinD, const std::vector<std::array<int, 3>>& WinO, void* OutV, int NT,
-           bool CoarseLifted = false)
+           bool CoarseLifted = false, bool CoarseBoxes = false)
 {
   const int NLv = D.NLevels, Sl = Pp.Sl;
   const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
@@ -2699,7 +2768,10 @@ FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, con
     {
       const v3i W3(WD[0], WD[1], WD[2]);
       idx2::volume Vl(idx2::buffer((const idx2::byte*)A, int64_t(WD[0]) * WD[1] * WD[2] * int64_t(sizeof(Real))), W3, Dt);
-      idx2::InverseBrickLift(&Vl, W3, D.Levels[L].Passes, D.Axes);
+      if (L == NLv - 1 && CoarseBoxes) // (the coarsest level's passes by Pp's boxes: Pp.CBLo / CBHi)
+        idx2::InverseBrickLiftBoxes(&Vl, D.Levels[L].Passes, D.Axes, Pp.CBLo, Pp.CBHi);
+      else
+        idx2::InverseBrickLift(&Vl, W3, D.Levels[L].Passes, D.Axes);
     }
   }
   /* the separable axes (whole in the region): Z by rows of the region, the others over the whole window; the last
@@ -3140,11 +3212,35 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     Cv.RealBytes = int(sizeof(Real));
     Cv.ArrBytes = LevelN(Lc) * sizeof(Real);
     CoarseHit = CoarseFind(Cv);
-    if (CoarseHit)
+    if (CoarseHit && CoarseHit->Arr)
     { // (read only: its warps are not decoded, FinishPart neither lifts nor writes it)
       for (int W = W0; W < NW; ++W)
         WNeed[size_t(W)] = 0;
       LvW[size_t(Lc)] = CoarseHit->Arr->As<Real>();
+    }
+  }
+  /* the coarsest level by its passes' boxes (Pp's CBLo / CBHi: a multi-pass level): at the first part of a stream (the
+  cache marks the stream as seen; the next part decodes the level whole and stores it) and when the part's level is
+  the coarsest. Its warps then those of the bricks under the boxes (CWLo..CWHi), its rows inside their span placed */
+  const bool CoarseArr = CoarseHit && CoarseHit->Arr, CoarseSeen = CoarseHit && !CoarseHit->Arr;
+  const bool CoarseBoxes = Pp && Pp->CPasses > 0 && !CoarseArr && !CoarseSeen;
+  if (CoarseBoxes)
+  {
+    const int Lc = NLv - 1;
+    const int* BD = D.BrickD;
+    for (int W = WLo[size_t(Lc)]; W < NW; ++W)
+    {
+      bool Need = false;
+      for (int U = WarpU[size_t(W)]; U < WarpU[size_t(W) + 1] && !Need; ++U)
+      {
+        if (U > WarpU[size_t(W)] && !Ly.BStart[size_t(U)])
+          continue;
+        const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
+        Need = true;
+        for (int A = 0; A < 3; ++A)
+          Need = Need && G.O[A] <= Pp->CWHi[A] && G.O[A] + BD[A] - 1 >= Pp->CWLo[A];
+      }
+      WNeed[size_t(W)] = Need ? 1 : 0;
     }
   }
   /* a part: per level the positions whose values are placed: the lifting box on the levels LiftBox lifts (FinishPart
@@ -3157,6 +3253,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         const bool Box = NewLiftLevel(D, L);
         CLo[L][A] = Box ? Pp->BLo[L][A] : Pp->Lo[L][A];
         CHi[L][A] = Box ? Pp->BHi[L][A] : Pp->Hi[L][A];
+        if (L == NLv - 1 && CoarseBoxes)
+        {
+          CLo[L][A] = Pp->CULo[A];
+          CHi[L][A] = Pp->CUHi[A];
+        }
       }
   if (NT > 1 || Pp)
   {
@@ -4773,11 +4874,18 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       *Err = "v7 stream: corrupt symbols or tails";
       return false;
     }
-    FinishPart<Real>(D, Hd, *Pp, LvW, WinD, WinO, OutV, NT, CoarseHit != nullptr);
-    if (CoarseUse && !CoarseHit) // (the coarsest level, lifted, is only read after its lifting: Sl is finer)
-      CoarseStore(Cv, std::move(LvS[size_t(NLv - 1)]));
+    FinishPart<Real>(D, Hd, *Pp, LvW, WinD, WinO, OutV, NT, CoarseArr, CoarseBoxes);
+    if (CoarseUse && !CoarseArr)
+    { // (the coarsest level, lifted, is only read after its lifting: Sl is finer; by boxes: the stream marked as seen)
+      std::unique_ptr<scratch> Arr;
+      if (!CoarseBoxes)
+        Arr = std::move(LvS[size_t(NLv - 1)]);
+      CoarseStore(Cv, std::move(Arr));
+    }
     if (ProfOn)
-      fprintf(stderr, "v7 dec part coarsest level: %s\n", !CoarseUse ? "not cached (the part's level)" : CoarseHit ? "cached" : "decoded, stored");
+      fprintf(stderr, "v7 dec part coarsest level: %s%s\n",
+              !CoarseUse ? "the part's level" : CoarseArr ? "cached" : CoarseSeen ? "decoded whole, stored" : "first part, marked",
+              CoarseBoxes ? ", lifted by boxes" : "");
     Pf.Mark("lift+out");
     Pf.Print("v7 dec part");
     if (Pf.On)

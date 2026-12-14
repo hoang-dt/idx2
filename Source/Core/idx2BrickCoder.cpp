@@ -566,6 +566,56 @@ InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask)
 }
 
 
+/* (InverseBrickLiftT on boxes: the same order, Z then Y and X plane by plane, and the same line kernels: LiftLines along
+Z in tiles of X, LiftPlaneY, LiftPlaneX, on the box's lines instead of the lattice's) */
+template <typename Real> static void
+InverseBrickLiftBoxesT(volume* Vol, int NPasses, int AxisMask, const int (*Lo)[3], const int (*Hi)[3])
+{
+  const v3i N3 = Dims(*Vol);
+  Real* Base = (Real*)Vol->Buffer.Data;
+  for (int K = NPasses - 1; K >= 0; --K)
+  {
+    const int *L = Lo[K], *H = Hi[K];
+    if (H[0] < L[0] || H[1] < L[1] || H[2] < L[2])
+      continue;
+    const i64 S = i64(1) << K, Sx = S, Sy = i64(N3.X) * S, Sz = i64(N3.X) * N3.Y * S;
+    const v3i n3(H[0] - L[0] + 1, H[1] - L[1] + 1, H[2] - L[2] + 1);
+    Real* B = Base + L[0] * Sx + L[1] * Sy + L[2] * Sz;
+    if (N3.Z > 1 && (AxisMask & 4))
+    {
+      const int Tile = TileYZ_;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Y > 1)
+      for (int Y = 0; Y < n3.Y; ++Y)
+        for (int X0 = 0; X0 < n3.X; X0 += Tile)
+          LiftLines(false, B + Y * Sy + X0 * Sx, n3.Z, Sz, Min(Tile, n3.X - X0), Sx);
+    }
+    const bool DoX = N3.X > 1 && (AxisMask & 1), DoY = N3.Y > 1 && (AxisMask & 2);
+    if (!DoX && !DoY)
+      continue;
+#pragma omp parallel for num_threads(LiftThreads_) schedule(dynamic) if (LiftThreads_ > 1 && n3.Z > 1)
+    for (int Z = 0; Z < n3.Z; ++Z)
+    {
+      Real* Plane = B + Z * Sz;
+      if (DoY)
+        LiftPlaneY(false, Plane, n3, Sx, Sy);
+      if (DoX)
+        LiftPlaneX(false, Plane, n3, Sx, Sy);
+    }
+  }
+}
+
+
+void
+InverseBrickLiftBoxes(volume* Vol, int NPasses, int AxisMask, const int (*Lo)[3], const int (*Hi)[3])
+{
+  idx2_Assert(Vol->Type == dtype::float64 || Vol->Type == dtype::float32);
+  if (Vol->Type == dtype::float32)
+    InverseBrickLiftBoxesT<f32>(Vol, NPasses, AxisMask, Lo, Hi);
+  else
+    InverseBrickLiftBoxesT<f64>(Vol, NPasses, AxisMask, Lo, Hi);
+}
+
+
 /* One lifting pass on the lattice with a stride per axis (Count3 samples per axis), lifting the axes of DoMask:
 forward X and Y (plane by plane), then Z; inverse Z, then Y and X. The same arithmetic as ForwardBrickLift /
 InverseBrickLift, whose passes stride all three axes. */
