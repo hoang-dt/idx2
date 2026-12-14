@@ -9,7 +9,8 @@ Per downsampling "dx_dy_dz" (comma separated), the reference is <ref prefix>-dx_
 idx2V7Tool p at each thread count and compared bit for bit with the reference's samples (--reps r: decoded r times
 in one process, the last decode's samples compared: the decoder's per-process caches hit from the second). With
 --gpu, idx2App
---decode --gpu decodes the same region: compared with the CPU part (max |d| / range) and, with --gpu-ref (another
+--decode --gpu decodes the same region: compared with the CPU part (max |d| / the data's range: the full-resolution
+reference's, as a coarse reference of one sample has none) and, with --gpu-ref (another
 build's idx2App), bit for bit with that build's GPU part. Prints the failures and a count line.
 """
 import json
@@ -84,12 +85,19 @@ def main():
     gpuenv = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=os.environ.get("GPUDEV", "1"))
     ok = bad = gok = gbad = gsame = gdiff = 0
     gmax = 0.0
+    # (the data's range for the relative differences: the full-resolution reference's; a coarse reference may be one
+    # sample, whose range 0 made an absolute difference read as a fraction of the range)
+    r0 = "%s-0_0_0-whole.raw" % refp
+    drng = None
+    if os.path.exists(r0):
+        a0 = np.fromfile(r0, dtype=dt)
+        drng = float(a0.max()) - float(a0.min())
     for ds in dss.split(","):
         rf = "%s-%s-whole.raw" % (refp, ds)
         rg_ = json.loads(open(rf + ".json").read())
         rg = [int(v) for v in rg_["from"]], [int(v) for v in rg_["dims"]], [int(v) for v in rg_["strd"]]
         ref = np.fromfile(rf, dtype=dt).reshape(rg[1][2], rg[1][1], rg[1][0])
-        rngv = float(ref.max()) - float(ref.min())
+        rngv = drng or (float(ref.max()) - float(ref.min())) or float(np.abs(ref).max()) or 1.0
         dsl = ds.split("_")
         for _ in range(int(nreg)):
             lo, hi = region(rng, n)
@@ -115,7 +123,7 @@ def main():
                 else:
                     d = np.abs(sub.astype(np.float64) - part.astype(np.float64))
                     print("DIFF %s %st: max |d| %.3g (%.3g of the range), %d of %d differ" %
-                          (tag, th, d.max(), d.max() / rngv if rngv else 0, int((d > 0).sum()), d.size))
+                          (tag, th, d.max(), d.max() / rngv, int((d > 0).sum()), d.size))
                     bad += 1
             if not opts["--gpu"] or cpu is None:
                 continue
@@ -137,7 +145,7 @@ def main():
                 gbad += 1
                 continue
             d = float(np.max(np.abs(g.astype(np.float64) - part.reshape(-1).astype(np.float64))))
-            rel = d / rngv if rngv else d
+            rel = d / rngv
             gmax = max(gmax, rel)
             if rel > 1e-5:
                 print("GPU DIFF %s: max |d| %.3g of the range vs the CPU part" % (tag, rel))
@@ -150,7 +158,7 @@ def main():
                     gsame += 1
                 else:
                     gdiff += 1
-                    dd = float(np.max(np.abs(g.astype(np.float64) - gr.astype(np.float64)))) / (rngv or 1) \
+                    dd = float(np.max(np.abs(g.astype(np.float64) - gr.astype(np.float64)))) / rngv \
                         if gr is not None and gr.size == g.size else float("nan")
                     print("GPU vs ref build %s: differ (max |d| %.3g of the range)" % (tag, dd))
     print("cpu same %d DIFF %d | gpu ok %d DIFF %d (max |d| %.3g of the range) | gpu = ref build %d, differ %d" %

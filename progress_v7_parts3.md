@@ -78,9 +78,15 @@ of the caches), whole decodes unchanged.
 
 - Final checks (marie): full poisoned stress (12 streams x 6 downsamplings x 150 regions x 1 / 16 threads) at 1 and 3
   decodes per process: 21600 / 21600 same each; CUDA build (sm_89); GPU parts bit for bit equal to the previous GPU
-  build's (480 regions); bench/v7part.sh with gpu: same 996, DIFF 0. Found on the way (pre-existing, master's build
-  too): GPU parts at the coarsest resolution (downsampling 12_12_12) differ from the CPU's by up to 0.4% of the range on
-  Nyx / SCALE 1e-2 (1.15e-5 on a 1e-4 stream), below the streams' tolerances; Miranda's agree to 3e-8.
+  build's (480 regions); bench/v7part.sh with gpu: same 996, DIFF 0.
+- The "GPU / CPU difference at the coarsest resolution" (downsampling 12_12_12 flagged at up to 0.4% of the range,
+  master's build too) was the stress script's metric: a 12_12_12 part is one sample, its reference's range is 0, and
+  the script then divided by nothing (an absolute 0.0039 on a value of 9565 read as 0.39% of the range). Sample by sample
+  (Nyx 1e-2 at 2 / 3 / 4 / 12 per axis): GPU vs CPU <= 4e-7 of the range, a few float ulps, as at every resolution
+  (the GPU's per-axis kernels round differently from InverseBrickLift). bench/v7partstress.py now divides by the data's
+  range (the full-resolution reference's; else the reference's own, its largest magnitude, 1): 8 streams x 0_0_0 /
+  1_1_1 / 2_2_2 / 12_12_12 x 15 regions, GPU vs CPU <= 7.2e-6 of the range, 0 flagged; GPU parts bit for bit equal to
+  master's GPU build's.
 
 ## Summary
 
@@ -95,4 +101,5 @@ Done on `v7-clip`:
   +0.08 ms per part: its large coarsest level decoded whole once, at the second part).
 - idx2V7Tool ps times sequences; bench/v7partstress.py --reps covers every cache path.
 Checks: poisoned stress at 1 / 2 / 3 decodes per process, ASan, GPU parts unchanged, whole decodes -3.5..+2%.
+The stress script's GPU / CPU metric fixed (one-sample references had no range): no GPU / CPU discrepancy remains.
 Left: the symbol decoder itself (a warp decodes whole: its units interleaved by depth over 32 lanes).

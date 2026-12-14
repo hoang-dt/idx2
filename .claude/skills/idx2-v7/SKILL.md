@@ -163,6 +163,9 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - At load 20+ on marie, 16-thread idx2Bench rounds swing +-10% even on byte-identical streams and code paths; decoder
   A/Bs: alternate ref / new many times (splitdab.sh) and read the warp phase ("decode" in "v7 dec ms") too.
 - IDX2V7_WARPSTAT is filled only with IDX2V7_PROF=1 (all zeros otherwise).
+- A difference "of the range" over a coarse reference can be meaningless: at downsampling 12_12_12 a part is one sample
+  and its reference's range is 0 (bench/v7partstress.py divided an absolute 0.004 by nothing and flagged GPU parts at
+  "0.4% of the range"). Normalize by the data's range (the full-resolution reference's), as the script now does.
 - Code placement swings whole decodes by +-2-3.5% at 1 thread (Hurricane / SCALE / Nyx): a change to idx2V7Codec.cpp
   moved the unchanged lifting kernels of idx2V7Lift.cpp (next in the link). Since progress_v7_clip.md idx2V7Lift.cpp
   is built with `-falign-functions=64` (Source/Core/CMakeLists.txt), so its kernels' alignment depends on that file
