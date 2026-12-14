@@ -25,11 +25,16 @@ decode (symbols ~half, value placement ~half), placement clipped to the box esti
 - [x] C. Checks: stress test (CPU parts vs the whole decode) with NaN-poisoned windows (scratch build), whole decode
       unchanged (bit for bit and time)
 - [x] D. Times: v7-margin vs v7-clip, CPU 1 / 16 threads (homer)
-- [ ] E. (later) GPU: KRecon / DecodeWindows placement clipped to the box (GPU parts are mostly fixed cost: check first)
+- [ ] E. (measured, left) GPU: KRecon placement clipped to the box: nsys (marie, RTX 6000 Ada, Nyx 1e-4, margin-4
+      build): KBfs7 (the slowest touched warp) 514 us = 55-69% of a part's kernel time, KRecon 7-13% (y-slice 125 us,
+      64^3 box 55 us per part): clipping it saves at most ~5%
 - [ ] F. Thin boxes (x-slices are lifting-bound: perf Nyx 1e-2 x-slice: LiftRowX + its steps ~30%, Lift97Z 14%, the
       Y pipe ~13%, FinishPart's low-pass loops ~7%)
   - [x] F2. LiftBox's X lifting of boxes < 32 wide with lanes along Y (Lift97XYThin): x-slices -13..-34%
-  - [ ] F1. LiftBox's Z lifting on the box's lanes only (it sweeps the window's full rows: 4x an 8-wide box's lanes)
+  - [ ] F1. (left) LiftBox's Z lifting on the box's lanes only (it sweeps the window's full rows: 4x an 8-wide box's
+        lanes; Lift97Z ~12% of an x-slice after F2). Per-row calls cost as much in Pipe overhead (8-lane rows); the way
+        is window arrays sized to the box (x rounded out to the 16-sample halves; y, z exact), which needs x clipping
+        in the brick-buffer interleave and the generic path: ~-5..-10% on x-slices only
   - [x] F3. FinishPart's low-pass insertion: per row the run inside the coarser box (PutEvenRow), zeros around
   - [x] F4. Lift97XYThin's transposes in 8 x 8 register blocks (AVX2)
 
@@ -82,4 +87,34 @@ decode (symbols ~half, value placement ~half), placement clipped to the box esti
   SCALE 868.5 -> 700.6 (-19%), Nyx 1e-2 z-slice -15%; eighths -4..-18%; y-slices -5..-10%; x-slices -1..-9%; boxes
   0..-7%; 16 threads within noise.
 
+- Final A/B (homer, 1 thread best of 5 / 16 threads best of 7, order alternating per case), v7-margin -> cl7, 1
+  thread: x-slices -17..-35% (Nyx 1e-2 42.2 -> 27.8 ms), y-slices -19..-40%, z-slices -17..-41% (SCALE 1e-2 582 ->
+  377 ms, Hurricane 1e-4 156 -> 129 ms), 64^3 boxes -8..-23%, 32^3 boxes -2..-14%, 16^3 boxes -13..+2% (Nyx 1e-2
+  +6% was noise: re-measured 4.29 -> 4.23 ms), single samples -4..-17%, eighths -15..-30%, parts at 1 1 1 -2..-25%; 16 threads mostly
+  -0..-34% with +-10% noise (re-measured outliers: none slower).
+- Whole decodes of cl7 vs v7-margin read -2..+4% at 1 thread: placement again (cl7 inserted functions into
+  idx2V7Lift.cpp). 4-way (5 rotated rounds): with idx2V7Lift.cpp alone built with -falign-functions=64 on both sides
+  (m4f, cl8f): Hurricane 1e-4 +1.2%, Hurricane 1e-2 -1.1%, Nyx 1e-2 -1.2%, Nyx 1e-4 -2.3%, SCALE -0.3%, Miranda
+  -1.0%; cl8f vs v7-margin as it is: -1.7..+1.8% (cl8 without the flag: -0.8..+3.5%). The flag is kept (the lifting
+  kernels' alignment set by their file alone); bytes same (Nyx, Hurricane, Miranda), quick stress 1440 / 1440.
+- The IDX2V7_INLINE_LAMBDA macro (empty outside GCC / Clang) carries the always_inline attribute.
+
 ## Summary
+
+Goal: decode v7 parts faster on the CPU by writing only the values their lifting reads. Done on branch v7-clip (on
+v7-margin, PR #17):
+- Value placement clipped to each level's lifting box: rows (y, z) outside it skipped in every placement path (pair,
+  brick buffer, generic), the pair path's x halves too; skipped leaves give their tail bits in bulk. The whole
+  decode's loops are kept as they were by instancing each clipped loop twice (std::false_type / std::true_type,
+  always inlined).
+- Thin boxes (< 32 wide: x-slices) lifted along X on the plane transposed (Pipe with a lane per row: LiftRowX's
+  arithmetic bit for bit), its transposes in 8 x 8 register blocks; FinishPart's low-pass insertion by row runs.
+- idx2V7Lift.cpp built with -falign-functions=64: its kernels' alignment no longer follows the codec's size.
+Checks: bench/v7partstress.py with NaN-poisoned window arrays (scratch builds; a box one sample short is caught):
+21600 / 21600 parts bit for bit equal to the whole decode for each of the row, x-half, inline and thin-lifting
+steps, 2880 / 2880 quick runs for every other step; whole decodes byte-identical.
+Times vs v7-margin (homer, 1 thread): slices -17..-41%, 64^3 boxes -8..-23%, eighths -15..-30%, 16-32^3 boxes
+-2..-14%; 16 threads within noise or faster; whole decodes -1.7..+1.8% (code placement, see the log).
+Left: E (GPU KRecon clipping, <= ~5% of a GPU part), F1 (window arrays sized to the box: Z lifting of x-slices,
+~-5..-10% on x-slices only), the per-call setup (BuildLayout, ParseModel, the coarsest level's lifting: 10-20% of a
+small part), the rANS symbols of the touched warps (the largest share of small 1e-4 parts).

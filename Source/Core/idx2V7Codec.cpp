@@ -61,6 +61,11 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#if defined(__GNUC__)
+#define IDX2V7_INLINE_LAMBDA __attribute__((always_inline)) // (after a lambda's parameter list)
+#else
+#define IDX2V7_INLINE_LAMBDA
+#endif
 
 namespace idx2v7
 {
@@ -3832,7 +3837,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   const bool AllRows = Ry0 == 0 && Ry1 == SB1 - 1 && Rz0 == 0 && Rz1 == SB2 - 1;
                   /* (two instances, inlined: without clipping the whole decode's loop as it was, its tests folded away; a
                   lambda left out of line kept the tail position Pr in memory, -2% on Hurricane's whole decode) */
-                  auto PairRows = [&](auto ClipT) __attribute__((always_inline)) {
+                  auto PairRows = [&](auto ClipT) IDX2V7_INLINE_LAMBDA {
                     constexpr bool Clip = decltype(ClipT)::value;
                     const bool H0 = !Clip || XH0, H1 = !Clip || XH1;
                     int64_t Cur = 0;
@@ -3959,7 +3964,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
               int Ry0, Ry1, Rz0, Rz1;
               const bool AllRows = Rows(G, S, Ry0, Ry1, Rz0, Rz1);
               /* (two instances: the whole decode's rows as they were; a part's, the skipped rows' tail bits counted) */
-              auto UnitRows = [&](auto ClipT) __attribute__((always_inline)) {
+              auto UnitRows = [&](auto ClipT) IDX2V7_INLINE_LAMBDA {
                 constexpr bool Clip = decltype(ClipT)::value;
                 const uint8_t* Lu = LeafB.data() + I.LeafOff;
                 int64_t Cur = 0;
@@ -4253,7 +4258,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                            (Sx == 1 || (Sx == 2 && 2 * Nx <= ValidX));
           const int Par = Sx == 2 ? (Px0 - G.O[0]) & 1 : 0;
           /* (two instances: the whole decode's rows as they were; a part's, the skipped rows' tail bits counted) */
-          auto UnitRows = [&](auto ClipT) __attribute__((always_inline)) {
+          auto UnitRows = [&](auto ClipT) IDX2V7_INLINE_LAMBDA {
             constexpr bool Clip = decltype(ClipT)::value;
             const uint8_t* Lu = LeafB.data() + I.LeafOff;
             int64_t Cur = 0; // (a part: the leaves before Cur counted)

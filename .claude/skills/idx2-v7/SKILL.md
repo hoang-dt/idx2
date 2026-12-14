@@ -81,15 +81,29 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   coarse levels and up to 2.5x slower small parts (1 thread). `bench/v7partstress.py` (random regions at faces /
   corners, CPU bit for bit vs the whole decode, GPU vs the CPU and vs another build's GPU) caught margin 3 and every
   face constant minus one: run it after any change to PlanPart, FinishPart, LiftBox or DecodeWindows.
-- Where a small part's time goes now (homer perf, 1 thread): decode 42-55% (symbols ~half, value placement ~half:
-  `IDX2V7_PROF=1` prints "v7 dec part units Mcycles"), per-call setup 25-30% (BuildLayout, ParseModel, the coarsest
-  level's whole multi-pass lifting), box lifting ~15%. At 16 threads / on the GPU, small parts are mostly fixed cost.
+- Where a small part's time goes now (homer perf, 1 thread, after progress_v7_clip.md): the symbols of the touched
+  warps (rANS, the largest share at 1e-4), value placement (only the box's rows now), per-call setup (BuildLayout
+  3-8%, ParseModel 2-7%, the coarsest level's whole multi-pass lifting ~5-8%), FinishPart. An x-slice is lifting-bound
+  (Lift97XYThin + Lift97Z). `IDX2V7_PROF=1` prints "v7 dec part units Mcycles" (symbols vs values) but inflates large
+  parts several-fold: compare its ratios, not its times. At 16 threads / on the GPU small parts are mostly fixed cost
+  (GPU: KBfs7, the slowest touched warp, 55-69% of the kernel time; KRecon 7-13%).
+- Value clipping (progress_v7_clip.md): DecompressT keeps per level CLo / CHi (the lifting box on NewLiftLevel levels,
+  else the window); Values places only the box's rows (y, z) and, in the pair path, the x halves meeting it; the
+  skipped leaves give their tail bits in bulk (LeafBits / LeafTailBits8). Out-of-box window samples stay unwritten:
+  FinishPart, LiftBox and the output must read nothing outside the box (the separable sweeps lift whole lines
+  independently). Each clipped loop is a generic lambda instanced with std::false_type (the whole decode's loop as it
+  was) and std::true_type, `__attribute__((always_inline))`. LiftBox lifts boxes < 32 wide with Lift97XYThin (Y
+  first, then X on the plane transposed: Pipe's short-line path = LiftRowX's arithmetic bit for bit).
+- Poison check for any change to what a part writes or reads: a scratch copy with `std::fill_n(LvW[L], ..., NaN)`
+  after the window allocation in DecompressT (never committed), then `bench/v7partstress.py` (via stcpu.sh-style
+  loops); a box one sample short gives 16-46 DIFF of 72 regions, so a clean run means no unwritten sample is read.
 - CPU (DecompressT with a part_plan): window-sized level arrays; the warps address them through a shifted base
   (`LvA` = window - offset of its first position) and the window's strides (`LvRow`), so the placement paths are
   unchanged; per decoded warp only the runs of in-window units are placed (their first tail bit = the tail bits of
-  the units before, as the value chunks compute them; runs cut at the chunk starts, run as tasks); FinishPart lifts
-  each level's box in place in its window (LiftBox: Lift97XY per plane of the box, Lift97Z over the lanes from the
-  box's first to its last row in 4096-lane chunks: one call per row was +18% on small boxes), the separable Z the same
+  the units before, as the value chunks compute them; runs cut at the chunk starts, run as tasks); FinishPart inserts
+  the coarser box's low pass by row runs (PutEvenRow) and lifts each level's box in place in its window (LiftBox:
+  Lift97XY per plane of the box, Lift97XYThin when it is < 32 wide, Lift97Z over the lanes from the box's first to its
+  last row in 4096-lane chunks: one call per row was +18% on small boxes), the separable Z the same
   way (Lift97ZSep chunks), then samples the grid. Column-order Z (PerLevelZ), the fused center and the empty-brick
   skips are off for parts.
   A full-resolution part equals the whole decoding's samples bit for bit (decodes below 4 threads on separable-Z
@@ -127,6 +141,17 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - At load 20+ on marie, 16-thread idx2Bench rounds swing +-10% even on byte-identical streams and code paths; decoder
   A/Bs: alternate ref / new many times (splitdab.sh) and read the warp phase ("decode" in "v7 dec ms") too.
 - IDX2V7_WARPSTAT is filled only with IDX2V7_PROF=1 (all zeros otherwise).
+- Code placement swings whole decodes by +-2-3.5% at 1 thread (Hurricane / SCALE / Nyx): a change to idx2V7Codec.cpp
+  moved the unchanged lifting kernels of idx2V7Lift.cpp (next in the link). Since progress_v7_clip.md idx2V7Lift.cpp
+  is built with `-falign-functions=64` (Source/Core/CMakeLists.txt), so its kernels' alignment depends on that file
+  only. Before blaming a change for a whole-decode slowdown: perf by symbol (which function took the time), `nm -C
+  <bin> | grep Lift97` (address % 64 on both sides), and both sides rebuilt with `-DCMAKE_CXX_FLAGS=-falign-functions=64`
+  (diagnostic only).
+- A generic lambda over a hot loop that GCC leaves out of line (perf: an `.isra` clone named after the lambda) keeps
+  the captured tail position Pr in memory: +2% on Hurricane's whole decode. Mark such lambdas
+  `__attribute__((always_inline))` (idx2V7Codec.cpp is GCC / Clang only).
+- A wait loop that greps ssh output for a marker file's name matches the "cannot access" error too: test with
+  `test -e <file> && echo PRESENT`.
 - Only 9-12 of 16 passive OpenMP threads take a warp in a ~3 ms warp phase (they wake late on the shared host); the
   active policy is 4-6x slower there: balance work that late threads can pick up (tasks), not per-thread shares.
 - Never add ISA flags to idx2Core's PUBLIC compile options: they reach the GPU library's host code (idx2Gpu links
