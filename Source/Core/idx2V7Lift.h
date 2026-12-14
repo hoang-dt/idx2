@@ -35,6 +35,12 @@ template <typename Real>
 void Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1,
               const void* Src, bool SrcF64, double Center, double AddC, const low_pass<Real>* LL = nullptr);
 
+/* Lift97XY's inverse (no low pass) of planes [Z0, Z1) only NX < 32 wide: per plane the Y lifting, then the X lifting
+with the plane transposed (a lane per row: Pipe instead of a short LiftRowX per row; the same arithmetic, bit for bit),
+then AddC. */
+template <typename Real>
+void Lift97XYThin(Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, double AddC);
+
 /* Z lifting of the lanes [L0, L1) of each of the NZ planes (PlaneStride elements apart), in place, in chunks of
 lanes; AddC (when not 0, inverse) added to the final values. */
 template <typename Real>

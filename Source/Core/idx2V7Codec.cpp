@@ -2371,7 +2371,42 @@ Vals8(const uint8_t* L8, __m256 Wv, uint64_t& Pr, const uint8_t* Tp, __m256 Bias
   return _mm256_castsi256_ps(
     _mm256_and_si256(_mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
 }
+
+/* the tail bits of 8 leaf bytes (as LeafTailBits) */
+inline uint32_t
+LeafTailBits8(const uint8_t* L8)
+{
+  const __m128i B = _mm_loadl_epi64((const __m128i*)L8);
+  const __m128i Jr = _mm_and_si128(_mm_srli_epi16(B, 6), _mm_set1_epi8(1));
+  const __m128i W = _mm_andnot_si128(_mm_cmpeq_epi8(B, _mm_set1_epi8(-1)),
+                                     _mm_add_epi8(_mm_sub_epi8(_mm_and_si128(B, _mm_set1_epi8(31)), Jr), _mm_set1_epi8(1)));
+  return uint32_t(_mm_cvtsi128_si32(_mm_sad_epu8(W, _mm_setzero_si128()))); // (the low 8 bytes' sum)
+}
 #endif
+
+/* the tail bits of the leaf bytes [L, L + N) (a tree's padding leaves are 0xFF: none) */
+inline uint64_t
+LeafBits(const uint8_t* L, int64_t N, const leaf_tab& Lt)
+{
+  uint64_t P = 0;
+  int64_t J = 0;
+#if defined(__AVX2__)
+  J = N & ~int64_t(31);
+  if (J)
+    P += LeafTailBits(L, int(J));
+#endif
+  for (; J < N; ++J)
+    P += Lt.Nb[L[J]];
+  return P;
+}
+
+/* the indices I in [0, N) whose positions O + I * S (S > 0) lie in [Lo, Hi]: [*A, *B] (none: *A > *B) */
+inline void
+InRange(int O, int S, int N, int Lo, int Hi, int* A, int* B)
+{
+  *A = Lo <= O ? 0 : (Lo - O + S - 1) / S;
+  *B = Hi < O ? -1 : std::min(N - 1, (Hi - O) / S);
+}
 
 struct uinfo
 {
@@ -2410,9 +2445,13 @@ template <typename Real> void
 LiftBox(Real* A, const int* N, int64_t RowS, int64_t PlS, int Axes, int NT, double AddC)
 {
   const bool HasZ = (Axes & 4) && N[2] > 1;
+  const bool Thin = N[0] < 32 && N[1] >= 8; // (an x-slice's boxes: their X lifting with lanes along Y)
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
   for (int Z = 0; Z < N[2]; ++Z)
-    Lift97XY<Real>(false, A, N[0], N[1], RowS, PlS, Z, Z + 1, nullptr, false, 0, HasZ ? 0 : AddC, nullptr);
+    if (Thin)
+      Lift97XYThin<Real>(A, N[0], N[1], RowS, PlS, Z, Z + 1, HasZ ? 0 : AddC);
+    else
+      Lift97XY<Real>(false, A, N[0], N[1], RowS, PlS, Z, Z + 1, nullptr, false, 0, HasZ ? 0 : AddC, nullptr);
   if (HasZ)
   {
     const int64_t NL = int64_t(N[1] - 1) * RowS + N[0], Ch = 4096, NCh = (NL + Ch - 1) / Ch;
@@ -2868,6 +2907,17 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
   std::vector<uint8_t> WNeed; // (a part: the warps holding a unit of a window, the others not decoded)
   if (Pp)
     WNeed = PartWarps(Ly, *Pp, WarpU.data(), NW);
+  /* a part: per level the positions whose values are placed: the lifting box on the levels LiftBox lifts (FinishPart
+  reads nothing else of them), the window on the others; the values of a window brick's other rows are skipped */
+  int CLo[idx2gpu::MaxLevels][3] = {}, CHi[idx2gpu::MaxLevels][3] = {};
+  if (Pp)
+    for (int L = Pp->Sl; L < NLv; ++L)
+      for (int A = 0; A < 3; ++A)
+      {
+        const bool Box = NewLiftLevel(D, L);
+        CLo[L][A] = Box ? Pp->BLo[L][A] : Pp->Lo[L][A];
+        CHi[L][A] = Box ? Pp->BHi[L][A] : Pp->Hi[L][A];
+      }
   if (NT > 1 || Pp)
   {
     std::vector<uint64_t> Ce(static_cast<size_t>(NW));
@@ -3583,6 +3633,21 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           Bad = 1;
           return;
         }
+        /* a part: the positions whose values are placed (CLo / CHi); a unit's rows (Y, Z) placed: [Ry0, Ry1] x [Rz0,
+        Rz1], the tail bits of the others skipped (their leaves from the cursor Cur, leaf index); whole: every row */
+        const int* KLo = Pp ? CLo[Lev] : nullptr;
+        const int* KHi = Pp ? CHi[Lev] : nullptr;
+        auto Rows = [&](const unit_geo& G, const subband_desc& S, int& Ry0, int& Ry1, int& Rz0, int& Rz1) -> bool {
+          Ry0 = 0;
+          Ry1 = G.SbV[1] - 1;
+          Rz0 = 0;
+          Rz1 = G.SbV[2] - 1;
+          if (!KLo)
+            return true;
+          InRange(G.O[1] + S.From[1], S.Strd[1], G.SbV[1], KLo[1], KHi[1], &Ry0, &Ry1);
+          InRange(G.O[2] + S.From[2], S.Strd[2], G.SbV[2], KLo[2], KHi[2], &Rz0, &Rz1);
+          return Ry0 == 0 && Ry1 == G.SbV[1] - 1 && Rz0 == 0 && Rz1 == G.SbV[2] - 1;
+        };
 #if defined(__AVX2__)
         if (BrickPath)
         {
@@ -3630,10 +3695,13 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
             const bool Split = SplitOK && V0x == 32 && V0y == 32;
             /* (the brick's rows of the level array prefetched for writing before its values are computed: their reads for
             ownership overlap; from 4 threads: +5% at 16 threads, -2% at 1) */
+            /* (a part: the brick's rows placed, brick coordinates [By0, By1] x [Bz0, Bz1]) */
+            const int By0 = KLo ? std::max(0, KLo[1] - Gb.O[1]) : 0, By1 = KLo ? std::min(V0y - 1, KHi[1] - Gb.O[1]) : V0y - 1;
+            const int Bz0 = KLo ? std::max(0, KLo[2] - Gb.O[2]) : 0, Bz1 = KLo ? std::min(V0z - 1, KHi[2] - Gb.O[2]) : V0z - 1;
             if (NT >= 4 && !Cols)
             { // (the brick's rows of the level array, for writing: their lines arrive while its values are computed)
-              for (int Z = 0; Z < V0z; ++Z)
-                for (int Y = 0; Y < V0y; ++Y)
+              for (int Z = Bz0; Z <= Bz1; ++Z)
+                for (int Y = By0; Y <= By1; ++Y)
                 {
                   const char* Dr = (const char*)((float*)LA + (int64_t(Gb.O[2]) + Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0]);
                   for (int B8 = 0; B8 < V0x * 4; B8 += 64)
@@ -3672,6 +3740,10 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 float* DBaseP = Cols ? CB : (float*)LA + int64_t(Gb.O[1]) * RowY + Gb.O[0];
                 const int64_t PRowY = Cols ? CRow : RowY, PRowZ = Cols ? CPl : RowZ;
                 const __m256 Zv = _mm256_setzero_ps();
+                /* (a part: the row halves placed, x [0, 16) and [16, 32) of the brick; a skipped half's 8 leaves per
+                side give only their tail bits) */
+                const bool XH0 = !KLo || (Gb.O[0] + 15 >= KLo[0] && Gb.O[0] <= KHi[0]);
+                const bool XH1 = !KLo || (Gb.O[0] + 31 >= KLo[0] && Gb.O[0] + 16 <= KHi[0]);
                 for (int Sp = 0; Sp < 8; Sp += 2) // (Sp: the y, z parity bits of the pair, x bit 0)
                 {
                   const int UA = USb[Sp], UB = USb[Sp | 1];
@@ -3712,47 +3784,97 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                   };
                   Init(A, UA, Sp);
                   Init(Bq, UB, Sp | 1);
-                  for (int Zu = 0; Zu < SB2; ++Zu)
+                  /* (a part: the pair's rows placed; the others' tail bits skipped, rows Zu * SB1 + Yu from Cur) */
+                  int Ry0 = 0, Ry1 = SB1 - 1, Rz0 = 0, Rz1 = SB2 - 1;
+                  if (KLo)
                   {
-                    const int Zb = Tz ? 2 * Zu + Sz : Zu;
-                    for (int Yu = 0; Yu < SB1; ++Yu)
-                    {
-                      const int Yb = Ty ? 2 * Yu + Sy : Yu;
-                      __m256 A0 = Zv, A1 = Zv, B0 = Zv, B1 = Zv;
-                      if (A.On)
-                      {
-                        const __m256 Fv = _mm256_set1_ps(float(A.RWy[A.Py0 + Yu * A.Sy] * A.RWz[A.Pz0 + Zu * A.Sz]));
-                        const uint8_t* Lr = A.L + (size_t(Zu) * SB1 + Yu) * 16;
-                        A0 = Vals8(Lr, _mm256_mul_ps(A.W0, Fv), A.Pr, Tp, BiasV);
-                        A1 = Vals8(Lr + 8, _mm256_mul_ps(A.W1, Fv), A.Pr, Tp, BiasV);
-                      }
-                      if (Bq.On)
-                      {
-                        const __m256 Fv = _mm256_set1_ps(float(Bq.RWy[Bq.Py0 + Yu * Bq.Sy] * Bq.RWz[Bq.Pz0 + Zu * Bq.Sz]));
-                        const uint8_t* Lr = Bq.L + (size_t(Zu) * SB1 + Yu) * 16;
-                        B0 = Vals8(Lr, _mm256_mul_ps(Bq.W0, Fv), Bq.Pr, Tp, BiasV);
-                        B1 = Vals8(Lr + 8, _mm256_mul_ps(Bq.W1, Fv), Bq.Pr, Tp, BiasV);
-                      }
-                      if (Split && !Sy)
-                      { // (an even row of a split column: the odd-x values (B), the even-x ones (A) to the LL block)
-                        float* Pl = CB + (int64_t(Gb.O[2]) + Zb) * CPl;
-                        _mm256_storeu_ps(Pl + 48 * (Yb >> 1), B0);
-                        _mm256_storeu_ps(Pl + 48 * (Yb >> 1) + 8, B1);
-                        _mm256_storeu_ps(Pl + 768 + 16 * (Yb >> 1), A0);
-                        _mm256_storeu_ps(Pl + 768 + 16 * (Yb >> 1) + 8, A1);
-                        continue;
-                      }
-                      float* Dst = Split ? CB + (int64_t(Gb.O[2]) + Zb) * CPl + 48 * (Yb >> 1) + 16
-                                         : DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
-                      const __m256 L0 = _mm256_unpacklo_ps(A0, B0), H0 = _mm256_unpackhi_ps(A0, B0);
-                      const __m256 L1 = _mm256_unpacklo_ps(A1, B1), H1 = _mm256_unpackhi_ps(A1, B1);
-                      _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, H0, 0x20));
-                      _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, H0, 0x31));
-                      _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, H1, 0x20));
-                      _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, H1, 0x31));
-                    }
+                    InRange(Gb.O[1] + (Ty ? Sy : 0), Ty ? 2 : 1, SB1, KLo[1], KHi[1], &Ry0, &Ry1);
+                    InRange(Gb.O[2] + (Tz ? Sz : 0), Tz ? 2 : 1, SB2, KLo[2], KHi[2], &Rz0, &Rz1);
                   }
-                  NRowVec += uint64_t(SB1) * SB2 * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
+                  const bool AllRows = Ry0 == 0 && Ry1 == SB1 - 1 && Rz0 == 0 && Rz1 == SB2 - 1;
+                  /* (two instances, inlined: without clipping the whole decode's loop as it was, its tests folded away; a
+                  lambda left out of line kept the tail position Pr in memory, -2% on Hurricane's whole decode) */
+                  auto PairRows = [&](auto ClipT) __attribute__((always_inline)) {
+                    constexpr bool Clip = decltype(ClipT)::value;
+                    const bool H0 = !Clip || XH0, H1 = !Clip || XH1;
+                    int64_t Cur = 0;
+                    for (int Zu = Rz0; Zu <= Rz1; ++Zu)
+                    {
+                      const int Zb = Tz ? 2 * Zu + Sz : Zu;
+                      for (int Yu = Ry0; Yu <= Ry1; ++Yu)
+                      {
+                        const int Yb = Ty ? 2 * Yu + Sy : Yu;
+                        if constexpr (Clip)
+                        {
+                          const int64_t R = int64_t(Zu) * SB1 + Yu;
+                          if (R > Cur)
+                          {
+                            if (A.On)
+                              A.Pr += LeafBits(A.L + Cur * 16, (R - Cur) * 16, Lt);
+                            if (Bq.On)
+                              Bq.Pr += LeafBits(Bq.L + Cur * 16, (R - Cur) * 16, Lt);
+                          }
+                          Cur = R + 1;
+                        }
+                        __m256 A0 = Zv, A1 = Zv, B0 = Zv, B1 = Zv;
+                        if (A.On)
+                        {
+                          const __m256 Fv = _mm256_set1_ps(float(A.RWy[A.Py0 + Yu * A.Sy] * A.RWz[A.Pz0 + Zu * A.Sz]));
+                          const uint8_t* Lr = A.L + (size_t(Zu) * SB1 + Yu) * 16;
+                          if (H0)
+                            A0 = Vals8(Lr, _mm256_mul_ps(A.W0, Fv), A.Pr, Tp, BiasV);
+                          else
+                            A.Pr += LeafTailBits8(Lr);
+                          if (H1)
+                            A1 = Vals8(Lr + 8, _mm256_mul_ps(A.W1, Fv), A.Pr, Tp, BiasV);
+                          else
+                            A.Pr += LeafTailBits8(Lr + 8);
+                        }
+                        if (Bq.On)
+                        {
+                          const __m256 Fv = _mm256_set1_ps(float(Bq.RWy[Bq.Py0 + Yu * Bq.Sy] * Bq.RWz[Bq.Pz0 + Zu * Bq.Sz]));
+                          const uint8_t* Lr = Bq.L + (size_t(Zu) * SB1 + Yu) * 16;
+                          if (H0)
+                            B0 = Vals8(Lr, _mm256_mul_ps(Bq.W0, Fv), Bq.Pr, Tp, BiasV);
+                          else
+                            Bq.Pr += LeafTailBits8(Lr);
+                          if (H1)
+                            B1 = Vals8(Lr + 8, _mm256_mul_ps(Bq.W1, Fv), Bq.Pr, Tp, BiasV);
+                          else
+                            Bq.Pr += LeafTailBits8(Lr + 8);
+                        }
+                        if (!Clip && Split && !Sy)
+                        { // (an even row of a split column: the odd-x values (B), the even-x ones (A) to the LL block)
+                          float* Pl = CB + (int64_t(Gb.O[2]) + Zb) * CPl;
+                          _mm256_storeu_ps(Pl + 48 * (Yb >> 1), B0);
+                          _mm256_storeu_ps(Pl + 48 * (Yb >> 1) + 8, B1);
+                          _mm256_storeu_ps(Pl + 768 + 16 * (Yb >> 1), A0);
+                          _mm256_storeu_ps(Pl + 768 + 16 * (Yb >> 1) + 8, A1);
+                          continue;
+                        }
+                        float* Dst = !Clip && Split ? CB + (int64_t(Gb.O[2]) + Zb) * CPl + 48 * (Yb >> 1) + 16
+                                                    : DBaseP + (int64_t(Gb.O[2]) + Zb) * PRowZ + int64_t(Yb) * PRowY;
+                        if (H0)
+                        {
+                          const __m256 L0 = _mm256_unpacklo_ps(A0, B0), Q0 = _mm256_unpackhi_ps(A0, B0);
+                          _mm256_storeu_ps(Dst, _mm256_permute2f128_ps(L0, Q0, 0x20));
+                          _mm256_storeu_ps(Dst + 8, _mm256_permute2f128_ps(L0, Q0, 0x31));
+                        }
+                        if (H1)
+                        {
+                          const __m256 L1 = _mm256_unpacklo_ps(A1, B1), Q1 = _mm256_unpackhi_ps(A1, B1);
+                          _mm256_storeu_ps(Dst + 16, _mm256_permute2f128_ps(L1, Q1, 0x20));
+                          _mm256_storeu_ps(Dst + 24, _mm256_permute2f128_ps(L1, Q1, 0x31));
+                        }
+                      }
+                    }
+                  };
+                  if (AllRows && XH0 && XH1)
+                    PairRows(std::false_type());
+                  else
+                    PairRows(std::true_type());
+                  if (Ry1 >= Ry0 && Rz1 >= Rz0)
+                    NRowVec += uint64_t(Ry1 - Ry0 + 1) * uint64_t(Rz1 - Rz0 + 1) * ((A.On ? 1 : 0) + (Bq.On ? 1 : 0));
                 }
                 Pr = P;
                 PairDone = true;
@@ -3796,129 +3918,161 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
                 B[0] = (Rr & 1u) ? -Vv : Vv;
                 continue;
               }
-              for (int Xx = 0; Xx < Nx; ++Xx)
-                Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
-              /* (rows of any width in vectors of 8 with a masked partial last vector were 5% slower on Hurricane's 10-wide
-              edge rows than one value at a time) */
-              const bool Vec = (Nx & 7) == 0;
-              if (Nx == 16 && T.D[0] == 16 && E <= 31)
-              { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
-                const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
-                const __m256i K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32), KM1 = _mm256_set1_epi32(-1);
-                auto Vals8 = [&](const uint8_t* L8, __m256 Wv) -> __m256 {
-                  const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
-                  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), KM1);
-                  const __m256i Pl = _mm256_and_si256(Bb, K31);
-                  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-                  const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One); // (set only with Jr)
-                  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
-                  __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
-                  Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
-                  Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
-                  const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
-                  const uint8_t* Wb = Tp + (Pr >> 3);
-                  const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
-                  const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
-                  __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
-                                                _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
-                  Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
-                  Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                  /* the magnitude: (2 + r) << Pl >> 1 (Pl = 0: 1), then the bits below r */
-                  const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
-                                                     _mm256_srli_epi32(Val, 1));
-                  const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
-                  return _mm256_castsi256_ps(_mm256_and_si256(
-                    _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+              int Ry0, Ry1, Rz0, Rz1;
+              const bool AllRows = Rows(G, S, Ry0, Ry1, Rz0, Rz1);
+              /* (two instances: the whole decode's rows as they were; a part's, the skipped rows' tail bits counted) */
+              auto UnitRows = [&](auto ClipT) __attribute__((always_inline)) {
+                constexpr bool Clip = decltype(ClipT)::value;
+                const uint8_t* Lu = LeafB.data() + I.LeafOff;
+                int64_t Cur = 0;
+                auto SkipTo = [&](int64_t Li) { // (a part: the tail bits of the leaves [Cur, Li) skipped)
+                  if (Li > Cur)
+                    Pr += LeafBits(Lu + Cur, Li - Cur, Lt);
                 };
-                const uint8_t* Lb = LeafB.data() + I.LeafOff;
-                for (int Z = 0; Z < G.SbV[2]; ++Z)
-                {
-                  const Real Wz = RWz[G.O[2] + S.From[2] + Z * S.Strd[2]];
-                  const Real* Wyp = RWy + G.O[1] + S.From[1];
-                  float* Row = B + int64_t(Z) * SB1 * SB0;
-                  const uint8_t* Lz = Lb + size_t(Z) * T.D[1] * 16;
-                  for (int Y = 0; Y < G.SbV[1]; ++Y, Row += SB0, Lz += 16)
+                for (int Xx = 0; Xx < Nx; ++Xx)
+                  Wr[Xx] = RWx[Px0 + Xx * S.Strd[0]] * ScaleC;
+                /* (rows of any width in vectors of 8 with a masked partial last vector were 5% slower on Hurricane's 10-wide
+                edge rows than one value at a time) */
+                const bool Vec = (Nx & 7) == 0;
+                if (Nx == 16 && T.D[0] == 16 && E <= 31)
+                { /* rows of 16 leaves, magnitudes below 2^31 (signed conversion): one loop over the unit's rows */
+                  const __m256 Wx0 = _mm256_load_ps((const float*)Wr), Wx1 = _mm256_load_ps((const float*)Wr + 8);
+                  const __m256i K2v = _mm256_set1_epi32(2), K32 = _mm256_set1_epi32(32), KM1 = _mm256_set1_epi32(-1);
+                  auto Vals8 = [&](const uint8_t* L8, __m256 Wv) -> __m256 {
+                    const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)L8));
+                    const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), KM1);
+                    const __m256i Pl = _mm256_and_si256(Bb, K31);
+                    const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
+                    const __m256i Rb = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One); // (set only with Jr)
+                    const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(_mm256_sub_epi32(Pl, Jr), One), Sig);
+                    __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+                    Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+                    Sm = _mm256_add_epi32(Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+                    const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+                    const uint8_t* Wb = Tp + (Pr >> 3);
+                    const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+                    const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+                    __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
+                                                  _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw), _mm256_sub_epi32(K32, Sh)));
+                    Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+                    Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+                    /* the magnitude: (2 + r) << Pl >> 1 (Pl = 0: 1), then the bits below r */
+                    const __m256i Mg = _mm256_or_si256(_mm256_srli_epi32(_mm256_sllv_epi32(_mm256_add_epi32(K2v, Rb), Pl), 1),
+                                                       _mm256_srli_epi32(Val, 1));
+                    const __m256 F = _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(Mg), BiasV), Wv);
+                    return _mm256_castsi256_ps(_mm256_and_si256(
+                      _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+                  };
+                  for (int Z = Rz0; Z <= Rz1; ++Z)
                   {
-                    const __m256 FyzV = _mm256_set1_ps(float(Wyp[Y * S.Strd[1]] * Wz));
-                    const __m256 A0 = Vals8(Lz, _mm256_mul_ps(Wx0, FyzV));
-                    const __m256 A1 = Vals8(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
-                    _mm256_storeu_ps(Row, A0);
-                    _mm256_storeu_ps(Row + 8, A1);
-                  }
-                }
-                NRowVec += uint64_t(G.SbV[1]) * G.SbV[2];
-                continue;
-              }
-              for (int Z = 0; Z < G.SbV[2]; ++Z)
-              {
-                const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
-                for (int Y = 0; Y < G.SbV[1]; ++Y)
-                {
-                  const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
-                  float* Row = B + (int64_t(Z) * SB1 + Y) * SB0;
-                  const float Fyz = float(RWy[Py] * RWz[Pz]);
-                  const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
-                  if (Vec)
-                  {
-                    ++NRowVec;
-                    const __m256 FyzV = _mm256_set1_ps(Fyz);
-                    for (int X0 = 0; X0 < Nx; X0 += 8)
+                    const Real Wz = RWz[G.O[2] + S.From[2] + Z * S.Strd[2]];
+                    const Real* Wyp = RWy + G.O[1] + S.From[1];
+                    float* Row = B + (int64_t(Z) * SB1 + Ry0) * SB0;
+                    const uint8_t* Lz = Lu + (size_t(Z) * T.D[1] + Ry0) * 16;
+                    for (int Y = Ry0; Y <= Ry1; ++Y, Row += SB0, Lz += 16)
                     {
-                      const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
-                      const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
-                      const __m256i Pl = _mm256_and_si256(Bb, K31);
-                      const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
-                      const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
-                      const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
-                      const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
-                      __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
-                      Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
-                      Sm = _mm256_add_epi32(
-                        Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
-                      const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
-                      const uint8_t* Wb = Tp + (Pr >> 3);
-                      const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
-                      const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
-                      __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
-                                                    _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw),
-                                                                      _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
-                      Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
-                      Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                      const __m256i Mg = _mm256_or_si256(
-                        _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
-                        _mm256_srli_epi32(Val, 1));
-                      __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
-                      F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
-                      F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
-                      F = _mm256_castsi256_ps(_mm256_and_si256(
-                        _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
-                      _mm256_storeu_ps(Row + X0, F);
+                      if constexpr (Clip)
+                      {
+                        SkipTo(Lz - Lu);
+                        Cur = (Lz - Lu) + 16;
+                      }
+                      const __m256 FyzV = _mm256_set1_ps(float(Wyp[Y * S.Strd[1]] * Wz));
+                      const __m256 A0 = Vals8(Lz, _mm256_mul_ps(Wx0, FyzV));
+                      const __m256 A1 = Vals8(Lz + 8, _mm256_mul_ps(Wx1, FyzV));
+                      _mm256_storeu_ps(Row, A0);
+                      _mm256_storeu_ps(Row + 8, A1);
                     }
                   }
-                  else
+                  if constexpr (Clip)
+                    SkipTo(T.NLeaves);
+                  if (Ry1 >= Ry0 && Rz1 >= Rz0)
+                    NRowVec += uint64_t(Ry1 - Ry0 + 1) * uint64_t(Rz1 - Rz0 + 1);
+                  return;
+                }
+                for (int Z = Rz0; Z <= Rz1; ++Z)
+                {
+                  const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
+                  for (int Y = Ry0; Y <= Ry1; ++Y)
                   {
-                    ++NRowScal;
-                    for (int Xx = 0; Xx < Nx; ++Xx)
+                    const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
+                    float* Row = B + (int64_t(Z) * SB1 + Y) * SB0;
+                    const float Fyz = float(RWy[Py] * RWz[Pz]);
+                    const int64_t Li = (int64_t(Z) * T.D[1] + Y) * T.D[0];
+                    const uint8_t* Lb = Lu + Li;
+                    if constexpr (Clip)
                     {
-                      const uint32_t Bb = Lb[Xx];
-                      uint64_t Wv;
-                      memcpy(&Wv, Tp + (Pr >> 3), 8);
-                      const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
-                      Pr += Lt.Nb[Bb];
-                      const uint32_t Mg = Lt.Mg[Bb] | ((Rr >> 1) & Lt.Mk[Bb]);
-                      Row[Xx] = SignKeep((float(int64_t(Mg)) + float(Bias)) * (float(Wr[Xx]) * Fyz), Rr, Lt.Sg[Bb]);
+                      SkipTo(Li);
+                      Cur = Li + Nx;
+                    }
+                    if (Vec)
+                    {
+                      ++NRowVec;
+                      const __m256 FyzV = _mm256_set1_ps(Fyz);
+                      for (int X0 = 0; X0 < Nx; X0 += 8)
+                      {
+                        const __m256i Bb = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
+                        const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(Bb, KFF), _mm256_set1_epi32(-1));
+                        const __m256i Pl = _mm256_and_si256(Bb, K31);
+                        const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(Bb, 6), One);
+                        const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(Bb, 5), One);
+                        const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
+                        const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                        __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+                        Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+                        Sm = _mm256_add_epi32(
+                          Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+                        const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+                        const uint8_t* Wb = Tp + (Pr >> 3);
+                        const __m256i W0 = _mm256_loadu_si256((const __m256i*)Wb), W1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+                        const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+                        __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(W0, Dw), Sh),
+                                                      _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(W1, Dw),
+                                                                        _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
+                        Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+                        Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+                        const __m256i Mg = _mm256_or_si256(
+                          _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
+                          _mm256_srli_epi32(Val, 1));
+                        __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
+                        F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
+                        F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
+                        F = _mm256_castsi256_ps(_mm256_and_si256(
+                          _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+                        _mm256_storeu_ps(Row + X0, F);
+                      }
+                    }
+                    else
+                    {
+                      ++NRowScal;
+                      for (int Xx = 0; Xx < Nx; ++Xx)
+                      {
+                        const uint32_t Bb = Lb[Xx];
+                        uint64_t Wv;
+                        memcpy(&Wv, Tp + (Pr >> 3), 8);
+                        const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
+                        Pr += Lt.Nb[Bb];
+                        const uint32_t Mg = Lt.Mg[Bb] | ((Rr >> 1) & Lt.Mk[Bb]);
+                        Row[Xx] = SignKeep((float(int64_t(Mg)) + float(Bias)) * (float(Wr[Xx]) * Fyz), Rr, Lt.Sg[Bb]);
+                      }
                     }
                   }
                 }
-              }
+                if constexpr (Clip)
+                  SkipTo(T.NLeaves);
+              };
+              if (AllRows)
+                UnitRows(std::false_type());
+              else
+                UnitRows(std::true_type());
             }
-            /* the brick, interleaved into the level array (column order: into the column's buffer) */
+            /* the brick, interleaved into the level array (column order: into the column's buffer; a part: its rows
+            placed) */
             float* DBase = Cols ? CB : (float*)LA + int64_t(Gb.O[1]) * RowY + Gb.O[0];
             const int64_t DRowY = Cols ? CRow : RowY, DRowZ = Cols ? CPl : RowZ;
-            for (int Z = 0; Z < V0z; ++Z)
+            for (int Z = Bz0; Z <= Bz1; ++Z)
             {
               const int Zb = Tz ? Z >> 1 : Z, Sz = Tz ? (Z & 1) << 2 : 0;
-              for (int Y = 0; Y < V0y; ++Y)
+              for (int Y = By0; Y <= By1; ++Y)
               {
                 const int Yb = Ty ? Y >> 1 : Y, Sy = Ty ? (Y & 1) << 1 : 0;
                 float* Dst = DBase + (int64_t(Gb.O[2]) + Z) * DRowZ + int64_t(Y) * DRowY;
@@ -4028,10 +4182,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const Real* RWz = RW.data() + Cd.WBase[2];
           const int Sx = S.Strd[0], Nx = G.SbV[0], Px0 = G.O[0] + S.From[0];
           const int64_t RowY = LvRow[size_t(Lev)][0], RowZ = LvRow[size_t(Lev)][1];
+          int Ry0, Ry1, Rz0, Rz1;
+          const bool AllRows = Rows(G, S, Ry0, Ry1, Rz0, Rz1);
           if (!E)
           {
-            for (int Z = 0; Z < G.SbV[2]; ++Z)
-              for (int Y = 0; Y < G.SbV[1]; ++Y)
+            for (int Z = Rz0; Z <= Rz1; ++Z)
+              for (int Y = Ry0; Y <= Ry1; ++Y)
               {
                 Real* Row = LA + int64_t(G.O[2] + S.From[2] + Z * S.Strd[2]) * RowZ +
                             int64_t(G.O[1] + S.From[1] + Y * S.Strd[1]) * RowY + Px0;
@@ -4058,92 +4214,112 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, layout& Ly
           const bool Vec = std::is_same<Real, float>::value && WarpSafe && (Nx & 7) == 0 &&
                            (Sx == 1 || (Sx == 2 && 2 * Nx <= ValidX));
           const int Par = Sx == 2 ? (Px0 - G.O[0]) & 1 : 0;
-          for (int Z = 0; Z < G.SbV[2]; ++Z)
-          {
-            const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
-            for (int Y = 0; Y < G.SbV[1]; ++Y)
+          /* (two instances: the whole decode's rows as they were; a part's, the skipped rows' tail bits counted) */
+          auto UnitRows = [&](auto ClipT) __attribute__((always_inline)) {
+            constexpr bool Clip = decltype(ClipT)::value;
+            const uint8_t* Lu = LeafB.data() + I.LeafOff;
+            int64_t Cur = 0; // (a part: the leaves before Cur counted)
+            for (int Z = Rz0; Z <= Rz1; ++Z)
             {
-              const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
-              Real* Row = LA + int64_t(Pz) * RowZ + int64_t(Py) * RowY + Px0;
-              const Real Fyz = RWy[Py] * RWz[Pz];
-              const uint8_t* Lb = LeafB.data() + I.LeafOff + (size_t(Z) * T.D[1] + Y) * T.D[0];
-#if defined(__AVX2__)
-              /* 8 leaves at a time: widths, their prefix sum, the fields from a 32-byte window of the tails (2
-              permutations + 2 shifts per lane), the values; stride-2 rows: blended into the brick's own span (one
-              thread per brick: the warp starts at a brick) */
-              if (Vec)
+              const int Pz = G.O[2] + S.From[2] + Z * S.Strd[2];
+              for (int Y = Ry0; Y <= Ry1; ++Y)
               {
-                ++NRowVec;
-                const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
-                              KFF = _mm256_set1_epi32(0xFF);
-                const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f),
-                             FyzV = _mm256_set1_ps(float(Fyz));
-                float* Span = (float*)Row - Par;
-                for (int X0 = 0; X0 < Nx; X0 += 8)
+                const int Py = G.O[1] + S.From[1] + Y * S.Strd[1];
+                Real* Row = LA + int64_t(Pz) * RowZ + int64_t(Py) * RowY + Px0;
+                const Real Fyz = RWy[Py] * RWz[Pz];
+                const int64_t Li = (int64_t(Z) * T.D[1] + Y) * T.D[0];
+                const uint8_t* Lb = Lu + Li;
+                if constexpr (Clip)
+                { // (the skipped rows' tail bits)
+                  if (Li > Cur)
+                    Pr += LeafBits(Lu + Cur, Li - Cur, Lt);
+                  Cur = Li + Nx;
+                }
+#if defined(__AVX2__)
+                /* 8 leaves at a time: widths, their prefix sum, the fields from a 32-byte window of the tails (2
+                permutations + 2 shifts per lane), the values; stride-2 rows: blended into the brick's own span (one
+                thread per brick: the warp starts at a brick) */
+                if (Vec)
                 {
-                  const __m256i B = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
-                  const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(B, KFF), _mm256_set1_epi32(-1));
-                  const __m256i Pl = _mm256_and_si256(B, K31);
-                  const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(B, 6), One);
-                  const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(B, 5), One);
-                  const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
-                  const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
-                  __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
-                  Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
-                  Sm = _mm256_add_epi32(
-                    Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
-                  const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
-                  const uint8_t* Wb = Tp + (Pr >> 3);
-                  const __m256i V0 = _mm256_loadu_si256((const __m256i*)Wb), V1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
-                  const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
-                  __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(V0, Dw), Sh),
-                                                _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(V1, Dw),
-                                                                  _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
-                  Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
-                  Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
-                  const __m256i Mg = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
-                    _mm256_srli_epi32(Val, 1));
-                  __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
-                  F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
-                  F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
-                  F = _mm256_castsi256_ps(_mm256_and_si256(
-                    _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
-                  if (Sx == 1)
-                    _mm256_storeu_ps(Span + X0, F);
-                  else
+                  ++NRowVec;
+                  const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
+                                KFF = _mm256_set1_epi32(0xFF);
+                  const __m256 BiasV = _mm256_set1_ps(float(Bias)), Two31 = _mm256_set1_ps(2147483648.0f),
+                               FyzV = _mm256_set1_ps(float(Fyz));
+                  float* Span = (float*)Row - Par;
+                  for (int X0 = 0; X0 < Nx; X0 += 8)
                   {
-                    float* Dp = Span + 2 * X0;
-                    const __m256 P0 = _mm256_permutevar8x32_ps(F, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
-                    const __m256 P1 = _mm256_permutevar8x32_ps(F, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7));
-                    if (Par == 0)
-                    {
-                      _mm256_storeu_ps(Dp, _mm256_blend_ps(_mm256_loadu_ps(Dp), P0, 0x55));
-                      _mm256_storeu_ps(Dp + 8, _mm256_blend_ps(_mm256_loadu_ps(Dp + 8), P1, 0x55));
-                    }
+                    const __m256i B = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(Lb + X0)));
+                    const __m256i Sig = _mm256_xor_si256(_mm256_cmpeq_epi32(B, KFF), _mm256_set1_epi32(-1));
+                    const __m256i Pl = _mm256_and_si256(B, K31);
+                    const __m256i Jr = _mm256_and_si256(_mm256_srli_epi32(B, 6), One);
+                    const __m256i JrB = _mm256_and_si256(_mm256_srli_epi32(B, 5), One);
+                    const __m256i Eb = _mm256_sub_epi32(Pl, Jr);
+                    const __m256i Wd = _mm256_and_si256(_mm256_add_epi32(Eb, One), Sig);
+                    __m256i Sm = _mm256_add_epi32(Wd, _mm256_slli_si256(Wd, 4));
+                    Sm = _mm256_add_epi32(Sm, _mm256_slli_si256(Sm, 8));
+                    Sm = _mm256_add_epi32(
+                      Sm, _mm256_blend_epi32(Zero, _mm256_permutevar8x32_epi32(Sm, _mm256_set1_epi32(3)), 0xF0));
+                    const __m256i Off = _mm256_add_epi32(_mm256_sub_epi32(Sm, Wd), _mm256_set1_epi32(int(Pr & 7)));
+                    const uint8_t* Wb = Tp + (Pr >> 3);
+                    const __m256i V0 = _mm256_loadu_si256((const __m256i*)Wb), V1 = _mm256_loadu_si256((const __m256i*)(Wb + 4));
+                    const __m256i Dw = _mm256_srli_epi32(Off, 5), Sh = _mm256_and_si256(Off, K31);
+                    __m256i Val = _mm256_or_si256(_mm256_srlv_epi32(_mm256_permutevar8x32_epi32(V0, Dw), Sh),
+                                                  _mm256_sllv_epi32(_mm256_permutevar8x32_epi32(V1, Dw),
+                                                                    _mm256_sub_epi32(_mm256_set1_epi32(32), Sh)));
+                    Val = _mm256_and_si256(Val, _mm256_sub_epi32(_mm256_sllv_epi32(One, Wd), One));
+                    Pr += uint32_t(_mm256_extract_epi32(Sm, 7));
+                    const __m256i Mg = _mm256_or_si256(
+                      _mm256_or_si256(_mm256_sllv_epi32(One, Pl), _mm256_sllv_epi32(_mm256_and_si256(Jr, JrB), Eb)),
+                      _mm256_srli_epi32(Val, 1));
+                    __m256 F = _mm256_cvtepi32_ps(_mm256_and_si256(Mg, _mm256_set1_epi32(0x7FFFFFFF)));
+                    F = _mm256_add_ps(F, _mm256_and_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(Zero, Mg)), Two31));
+                    F = _mm256_mul_ps(_mm256_add_ps(F, BiasV), _mm256_mul_ps(_mm256_load_ps((const float*)Wr + X0), FyzV));
+                    F = _mm256_castsi256_ps(_mm256_and_si256(
+                      _mm256_xor_si256(_mm256_castps_si256(F), _mm256_slli_epi32(_mm256_and_si256(Val, One), 31)), Sig));
+                    if (Sx == 1)
+                      _mm256_storeu_ps(Span + X0, F);
                     else
                     {
-                      _mm256_storeu_ps(Dp, _mm256_blend_ps(_mm256_loadu_ps(Dp), P0, 0xAA));
-                      _mm256_storeu_ps(Dp + 8, _mm256_blend_ps(_mm256_loadu_ps(Dp + 8), P1, 0xAA));
+                      float* Dp = Span + 2 * X0;
+                      const __m256 P0 = _mm256_permutevar8x32_ps(F, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+                      const __m256 P1 = _mm256_permutevar8x32_ps(F, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7));
+                      if (Par == 0)
+                      {
+                        _mm256_storeu_ps(Dp, _mm256_blend_ps(_mm256_loadu_ps(Dp), P0, 0x55));
+                        _mm256_storeu_ps(Dp + 8, _mm256_blend_ps(_mm256_loadu_ps(Dp + 8), P1, 0x55));
+                      }
+                      else
+                      {
+                        _mm256_storeu_ps(Dp, _mm256_blend_ps(_mm256_loadu_ps(Dp), P0, 0xAA));
+                        _mm256_storeu_ps(Dp + 8, _mm256_blend_ps(_mm256_loadu_ps(Dp + 8), P1, 0xAA));
+                      }
                     }
                   }
+                  continue;
                 }
-                continue;
-              }
 #endif
-              ++NRowScal;
-              for (int Xx = 0; Xx < Nx; ++Xx)
-              {
-                const uint32_t B = Lb[Xx];
-                uint64_t Wv;
-                memcpy(&Wv, Tp + (Pr >> 3), 8);
-                const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
-                Pr += Lt.Nb[B];
-                const uint32_t Mg = Lt.Mg[B] | ((Rr >> 1) & Lt.Mk[B]);
-                Row[Xx * Sx] = SignKeep((Real(int64_t(Mg)) + Bias) * (Wr[Xx] * Fyz), Rr, Lt.Sg[B]);
+                ++NRowScal;
+                for (int Xx = 0; Xx < Nx; ++Xx)
+                {
+                  const uint32_t B = Lb[Xx];
+                  uint64_t Wv;
+                  memcpy(&Wv, Tp + (Pr >> 3), 8);
+                  const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
+                  Pr += Lt.Nb[B];
+                  const uint32_t Mg = Lt.Mg[B] | ((Rr >> 1) & Lt.Mk[B]);
+                  Row[Xx * Sx] = SignKeep((Real(int64_t(Mg)) + Bias) * (Wr[Xx] * Fyz), Rr, Lt.Sg[B]);
+                }
               }
             }
-          }
+            if constexpr (Clip)
+              if (T.NLeaves > Cur)
+                Pr += LeafBits(Lu + Cur, T.NLeaves - Cur, Lt);
+          };
+          if (AllRows)
+            UnitRows(std::false_type());
+          else
+            UnitRows(std::true_type());
         }
         if (Pr > uint64_t(TB) * 8)
           Bad = 1;

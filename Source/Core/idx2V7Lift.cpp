@@ -608,6 +608,37 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
   }
 }
 
+/* (an x-slice's boxes are 8-12 wide: LiftRowX's per-row cost was ~40% of its lifting; Pipe's short-line path (N < 32)
+applies LiftRowX's scale, steps and extrapolations in the same order) */
+template <typename Real> void
+Lift97XYThin(Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, double AddC)
+{
+  thread_local std::vector<Real> TB;
+  if (TB.size() < size_t(NX) * size_t(NY))
+    TB.resize(size_t(NX) * size_t(NY));
+  Real* T = TB.data(); // (x-major: T[x NY + y])
+  for (int Z = Z0; Z < Z1; ++Z)
+  {
+    Real* P = A + int64_t(Z) * PlaneStride;
+    Pipe(false, P, NY, RowStride, NX, [](int) {}, [](int) {});
+    for (int Y = 0; Y < NY; ++Y)
+    {
+      const Real* Rw = P + int64_t(Y) * RowStride;
+      for (int X = 0; X < NX; ++X)
+        T[size_t(X) * size_t(NY) + size_t(Y)] = Rw[X];
+    }
+    Pipe(false, T, NX, NY, NY, [](int) {}, [](int) {});
+    for (int Y = 0; Y < NY; ++Y)
+    {
+      Real* Rw = P + int64_t(Y) * RowStride;
+      for (int X = 0; X < NX; ++X)
+        Rw[X] = T[size_t(X) * size_t(NY) + size_t(Y)];
+      if (AddC != 0)
+        AddRowD(Rw, NX, AddC);
+    }
+  }
+}
+
 template <typename Real> void
 Lift97Z(bool Forward, Real* A, int NZ, int64_t PlaneStride, int64_t L0, int64_t L1, double AddC)
 {
@@ -762,6 +793,8 @@ template void Lift97XY<float>(bool, float*, int, int, int64_t, int64_t, int, int
                               const low_pass<float>*);
 template void Lift97XY<double>(bool, double*, int, int, int64_t, int64_t, int, int, const void*, bool, double, double,
                                const low_pass<double>*);
+template void Lift97XYThin<float>(float*, int, int, int64_t, int64_t, int, int, double);
+template void Lift97XYThin<double>(double*, int, int, int64_t, int64_t, int, int, double);
 template void Lift97Z<float>(bool, float*, int, int64_t, int64_t, int64_t, double);
 template void Lift97Z<double>(bool, double*, int, int64_t, int64_t, int64_t, double);
 template void Lift97ZSep<float>(bool, float*, int, int64_t, int, int64_t, int64_t, const void*, bool, double, double, int);
