@@ -241,6 +241,8 @@ main(int Argc, char** Argv)
     double Td = 1e30;
     for (int R = 0; R < Reps; ++R)
     {
+      if (R > 0) // (NaN: a later decode, e.g. from the decoder's caches, writes every sample again; not timed)
+        memset(Out.data(), 0xFF, Out.size());
       const double T0 = NowS();
       if (!idx2v7::DecompressPart(S.data(), S.size(), P, Out.data(), NT, &Err))
       {

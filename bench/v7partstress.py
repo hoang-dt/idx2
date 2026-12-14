@@ -1,12 +1,14 @@
 """Random part checks of v7 streams (progressive off), many small regions at the faces and corners.
 
 python3 v7partstress.py <idx2V7Tool> <stream.v7> <nx> <ny> <nz> <f32|f64> <ref prefix> <downsamplings> <n> <seed>
-        [--threads 1,16] [--gpu <idx2App> [--gpu-ref <idx2App>]] [--work <dir>]
+        [--threads 1,16] [--reps 1] [--gpu <idx2App> [--gpu-ref <idx2App>]] [--work <dir>]
 
 Per downsampling "dx_dy_dz" (comma separated), the reference is <ref prefix>-dx_dy_dz-whole.raw with its .json grid
 (bench/v7part.sh's whole parts: at 0_0_0 the whole decode). n regions per downsampling: per axis a size of 1 to 96
 (mostly small) and a place flush with a face, a few samples off a face, or anywhere. Each region is decoded by
-idx2V7Tool p at each thread count and compared bit for bit with the reference's samples. With --gpu, idx2App
+idx2V7Tool p at each thread count and compared bit for bit with the reference's samples (--reps r: decoded r times
+in one process, the last decode's samples compared: the decoder's per-process caches hit from the second). With
+--gpu, idx2App
 --decode --gpu decodes the same region: compared with the CPU part (max |d| / range) and, with --gpu-ref (another
 build's idx2App), bit for bit with that build's GPU part. Prints the failures and a count line.
 """
@@ -63,7 +65,7 @@ def region(rng, n):
 
 def main():
     a = sys.argv[1:]
-    opts = {"--threads": "1", "--gpu": None, "--gpu-ref": None, "--work": "/tmp/idx2bench/v7stress"}
+    opts = {"--threads": "1", "--reps": "1", "--gpu": None, "--gpu-ref": None, "--work": "/tmp/idx2bench/v7stress"}
     pos = []
     i = 0
     while i < len(a):
@@ -95,7 +97,7 @@ def main():
             cpu = None
             for th in opts["--threads"].split(","):
                 out = os.path.join(work, "p.raw")
-                r = subprocess.run([tool, "p", stream, out] + [str(v) for v in lo + hi] + dsl + [th],
+                r = subprocess.run([tool, "p", stream, out] + [str(v) for v in lo + hi] + dsl + [th, opts["--reps"]],
                                    capture_output=True, text=True)
                 if r.returncode:
                     print("FAIL %s %st: %s" % (tag, th, (r.stdout + r.stderr).strip().splitlines()[-1:]))

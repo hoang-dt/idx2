@@ -250,6 +250,7 @@ struct layout
   std::vector<std::vector<uint16_t>> LeafR;   // per tree: leaf -> raster
   int St[idx2gpu::MaxLevels][3];              // per level: the stride of a level coordinate in the full array
   int TotPasses = 0;
+  std::vector<int> ULo;                       // per level (+ the end): its first v7 unit (LevelStarts)
 };
 
 bool

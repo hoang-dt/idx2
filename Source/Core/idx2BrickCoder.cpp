@@ -724,40 +724,58 @@ GetLineNorms(int N, int D)
   {
     Out.resize(N);
     std::vector<f64> X(N);
-    auto Exact = [&](int K) { // the norm of the synthesis of an impulse at K
-      std::fill(X.begin(), X.end(), 0.0);
+    const i64 P = i64(1) << D;
+    /* the norm of the synthesis of an impulse at K. Whole: the line lifted whole; else a window of it around K (its
+    ends at multiples of 2^D, or the line's ends): the synthesis spreads less than 4 2^D (each pass's 4 steps reach one
+    sample of its stride further), so the window's samples past 16 2^D stay 0 and its ends' extension reads zeros, as
+    the whole line's samples there; the zeros add exactly 0 to the sum. The same norm bit for bit, in O(2^D) instead
+    of O(N) (the norms of a v7 stream's levels were ~25-35% of a one-part process) */
+    auto Exact = [&](int K, bool Whole) {
+      const i64 Rch = i64(16) << D;
+      const i64 W0 = Whole || K - Rch <= 0 ? 0 : (K - Rch) / P * P;
+      const i64 W1 = Whole ? i64(N) : std::min<i64>(N, (K + Rch + P) / P * P);
+      std::fill(X.begin() + W0, X.begin() + W1, 0.0);
       X[K] = 1;
       for (int Ps = D - 1; Ps >= 0; --Ps)
       {
         int S = 1 << Ps;
-        LiftLines(false, X.data(), (N + S - 1) / S, S, 1, 1);
+        LiftLines(false, X.data() + W0, int((W1 - W0 + S - 1) / S), S, 1, 1);
       }
       f64 Sum = 0;
-      for (int I = 0; I < N; ++I)
+      for (i64 I = W0; I < W1; ++I)
         Sum += X[I] * X[I];
       return sqrt(Sum);
     };
     /* away from the ends the basis functions are translates of each other (period 2^D): the same operations on
     the same nonzero values (zeros add exactly 0), so the same norms bit for bit. Exact norms within a margin of
-    64 * 2^D (far beyond the filters' reach) of each end and for one period, copies inside; checked against exact
-    norms at a few positions (any difference: all exact). Was O(N^2): ~0.2 s, serial, for N = 3072. */
-    const i64 P = i64(1) << D, Mg = i64(64) << D;
+    64 * 2^D (far beyond the filters' reach) of each end and for one period, copies inside; checked against norms
+    of the whole line lifted at a few positions (any difference: all of them from the whole line). Was O(N^2):
+    ~0.2 s, serial, for N = 3072. */
+    const i64 Mg = i64(64) << D;
     bool Done = false;
     if (N >= 2 * Mg + 4 * P)
     {
       for (i64 K = 0; K < Mg + P; ++K)
-        Out[K] = Exact(int(K));
+        Out[K] = Exact(int(K), false);
       for (i64 K = N - Mg; K < N; ++K)
-        Out[K] = Exact(int(K));
+        Out[K] = Exact(int(K), false);
       for (i64 K = Mg + P; K < N - Mg; ++K)
         Out[K] = Out[K - P];
       Done = true;
       for (i64 K : { i64(N / 2), i64(N / 2 + 1), i64(N - Mg - 1), i64(Mg + P + 1) })
-        Done = Done && Exact(int(K)) == Out[K];
+        Done = Done && Exact(int(K), true) == Out[K];
+    }
+    else
+    {
+      for (int K = 0; K < N; ++K)
+        Out[K] = Exact(K, false);
+      Done = true;
+      for (int K : { 0, N / 2, N - 1 })
+        Done = Done && Exact(K, true) == Out[K];
     }
     if (!Done)
       for (int K = 0; K < N; ++K)
-        Out[K] = Exact(K);
+        Out[K] = Exact(K, true);
   }
   return Out.data();
 }
