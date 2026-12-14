@@ -99,6 +99,10 @@ decode (symbols ~half, value placement ~half), placement clipped to the box esti
   kernels' alignment set by their file alone); bytes same (Nyx, Hurricane, Miranda), quick stress 1440 / 1440.
 - The IDX2V7_INLINE_LAMBDA macro (empty outside GCC / Clang) carries the always_inline attribute.
 
+- Final checks (marie): full poisoned stress of srccl7p (cl7 = the final code but the macro / flag) 21600 / 21600 same;
+  the final tree built with CUDA (sm_89, idx2App + idx2V7Tool: no errors), bench/v7part.sh with gpu on Nyx,
+  Hurricane, SCALE, Miranda x 1e-2 / 1e-4 / 1e-6: same 996, DIFF 0.
+
 ## Summary
 
 Goal: decode v7 parts faster on the CPU by writing only the values their lifting reads. Done on branch v7-clip (on
@@ -111,8 +115,8 @@ v7-margin, PR #17):
   arithmetic bit for bit), its transposes in 8 x 8 register blocks; FinishPart's low-pass insertion by row runs.
 - idx2V7Lift.cpp built with -falign-functions=64: its kernels' alignment no longer follows the codec's size.
 Checks: bench/v7partstress.py with NaN-poisoned window arrays (scratch builds; a box one sample short is caught):
-21600 / 21600 parts bit for bit equal to the whole decode for each of the row, x-half, inline and thin-lifting
-steps, 2880 / 2880 quick runs for every other step; whole decodes byte-identical.
+21600 / 21600 parts bit for bit equal to the whole decode for each of the row, x-half, inline, thin-lifting and
+low-pass / transpose steps; whole decodes byte-identical; bench/v7part.sh with gpu 996 same, 0 DIFF.
 Times vs v7-margin (homer, 1 thread): slices -17..-41%, 64^3 boxes -8..-23%, eighths -15..-30%, 16-32^3 boxes
 -2..-14%; 16 threads within noise or faster; whole decodes -1.7..+1.8% (code placement, see the log).
 Left: E (GPU KRecon clipping, <= ~5% of a GPU part), F1 (window arrays sized to the box: Z lifting of x-slices,
