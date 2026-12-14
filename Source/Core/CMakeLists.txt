@@ -142,9 +142,11 @@ if (MSVC)
 elseif (UNIX)
   target_compile_options(idx2Core PUBLIC -Wno-format-zero-length -mavx2)
   # stream v7 only (not the rest of the library, nor its users such as the GPU library's host code): BMI2 / LZCNT /
-  # PREFETCHW; its lifting: FMA available to explicit intrinsics only (no contraction of mul + add: same bits by default)
+  # PREFETCHW; its lifting: FMA available to explicit intrinsics only (no contraction of mul + add: same bits by default),
+  # its functions 64-byte aligned (their hot loops' alignment set by this file alone: a change to the codec before it
+  # in the link moved them and swung whole decodes by +-2-3.5% at 1 thread)
   set_source_files_properties(idx2V7Codec.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw")
-  set_source_files_properties(idx2V7Lift.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw;-mfma;-ffp-contract=off")
+  set_source_files_properties(idx2V7Lift.cpp PROPERTIES COMPILE_OPTIONS "-mbmi2;-mlzcnt;-mprfchw;-mfma;-ffp-contract=off;-falign-functions=64")
 endif()
 
 #export(TARGETS faster idx2Core NAMESPACE idx2CoreConfig:: FILE idx2CoreConfig.cmake)

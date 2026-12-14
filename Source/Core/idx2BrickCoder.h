@@ -33,6 +33,13 @@ ForwardBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask = 7);
 void
 InverseBrickLift(volume* Vol, const v3i& Valid3, int NPasses, int AxisMask = 7);
 
+/* InverseBrickLift of a whole volume restricted to boxes: pass K lifts only the box Lo[K]..Hi[K] of its lattice
+(stride 2^K along every axis; indices, inclusive; empty along an axis: nothing), its lines cut to the box and lifted as
+whole lines (the ends extended there): the boxes' interiors get InverseBrickLift's samples when each box holds the reach
+of what the finer passes need (idx2v7::PlanPart's coarsest-level boxes) */
+void
+InverseBrickLiftBoxes(volume* Vol, int NPasses, int AxisMask, const int (*Lo)[3], const int (*Hi)[3]);
+
 /* One pass of either on the lattice with a stride per axis (Count3 samples per axis): lifts the axes of DoMask
 (the in-place pyramid of stream v7, whose levels may stride only some axes) */
 void

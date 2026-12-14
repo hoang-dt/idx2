@@ -6,6 +6,8 @@
   idx2V7Tool p <in.bin> <out.raw|-> fx fy fz lx ly lz dx dy dz [threads] [reps]   decompress a part (the box
       [f, l], inclusive, sampled every 2^d along each axis; idx2App's --first / --last / --downsampling) repeatedly:
       its grid and the best time as JSON, the samples to out.raw unless "-"
+  idx2V7Tool ps <in.bin> fx fy fz lx ly lz dx dy dz n sx sy sz [threads]   a sequence of n parts in one process, part k
+      the box shifted by k (sx, sy, sz) (a viewer's moves): the first part's time, the others' mean and the last's
   idx2V7Tool lift nx ny nz f32|f64 [reps] [threads]   time the v7 lifting kernels (XY planes, Z) on random data */
 
 #include "../Core/idx2V7Codec.h"
@@ -241,6 +243,8 @@ main(int Argc, char** Argv)
     double Td = 1e30;
     for (int R = 0; R < Reps; ++R)
     {
+      if (R > 0) // (NaN: a later decode, e.g. from the decoder's caches, writes every sample again; not timed)
+        memset(Out.data(), 0xFF, Out.size());
       const double T0 = NowS();
       if (!idx2v7::DecompressPart(S.data(), S.size(), P, Out.data(), NT, &Err))
       {
@@ -252,6 +256,59 @@ main(int Argc, char** Argv)
     printf("{\"from\":[%d,%d,%d],\"dims\":[%d,%d,%d],\"strd\":[%d,%d,%d],\"dec_s\":%.6f,\"threads\":%d}\n", From[0], From[1],
            From[2], N[0], N[1], N[2], St[0], St[1], St[2], Td, NT);
     return strcmp(Argv[3], "-") ? (WriteFile(Argv[3], Out.data(), Out.size()) ? 0 : 1) : 0;
+  }
+  if (Argc >= 16 && !strcmp(Argv[1], "ps"))
+  { // ps <in.bin> fx fy fz lx ly lz dx dy dz n sx sy sz [threads]
+    std::vector<uint8_t> S;
+    if (!ReadFile(Argv[2], &S))
+      return 1;
+    int Dims[3];
+    bool F64 = false;
+    if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+      return 1;
+    const int N = std::max(1, atoi(Argv[12])), NT = Argc > 16 ? atoi(Argv[16]) : 1;
+    double T0s = 0, Sum = 0, Last = 0;
+    int Done = 0;
+    std::vector<uint8_t> Out;
+    for (int K = 0; K < N; ++K)
+    {
+      idx2v7::part P;
+      bool In = true;
+      for (int A = 0; A < 3; ++A)
+      {
+        const int Sh = K * atoi(Argv[13 + A]);
+        P.First[A] = atoi(Argv[3 + A]) + Sh;
+        P.Last[A] = atoi(Argv[6 + A]) + Sh;
+        P.Down[A] = atoi(Argv[9 + A]);
+        In = In && P.Last[A] < Dims[A];
+      }
+      if (!In)
+        break;
+      int From[3], Nd[3], St[3];
+      std::string Err;
+      if (!idx2v7::PartGrid(S.data(), S.size(), P, From, Nd, St, &Err))
+      {
+        fprintf(stderr, "%s\n", Err.c_str());
+        return 1;
+      }
+      Out.resize(size_t(Nd[0]) * Nd[1] * Nd[2] * (F64 ? 8 : 4));
+      const double T0 = NowS();
+      if (!idx2v7::DecompressPart(S.data(), S.size(), P, Out.data(), NT, &Err))
+      {
+        fprintf(stderr, "%s\n", Err.c_str());
+        return 1;
+      }
+      const double T = NowS() - T0;
+      if (K == 0)
+        T0s = T;
+      else
+        Sum += T;
+      Last = T;
+      ++Done;
+    }
+    printf("{\"parts\":%d,\"first_s\":%.6f,\"mean_s\":%.6f,\"last_s\":%.6f,\"threads\":%d}\n", Done, T0s,
+           Done > 1 ? Sum / (Done - 1) : 0.0, Last, NT);
+    return 0;
   }
   if (Argc >= 4 && !strcmp(Argv[1], "d"))
   {
@@ -278,6 +335,7 @@ main(int Argc, char** Argv)
                   "       idx2V7Tool d <in.bin> <out.raw> [threads]\n"
                   "       idx2V7Tool dr <in.bin> [threads] [reps]\n"
                   "       idx2V7Tool p <in.bin> <out.raw|-> fx fy fz lx ly lz dx dy dz [threads] [reps]\n"
+                  "       idx2V7Tool ps <in.bin> fx fy fz lx ly lz dx dy dz n sx sy sz [threads]\n"
                   "       idx2V7Tool lift nx ny nz f32|f64 [reps] [threads]\n");
   return 1;
 }

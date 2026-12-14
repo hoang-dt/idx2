@@ -250,6 +250,9 @@ struct layout
   std::vector<std::vector<uint16_t>> LeafR;   // per tree: leaf -> raster
   int St[idx2gpu::MaxLevels][3];              // per level: the stride of a level coordinate in the full array
   int TotPasses = 0;
+  std::vector<int> ULo;                       // per level (+ the end): its first v7 unit (LevelStarts)
+  std::vector<float> RWf;                     // the decoder's reciprocal weights 1 / Plan.Weights, float / double
+  std::vector<double> RWd;
 };
 
 bool
@@ -305,6 +308,13 @@ struct part_plan
   int Lo[idx2gpu::MaxLevels][3], Hi[idx2gpu::MaxLevels][3];   // windows (whole bricks)
   int BLo[idx2gpu::MaxLevels][3], BHi[idx2gpu::MaxLevels][3]; // lifting boxes
   bool Whole;                      // the whole volume at full resolution
+  /* (CPU) the coarsest level's multi-pass lifting by boxes (InverseBrickLift: pass K on the lattice of stride 2^K
+  along every axis): per pass the box of its lattice it lifts (indices, inclusive; CBHi < CBLo along an axis: nothing
+  from that pass on), the level positions they span (CULo..CUHi) and their bricks (CWLo..CWHi). CPasses 0: none. */
+  static constexpr int MaxCPasses = 32;
+  int CPasses = 0;
+  int CBLo[MaxCPasses][3], CBHi[MaxCPasses][3];
+  int CULo[3], CUHi[3], CWLo[3], CWHi[3];
 };
 constexpr int PartMargin = 4;
 

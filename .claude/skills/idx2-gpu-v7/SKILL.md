@@ -48,6 +48,10 @@ box with the coarser box's low pass, the per-axis LiftLevel, SepAll for the sepa
 DecodeFused with an out_grid (PR #14's path: levels from the output level up lifted whole, sampled). Parts on the
 fused path equal the GPU's whole part's samples bit for bit; the box path rounds differently (per-axis KLift vs fused
 kernels: ~1e-6 of the range; the check compares it with the CPU's part by PSNR >= 110 dB).
+- DecodeWindows' KRecon gets each level's lifting box (KRecon / ReconUnit BLo..BHi; BHi.x < 0 = every value, what the
+  whole decode passes): the write-out skips the values outside it (KWinGather reads only the box). Parts -0.1..-9%,
+  whole decodes unchanged. A GPU part's kernel time is mostly KBfs7 (the slowest touched warp, 55-69%) and the table
+  decodes (KTopTableDec ~55 us, KSegTablesDec7 ~25 us); KRecon was 7-13% (progress_v7_parts2.md).
 - Box path vs whole levels (RTX 6000 Ada, IDX2GPU_V7WIN-style forced A/B, best of 20): -25..-81% at 0.005-0.1 of the
   level, -3..-42% at 0.13-0.36, -15..+65% at 0.51-0.53 (the per-axis kernels pass over the box once per axis and
   pass). SeparableLift (a kernel per pass) on SCALE's boxes cost +8% at 0.27: use SepAll.
