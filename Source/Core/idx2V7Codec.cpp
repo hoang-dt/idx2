@@ -51,6 +51,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -490,6 +491,13 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
     }
   }
   Ly->ULo = LevelStarts(*Ly);
+  Ly->RWf.resize(Ly->Plan.Weights.size());
+  Ly->RWd.resize(Ly->Plan.Weights.size());
+  for (size_t K = 0; K < Ly->Plan.Weights.size(); ++K)
+  {
+    Ly->RWf[K] = float(1.0 / Ly->Plan.Weights[K]);
+    Ly->RWd[K] = double(1.0 / Ly->Plan.Weights[K]);
+  }
   return true;
 }
 
@@ -2695,6 +2703,165 @@ CoarseStore(const coarse_view& V, std::unique_ptr<scratch> Arr)
   CoarseC.push_back(E);
 }
 
+/* decoded warps for the next parts of a stream (a repeated small part is mostly its warps' symbols): per stream (its
+header and model region, compared exactly) the warps its parts decoded, each with its units' exponents and its symbol
+segment (compared exactly at a lookup), its leaf bytes and its lanes' final states. A stream's first part only marks it
+(a one-off part copies nothing); 256 MB at most (the least recently used warps dropped), the 2 most recent streams. */
+struct warp_entry
+{
+  std::vector<uint8_t> Exps, Seg, Leaf;
+  uint32_t X[NLanes];
+  uint64_t Tick = 0;
+};
+/* a stream's session, from its second part on (filled once, then read only): its warp directory (and where the model
+codes start), every unit's exponent, the warps' segment / payload offsets and state lengths, per warp its level and
+its bricks' bounding box (origins: the parts' quick test of a warp) */
+struct warp_session
+{
+  int NW = 0;
+  size_t ModelPos = 0;
+  std::vector<int> WarpU;
+  std::vector<uint32_t> NWords, TailB, SWords, StateBits;
+  std::vector<uint8_t> Exps;
+  std::vector<uint64_t> SegOff, PayOff;
+  std::vector<std::array<int, 7>> Box; // (level, origin lo x y z, origin hi x y z)
+};
+struct warp_stream
+{
+  std::vector<uint8_t> Hd, Model, Table; // (the key: the header, the model region, the exponent table)
+  std::unordered_map<int, std::shared_ptr<warp_entry>> W;
+  std::shared_ptr<const warp_session> Ses;
+};
+static std::mutex WarpM;
+static std::vector<std::shared_ptr<warp_stream>> WarpS; // (the most recent last)
+static size_t WarpBytes = 0;
+static uint64_t WarpTick = 0;
+constexpr size_t WarpMaxBytes = size_t(256) << 20;
+
+static size_t
+WarpSize(const warp_entry& E)
+{
+  return E.Exps.size() + E.Seg.size() + E.Leaf.size() + sizeof(warp_entry) + 64;
+}
+
+/* the stream's entry (*Seen: a part of it was decoded before; else the stream is marked now) */
+static std::shared_ptr<warp_stream>
+WarpStreamOf(const uint8_t* In, size_t Bytes, const stream_header& Hd, bool* Seen)
+{
+  const uint8_t* M = In + Hd.ModelOffset;
+  const size_t Mn = size_t(Hd.ModelBytes);
+  const uint8_t* Tb = In + Hd.TableOffset;
+  const size_t Tn = std::min<size_t>(size_t((Hd.TableBits + 7) / 8), Bytes - size_t(Hd.TableOffset));
+  std::lock_guard<std::mutex> G(WarpM);
+  for (size_t I = 0; I < WarpS.size(); ++I)
+  {
+    const warp_stream& S = *WarpS[I];
+    if (S.Hd.size() == sizeof(stream_header) && !memcmp(S.Hd.data(), In, sizeof(stream_header)) && S.Model.size() == Mn &&
+        !memcmp(S.Model.data(), M, Mn) && S.Table.size() == Tn && !memcmp(S.Table.data(), Tb, Tn))
+    {
+      std::shared_ptr<warp_stream> H = WarpS[I];
+      WarpS.erase(WarpS.begin() + std::ptrdiff_t(I));
+      WarpS.push_back(H);
+      *Seen = true;
+      return H;
+    }
+  }
+  *Seen = false;
+  std::shared_ptr<warp_stream> S = std::make_shared<warp_stream>();
+  S->Hd.assign(In, In + sizeof(stream_header));
+  S->Model.assign(M, M + Mn);
+  S->Table.assign(Tb, Tb + Tn);
+  if (WarpS.size() >= 2)
+  {
+    for (const auto& KV : WarpS.front()->W)
+      WarpBytes -= WarpSize(*KV.second);
+    WarpS.erase(WarpS.begin());
+  }
+  WarpS.push_back(S);
+  return S;
+}
+
+static std::shared_ptr<const warp_session>
+WarpSessionOf(warp_stream& S)
+{
+  std::lock_guard<std::mutex> G(WarpM);
+  return S.Ses;
+}
+
+static void
+WarpSessionSet(warp_stream& S, std::shared_ptr<const warp_session> Ses)
+{
+  std::lock_guard<std::mutex> G(WarpM);
+  if (!S.Ses)
+    S.Ses = std::move(Ses);
+}
+
+static std::shared_ptr<const warp_entry>
+WarpGet(warp_stream& S, int W, const uint8_t* Exps, int NWu, const uint8_t* Seg, size_t SegN, uint32_t LeafN)
+{
+  std::shared_ptr<warp_entry> E;
+  {
+    std::lock_guard<std::mutex> G(WarpM);
+    auto It = S.W.find(W);
+    if (It == S.W.end())
+      return nullptr;
+    E = It->second;
+    E->Tick = ++WarpTick;
+  }
+  if (E->Exps.size() != size_t(NWu) || memcmp(E->Exps.data(), Exps, size_t(NWu)) || E->Seg.size() != SegN ||
+      memcmp(E->Seg.data(), Seg, SegN) || E->Leaf.size() != LeafN)
+    return nullptr; // (entries are read only once stored, but their Tick)
+  return E;
+}
+
+static void
+WarpPut(warp_stream& S, int W, const uint8_t* Exps, int NWu, const uint8_t* Seg, size_t SegN, const uint8_t* Leaf,
+        uint32_t LeafN, const uint32_t* X)
+{
+  std::shared_ptr<warp_entry> E = std::make_shared<warp_entry>();
+  E->Exps.assign(Exps, Exps + NWu);
+  E->Seg.assign(Seg, Seg + SegN);
+  E->Leaf.assign(Leaf, Leaf + LeafN);
+  memcpy(E->X, X, sizeof(E->X));
+  const size_t Sz = WarpSize(*E);
+  if (Sz > WarpMaxBytes / 8)
+    return;
+  std::lock_guard<std::mutex> G(WarpM);
+  bool Live = false;
+  for (const auto& P : WarpS)
+    Live = Live || P.get() == &S;
+  if (!Live) // (the stream was dropped meanwhile)
+    return;
+  auto It = S.W.find(W);
+  if (It != S.W.end())
+  {
+    WarpBytes -= WarpSize(*It->second);
+    S.W.erase(It);
+  }
+  E->Tick = ++WarpTick;
+  S.W[W] = E;
+  WarpBytes += Sz;
+  while (WarpBytes > WarpMaxBytes)
+  { // (the least recently used warp of any stream)
+    warp_stream* Ms = nullptr;
+    int Mw = -1;
+    uint64_t Mt = ~uint64_t(0);
+    for (const auto& P : WarpS)
+      for (const auto& KV : P->W)
+        if (KV.second->Tick < Mt)
+        {
+          Mt = KV.second->Tick;
+          Ms = P.get();
+          Mw = KV.first;
+        }
+    if (!Ms)
+      break;
+    auto Jt = Ms->W.find(Mw);
+    WarpBytes -= WarpSize(*Jt->second);
+    Ms->W.erase(Jt);
+  }
+}
+
 template <typename Real> void
 FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, const std::vector<Real*>& LvW,
            const std::vector<std::array<int, 3>>& WinD, const std::vector<std::array<int, 3>>& WinO, void* OutV, int NT,
@@ -2835,23 +3002,43 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   const int64_t NV = int64_t(Hd.Dims[0]) * Hd.Dims[1] * Hd.Dims[2];
   const int N3[3] = { Hd.Dims[0], Hd.Dims[1], Hd.Dims[2] };
   prof Pf;
+  /* a part: the stream's entry in the warp cache (its warps' symbols, and from its second part on its session: the
+  directory, the exponents, the warps' offsets and boxes); the part that finds no session fills it */
+  bool WSeen = false;
+  const std::shared_ptr<warp_stream> WStream = Pp ? WarpStreamOf(In, Bytes, Hd, &WSeen) : nullptr;
+  const std::shared_ptr<const warp_session> Ses = WSeen ? WarpSessionOf(*WStream) : nullptr;
+  const bool SesMake = WSeen && !Ses;
   /* the directory, the model */
   const uint8_t* Mr = In + Hd.ModelOffset;
-  size_t Pos = 0;
-  const int NW = int(GetVar(Mr, Hd.ModelBytes, Pos));
+  size_t Pos = Ses ? Ses->ModelPos : 0;
+  const int NW = Ses ? Ses->NW : int(GetVar(Mr, Hd.ModelBytes, Pos));
   if (NW < 1 || NW > NU)
   {
     *Err = "v7 stream: bad warp count";
     return false;
   }
-  std::vector<int> WarpU(size_t(NW) + 1, 0);
-  std::vector<uint32_t> NWords(static_cast<size_t>(NW)), TailB(static_cast<size_t>(NW)), SWords(static_cast<size_t>(NW), 0);
-  for (int W = 0; W < NW; ++W)
+  std::vector<int> WarpU;
+  std::vector<uint32_t> NWords, TailB, SWords;
+  if (Ses)
   {
-    WarpU[size_t(W) + 1] = WarpU[size_t(W)] + int(GetVar(Mr, Hd.ModelBytes, Pos));
-    NWords[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
-    TailB[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
-    SWords[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
+    WarpU = Ses->WarpU;
+    NWords = Ses->NWords;
+    TailB = Ses->TailB;
+    SWords = Ses->SWords;
+  }
+  else
+  {
+    WarpU.assign(size_t(NW) + 1, 0);
+    NWords.assign(size_t(NW), 0);
+    TailB.assign(size_t(NW), 0);
+    SWords.assign(size_t(NW), 0);
+    for (int W = 0; W < NW; ++W)
+    {
+      WarpU[size_t(W) + 1] = WarpU[size_t(W)] + int(GetVar(Mr, Hd.ModelBytes, Pos));
+      NWords[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
+      TailB[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
+      SWords[size_t(W)] = uint32_t(GetVar(Mr, Hd.ModelBytes, Pos));
+    }
   }
   if (WarpU[size_t(NW)] != NU)
   {
@@ -2859,16 +3046,39 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     return false;
   }
   Pf.Mark("dir");
-  /* a part: the warps holding a unit of a window (the others not decoded); the coarsest level cached (CoarseFind)
-  when the part is finer */
+  /* a part: the warps holding a unit of a window (the others not decoded; with a session, a warp whose bricks' box
+  misses its level's window is not looked at); the coarsest level cached (CoarseFind) when the part is finer */
   std::vector<uint8_t> WNeed;
-  if (Pp)
+  if (Ses)
+  {
+    WNeed.assign(size_t(NW), 0);
+    for (int W = 0; W < NW; ++W)
+    {
+      const std::array<int, 7>& B = Ses->Box[size_t(W)];
+      const int L = B[0];
+      if (L < Pp->Sl || B[1] > Pp->Hi[L][0] || B[4] + D.BrickD[0] - 1 < Pp->Lo[L][0] || B[2] > Pp->Hi[L][1] ||
+          B[5] + D.BrickD[1] - 1 < Pp->Lo[L][1] || B[3] > Pp->Hi[L][2] || B[6] + D.BrickD[2] - 1 < Pp->Lo[L][2])
+        continue;
+      for (int U = WarpU[size_t(W)]; U < WarpU[size_t(W) + 1] && !WNeed[size_t(W)]; ++U)
+      {
+        if (U > WarpU[size_t(W)] && !Ly.BStart[size_t(U)])
+          continue;
+        const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
+        WNeed[size_t(W)] = PartNeeds(*Pp, D.BrickD, G.Level, G.O) ? 1 : 0;
+      }
+    }
+  }
+  else if (Pp)
     WNeed = PartWarps(Ly, *Pp, WarpU.data(), NW);
   const bool CoarseUse = Pp && D.NLevels - 1 > Pp->Sl;
   /* the unit exponents (a part: the segments of its warps' units and of the coarsest level's, the key of its cache;
   all of them were 0.3 ms of a 1.4 ms part) */
-  std::vector<uint8_t> Exps(size_t(NU), 0);
+  std::vector<uint8_t> Exps;
+  if (Ses)
+    Exps = Ses->Exps;
+  else
   {
+    Exps.assign(size_t(NU), 0);
     bit_in Tb{ In + Hd.TableOffset, std::min<size_t>(size_t((Hd.TableBits + 7) / 8), Bytes - size_t(Hd.TableOffset)), 0 };
     const int NSeg = (NU + SegUnits - 1) / SegUnits;
     std::vector<uint32_t> T(size_t(std::max(1, 2 * NSeg)));
@@ -2893,7 +3103,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
     std::vector<uint32_t> Ts(2 * SegUnits);
     for (int Sg = 0; Sg < NSeg; ++Sg)
     {
-      if (Pp && !SegNeed[size_t(Sg)])
+      if (Pp && !SesMake && !SegNeed[size_t(Sg)])
         continue;
       bit_in S{ Tb.B, Tb.Size, Top + SegOff[size_t(Sg)] };
       const int U0 = Sg * SegUnits, N = std::min(SegUnits, NU - U0);
@@ -2913,21 +3123,33 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   /* the warps' segments from the directory (16 bytes of state lengths, the state words, the symbol words), their
   tails' payload; the state lengths read and checked for the warps decoded (a part's: reading every warp's was ~0.1
   ms of a small part) */
-  std::vector<uint64_t> SegOff(size_t(NW) + 1, 0), PayOff(size_t(NW) + 1, 0);
-  std::vector<uint32_t> StateBits(static_cast<size_t>(NW), 0);
-  for (int W = 0; W < NW; ++W)
+  std::vector<uint64_t> SegOff, PayOff;
+  std::vector<uint32_t> StateBits;
+  if (Ses)
   {
-    SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t(SWords[size_t(W)]) * 4 + uint64_t((NWords[size_t(W)] + 1) / 2) * 4;
-    PayOff[size_t(W) + 1] = PayOff[size_t(W)] + (TailB[size_t(W)] - std::min<uint32_t>(TailB[size_t(W)], CarryBytes));
+    SegOff = Ses->SegOff;
+    PayOff = Ses->PayOff;
+    StateBits = Ses->StateBits;
+  }
+  else
+  {
+    SegOff.assign(size_t(NW) + 1, 0);
+    PayOff.assign(size_t(NW) + 1, 0);
+    StateBits.assign(size_t(NW), 0);
+    for (int W = 0; W < NW; ++W)
+    {
+      SegOff[size_t(W) + 1] = SegOff[size_t(W)] + 16 + uint64_t(SWords[size_t(W)]) * 4 + uint64_t((NWords[size_t(W)] + 1) / 2) * 4;
+      PayOff[size_t(W) + 1] = PayOff[size_t(W)] + (TailB[size_t(W)] - std::min<uint32_t>(TailB[size_t(W)], CarryBytes));
+    }
   }
   if (Hd.SymOffset + SegOff[size_t(NW)] > Bytes || Hd.PayloadOffset + PayOff[size_t(NW)] > Bytes)
   {
     *Err = "v7 stream: truncated";
     return false;
   }
-  for (int W = 0; W < NW; ++W)
+  for (int W = 0; W < NW && !Ses; ++W)
   {
-    if (Pp && !WNeed[size_t(W)])
+    if (Pp && !SesMake && !WNeed[size_t(W)])
       continue;
     const uint8_t* Sg = In + Hd.SymOffset + SegOff[size_t(W)];
     uint32_t Sb = 0;
@@ -2939,6 +3161,39 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       *Err = "v7 stream: bad warp directory (state words)";
       return false;
     }
+  }
+  if (SesMake)
+  { // (this part's: every exponent and state length; the warps' boxes)
+    std::shared_ptr<warp_session> Sn = std::make_shared<warp_session>();
+    Sn->NW = NW;
+    Sn->ModelPos = Pos;
+    Sn->WarpU = WarpU;
+    Sn->NWords = NWords;
+    Sn->TailB = TailB;
+    Sn->SWords = SWords;
+    Sn->StateBits = StateBits;
+    Sn->Exps = Exps;
+    Sn->SegOff = SegOff;
+    Sn->PayOff = PayOff;
+    Sn->Box.resize(size_t(NW));
+    for (int W = 0; W < NW; ++W)
+    {
+      std::array<int, 7>& B = Sn->Box[size_t(W)];
+      B = { { 0, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, -1, -1, -1 } };
+      for (int U = WarpU[size_t(W)]; U < WarpU[size_t(W) + 1]; ++U)
+      {
+        if (U > WarpU[size_t(W)] && !Ly.BStart[size_t(U)])
+          continue;
+        const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(U)])];
+        B[0] = G.Level;
+        for (int A = 0; A < 3; ++A)
+        {
+          B[1 + A] = std::min(B[1 + A], G.O[A]);
+          B[4 + A] = std::max(B[4 + A], G.O[A]);
+        }
+      }
+    }
+    WarpSessionSet(*WStream, std::move(Sn));
   }
   Pf.Mark("tables");
   if (Pf.On)
@@ -3022,10 +3277,13 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   }
   for (int L = NLv - 1; L >= 0; --L)
     WLo[size_t(L)] = std::min(WLo[size_t(L)], WLo[size_t(L) + 1]);
-  /* reciprocal weights (Real), the reconstruction offset */
-  std::vector<Real> RW(Ly.Plan.Weights.size());
-  for (size_t K = 0; K < RW.size(); ++K)
-    RW[K] = Real(1.0 / Ly.Plan.Weights[K]);
+  /* reciprocal weights (Real: the layout's, kept with it), the reconstruction offset */
+  const Real* RWp = sizeof(Real) == 4 ? (const Real*)(const void*)Ly.RWf.data() : (const Real*)(const void*)Ly.RWd.data();
+  struct rw_view
+  {
+    const Real* P;
+    const Real* data() const { return P; }
+  } RW{ RWp };
   const int Cut = Hd.Cut;
   const double Rounding = Hd.Rounding64 / 64.0;
   const Real Bias = Real(Hd.RecOffset - Rounding), ScaleC = Real(std::ldexp(1.0, Cut));
@@ -3047,6 +3305,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   columns only the empty columns; ColFill: the least fraction of non-empty units for the columns) */
   constexpr double ColFill = 0.65;
   double Fill0 = 1;
+  if (!Pp) // (a part does not use it)
   {
     int Ne = 0;
     for (int U = ULo[0]; U < ULo[1]; ++U)
@@ -3193,6 +3452,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   /* the warps handed out by decreasing estimated work (largest first: less imbalance at the end; the estimate: words +
   tail bytes / 2 + units x 64) */
   std::vector<int> WOrd;
+  /* (the warp cache: the stream's warps' symbols reused and stored when a part of it was decoded before; at its first
+  part only the coarsest level's warps are stored: the next part decodes that level whole) */
   /* a part finer than the coarsest level: that level lifted, from the cache (its warps not decoded) or into it */
   std::shared_ptr<const coarse_entry> CoarseHit;
   coarse_view Cv{};
@@ -3430,14 +3691,28 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       }
       (void)CompLutInit;
       LeafB.resize(size_t(LeafN) + 8);
-      memset(LeafB.data(), 0xFF, LeafB.size());
+      /* a repeated part: the warp's symbols from the warp cache (its leaf bytes and its lanes' final states; no frame
+      left: the rounds below do nothing) */
+      std::shared_ptr<const warp_entry> WHit;
+      const bool WKeep = WStream && (WSeen || Lev == NLv - 1);
+      if (WKeep)
+        WHit = WarpGet(*WStream, W, Exps.data() + U0, NWu, Sg, size_t(SegOff[size_t(W) + 1] - SegOff[size_t(W)]), LeafN);
+      if (WHit)
+      {
+        memcpy(LeafB.data(), WHit->Leaf.data(), LeafN);
+        memset(LeafB.data() + LeafN, 0xFF, 8);
+        memcpy(X, WHit->X, sizeof(X));
+        FA.clear();
+      }
+      else
+        memset(LeafB.data(), 0xFF, LeafB.size());
       const uint32_t* E32 = Mo.E32;
       uint64_t NVecSteps = 0, NSlowVec = 0;
       const effect_tabs& Ef = Effects();
       uint32_t WBad = 0;
       /* the words with padding (the vector loads read up to 64 past the pointer) */
       Wpad.resize(size_t(NWd) + 64);
-      if (NWd)
+      if (NWd && !WHit)
         memcpy(Wpad.data(), Wd, size_t(NWd) * 2);
       memset(Wpad.data() + NWd, 0, 64 * 2);
       const uint16_t* Wp = Wpad.data();
@@ -3938,11 +4213,13 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         std::swap(FA, FB);
         NFullD = NFullN;
       }
-      if (WBad || Ptr > NWd)
+      if (!WHit && (WBad || Ptr > NWd))
       {
         Bad = 1;
         continue;
       }
+      if (WKeep && !WHit)
+        WarpPut(*WStream, W, Exps.data() + U0, NWu, Sg, size_t(SegOff[size_t(W) + 1] - SegOff[size_t(W)]), LeafB.data(), LeafN, X);
       const uint64_t Cy1 = CyP();
       CySym += Cy1 - Cy0;
       NSlowAll += NSlowVec;

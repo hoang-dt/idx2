@@ -251,6 +251,8 @@ struct layout
   int St[idx2gpu::MaxLevels][3];              // per level: the stride of a level coordinate in the full array
   int TotPasses = 0;
   std::vector<int> ULo;                       // per level (+ the end): its first v7 unit (LevelStarts)
+  std::vector<float> RWf;                     // the decoder's reciprocal weights 1 / Plan.Weights, float / double
+  std::vector<double> RWd;
 };
 
 bool
