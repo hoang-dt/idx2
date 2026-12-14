@@ -608,6 +608,87 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
   }
 }
 
+#if defined(__AVX2__)
+inline void
+Tr8x8(__m256* R)
+{
+  const __m256 T0 = _mm256_unpacklo_ps(R[0], R[1]), T1 = _mm256_unpackhi_ps(R[0], R[1]);
+  const __m256 T2 = _mm256_unpacklo_ps(R[2], R[3]), T3 = _mm256_unpackhi_ps(R[2], R[3]);
+  const __m256 T4 = _mm256_unpacklo_ps(R[4], R[5]), T5 = _mm256_unpackhi_ps(R[4], R[5]);
+  const __m256 T6 = _mm256_unpacklo_ps(R[6], R[7]), T7 = _mm256_unpackhi_ps(R[6], R[7]);
+  const __m256 S0 = _mm256_shuffle_ps(T0, T2, _MM_SHUFFLE(1, 0, 1, 0)), S1 = _mm256_shuffle_ps(T0, T2, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 S2 = _mm256_shuffle_ps(T1, T3, _MM_SHUFFLE(1, 0, 1, 0)), S3 = _mm256_shuffle_ps(T1, T3, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 S4 = _mm256_shuffle_ps(T4, T6, _MM_SHUFFLE(1, 0, 1, 0)), S5 = _mm256_shuffle_ps(T4, T6, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 S6 = _mm256_shuffle_ps(T5, T7, _MM_SHUFFLE(1, 0, 1, 0)), S7 = _mm256_shuffle_ps(T5, T7, _MM_SHUFFLE(3, 2, 3, 2));
+  R[0] = _mm256_permute2f128_ps(S0, S4, 0x20);
+  R[1] = _mm256_permute2f128_ps(S1, S5, 0x20);
+  R[2] = _mm256_permute2f128_ps(S2, S6, 0x20);
+  R[3] = _mm256_permute2f128_ps(S3, S7, 0x20);
+  R[4] = _mm256_permute2f128_ps(S0, S4, 0x31);
+  R[5] = _mm256_permute2f128_ps(S1, S5, 0x31);
+  R[6] = _mm256_permute2f128_ps(S2, S6, 0x31);
+  R[7] = _mm256_permute2f128_ps(S3, S7, 0x31);
+}
+#endif
+
+/* a plane's NX x NY samples (rows RowStride apart) to / from T[x NY + y] (8 x 8 blocks transposed in registers) */
+template <typename Real> inline void
+PlaneToT(bool Out, Real* P, int NX, int NY, int64_t RowStride, Real* T)
+{
+  int Y0 = 0;
+#if defined(__AVX2__)
+  if (sizeof(Real) == 4)
+  {
+    float* Pf = (float*)P;
+    float* Tf = (float*)T;
+    __m256 R[8];
+    for (; Y0 + 8 <= NY; Y0 += 8)
+    {
+      int X0 = 0;
+      for (; X0 + 8 <= NX; X0 += 8)
+      {
+        if (!Out)
+        {
+          for (int I = 0; I < 8; ++I)
+            R[I] = _mm256_loadu_ps(Pf + int64_t(Y0 + I) * RowStride + X0);
+          Tr8x8(R);
+          for (int I = 0; I < 8; ++I)
+            _mm256_storeu_ps(Tf + size_t(X0 + I) * size_t(NY) + size_t(Y0), R[I]);
+        }
+        else
+        {
+          for (int I = 0; I < 8; ++I)
+            R[I] = _mm256_loadu_ps(Tf + size_t(X0 + I) * size_t(NY) + size_t(Y0));
+          Tr8x8(R);
+          for (int I = 0; I < 8; ++I)
+            _mm256_storeu_ps(Pf + int64_t(Y0 + I) * RowStride + X0, R[I]);
+        }
+      }
+      for (int Y = Y0; Y < Y0 + 8; ++Y)
+        for (int X = X0; X < NX; ++X)
+        {
+          Real& A = P[int64_t(Y) * RowStride + X];
+          Real& B = T[size_t(X) * size_t(NY) + size_t(Y)];
+          if (Out)
+            A = B;
+          else
+            B = A;
+        }
+    }
+  }
+#endif
+  for (int Y = Y0; Y < NY; ++Y)
+    for (int X = 0; X < NX; ++X)
+    {
+      Real& A = P[int64_t(Y) * RowStride + X];
+      Real& B = T[size_t(X) * size_t(NY) + size_t(Y)];
+      if (Out)
+        A = B;
+      else
+        B = A;
+    }
+}
+
 /* (an x-slice's boxes are 8-12 wide: LiftRowX's per-row cost was ~40% of its lifting; Pipe's short-line path (N < 32)
 applies LiftRowX's scale, steps and extrapolations in the same order) */
 template <typename Real> void
@@ -621,21 +702,12 @@ Lift97XYThin(Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, in
   {
     Real* P = A + int64_t(Z) * PlaneStride;
     Pipe(false, P, NY, RowStride, NX, [](int) {}, [](int) {});
-    for (int Y = 0; Y < NY; ++Y)
-    {
-      const Real* Rw = P + int64_t(Y) * RowStride;
-      for (int X = 0; X < NX; ++X)
-        T[size_t(X) * size_t(NY) + size_t(Y)] = Rw[X];
-    }
+    PlaneToT(false, P, NX, NY, RowStride, T);
     Pipe(false, T, NX, NY, NY, [](int) {}, [](int) {});
-    for (int Y = 0; Y < NY; ++Y)
-    {
-      Real* Rw = P + int64_t(Y) * RowStride;
-      for (int X = 0; X < NX; ++X)
-        Rw[X] = T[size_t(X) * size_t(NY) + size_t(Y)];
-      if (AddC != 0)
-        AddRowD(Rw, NX, AddC);
-    }
+    PlaneToT(true, P, NX, NY, RowStride, T);
+    if (AddC != 0)
+      for (int Y = 0; Y < NY; ++Y)
+        AddRowD(P + int64_t(Y) * RowStride, NX, AddC);
   }
 }
 

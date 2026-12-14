@@ -30,7 +30,8 @@ decode (symbols ~half, value placement ~half), placement clipped to the box esti
       Y pipe ~13%, FinishPart's low-pass loops ~7%)
   - [x] F2. LiftBox's X lifting of boxes < 32 wide with lanes along Y (Lift97XYThin): x-slices -13..-34%
   - [ ] F1. LiftBox's Z lifting on the box's lanes only (it sweeps the window's full rows: 4x an 8-wide box's lanes)
-  - [ ] F3. FinishPart's low-pass insertion vectorized (a division and two tests per sample today)
+  - [x] F3. FinishPart's low-pass insertion: per row the run inside the coarser box (PutEvenRow), zeros around
+  - [x] F4. Lift97XYThin's transposes in 8 x 8 register blocks (AVX2)
 
 ## Log
 
@@ -74,5 +75,11 @@ decode (symbols ~half, value placement ~half), placement clipped to the box esti
   quick stress 2880 / 2880 same. 1 thread, cl5 -> cl6: x-slices Nyx 1e-2 43.6 -> 28.9 ms (-34%), Nyx 1e-4 65.6 ->
   55.1 (-16%), SCALE 43.2 -> 34.2 (-21%), Hurricane 18.6 -> 15.4 (-17%), Miranda 29.1 -> 25.3 (-13%); 16-wide
   x-slabs at 1 1 1 -7..-15%; boxes, y / z slices, eighths unchanged (+-2%); 16 threads within noise.
+- F3 + F4 (cl7): FinishPart's low-pass loop computed Cx with a division and two tests per sample: now per row the
+  run [K0, K1) of the coarser box's samples (PutEvenRow, AVX2 blend into the even positions, never past the row's last
+  even) and zeros around; Lift97XYThin's plane transposes in 8 x 8 blocks (Tr8x8). Poisoned quick stress 2880 / 2880.
+  1 thread, cl6 -> cl7 (homer, alternating): z-slices of the whole-level fields Hurricane 155.9 -> 128.5 ms (-18%),
+  SCALE 868.5 -> 700.6 (-19%), Nyx 1e-2 z-slice -15%; eighths -4..-18%; y-slices -5..-10%; x-slices -1..-9%; boxes
+  0..-7%; 16 threads within noise.
 
 ## Summary

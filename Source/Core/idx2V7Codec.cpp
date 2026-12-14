@@ -2438,6 +2438,32 @@ ThreadId()
 #endif
 }
 
+/* Row[2 i] = L[i], i < N, the odd samples kept (reads and writes no sample past Row[2 (N - 1)]) */
+template <typename Real> inline void
+PutEvenRow(Real* Row, const Real* L, int N)
+{
+  for (int I = 0; I < N; ++I)
+    Row[2 * I] = L[I];
+}
+#if defined(__AVX2__)
+inline void
+PutEvenRow(float* Row, const float* L, int N)
+{
+  int I = 0;
+  for (; I + 9 <= N; I += 8) // (Row[2 I .. 2 I + 15] read and written back)
+  {
+    const __m256 R0 = _mm256_loadu_ps(Row + 2 * I), R1 = _mm256_loadu_ps(Row + 2 * I + 8), Lv = _mm256_loadu_ps(L + I);
+    const __m256 Od = _mm256_castpd_ps(
+      _mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(R0, R1, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8));
+    const __m256 Lo = _mm256_unpacklo_ps(Lv, Od), Hi = _mm256_unpackhi_ps(Lv, Od);
+    _mm256_storeu_ps(Row + 2 * I, _mm256_permute2f128_ps(Lo, Hi, 0x20));
+    _mm256_storeu_ps(Row + 2 * I + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
+  }
+  for (; I < N; ++I)
+    Row[2 * I] = L[I];
+}
+#endif
+
 /* the inverse XY then Z lifting (LiftLevel's) of a box of N samples inside an array (rows RowS, planes PlS apart).
 The Z lifting takes the lanes from the box's first to its last (with the array's columns between the box's rows: in
 chunks of 4096 as LiftLevel's; one call per row of a small box was slower), lanes being independent */
@@ -2512,11 +2538,23 @@ FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, con
           Real* Row = B0 + int64_t(Z) * PlS + int64_t(Y) * RowS;
           const bool In = Cz >= QLo[2] && Cz <= QHi[2] && Cy >= QLo[1] && Cy <= QHi[1];
           const Real* PRow = In ? P + (int64_t(Cz - PLo[2]) * PD[1] + (Cy - PLo[1])) * PD[0] : nullptr;
-          for (int X = 0; X < RN[0]; X += S0)
+          /* (the row's written samples K = 0.. NE - 1 at X = K S0, from Cx = Cx0 + K: [K0, K1) inside the coarser box,
+          zeros around; was a division and two tests per sample, ~10% of an x-slice) */
+          const int Cx0 = (Lo[0] + R0[0]) / S0, NE = (RN[0] + S0 - 1) / S0;
+          const int K0 = In ? std::min(NE, std::max(0, QLo[0] - Cx0)) : NE;
+          const int K1 = In ? std::max(K0, std::min(NE, QHi[0] - Cx0 + 1)) : NE;
+          for (int K = 0; K < K0; ++K)
+            Row[int64_t(K) * S0] = Real(0);
+          if (K1 > K0)
           {
-            const int Cx = (Lo[0] + R0[0] + X) / S0;
-            Row[X] = In && Cx >= QLo[0] && Cx <= QHi[0] ? PRow[Cx - PLo[0]] : Real(0);
+            const Real* Src = PRow + (Cx0 + K0 - PLo[0]);
+            if (S0 == 2)
+              PutEvenRow(Row + 2 * K0, Src, K1 - K0);
+            else
+              memcpy(Row + K0, Src, size_t(K1 - K0) * sizeof(Real));
           }
+          for (int K = K1; K < NE; ++K)
+            Row[int64_t(K) * S0] = Real(0);
         }
       }
     }
