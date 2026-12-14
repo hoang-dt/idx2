@@ -82,6 +82,8 @@ replaces #13. Constraints:
     differences; the 4 "stream DIFF" are cases both master and the port refuse (s3d 1e-6: more than 32 bit planes
     in a unit; cesm3d 3600 x 1800 x 26: BuildPlan failed), no stream from either. bench/v7part.sh on the 2D / odd
     fields (parts vs the whole decode, 1e-2 / 1e-4 / 1e-6): 531 same, 0 DIFF.
+    (pidf2.sh's total 152 counts the refused cases' 3 decodes each as "same" on a stale output: the meaningful counts
+    are 35 / 35 streams and 105 / 105 decodes.)
   - GPU (srcfing, CUDA 13.1 sm_89): part stress CPU 480 / 480 same, GPU 480 ok (max 8.09e-6 of the range), 480 / 480
     equal to master's GPU build; bench/v7part.sh gpu (4 fields x 1e-2 / 1e-4 / 1e-6): 996 same, 0 DIFF.
   - Poisoned stress (12 streams x 6 downsamplings x 150 regions x 1 / 16 threads): 21600 / 21600 at reps 1 and at reps
