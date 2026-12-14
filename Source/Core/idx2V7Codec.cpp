@@ -2628,7 +2628,8 @@ CoarseStore(const coarse_view& V, std::unique_ptr<scratch> Arr)
 
 template <typename Real> void
 FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, const std::vector<Real*>& LvW,
-           const std::vector<std::array<int, 3>>& WinD, void* OutV, int NT, bool CoarseLifted = false)
+           const std::vector<std::array<int, 3>>& WinD, const std::vector<std::array<int, 3>>& WinO, void* OutV, int NT,
+           bool CoarseLifted = false)
 {
   const int NLv = D.NLevels, Sl = Pp.Sl;
   const idx2::dtype Dt = sizeof(Real) == 4 ? idx2::dtype::float32 : idx2::dtype::float64;
@@ -2647,7 +2648,7 @@ FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, con
       continue; // (lifted already: CoarseFind)
     Real* A = LvW[size_t(L)];
     const int* WD = WinD[size_t(L)].data();
-    const int* Lo = Pp.Lo[L];
+    const int* Lo = WinO[size_t(L)].data(); // (the level array's first position: the window's, or the box's)
     const bool Box = NewLiftLevel(D, L);
     for (int Ax = 0; Ax < 3; ++Ax)
     {
@@ -2660,7 +2661,7 @@ FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, con
     { /* the low pass (the even positions along the transformed axes: the region starts even) */
       const Real* P = LvW[size_t(L) + 1];
       const int* PD = WinD[size_t(L) + 1].data();
-      const int *PLo = Pp.Lo[L + 1], *QLo = Pp.BLo[L + 1], *QHi = Pp.BHi[L + 1];
+      const int *PLo = WinO[size_t(L) + 1].data(), *QLo = Pp.BLo[L + 1], *QHi = Pp.BHi[L + 1];
       const int NZ = (RN[2] + S2 - 1) / S2;
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
       for (int Zi = 0; Zi < NZ; ++Zi)
@@ -2730,7 +2731,7 @@ FinishPart(const plan_desc& D, const stream_header& Hd, const part_plan& Pp, con
   const bool Added = CLift || CSep;
   const double C0 = Hd.Center;
   const int* N = Pp.Dims;
-  const int F0 = Pp.LFrom[0] - Pp.Lo[Sl][0], F1 = Pp.LFrom[1] - Pp.Lo[Sl][1], F2 = Pp.LFrom[2] - Pp.Lo[Sl][2];
+  const int F0 = Pp.LFrom[0] - WinO[size_t(Sl)][0], F1 = Pp.LFrom[1] - WinO[size_t(Sl)][1], F2 = Pp.LFrom[2] - WinO[size_t(Sl)][2];
   const int T0 = Pp.LStrd[0], T1 = Pp.LStrd[1], T2 = Pp.LStrd[2];
 #pragma omp parallel for num_threads(NT) schedule(static) if (NT > 1)
   for (int Z = 0; Z < N[2]; ++Z)
@@ -2891,18 +2892,37 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   std::vector<Real*> LvA(static_cast<size_t>(NLv), nullptr), LvW(static_cast<size_t>(NLv), nullptr);
   std::vector<std::array<int64_t, 2>> LvRow(static_cast<size_t>(NLv));
   std::vector<std::array<int, 3>> WinD(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
+  std::vector<std::array<int, 3>> WinO(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
   for (int L = 0; L < NLv; ++L)
     LvRow[size_t(L)] = { int64_t(D.Levels[L].D[0]), int64_t(D.Levels[L].D[0]) * D.Levels[L].D[1] };
   if (Pp)
     for (int L = Pp->Sl; L < NLv; ++L)
     {
+      /* the level's array: its lifting box on the levels LiftBox lifts (rows y / z exactly: the only ones placed;
+      along x out to the 16-sample halves the pair path places), else the window (whole bricks) */
       std::array<int, 3>& Wd = WinD[size_t(L)];
+      std::array<int, 3>& Wo = WinO[size_t(L)];
+      const bool Box = NewLiftLevel(D, L);
       for (int A = 0; A < 3; ++A)
-        Wd[size_t(A)] = Pp->Hi[L][A] - Pp->Lo[L][A] + 1;
+      {
+        int A0 = Pp->Lo[L][A], A1 = Pp->Hi[L][A];
+        if (Box && A > 0)
+        {
+          A0 = Pp->BLo[L][A];
+          A1 = Pp->BHi[L][A];
+        }
+        else if (Box && D.BrickD[0] % 16 == 0)
+        {
+          A0 = std::max(A0, Pp->BLo[L][0] & ~15);
+          A1 = std::min(A1, Pp->BHi[L][0] | 15);
+        }
+        Wo[size_t(A)] = A0;
+        Wd[size_t(A)] = A1 - A0 + 1;
+      }
       LvS[size_t(L)].reset(new scratch(size_t(Wd[0]) * size_t(Wd[1]) * size_t(Wd[2]) * sizeof(Real)));
       LvW[size_t(L)] = LvS[size_t(L)]->As<Real>();
       LvRow[size_t(L)] = { int64_t(Wd[0]), int64_t(Wd[0]) * Wd[1] };
-      const int64_t Off = int64_t(Pp->Lo[L][2]) * LvRow[size_t(L)][1] + int64_t(Pp->Lo[L][1]) * Wd[0] + Pp->Lo[L][0];
+      const int64_t Off = int64_t(Wo[2]) * LvRow[size_t(L)][1] + int64_t(Wo[1]) * Wd[0] + Wo[0];
       LvA[size_t(L)] = (Real*)(uintptr_t(LvW[size_t(L)]) - uintptr_t(Off) * sizeof(Real));
     }
   else
@@ -3857,6 +3877,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         Rz1], the tail bits of the others skipped (their leaves from the cursor Cur, leaf index); whole: every row */
         const int* KLo = Pp ? CLo[Lev] : nullptr;
         const int* KHi = Pp ? CHi[Lev] : nullptr;
+        /* (a part: the level array's x range, its y / z ranges those of KLo / KHi; writes stay inside it) */
+        const int AX0 = Pp ? WinO[size_t(Lev)][0] : 0, AX1 = Pp ? WinO[size_t(Lev)][0] + WinD[size_t(Lev)][0] - 1 : LD[0] - 1;
         auto Rows = [&](const unit_geo& G, const subband_desc& S, int& Ry0, int& Ry1, int& Rz0, int& Rz1) -> bool {
           Ry0 = 0;
           Ry1 = G.SbV[1] - 1;
@@ -3918,13 +3940,14 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
             /* (a part: the brick's rows placed, brick coordinates [By0, By1] x [Bz0, Bz1]) */
             const int By0 = KLo ? std::max(0, KLo[1] - Gb.O[1]) : 0, By1 = KLo ? std::min(V0y - 1, KHi[1] - Gb.O[1]) : V0y - 1;
             const int Bz0 = KLo ? std::max(0, KLo[2] - Gb.O[2]) : 0, Bz1 = KLo ? std::min(V0z - 1, KHi[2] - Gb.O[2]) : V0z - 1;
+            const int Bx0 = KLo ? std::max(0, AX0 - Gb.O[0]) : 0, Bx1 = KLo ? std::min(V0x, AX1 + 1 - Gb.O[0]) : V0x; // ([Bx0, Bx1))
             if (NT >= 4 && !Cols)
             { // (the brick's rows of the level array, for writing: their lines arrive while its values are computed)
               for (int Z = Bz0; Z <= Bz1; ++Z)
                 for (int Y = By0; Y <= By1; ++Y)
                 {
-                  const char* Dr = (const char*)((float*)LA + (int64_t(Gb.O[2]) + Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0]);
-                  for (int B8 = 0; B8 < V0x * 4; B8 += 64)
+                  const char* Dr = (const char*)((float*)LA + (int64_t(Gb.O[2]) + Z) * RowZ + (int64_t(Gb.O[1]) + Y) * RowY + Gb.O[0] + Bx0);
+                  for (int B8 = 0; B8 < (Bx1 - Bx0) * 4; B8 += 64)
                     __builtin_prefetch(Dr + B8, 1, 3);
                 }
             }
@@ -4299,7 +4322,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                 const float* Ev = Blk + (Sy | Sz) * BlkN + (int64_t(Zb) * SB1 + Yb) * SB0;
                 if (!Tx)
                 {
-                  memcpy(Dst, Ev, size_t(V0x) * 4);
+                  if (Bx1 > Bx0)
+                    memcpy(Dst + Bx0, Ev + Bx0, size_t(Bx1 - Bx0) * 4);
                   continue;
                 }
                 const float* Od = Blk + (1 | Sy | Sz) * BlkN + (int64_t(Zb) * SB1 + Yb) * SB0;
@@ -4314,15 +4338,15 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                   }
                   Dst = Pl + 48 * (Y >> 1) + 16;
                 }
-                int X = 0;
-                for (; X + 16 <= V0x; X += 16)
+                int X = Bx0; // (a part: the array's columns; Bx0 is even)
+                for (; X + 16 <= Bx1; X += 16)
                 {
                   const __m256 E0 = _mm256_loadu_ps(Ev + X / 2), O0 = _mm256_loadu_ps(Od + X / 2);
                   const __m256 Lo = _mm256_unpacklo_ps(E0, O0), Hi = _mm256_unpackhi_ps(E0, O0);
                   _mm256_storeu_ps(Dst + X, _mm256_permute2f128_ps(Lo, Hi, 0x20));
                   _mm256_storeu_ps(Dst + X + 8, _mm256_permute2f128_ps(Lo, Hi, 0x31));
                 }
-                for (; X < V0x; ++X)
+                for (; X < Bx1; ++X)
                   Dst[X] = (X & 1) ? Od[X >> 1] : Ev[X >> 1];
               }
             }
@@ -4402,8 +4426,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
           const Real* RWz = RW.data() + Cd.WBase[2];
           const int Sx = S.Strd[0], Nx = G.SbV[0], Px0 = G.O[0] + S.From[0];
           const int64_t RowY = LvRow[size_t(Lev)][0], RowZ = LvRow[size_t(Lev)][1];
-          int Ry0, Ry1, Rz0, Rz1;
+          int Ry0, Ry1, Rz0, Rz1, Xa = 0, Xb = Nx - 1;
           const bool AllRows = Rows(G, S, Ry0, Ry1, Rz0, Rz1);
+          if (KLo) // (the unit's columns inside the level array)
+            InRange(Px0, Sx, Nx, AX0, AX1, &Xa, &Xb);
+          const bool AllX = Xa == 0 && Xb == Nx - 1;
           if (!E)
           {
             for (int Z = Rz0; Z <= Rz1; ++Z)
@@ -4411,7 +4438,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
               {
                 Real* Row = LA + int64_t(G.O[2] + S.From[2] + Z * S.Strd[2]) * RowZ +
                             int64_t(G.O[1] + S.From[1] + Y * S.Strd[1]) * RowY + Px0;
-                for (int Xx = 0; Xx < Nx; ++Xx)
+                for (int Xx = Xa; Xx <= Xb; ++Xx)
                   Row[Xx * Sx] = 0;
               }
             continue;
@@ -4424,7 +4451,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
             Pr += uint64_t(1 + Pl);
             const uint32_t Mg = (1u << Pl) | ((Rr >> 1) & ((1u << Pl) - 1u));
             const Real Vv = (Real(Mg) + Bias) * (RWx[Px0] * RWy[Py] * RWz[Pz] * ScaleC);
-            LA[int64_t(Pz) * RowZ + int64_t(Py) * RowY + Px0] = (Rr & 1u) ? -Vv : Vv;
+            if (!KLo || (Px0 >= AX0 && Px0 <= AX1 && Py >= KLo[1] && Py <= KHi[1] && Pz >= KLo[2] && Pz <= KHi[2]))
+              LA[int64_t(Pz) * RowZ + int64_t(Py) * RowY + Px0] = (Rr & 1u) ? -Vv : Vv;
             continue;
           }
           /* the x weights of the unit (with the scale), then per row times the y and z weights */
@@ -4458,8 +4486,8 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
 #if defined(__AVX2__)
                 /* 8 leaves at a time: widths, their prefix sum, the fields from a 32-byte window of the tails (2
                 permutations + 2 shifts per lane), the values; stride-2 rows: blended into the brick's own span (one
-                thread per brick: the warp starts at a brick) */
-                if (Vec)
+                thread per brick: the warp starts at a brick); a part: rows whose columns all lie in the level array */
+                if (Vec && (!Clip || AllX))
                 {
                   ++NRowVec;
                   const __m256i Zero = _mm256_setzero_si256(), One = _mm256_set1_epi32(1), K31 = _mm256_set1_epi32(31),
@@ -4523,6 +4551,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                 for (int Xx = 0; Xx < Nx; ++Xx)
                 {
                   const uint32_t B = Lb[Xx];
+                  if constexpr (Clip)
+                    if (Xx < Xa || Xx > Xb)
+                    { // (a column outside the level array: its tail bits only)
+                      Pr += Lt.Nb[B];
+                      continue;
+                    }
                   uint64_t Wv;
                   memcpy(&Wv, Tp + (Pr >> 3), 8);
                   const uint32_t Rr = uint32_t(Wv >> (Pr & 7));
@@ -4536,7 +4570,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
               if (T.NLeaves > Cur)
                 Pr += LeafBits(Lu + Cur, T.NLeaves - Cur, Lt);
           };
-          if (AllRows)
+          if (AllRows && AllX)
             UnitRows(std::false_type());
           else
             UnitRows(std::true_type());
@@ -4739,7 +4773,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       *Err = "v7 stream: corrupt symbols or tails";
       return false;
     }
-    FinishPart<Real>(D, Hd, *Pp, LvW, WinD, OutV, NT, CoarseHit != nullptr);
+    FinishPart<Real>(D, Hd, *Pp, LvW, WinD, WinO, OutV, NT, CoarseHit != nullptr);
     if (CoarseUse && !CoarseHit) // (the coarsest level, lifted, is only read after its lifting: Sl is finer)
       CoarseStore(Cv, std::move(LvS[size_t(NLv - 1)]));
     if (ProfOn)
