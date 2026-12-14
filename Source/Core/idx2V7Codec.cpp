@@ -2975,18 +2975,21 @@ LiftBox(Real* A, const int* N, int64_t RowS, int64_t PlS, int Axes, int NT, doub
 {
   const bool HasZ = (Axes & 4) && N[2] > 1;
   const bool Thin = N[0] < 32 && N[1] >= 8; // (an x-slice's boxes: their X lifting with lanes along Y)
+  /* (as LiftLevel: the Z lifting's scale stage applied by the XY lifting's last writes, the same products; the box's
+  first plane is even, its planes' parities the level's) */
+  const bool ZFuse = HasZ && !Thin;
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
   for (int Z = 0; Z < N[2]; ++Z)
     if (Thin)
       Lift97XYThin<Real>(A, N[0], N[1], RowS, PlS, Z, Z + 1, HasZ ? 0 : AddC);
     else
-      Lift97XY<Real>(false, A, N[0], N[1], RowS, PlS, Z, Z + 1, nullptr, false, 0, HasZ ? 0 : AddC, nullptr);
+      Lift97XY<Real>(false, A, N[0], N[1], RowS, PlS, Z, Z + 1, nullptr, false, 0, HasZ ? 0 : AddC, nullptr, ZFuse);
   if (HasZ)
   {
     const int64_t NL = int64_t(N[1] - 1) * RowS + N[0], Ch = 4096, NCh = (NL + Ch - 1) / Ch;
 #pragma omp parallel for num_threads(NT) schedule(dynamic, 1) if (NT > 1)
     for (int64_t C = 0; C < NCh; ++C)
-      Lift97Z<Real>(false, A, N[2], PlS, C * Ch, std::min(NL, (C + 1) * Ch), AddC);
+      Lift97Z<Real>(false, A, N[2], PlS, C * Ch, std::min(NL, (C + 1) * Ch), AddC, nullptr, 0, false, ZFuse);
   }
 }
 
