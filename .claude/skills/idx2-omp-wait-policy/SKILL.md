@@ -43,5 +43,7 @@ cores picked per invocation). First result: progressive on 1552 / 1187 / 1599 MB
   compare codecs under the same binding.
 - idx2V7Codec.cpp thread_binding: each decoder thread pinned to one CPU of the process's mask (distinct physical cores
   first, sysfs core_id / package id; the plan cached per mask and thread count), the masks restored at the end of the
-  decode. Off when OMP_PROC_BIND / OMP_PLACES / GOMP_CPU_AFFINITY or IDX2_NO_BIND is set, or the mask has fewer CPUs
-  than threads. Same gain as OMP_PROC_BIND=close.
+  decode. Off when OMP_PROC_BIND / OMP_PLACES / GOMP_CPU_AFFINITY is set (no idx2 switch: the library takes no
+  behaviour env variables), or the mask has fewer CPUs than threads. Same gain as OMP_PROC_BIND=close. Whole decodes
+  only: parts (DecompressPart) keep their threads as they are (two system calls per thread per call would be a large
+  share of a 0.2 ms repeated part).

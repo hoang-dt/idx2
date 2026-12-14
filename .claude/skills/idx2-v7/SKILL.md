@@ -152,6 +152,13 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   few, large warps.
 
 ## Pitfalls
+- The four benchmark fields have plane sizes that are multiples of 8 (500^2, 384^2, 512^2, 1200^2) and even row
+  widths: kernel tails and odd extents are never exercised by them. Check encodes AND decodes against master on odd
+  fields too: /tmp/idx2bench/v7edge on marie (hurodd-tc 489 x 333 x 97, nyxodd-t 301 x 257 x 199, m2d-s 384 x 384 x
+  1) and qmcpack 69 x 69 x 33120 (progress_v7_szx_port.md pidf2.sh). #13's vector tails (e98f7c9) recomputed the last
+  vector of a row from the input: the forward separable Z sweep scales a row in place (ScaleToV(B, B)), lanes were
+  scaled twice and the odd field's stream decoded with max error 28.4 instead of 2.43, unnoticed by #13's checks.
+  A vector-tail kernel must say whether its output may be its input, and handle that case.
 - thread_local buffers read inside an OpenMP region are the WORKER's (empty) copies: pass raw pointers in.
 - Shared std::atomic profile counters updated per round cost 1.5x at 16 threads: count per warp, publish once.
 - The coarsest multi-pass level lifts a lattice strided along z too (v6 coefficients): it does not commute with a
@@ -196,8 +203,16 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   build-gpucheck, never `src`), then `fast/gab.sh [rounds] [fields]` (idx2GpuBench, A = srcmaster, B = srcfast;
   GPU 1; bytes must match; geomean B/A).
 - Serial setup before a decode's warp phase was 5-10% of 16-thread decodes (BuildLayout 0.4-2.9 ms, per-unit
-  tables through the 10 MB unit array, a cache miss per warp for its state bits): Decompress keeps the layout and the
-  decoder's per-unit geometry (dec_geo) for the last 4 shapes; time new setup work with IDX2V7_PROF's marks.
+  tables through the 10 MB unit array, a cache miss per warp for its state bits): SharedLayout keeps the layout and the
+  decoder's per-unit geometry (dec_layout: layout + dec_geo, the existing-children tables and brick indices) for the
+  2 most recent shapes, parts and whole decodes alike; a whole decode decodes the exponents with the model's tables in
+  one parallel region and its warps check their own state words; time new setup work with IDX2V7_PROF's marks.
+- Whole-decode-only paths (off for parts, `Pp` set): the coarse levels' lifting as work items in the warp phase
+  (Overlap), streaming stores of placed values (VStream), thread pinning (thread_binding), OutZ (float transform of
+  float64 data converted in level 0's Z), the 1-thread XY + Z single sweep (Lift97XYZInv1, inside LiftLevel), the
+  fused scale stages (LiftLevel's ZScale / PreScaled; LiftBox keeps the unfused calls). A change to one of them needs
+  only the whole-decode identity check; a change to shared code (leaf bytes, Vals8, the symbol steps) needs both that
+  and bench/v7partstress.py.
 - Lifting kernels at 1 thread are compute / store-port bound (5.5-7 GB/s vs a 19 GB/s read-modify-write): fusing
   passes that keep the store count (the Z sweep's arrival + Step4V + final) gains nothing; a row's first access at its
   end (a vector tail computed before the loop) defeats the hardware prefetcher (x1.11 on rows from memory).
