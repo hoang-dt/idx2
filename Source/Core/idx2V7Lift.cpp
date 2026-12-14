@@ -145,7 +145,8 @@ ScaleRowV(Real* X, int Na, Real S)
     X[A] *= S;
 }
 
-/* Dst[a] = Src[a] S (Dst and Src apart) */
+/* Dst[a] = Src[a] S (Dst and Src apart, or the same row: the forward separable sweep scales its low band's row 0 in
+place; the vector tail, which would scale lanes twice then, only when they are apart) */
 template <typename Real> inline void
 ScaleToV(Real* Dst, const Real* Src, int Na, Real S)
 {
@@ -163,16 +164,20 @@ ScaleToV(Real* Dst, const Real* Src, int Na, Real S)
     }
     for (; A + T::W <= Na; A += T::W)
       T::St(Dst + A, T::Mul(T::Ld(Src + A), Sv));
-    if (A < Na)
+    if (A == Na)
+      return;
+    if (Dst + Na <= Src || Src + Na <= Dst)
+    {
       T::St(Dst + Na - T::W, T::Mul(T::Ld(Src + Na - T::W), Sv));
-    return;
+      return;
+    }
   }
 #endif
   for (; A < Na; ++A)
     Dst[A] = Src[A] * S;
 }
 
-/* Dst[a] = Src[a] + C (Dst and Src apart) */
+/* Dst[a] = Src[a] + C (Dst and Src apart, or the same row: then no vector tail, as ScaleToV) */
 template <typename Real> inline void
 AddToV(Real* Dst, const Real* Src, int Na, Real C)
 {
@@ -190,9 +195,13 @@ AddToV(Real* Dst, const Real* Src, int Na, Real C)
     }
     for (; A + T::W <= Na; A += T::W)
       T::St(Dst + A, T::Add(T::Ld(Src + A), Cv));
-    if (A < Na)
+    if (A == Na)
+      return;
+    if (Dst + Na <= Src || Src + Na <= Dst)
+    {
       T::St(Dst + Na - T::W, T::Add(T::Ld(Src + Na - T::W), Cv));
-    return;
+      return;
+    }
   }
 #endif
   for (; A < Na; ++A)
