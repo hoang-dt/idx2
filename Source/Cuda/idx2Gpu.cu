@@ -2587,8 +2587,9 @@ Gathered:
 /* Decoder: the magnitudes of a unit from its leaf planes and tails, dequantized and scattered */
 template <typename Real> __device__ __forceinline__ void
 ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double Rounding, const dec_in& In,
-          const int8_t* VAll, int Mode, Real* Dense, int DenseFirst, int Bi)
-{ // thread t takes raster positions t LPT .. (the tails in raster order), its leaf bytes staged in shared memory // Dense: unit-major raster output (empty units are not written) // Mode 0: every unit; 1: the empty units only (zeros); 2: the non-empty units only // dynamic shared memory: the unit's values by leaf index (padded), written out leaf by leaf (coalesced)
+          const int8_t* VAll, int Mode, Real* Dense, int DenseFirst, int Bi, int3 BLo = make_int3(0, 0, 0),
+          int3 BHi = make_int3(-1, -1, -1))
+{ // (BLo..BHi, when BHi.x >= 0: a part's lifting box, level coordinates: the values outside it are not written) // thread t takes raster positions t LPT .. (the tails in raster order), its leaf bytes staged in shared memory // Dense: unit-major raster output (empty units are not written) // Mode 0: every unit; 1: the empty units only (zeros); 2: the non-empty units only // dynamic shared memory: the unit's values by leaf index (padded), written out leaf by leaf (coalesced)
   extern __shared__ unsigned char SmemRaw[];
   Real* Vs = (Real*)SmemRaw;
   __shared__ int Buf[96];
@@ -2603,9 +2604,29 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
     return;
   /* write-out in raster order of the subband grid (x fastest): neighbouring lanes, neighbouring addresses */
   const int Lx = 31 - __clz(T.D[0]), Lxy = Lx + 31 - __clz(T.D[1]);
+  /* (a box: the subband grid's index ranges inside it, [Ix0, Ix1] per axis; the grid's first position and stride per
+  axis from its chunk's subband) */
+  int3 Ix0 = make_int3(0, 0, 0), Ix1 = make_int3(T.D[0] - 1, T.D[1] - 1, T.D[2] - 1);
+  if (BHi.x >= 0)
+  {
+    const subband_desc& Sd = Tb.Subbands[Tb.Chunks[G.Chunk].Sub];
+    const int Bx = Bk % La.NB.x, By = (Bk / La.NB.x) % La.NB.y, Bz = Bk / (La.NB.x * La.NB.y);
+    const int F[3] = { Bx * La.BD.x + Sd.From[0], By * La.BD.y + Sd.From[1], Bz * La.BD.z + Sd.From[2] };
+    const int Lo[3] = { BLo.x, BLo.y, BLo.z }, Hi[3] = { BHi.x, BHi.y, BHi.z };
+    int I0[3], I1[3];
+    for (int Ax = 0; Ax < 3; ++Ax)
+    {
+      const int St = Sd.Strd[Ax];
+      I0[Ax] = Lo[Ax] <= F[Ax] ? 0 : (Lo[Ax] - F[Ax] + St - 1) / St;
+      I1[Ax] = Hi[Ax] < F[Ax] ? -1 : (Hi[Ax] - F[Ax]) / St;
+    }
+    Ix0 = make_int3(I0[0], I0[1], I0[2]);
+    Ix1 = make_int3(I1[0], I1[1], I1[2]);
+  }
   auto Out = [&](int R, Real V) {
     const int X = R & (T.D[0] - 1), Y = (R >> Lx) & (T.D[1] - 1), Z = R >> Lxy;
-    if (G.Full || (X < G.SbV[0] && Y < G.SbV[1] && Z < G.SbV[2]))
+    if ((G.Full || (X < G.SbV[0] && Y < G.SbV[1] && Z < G.SbV[2])) && X >= Ix0.x && X <= Ix1.x && Y >= Ix0.y &&
+        Y <= Ix1.y && Z >= Ix0.z && Z <= Ix1.z)
       A[G.Base + X * G.Sx + Y * G.Sy + Z * G.Sz] = V;
   };
   if (E == 0)
@@ -2801,17 +2822,18 @@ ReconUnit(Real* A, const coder_tables& Tb, const level_args& La, int Cut, double
 level: an empty unit writes nothing there) */
 template <typename Real> __global__ void
 KRecon(Real* A, coder_tables Tb, level_args La, int Cut, double Rounding, dec_in In, const int8_t* VAll, int Mode,
-       Real* Dense, int DenseFirst, const int* List, const int* ListCnt)
-{
+       Real* Dense, int DenseFirst, const int* List, const int* ListCnt, int3 BLo = make_int3(0, 0, 0),
+       int3 BHi = make_int3(-1, -1, -1))
+{ // (BLo..BHi: a part's lifting box (DecodeWindows), the values outside it not written; BHi.x < 0: every value)
   if (!List)
   {
-    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, int(blockIdx.x));
+    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, int(blockIdx.x), BLo, BHi);
     return;
   }
   const int N = *ListCnt;
   for (int I = blockIdx.x; I < N; I += gridDim.x)
   {
-    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, __ldg(&List[I]));
+    ReconUnit<Real>(A, Tb, La, Cut, Rounding, In, VAll, Mode, Dense, DenseFirst, __ldg(&List[I]), BLo, BHi);
     __syncthreads(); // shared memory reused by the next unit
   }
 }
@@ -4783,9 +4805,10 @@ struct codec_impl
       CoderLaunch(L, &BS, &Smem);
       const int N = (L + 1 < NL ? LOff[L + 1] : NLi) - LOff[L];
       if (N > 0)
-        KRecon<Real><<<unsigned(std::min(N, 8 * NSM)), BS, SmR, S>>>((Real*)Levels[L], Tables(), La, Hdr.Cut,
-                                                                     Hdr.Rounding64 / 64.0, In, DV, 0, nullptr, 0,
-                                                                     DWinList + LOff[L], DWinList + NLi + (L - Sl));
+        KRecon<Real><<<unsigned(std::min(N, 8 * NSM)), BS, SmR, S>>>(
+          (Real*)Levels[L], Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV, 0, nullptr, 0, DWinList + LOff[L],
+          DWinList + NLi + (L - Sl), make_int3(Pp.BLo[L][0], Pp.BLo[L][1], Pp.BLo[L][2]),
+          make_int3(Pp.BHi[L][0], Pp.BHi[L][1], Pp.BHi[L][2])); // (only the box: KWinGather reads nothing else)
       const int3 Wd = make_int3(WD[L][0], WD[L][1], WD[L][2]), WLo = make_int3(Pp.BLo[L][0], Pp.BLo[L][1], Pp.BLo[L][2]);
       const bool Coarsest = L + 1 == NL;
       const int3 Pd = Coarsest ? make_int3(1, 1, 1) : make_int3(WD[L + 1][0], WD[L + 1][1], WD[L + 1][2]);
@@ -5120,11 +5143,13 @@ struct codec_impl
         cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, Dev);
       }
       KRec<<<unsigned(std::min(NBl, 8 * NSM)), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In,
-                                                             DV, Mode, Dense, First, DList, DListCnt + L);
+                                                             DV, Mode, Dense, First, DList, DListCnt + L,
+                                                             make_int3(0, 0, 0), make_int3(-1, -1, -1));
     }
     else
       KRec<<<unsigned(NBk * La.NSub), BS, SmR, S>>>(A, Tables(), La, Hdr.Cut, Hdr.Rounding64 / 64.0, In, DV, Mode,
-                                                    Dense, First, nullptr, nullptr);
+                                                    Dense, First, nullptr, nullptr, make_int3(0, 0, 0),
+                                                    make_int3(-1, -1, -1)); // (every value)
     CK(cudaGetLastError());
     return true;
   }

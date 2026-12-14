@@ -84,7 +84,8 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
 - Where a small part's time goes now (homer perf, 1 thread, after progress_v7_clip.md): the symbols of the touched
   warps (rANS, the largest share at 1e-4), value placement (only the box's rows now), per-call setup (BuildLayout
   3-8%, ParseModel 2-7%, the coarsest level's whole multi-pass lifting ~5-8%), FinishPart. An x-slice is lifting-bound
-  (Lift97XYThin + Lift97Z). `IDX2V7_PROF=1` prints "v7 dec part units Mcycles" (symbols vs values) but inflates large
+  (Lift97XYThin + Lift97Z). `IDX2V7_PROF=1` prints "v7 dec part units Mcycles" (symbols vs values) and whether the
+  coarsest level came from the cache, but inflates large
   parts several-fold: compare its ratios, not its times. At 16 threads / on the GPU small parts are mostly fixed cost
   (GPU: KBfs7, the slowest touched warp, 55-69% of the kernel time; KRecon 7-13%).
 - Value clipping (progress_v7_clip.md): DecompressT keeps per level CLo / CHi (the lifting box on NewLiftLevel levels,
@@ -94,6 +95,18 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   independently). Each clipped loop is a generic lambda instanced with std::false_type (the whole decode's loop as it
   was) and std::true_type, `__attribute__((always_inline))`. LiftBox lifts boxes < 32 wide with Lift97XYThin (Y
   first, then X on the plane transposed: Pipe's short-line path = LiftRowX's arithmetic bit for bit).
+- Per-call state kept across calls (progress_v7_parts2.md): SharedLayout (the 2 most recent stream shapes' layouts per
+  process; PartGrid and DecompressPart share one), ParseModel's per-thread tables (each context's state + the last
+  model's bytes), the coarsest level's lifted array (CoarseFind / CoarseStore: 2 entries, keyed by the exact bytes it
+  depends on; used when the part is finer than the coarsest level). Only the exponent segments of the decoded warps
+  (and of the coarsest level) are decoded for a part. Timing with `idx2V7Tool p ... threads reps`: reps > 1 measures
+  repeated parts (the caches hit from the second; the output is NaN-filled between reps), reps 1 in fresh processes
+  the first call (PartGrid already built the layout and the plan's norms: time the whole process for a one-shot).
+- A part's level arrays are its lifting boxes on the levels LiftBox lifts (y / z exactly, x out to the 16-sample
+  halves; WinO = each array's origin), the window elsewhere: any new writer must stay inside (pair path: box rows and
+  halves; brick-buffer interleave: Bx0..Bx1; generic path: columns outside give only tail bits). Check new writers
+  with an AddressSanitizer scratch build whose `scratch` allocates exact sizes without the pool (posix_memalign / free):
+  the pool hands out larger buffers that hide overruns.
 - Poison check for any change to what a part writes or reads: a scratch copy with `std::fill_n(LvW[L], ..., NaN)`
   after the window allocation in DecompressT (never committed), then `bench/v7partstress.py` (via stcpu.sh-style
   loops); a box one sample short gives 16-46 DIFF of 72 regions, so a clean run means no unwritten sample is read.
