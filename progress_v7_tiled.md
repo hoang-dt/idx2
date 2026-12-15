@@ -210,6 +210,8 @@ including y / z slices and central boxes), stream sizes. Decoded samples identic
   2^-8 x1.019 / 2^-16 x1.012; 8-13 ms decodes); srctl8 -> srctl9 at 1 thread x0.971 .. x0.994 (every case faster: the
   scratch alone). Encodes: 1 thread x0.960 .. x0.997, 16 threads x0.89 .. x1.024 (quartiles x0.83 .. x1.12, noisy).
   Parts as hrun15. 16-thread Hurricane / Miranda: h16t.sh (16 rounds; the order alone with srctl9e).
+- srctl9 checks (marie, run11): 150 / 150 decodes equal, poisoned stress 21600 / 21600 (reps 1, 3), quick 1440, ASan
+  864, v7part gpuenc 664 / cpu 996 / edge 531 same, big windows 2304 same, 0 DIFF.
 - 16 threads again (h16t, homer, 16 rounds): base vs srctl9 Hurricane 2^-8 x1.019 (bests 7.35 / 7.45 ms), 2^-12
   x0.999, 2^-16 x1.015 (bests 10.09 / 10.22), Miranda 2^-8 x1.011, 2^-12 x0.997, 2^-16 x1.009, Nyx 2^-8 x0.984, SCALE
   2^-8 x1.002. Order alone (srctl9e, one binary): Hurricane 2^-8 x1.010 (q1 1.003, q3 1.021), 2^-16 x0.994, Miranda
