@@ -287,7 +287,7 @@ DecodeGpuV7(const params& P, const std::vector<uint8_t>& Sb)
   bool F64;
   if (!idx2v7::Peek(Sb.data(), Sb.size(), Dims, &F64))
   {
-    fprintf(stderr, "not a v7 stream\n");
+    fprintf(stderr, "%s\n", idx2v7::StreamError(Sb.data(), Sb.size()).c_str());
     return 1;
   }
   const dtype DType = F64 ? dtype::float64 : dtype::float32;
@@ -378,7 +378,7 @@ DecodeV7(const params& P, const std::vector<uint8_t>& S)
   bool F64;
   if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
   {
-    fprintf(stderr, "not a v7 stream\n");
+    fprintf(stderr, "%s\n", idx2v7::StreamError(S.data(), S.size()).c_str());
     return 1;
   }
   if (P.DecodeTolerance > 0)

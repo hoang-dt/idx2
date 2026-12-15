@@ -3,7 +3,7 @@
 /* Stream v7: the pieces of the format shared by the CPU codec (idx2V7Codec.cpp) and the GPU codec (Source/Cuda):
 constants, contexts and keys, bit streams, binary interpolative coding, varints, the model (codes, frequencies,
 decoding tables) and the layout (the v7 order of the plan's units, the trees' leaf raster maps). The small helpers
-compile for the device too (nvcc). The format has one variant: header Version 7, Flags 7 (StreamFlags). */
+compile for the device too (nvcc). The format has one variant: header Version 7, Flags 15 (StreamFlags). */
 
 #include "idx2Plan.h"
 #include "idx2V7Codec.h"
@@ -30,8 +30,20 @@ constexpr int NLanes = 32;        // rANS lanes per warp
 constexpr int CarryBytes = 124;   // tail bytes carried by a warp's final states (32 lanes x 31 bits)
 constexpr int MaxDepth7 = 16;
 /* the header's Flags (the only variant): 1, + 2: per depth a warp's frames of its full units first, + 4: the warp
-directory gives each warp's state words */
-constexpr uint32_t StreamFlags = 7;
+directory gives each warp's state words, + 8: the bricks of a level in v1.2's order (BuildLayout; 7: the older x-fastest
+order, refused) */
+constexpr uint32_t StreamFlags = 15;
+
+/* why the decoders refuse a header's Version / Flags (nullptr: a stream they read) */
+inline const char*
+StreamRefusal(uint32_t Version, uint32_t Flags)
+{
+  if (Version == 7 && Flags == StreamFlags)
+    return nullptr;
+  if (Version == 7 && Flags == 7)
+    return "a v7 stream of the older brick order (flags 7): re-encode it";
+  return "unsupported stream (only version 7, flags 15)";
+}
 
 /* ---------------- contexts and keys ---------------- */
 
@@ -240,12 +252,13 @@ struct layout
 {
   idx2gpu::host_plan Plan;
   std::vector<unit_geo> U;                    // by plan unit
-  std::vector<int> Ord;                       // v7 order -> plan unit
+  std::vector<int> Ord;                       // v7 order -> plan unit (per level the bricks in v1.2's order)
   std::vector<uint8_t> BStart;                // per v7 unit: it starts a brick (its level's first subband)
   std::vector<uint8_t> CStart;                // per v7 unit: it starts a column of bricks (ColOrder), else = BStart
   std::vector<int> EncOrd;                    // the encoder's visiting order of the v7 units (bricks x fastest)
-  bool ColOrder = false;                      // separable Z, XY levels: the bricks of a level column by column
-                                              // (the decoder lifts a column's Z in cache)
+  bool ColOrder = false;                      // separable Z, XY levels: the bricks of a level column by column, the
+                                              // columns in v1.2's order of their x, y (the decoder lifts a column's
+                                              // Z in cache)
   std::vector<std::vector<uint32_t>> InvLeaf; // per tree: raster (x fastest over the tree dims) -> leaf
   std::vector<std::vector<uint16_t>> LeafR;   // per tree: leaf -> raster
   int St[idx2gpu::MaxLevels][3];              // per level: the stride of a level coordinate in the full array

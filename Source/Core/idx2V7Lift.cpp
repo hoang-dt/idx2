@@ -794,6 +794,28 @@ LoadRow(double* Dst, const void* Src, bool F64, int64_t Off, int N, double C)
   }
 }
 
+/* a thread's row scratch on a 4 KB-aligned block of its own. In a std::vector (16-byte aligned, wherever the heap put
+it: the stream's buffer sizes moved it) the X lifting's 256-bit loads and stores of its even / odd halves could split
+cache lines: a 1-thread whole decode varied by up to 2% with the heap layout (Nyx 2^-8: 193.5 or 197.6 ms for two
+streams of the same data in two brick orders; 193.0 .. 194.1 for both with this block at any offset) */
+struct row_scratch
+{
+  void* P = nullptr;
+  size_t Bytes = 0;
+  ~row_scratch() { free(P); }
+  template <typename Real> Real* Get(size_t N)
+  {
+    const size_t B = (N * sizeof(Real) + 4095) / 4096 * 4096;
+    if (Bytes < B)
+    {
+      free(P);
+      P = aligned_alloc(4096, B);
+      Bytes = B;
+    }
+    return static_cast<Real*>(P);
+  }
+};
+
 } // namespace
 
 /* Row[2 i] = L[i], i < N (the even samples of a row from the next level's low pass) */
@@ -879,11 +901,9 @@ Lift97XY(bool Forward, Real* A, int NX, int NY, int64_t RowStride, int64_t Plane
 {
   /* (the inverse X lifting in registers was 5% slower on Zen 2: the cross-lane neighbor shifts load the two shuffle
   pipes, while the passes over even / odd halves are cheap L1 loads) */
-  thread_local std::vector<Real> EO;
-  const size_t Half = size_t(NX + 1) / 2 + 16;
-  if (EO.size() < 2 * Half)
-    EO.resize(2 * Half);
-  Real* E = EO.data();
+  thread_local row_scratch EO;
+  const size_t Half = (size_t(NX + 1) / 2 + 16 + 15) / 16 * 16; // (O on a 64-byte boundary too)
+  Real* E = EO.Get<Real>(2 * Half);
   Real* O = E + Half;
   const Real C = Real(Center);
   const bool YArrive = !Forward && NY >= 2; // (inverse: the Y scale as rows arrive; a single row: no Y lifting)

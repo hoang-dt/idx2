@@ -1,7 +1,7 @@
 #pragma once
 
 /* idx2 stream v7 (progressive off, CPU): the v6 transform, weights and quantization (the same decoded data as v6), a
-coding of the units built for fast CPU encoding and decoding (idx2V7Codec.cpp). One variant: header Version 7, Flags 7
+coding of the units built for fast CPU encoding and decoding (idx2V7Codec.cpp). One variant: header Version 7, Flags 15
 (idx2v7::StreamFlags); the GPU codec (Source/Cuda) writes and reads the same streams. */
 
 #include <cstddef>
@@ -32,6 +32,10 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
 /* The stream's dims and input type (false: not a v7 stream) */
 bool
 Peek(const uint8_t* In, size_t Bytes, int Dims[3], bool* F64Input);
+
+/* Why a buffer is not a stream these decoders read ("" when it is one): e.g. a stream of the older brick order */
+std::string
+StreamError(const uint8_t* In, size_t Bytes);
 
 /* A part of the volume to decode (idx2App's --first / --last / --downsampling, as the v1.2 decoder reads them): the
 box [First, Last] (inclusive, full-resolution coordinates, clipped to the volume) sampled every 2^Down[a] samples

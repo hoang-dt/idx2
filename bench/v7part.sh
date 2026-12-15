@@ -51,6 +51,8 @@ for F in $FIELDS; do
     else
       S=$T/$F$E.v7
       [ -f $S ] || [ ! -f /tmp/idx2bench/v7part/$F$E.v7 ] || cp /tmp/idx2bench/v7part/$F$E.v7 $S
+      # (a cached stream another build wrote: kept only if this build reads it, e.g. not an older stream format)
+      [ -f $S ] && ! $TOOL p $S - 0 0 0 0 0 0 0 0 0 1 1 > /dev/null 2>&1 && rm -f $S
       [ -f $S ] || $TOOL c "$IN" $X $Y $Z $TY $E $S 16 | tail -1
     fi
     echo "== $F $E ($(stat -c %s $S) bytes)"

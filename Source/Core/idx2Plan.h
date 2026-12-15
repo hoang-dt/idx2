@@ -80,6 +80,8 @@ struct host_plan
   std::vector<chunk_desc> Chunks;
   std::vector<double> Weights;       // all per-level per-axis weight tables
   std::vector<double> SepNorms;      // unused (the separable axis weights are folded into Weights)
+  std::vector<std::vector<char>> BrickOrder; // per level: v1.2's brick order (idx2_file::BricksOrderStr: the axes of a
+                                             // brick index's bits, most significant first; idx2::GetLinearBrick)
 };
 
 /* Build the plan (layout only: independent of the data and of the tolerance). SepAxes: -1 = automatic

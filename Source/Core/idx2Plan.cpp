@@ -218,6 +218,9 @@ BuildPlanB(const int InDims[3], bool F64Input, int SepAxes, int NLevels, host_pl
         if (D.Axes & (1 << A))
           LD[A] = (LD[A] + 1) / 2;
   }
+  Plan->BrickOrder.assign(size_t(D.NLevels), std::vector<char>());
+  for (int L = 0; L < D.NLevels; ++L)
+    Plan->BrickOrder[size_t(L)].assign(Idx2.BricksOrderStr[L].Data, Idx2.BricksOrderStr[L].Data + Idx2.BricksOrderStr[L].Len);
   D.NChunks = int(Plan->Chunks.size());
   D.NUnits = UnitBase;
   D.NSubbands = int(Plan->Subbands.size());

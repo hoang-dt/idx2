@@ -1,18 +1,25 @@
 ---
 name: idx2-v7
-description: Work on the idx2 v7 CPU stream (progressive off, the speed mode: Source/Core/idx2V7Codec.cpp, idx2V7Lift.cpp, idx2V7Tool) - build, check bit-identity, profile, compare with SZx. Use when the user mentions "v7", "beat SZx", "idx2V7Tool", "fast CPU codec", "column order", "lift97", or changes idx2V7*.{h,cpp}.
+description: Work on the idx2 v7 CPU stream (progressive off, the speed mode: Source/Core/idx2V7Codec.cpp, idx2V7Lift.cpp, idx2V7Tool) - build, check bit-identity, profile, compare with SZx. Use when the user mentions "v7", "beat SZx", "idx2V7Tool", "fast CPU codec", "column order", "brick order", "tiles or stripes", "region of interest decodes too many bricks", "lift97", or changes idx2V7*.{h,cpp}.
 ---
 
 # idx2 v7 (branch fast-cpu, worktree C:\Users\duongh\Desktop\idx2-fast, progress_idx2_szx.md)
 
-Stream: v6's transform / weights / quantization (same PSNR), units brick-major (column order of bricks for plans
-with a separable Z and XY levels), symbol set T (one symbol per existing child of a significant node, sibling
-contexts), 32-lane warps with per-warp bits-back, rANS 32-bit / 16-bit words / 12-bit freqs, raw tails per unit in
-raster order. Sizes vs v6: -0.4 .. +1.6% (Miranda 2^-8 the worst).
+Stream: v6's transform / weights / quantization (same PSNR), units brick-major, the bricks of a level in v1.2's
+order (progress_v7_tiled.md; header Flags 15, older streams of the x-fastest order (Flags 7) refused with "re-encode
+it"): v7's plan is built from a v1.2 idx2_file, which keeps BricksOrderStr per level (host_plan.BrickOrder);
+BuildLayout (V12BrickOrder) numbers bricks with idx2::GetLinearBrick(Order, Len, B3), the same function the v1.2 files
+use: tiles at every scale, the lowest bit z. Column order (separable Z, XY levels): a column's bricks stay together,
+the columns in v1.2's order of (x, y) (its bits without z). Symbol set T (one symbol per existing child of a
+significant node, sibling contexts), 32-lane warps with per-warp bits-back, rANS 32-bit / 16-bit words / 12-bit freqs,
+raw tails per unit in raster order. Sizes vs v6: -0.4 .. +1.6% (Miranda 2^-8 the worst).
 
 Warps (progress_v7_dec_split.md): one per 32768 symbols, no minimum count (the old floor of 64 warps cost ~140 B per
 nearly empty warp: 6-9 KB per stream, 3x on Nyx baryon_density at 84 dB). The cut weighs symbols + coefficients / 4,
-the coefficient term scaled down to the symbols' total at low rates (a warp's symbols decode serially). The decoder
+the coefficient term scaled down to the symbols' total at low rates (a warp's symbols decode serially). Per level its
+share of the warps, cut at the brick (column) starts that make the largest warp the smallest (binary search on the
+bound, greedy packing): equal-cost targets had left a coarse level's warps up to 1.4x the mean under v1.2's order
+(Nyx 1e-2: GPU parts +10..26%, KBfs7 lasts as long as the longest warp; gstat in Z:/idx2bench/v7tiled). The decoder
 splits a large warp's value placement (work estimated per group, column / brick / unit-brick, from the exponents;
 split above 2 x total / (4 threads)) into chunks at group starts, run as `omp task`s: the owner decodes the symbols,
 computes the chunks' tail offsets (LeafTailBits) and runs chunk 0; threads out of warps take the rest.
@@ -92,6 +99,42 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   coarse levels and up to 2.5x slower small parts (1 thread). `bench/v7partstress.py` (random regions at faces /
   corners, CPU bit for bit vs the whole decode, GPU vs the CPU and vs another build's GPU) caught margin 3 and every
   face constant minus one: run it after any change to PlanPart, FinishPart, LiftBox or DecodeWindows.
+- The brick order sets which warps a part decodes (progress_v7_tiled.md). v1.2's order (since v7-tiled): x-slices
+  decode fewer warps than the old x-fastest order, y / z slices and centred boxes / eighths more (v1.2's lowest bit is
+  z: a 3-4 brick warp at 1e-4 spans two z layers; at 1e-2 a ~200-brick warp is a cube that slices cross). First calls
+  at 1 thread vs the x-fastest order: x-slices 0.79..1.0x, y-slices up to 1.19x, z-slices up to 1.37x (Nyx 1e-4),
+  centred 64^3 / eighths up to 1.13x; Hurricane / SCALE 1e-4 within +-5% (a column per warp). Only smaller warps buy
+  that back: 2x warps +0.3% bytes at 1e-4 / +0.7..1.1% at 1e-2, one brick per warp +0.85% (Nyx 1e-4) / +2.5%
+  (Miranda 1e-4), impossible at 1e-2 (+8..220%); simulate first (bench/v7ordersim.py: orders "v12", "v12@2",
+  "ideal" = a warp per brick, "!eq" = the older equal-target cuts; it matches the decoder's warp counts).
+  At 1 thread the decoder takes warps (whole decodes and parts) per level in x-fastest order of their first brick:
+  consecutive y / z neighbours write other 4 KB pages (column order: a Hurricane column writes ~1600 pages of the
+  caller's output; the stream order cost 2.5% on Hurricane 2^-12 whole decodes). Placing a part's bricks inside a warp
+  in x-fastest order too (srctl6) gained nothing measurable: not kept.
+- 1-thread whole-decode differences of +-2% between two builds are usually placement, not the change: check with
+  perf by symbol (unchanged lifting kernels moving +-1.5% each way), `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=4096`
+  (a neutral heap layout: SCALE 2^-16 +1.4% -> 0.0%, the base's default layout was the lucky one), and a placebo
+  build of the base with an unused padding function (`asm volatile(".skip N")`) before the codec's code.
+  To tell a stream property (e.g. the brick order) from placement, use ONE binary for both streams: a diagnostic copy
+  with an env switch (IDX2V7_DIAG_ORD in Z:/idx2bench/v7tiled/idx2V7Codec_ordenv8.cpp, never committed), same-length
+  env values in both runs (the env size moves the stack).
+- Lift97XY's even / odd row scratch (`row_scratch EO`) sits on a 4 KB-aligned block of its own. As a thread_local
+  std::vector it was 16-byte aligned wherever the heap put it, and the heap layout depended on the stream's buffer sizes:
+  Nyx 2^-8 1 thread 193.5 vs 197.6 ms for the same data in two brick orders (one binary), 193.0 .. 194.1 for both with
+  the block at any offset (Z:/idx2bench/v7tiled/oeoff.sh, idx2V7Lift_eooff8.cpp). perf showed it as StepEOV's share
+  rising 1.2% -> 1.7% with equal instructions. Other lifting scratch (Pipe's / PipeInvSeg's LE / RE, the Z lifting's
+  Buf, Lift97XYThin's TB) are still vectors.
+- Stores of the value placement: whole decodes stream (`VStream`: no read for ownership, the level array is read
+  back only by the lifting), parts store plainly (FinishPart reads the window right after) except a level whose
+  window is >= 32 MB (`LvStream`, StreamWinBytes): with plain stores into a big window the brick order decided the
+  time. Hurricane's rows are 2000 bytes (16 mod 64): a 128-byte brick row shares a 64-byte line with each x
+  neighbour; in x-fastest order the neighbour found it in L3, in v1.2's order it was re-read from DRAM (+5% on
+  Hurricane 1e-2 z-slices, the same 45 warps). Fields with 64-byte aligned rows (Nyx 512, SCALE 1200, Miranda 384)
+  never showed it. The pair path streams only in its unclipped instance (clipped rows keep plain stores).
+- Counters on homer (Zen 2, `perf stat -e ...`): `ls_refills_from_sys.ls_mabresp_lcl_dram` / `_lcl_cache` (L3) /
+  `_lcl_l2`, `l2_cache_req_stat.ic_dc_miss_in_l2`, `ls_l1_d_tlb_miss.tlb_reload_4k_l2_miss` / `_2m_l2_miss`,
+  `l2_request_g1.rd_blk_x`. The generic `LLC-*` / `ls_dmnd_fills_from_sys.*` names do not exist there. A cost that
+  moved with the order but not the miss count: look at where the misses are served (L3 vs DRAM), not how many.
 - Where a small part's time goes now (homer perf, 1 thread, after progress_v7_clip.md): the symbols of the touched
   warps (rANS, the largest share at 1e-4), value placement (only the box's rows now), per-call setup (BuildLayout
   3-8%, ParseModel 2-7%, the coarsest level's whole multi-pass lifting ~5-8%), FinishPart. An x-slice is lifting-bound
@@ -118,7 +161,10 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   coarsest-level cache then holds a marker and the second part decodes the level whole and stores it. The warp cache
   (warp_stream / warp_entry: 256 MB LRU, 2 streams, keyed exactly by header + model region + exponent table, then per
   warp by its exponents + symbol segment) gives repeated parts their warps' leaf bytes and lanes' final states (a hit
-  clears the frames: no round runs); from a stream's second part a session (directory, exponents, offsets, warp boxes)
+  clears the frames: no round runs; the leaf bytes are read in place from the entry, stored with 8 bytes of 0xFF
+  padding, and the units' first tail bits (UTail) come from it: a hit no longer copies MBs of leaf bytes or counts
+  the tail bits of a warp's other units); an uncached warp counts tail bits only up to its last unit in the window;
+  from a stream's second part a session (directory, exponents, offsets, warp boxes)
   skips the per-call parsing. Test every cache path: bench/v7partstress.py --reps 1, 2 and 3 (stcpu.sh REPS=...);
   `idx2V7Tool ps` times a sequence of shifted parts in one process (a viewer). A first call's time can move 2-3% with
   an unrelated small heap allocation (traced on SCALE's z-slice): re-measure such single cases in alternating rounds.
@@ -152,6 +198,16 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   few, large warps.
 
 ## Pitfalls
+- A stream format change makes cached streams stale everywhere: bench/v7part.sh copied the base's
+  /tmp/idx2bench/v7part streams into its work dir (now only if the tested build reads them), Z:/idx2bench/v7p holds
+  x-fastest (Flags 7) streams, v7t / v7t6 the v1.2-order ones. Compare an order change by decoded samples (each build
+  decodes its own stream: equal md5), never by stream bytes. The part stress (v7partstress.py) can keep the base's
+  whole-decode references (the samples do not depend on the order).
+- Even with -falign-functions=64, a change elsewhere in idx2V7Codec.cpp moves the lifting kernels to other offsets mod
+  4096 (L1i / op-cache sets next to the warps' hot loops): 1-thread whole decodes of SCALE / Hurricane swing by
+  +-2-3% between builds of unchanged kernels (perf: the extra samples in Step4V / StepRowV / ScaleToV; SCALE 2^-8 +3.2%
+  in one build, +0.1% in the next). Check `nm -C <bin> | grep Step4V` (address % 4096) and a base-vs-copy control
+  before blaming a change.
 - The four benchmark fields have plane sizes that are multiples of 8 (500^2, 384^2, 512^2, 1200^2) and even row
   widths: kernel tails and odd extents are never exercised by them. Check encodes AND decodes against master on odd
   fields too: /tmp/idx2bench/v7edge on marie (hurodd-tc 489 x 333 x 97, nyxodd-t 301 x 257 x 199, m2d-s 384 x 384 x

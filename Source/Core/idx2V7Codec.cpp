@@ -3,11 +3,14 @@ data); the coding of the units is new, built for fast CPU encoding and decoding:
 - the whole pyramid lives in one array: the encoder lifts a working copy of the input in place (level L at stride 2^L
   along the transformed axes), the decoder writes every coefficient at its place in the output array and lifts it
   back in place (no level arrays, no per-call allocation of the volume's size besides the encoder's working copy);
-- units are ordered level by level (finest first), brick by brick (x fastest), the subbands of a brick together;
+- units are ordered level by level (finest first), brick by brick in v1.2's brick order (the plan's BrickOrder,
+  idx2::GetLinearBrick: tiles at every scale, the bricks of a v1.2 chunk together; column order of a separable Z: the
+  columns in that order of their x, y), the subbands of a brick together;
 - symbol set T: every existing child of a significant node gets one symbol, so a node (frame) always takes one step
   per child; contexts depend on the frame and on the previous siblings only.
 
-Stream (idx2Stream.h header, Version 7, Flags 7 = StreamFlags, the only variant):
+Stream (idx2Stream.h header, Version 7, Flags 15 = StreamFlags, the only variant; Flags 7, the older x-fastest brick
+order, is refused):
 - TableOffset (TableBits): the unit exponents E (bits of the largest quantized magnitude, 0 = an empty unit) in v7
   order: a binary interpolative code (BIC) of the bit lengths of the segments of 64 units, then per segment the BIC
   of E + 1.
@@ -35,6 +38,7 @@ read in lane order. Tails, per unit in order, per significant leaf in leaf order
 #include "idx2Plan.h"
 #include "idx2Stream.h"
 #include "idx2BrickCoder.h"
+#include "idx2Lookup.h"
 #include "Common.h"
 #include "Volume.h"
 #include "Memory.h"
@@ -359,6 +363,80 @@ LevelStarts(const layout& Ly)
   return S;
 }
 
+/* the bricks of level L in v1.2's order (index: x fastest over the level's bricks): idx2::GetLinearBrick with the
+plan's BrickOrder (the v1.2 file's BricksOrderStr), so v7's warps cover the same tiles as v1.2's chunks. Column order
+(Cols): the order's bits without the z ones (v1.2 puts a separable axis' bits first) order the columns, a column's
+bricks follow along z. The axes' bits are disjoint, so a brick's index is the OR of one table per axis; the bricks are
+bucketed into the index's 2^Len slots (< 8 x the bricks) and read back in order. */
+static bool
+V12BrickOrder(const host_plan& Plan, int L, bool Cols, std::vector<int>* Out)
+{
+  const level_desc& Lv = Plan.Desc.Levels[L];
+  const int N0 = Lv.NB[0], N1 = Lv.NB[1], N2 = Lv.NB[2], Nz = Cols ? 1 : N2;
+  if (size_t(L) >= Plan.BrickOrder.size())
+    return false;
+  std::vector<char> O;
+  int Bits[3] = { 0, 0, 0 };
+  for (char C : Plan.BrickOrder[size_t(L)])
+  {
+    if (C < 'X' || C > 'Z')
+      return false;
+    if (Cols && C == 'Z')
+      continue;
+    O.push_back(C);
+    ++Bits[C - 'X'];
+  }
+  const int NAx[3] = { N0, N1, Nz };
+  for (int A = 0; A < 3; ++A) // (every coordinate must fit its axis' bits)
+    if (NAx[A] > (1 << std::min(Bits[A], 30)) || O.size() > 62)
+      return false;
+  std::vector<uint64_t> T[3];
+  for (int A = 0; A < 3; ++A)
+  {
+    T[A].resize(size_t(NAx[A]));
+    for (int B = 0; B < NAx[A]; ++B)
+    {
+      idx2::v3i B3(0);
+      B3[A] = B;
+      T[A][size_t(B)] = idx2::GetLinearBrick(O.data(), int(O.size()), B3);
+    }
+  }
+  const int NC = N0 * N1;
+  auto Emit = [&](int K) {
+    if (Cols)
+      for (int Z = 0; Z < N2; ++Z)
+        Out->push_back(K + NC * Z);
+    else
+      Out->push_back(K);
+  };
+  Out->clear();
+  Out->reserve(size_t(N0) * N1 * N2);
+  if (O.size() <= 24)
+  {
+    std::vector<int> Slot(size_t(1) << O.size(), -1);
+    for (int Z = 0; Z < Nz; ++Z)
+      for (int Y = 0; Y < N1; ++Y)
+        for (int X = 0; X < N0; ++X)
+          Slot[size_t(T[0][size_t(X)] | T[1][size_t(Y)] | T[2][size_t(Z)])] = X + N0 * (Y + N1 * Z);
+    for (int K : Slot)
+      if (K >= 0)
+        Emit(K);
+  }
+  else
+  { // (over 16M slots: sort the indices)
+    std::vector<std::pair<uint64_t, int>> Ks;
+    Ks.reserve(size_t(N0) * N1 * Nz);
+    for (int Z = 0; Z < Nz; ++Z)
+      for (int Y = 0; Y < N1; ++Y)
+        for (int X = 0; X < N0; ++X)
+          Ks.push_back({ T[0][size_t(X)] | T[1][size_t(Y)] | T[2][size_t(Z)], X + N0 * (Y + N1 * Z) });
+    std::sort(Ks.begin(), Ks.end());
+    for (const auto& P : Ks)
+      Emit(P.second);
+  }
+  return Out->size() == size_t(N0) * N1 * N2;
+}
+
 bool
 BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick, layout* Ly)
 {
@@ -415,8 +493,8 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
       }
     }
   }
-  /* v7 order: levels finest first, bricks x fastest (a separable Z with XY levels: columns of bricks along z, x fastest,
-  then the bricks of a column), the subbands of a brick together */
+  /* v7 order: levels finest first, the bricks of a level in v1.2's order (V12BrickOrder; a separable Z with XY levels:
+  columns of bricks along z, the columns in v1.2's order of their x, y), the subbands of a brick together */
   Ly->ColOrder = D.SepAxes == 4 && !(D.Axes & 4);
   Ly->Ord.clear();
   Ly->BStart.clear();
@@ -424,6 +502,7 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
   Ly->Ord.reserve(size_t(D.NUnits));
   Ly->BStart.reserve(size_t(D.NUnits));
   Ly->CStart.reserve(size_t(D.NUnits));
+  std::vector<std::vector<int>> LvOrd(size_t(D.NLevels)); // per level: its bricks (x fastest index) in v7 order
   for (int L = 0; L < D.NLevels; ++L)
   {
     std::vector<const chunk_desc*> Cs;
@@ -431,16 +510,13 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
       if (Cd.Level == L)
         Cs.push_back(&Cd);
     const level_desc& Lv = D.Levels[L];
-    const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2];
+    const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2], NC = Lv.NB[0] * Lv.NB[1];
+    std::vector<int>& Bo = LvOrd[size_t(L)];
+    if (!V12BrickOrder(Ly->Plan, L, Ly->ColOrder, &Bo))
+      return false;
     for (int J = 0; J < NB; ++J)
     {
-      int Bk = J, Bz = 0;
-      if (Ly->ColOrder)
-      {
-        const int NC = Lv.NB[0] * Lv.NB[1], Col = J / Lv.NB[2];
-        Bz = J % Lv.NB[2];
-        Bk = Col + NC * Bz;
-      }
+      const int Bk = Bo[size_t(J)], Bz = Bk / NC;
       for (size_t I = 0; I < Cs.size(); ++I)
       {
         Ly->Ord.push_back(Cs[I]->UnitBase + Bk);
@@ -463,13 +539,13 @@ BuildLayout(const int Dims[3], bool F64, int SepAxes, int NLevels, int SepBrick,
       for (const chunk_desc& Cd : Ly->Plan.Chunks)
         NSub += Cd.Level == L;
       const level_desc& Lv = D.Levels[L];
-      const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2], NC = Lv.NB[0] * Lv.NB[1];
+      const int NB = Lv.NB[0] * Lv.NB[1] * Lv.NB[2];
+      std::vector<int> Pos(static_cast<size_t>(NB)); // (a brick's place in the stream order)
+      for (int J = 0; J < NB; ++J)
+        Pos[size_t(LvOrd[size_t(L)][size_t(J)])] = J;
       for (int Bk = 0; Bk < NB; ++Bk) // (x fastest)
-      {
-        const int J = Ly->ColOrder ? (Bk % NC) * Lv.NB[2] + Bk / NC : Bk; // (its place in the stream order)
         for (int S = 0; S < NSub; ++S)
-          Ly->EncOrd[size_t(U + Bk * NSub + S)] = U + J * NSub + S;
-      }
+          Ly->EncOrd[size_t(U + Bk * NSub + S)] = U + Pos[size_t(Bk)] * NSub + S;
       U += NB * NSub;
     }
   }
@@ -2140,7 +2216,7 @@ PassGeometry(const plan_desc& D, int K, v3i* Count3, v3i* Stride3, int* DoMask)
 inline bool
 ValidHeader(const stream_header& Hd, size_t Bytes)
 {
-  return Hd.Magic == stream_header().Magic && Hd.Version == 7 && Hd.Flags == StreamFlags && Hd.TotalBytes <= Bytes;
+  return Hd.Magic == stream_header().Magic && !StreamRefusal(Hd.Version, Hd.Flags) && Hd.TotalBytes <= Bytes;
 }
 
 struct prof
@@ -2433,16 +2509,39 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     const uint64_t C0 = Cost[size_t(U0)], C1 = Cost[size_t(U1)];
     int Nl = int(std::llround(double(NWt) * double(C1 - C0) / double(std::max<uint64_t>(1, Cost[size_t(NU)]))));
     Nl = std::min(std::max(Nl, 1), int(Bs.size()));
-    WarpU.push_back(U0);
-    for (int K = 1; K < Nl; ++K)
+    /* the cuts that make the level's largest warp the smallest (its bricks or columns kept whole): the least bound T
+    for which packing the groups in order, a new warp whenever the next group would pass T, takes at most Nl warps
+    (binary search on T). Cutting at equal-cost targets left warps up to 1.4x the mean on the coarse levels, whose few
+    large bricks fall unevenly between targets (the GPU's KBfs7 and a 16-thread decode wait for the largest warp) */
+    const int NG = int(Bs.size());
+    auto GEnd = [&](int G) { return G + 1 < NG ? Cost[size_t(Bs[size_t(G) + 1])] : C1; };
+    uint64_t Lo = 0;
+    for (int G = 0; G < NG; ++G)
+      Lo = std::max(Lo, GEnd(G) - Cost[size_t(Bs[size_t(G)])]);
+    auto Pack = [&](uint64_t T, std::vector<int>* Cuts) {
+      int N = 1;
+      uint64_t S = C0;
+      for (int G = 1; G < NG; ++G)
+        if (GEnd(G) - S > T)
+        {
+          if (Cuts)
+            Cuts->push_back(Bs[size_t(G)]);
+          S = Cost[size_t(Bs[size_t(G)])];
+          ++N;
+        }
+      return N;
+    };
+    uint64_t Hi = std::max(Lo, C1 - C0);
+    while (Lo < Hi)
     {
-      const uint64_t Tg = C0 + uint64_t((double(C1 - C0) * K) / Nl);
-      int J = int(std::lower_bound(Bs.begin(), Bs.end(), Tg, [&](int U, uint64_t V) { return Cost[size_t(U)] < V; }) -
-                  Bs.begin());
-      J = std::min(std::max(J, 1), int(Bs.size()) - 1);
-      if (Bs[size_t(J)] > WarpU.back())
-        WarpU.push_back(Bs[size_t(J)]);
+      const uint64_t Mid = Lo + (Hi - Lo) / 2;
+      if (Pack(Mid, nullptr) <= Nl)
+        Hi = Mid;
+      else
+        Lo = Mid + 1;
     }
+    WarpU.push_back(U0);
+    Pack(Lo, &WarpU);
   }
   const int NW = int(WarpU.size());
   WarpU.push_back(NU);
@@ -3077,11 +3176,14 @@ CoarseStore(const coarse_view& V, std::unique_ptr<scratch> Arr)
 
 /* decoded warps for the next parts of a stream (a repeated small part is mostly its warps' symbols): per stream (its
 header and model region, compared exactly) the warps its parts decoded, each with its units' exponents and its symbol
-segment (compared exactly at a lookup), its leaf bytes and its lanes' final states. A stream's first part only marks it
-(a one-off part copies nothing); 256 MB at most (the least recently used warps dropped), the 2 most recent streams. */
+segment (compared exactly at a lookup), its leaf bytes (+ 8 bytes 0xFF: read in place by a hit), its lanes' final
+states and its units' first tail bits (a hit places its runs without counting the tail bits of the units before them).
+A stream's first part only marks it (a one-off part copies nothing); 256 MB at most (the least recently used warps
+dropped), the 2 most recent streams. */
 struct warp_entry
 {
   std::vector<uint8_t> Exps, Seg, Leaf;
+  std::vector<uint64_t> UTail; // per unit its first tail bit, then the warp's tail bits
   uint32_t X[NLanes];
   uint64_t Tick = 0;
 };
@@ -3113,7 +3215,7 @@ constexpr size_t WarpMaxBytes = size_t(256) << 20;
 static size_t
 WarpSize(const warp_entry& E)
 {
-  return E.Exps.size() + E.Seg.size() + E.Leaf.size() + sizeof(warp_entry) + 64;
+  return E.Exps.size() + E.Seg.size() + E.Leaf.size() + E.UTail.size() * sizeof(uint64_t) + sizeof(warp_entry) + 64;
 }
 
 /* the stream's entry (*Seen: a part of it was decoded before; else the stream is marked now) */
@@ -3181,19 +3283,21 @@ WarpGet(warp_stream& S, int W, const uint8_t* Exps, int NWu, const uint8_t* Seg,
     E->Tick = ++WarpTick;
   }
   if (E->Exps.size() != size_t(NWu) || memcmp(E->Exps.data(), Exps, size_t(NWu)) || E->Seg.size() != SegN ||
-      memcmp(E->Seg.data(), Seg, SegN) || E->Leaf.size() != LeafN)
+      memcmp(E->Seg.data(), Seg, SegN) || E->Leaf.size() != size_t(LeafN) + 8 || E->UTail.size() != size_t(NWu) + 1)
     return nullptr; // (entries are read only once stored, but their Tick)
   return E;
 }
 
+/* Leaf: LeafN bytes + 8 bytes of padding (0xFF); UTail: NWu + 1 tail bit positions */
 static void
 WarpPut(warp_stream& S, int W, const uint8_t* Exps, int NWu, const uint8_t* Seg, size_t SegN, const uint8_t* Leaf,
-        uint32_t LeafN, const uint32_t* X)
+        uint32_t LeafN, const uint32_t* X, std::vector<uint64_t>&& UTail)
 {
   std::shared_ptr<warp_entry> E = std::make_shared<warp_entry>();
   E->Exps.assign(Exps, Exps + NWu);
   E->Seg.assign(Seg, Seg + SegN);
-  E->Leaf.assign(Leaf, Leaf + LeafN);
+  E->Leaf.assign(Leaf, Leaf + size_t(LeafN) + 8);
+  E->UTail = std::move(UTail);
   memcpy(E->X, X, sizeof(E->X));
   const size_t Sz = WarpSize(*E);
   if (Sz > WarpMaxBytes / 8)
@@ -3644,6 +3748,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   std::vector<std::array<int64_t, 2>> LvRow(static_cast<size_t>(NLv));
   std::vector<std::array<int, 3>> WinD(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
   std::vector<std::array<int, 3>> WinO(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
+  /* the levels whose values go to their arrays by streaming stores: all of a whole decode; a part's levels whose window
+  is far larger than the caches (FinishPart reads it back from memory anyway: no reads for ownership; with plain stores
+  the brick order decided how often the lines two neighbour bricks share were read from memory, Hurricane 1e-2 z-slices
+  +5% in v1.2's order) */
+  constexpr size_t StreamWinBytes = size_t(32) << 20;
+  std::vector<char> LvStream(static_cast<size_t>(NLv), Pp ? 0 : 1);
   for (int L = 0; L < NLv; ++L)
     LvRow[size_t(L)] = { int64_t(D.Levels[L].D[0]), int64_t(D.Levels[L].D[0]) * D.Levels[L].D[1] };
   if (Pp)
@@ -3670,7 +3780,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         Wo[size_t(A)] = A0;
         Wd[size_t(A)] = A1 - A0 + 1;
       }
-      LvS[size_t(L)].reset(new scratch(size_t(Wd[0]) * size_t(Wd[1]) * size_t(Wd[2]) * sizeof(Real)));
+      const size_t WinBytes = size_t(Wd[0]) * size_t(Wd[1]) * size_t(Wd[2]) * sizeof(Real);
+      LvS[size_t(L)].reset(new scratch(WinBytes));
+      LvStream[size_t(L)] = WinBytes >= StreamWinBytes ? 1 : 0;
       LvW[size_t(L)] = LvS[size_t(L)]->As<Real>();
       LvRow[size_t(L)] = { int64_t(Wd[0]), int64_t(Wd[0]) * Wd[1] };
       const int64_t Off = int64_t(Wo[2]) * LvRow[size_t(L)][1] + int64_t(Wo[1]) * Wd[0] + Wo[0];
@@ -3946,22 +4058,39 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
           CHi[L][A] = Pp->CUHi[A];
         }
       }
-  if (NT > 1 || Pp)
   {
-    std::vector<uint64_t> Ce(static_cast<size_t>(NW));
     for (int W = 0; W < NW; ++W)
-    {
       if (!Pp || WNeed[size_t(W)])
         WOrd.push_back(W);
-      Ce[size_t(W)] = uint64_t(NWords[size_t(W)]) + TailB[size_t(W)] / 2 + uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]) * 64u;
-    }
-    /* (a whole decode: the coarse levels' warps first, their lifting then runs as work items during level 0's warps;
-    a part lifts its boxes after the warps) */
     if (NT > 1)
+    { /* (a whole decode: the coarse levels' warps first, their lifting then runs as work items during level 0's warps;
+      a part lifts its boxes after the warps) */
+      std::vector<uint64_t> Ce(static_cast<size_t>(NW));
+      for (int W = 0; W < NW; ++W)
+        Ce[size_t(W)] = uint64_t(NWords[size_t(W)]) + TailB[size_t(W)] / 2 + uint64_t(WarpU[size_t(W) + 1] - WarpU[size_t(W)]) * 64u;
       std::stable_sort(WOrd.begin(), WOrd.end(), [&](int A, int B) {
         const bool Ca = !Pp && WLev[size_t(A)] > 0, Cb = !Pp && WLev[size_t(B)] > 0;
         return Ca != Cb ? Ca : Ce[size_t(A)] > Ce[size_t(B)];
       });
+    }
+    else
+    { /* one thread: per level the warps in x-fastest order of their first brick (the stream orders the bricks in v1.2's
+      tiles: consecutive warps were y / z neighbours, which write other 4 KB pages of the level array; x neighbours
+      write the same rows: Hurricane 2^-12 / 2^-16 -2% at 1 thread) */
+      const int* BD = D.BrickD;
+      std::vector<std::pair<int64_t, int>> Ks;
+      Ks.reserve(WOrd.size());
+      for (const int W : WOrd)
+      {
+        const unit_geo& G = Ly.U[size_t(Ly.Ord[size_t(WarpU[size_t(W)])])];
+        const level_desc& Lv = D.Levels[G.Level];
+        const int64_t B = (int64_t(G.O[2] / BD[2]) * Lv.NB[1] + G.O[1] / BD[1]) * Lv.NB[0] + G.O[0] / BD[0];
+        Ks.push_back({ (int64_t(WLev[size_t(W)]) << 40) | B, W });
+      }
+      std::sort(Ks.begin(), Ks.end());
+      for (size_t I = 0; I < Ks.size(); ++I)
+        WOrd[I] = Ks[I].second;
+    }
   }
   const int NHand = Pp ? int(WOrd.size()) : NW; // (the warps handed out)
   if (Pp && ProfOn)
@@ -4292,22 +4421,22 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
           FA.push(U, 0, int(Exps[size_t(U0 + U)]) - 1);
       }
       (void)CompLutInit;
-      LeafB.resize(size_t(LeafN) + 8);
-      /* a repeated part: the warp's symbols from the warp cache (its leaf bytes and its lanes' final states; no frame
-      left: the rounds below do nothing) */
+      /* a repeated part: the warp's symbols from the warp cache (its leaf bytes, read in place, and its lanes' final
+      states; no frame left: the rounds below do nothing) */
       std::shared_ptr<const warp_entry> WHit;
       const bool WKeep = WStream && (WSeen || Lev == NLv - 1);
       if (WKeep)
         WHit = WarpGet(*WStream, W, Exps.data() + U0, NWu, Sg, size_t(SegOff[size_t(W) + 1] - SegOff[size_t(W)]), LeafN);
       if (WHit)
       {
-        memcpy(LeafB.data(), WHit->Leaf.data(), LeafN);
-        memset(LeafB.data() + LeafN, 0xFF, 8);
         memcpy(X, WHit->X, sizeof(X));
         FA.clear();
       }
       else
+      {
+        LeafB.resize(size_t(LeafN) + 8);
         memset(LeafB.data(), 0xFF, LeafB.size());
+      }
       const uint32_t* E32 = Mo.E32;
       uint64_t NVecSteps = 0, NSlowVec = 0;
       const effect_tabs& Ef = Effects();
@@ -4970,8 +5099,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         Bad = 1;
         continue;
       }
-      if (WKeep && !WHit)
-        WarpPut(*WStream, W, Exps.data() + U0, NWu, Sg, size_t(SegOff[size_t(W) + 1] - SegOff[size_t(W)]), LeafB.data(), LeafN, X);
+      /* the leaf bytes the values read: the cache entry's on a hit, else this warp's (stored in the cache below, with the
+      units' first tail bits, when WKeep) */
+      const uint8_t* const LbBase = WHit ? WHit->Leaf.data() : LeafB.data();
       const uint64_t Cy1 = CyP();
       CySym += Cy1 - Cy0;
       NSlowAll += NSlowVec;
@@ -4993,8 +5123,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       const leaf_tab& Lt = LeafTab();
       /* the values go to the level array by streaming stores (written once, read again only by the lifting after all
       the warps: no read for ownership, no cache pollution): 1 thread x0.92..0.99, the caller's output buffer on 16-byte
-      alignment too (16-byte streaming stores). A part: plain stores (its windows are read by FinishPart right after) */
-      const bool VStream = !Pp;
+      alignment too (16-byte streaming stores). A part: plain stores (its windows are read by FinishPart right after)
+      unless the level's window is far larger than the caches (LvStream) */
+      const bool VStream = LvStream[size_t(Lev)] != 0;
       auto Values = [&](const int UA, const int UB, const uint64_t Pr0) {
         std::vector<float>& BrickBuf = Dw.BrickBuf; // (the running thread's)
         std::vector<float>& ColBuf = Dw.ColBuf;
@@ -5111,7 +5242,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                 USb[Sb] = U;
                 PrU[Sb] = P;
                 if (Ok && E)
-                  P += LeafTailBits(LeafB.data() + I.LeafOff, 16 * SB1 * SB2);
+                  P += LeafTailBits(LbBase + I.LeafOff, 16 * SB1 * SB2);
               }
               if (Ok)
               {
@@ -5150,7 +5281,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
                     for (int Xx = 0; Xx < 16; ++Xx)
                       Wx[Xx] = float(RWx[G.O[0] + S.From[0] + Xx * S.Strd[0]] * ScaleC);
                     X.On = true;
-                    X.L = LeafB.data() + I.LeafOff;
+                    X.L = LbBase + I.LeafOff;
                     X.RWy = RW.data() + Cd.WBase[1];
                     X.RWz = RW.data() + Cd.WBase[2];
                     X.Py0 = G.O[1] + S.From[1];
@@ -5329,7 +5460,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
               /* (two instances: the whole decode's rows as they were; a part's, the skipped rows' tail bits counted) */
               auto UnitRows = [&](auto ClipT) IDX2V7_INLINE_LAMBDA {
                 constexpr bool Clip = decltype(ClipT)::value;
-                const uint8_t* Lu = LeafB.data() + I.LeafOff;
+                const uint8_t* Lu = LbBase + I.LeafOff;
                 int64_t Cur = 0;
                 auto SkipTo = [&](int64_t Li) { // (a part: the tail bits of the leaves [Cur, Li) skipped)
                   if (Li > Cur)
@@ -5612,7 +5743,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
           /* (two instances: the whole decode's rows as they were; a part's, the skipped rows' tail bits counted) */
           auto UnitRows = [&](auto ClipT) IDX2V7_INLINE_LAMBDA {
             constexpr bool Clip = decltype(ClipT)::value;
-            const uint8_t* Lu = LeafB.data() + I.LeafOff;
+            const uint8_t* Lu = LbBase + I.LeafOff;
             int64_t Cur = 0; // (a part: the leaves before Cur counted)
             for (int Z = Rz0; Z <= Rz1; ++Z)
             {
@@ -5733,61 +5864,86 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       const int Ch0 = ChLo[size_t(W)], Ch1 = ChLo[size_t(W) + 1];
       if (Pp)
       { /* a part: the runs of units whose bricks meet their level's window (cut at the warp's chunk starts), each from
-        its first tail bit (the tail bits of the units before it); the first run here, the others as tasks */
-        std::vector<std::array<uint64_t, 3>> Rn; // (first unit, end, first tail bit)
-        uint64_t P = 0, PA = 0;
-        int A = -1, K = Ch0 + 1;
+        its first tail bit; the first run here, the others as tasks. The units' first tail bits: the cache entry's on a
+        hit, else counted from the leaf bytes: of every unit when the warp goes to the cache (stored with it), else up to
+        the end of the last unit in the window (the units after it place nothing) */
+        std::vector<std::array<int, 2>> Ru; // (first unit, end)
+        int A = -1, K = Ch0 + 1, LastIn = -1;
         for (int U = 0; U < NWu; ++U)
         {
-          const uinfo& I = Ui[size_t(U)];
           const bool Cut = K < Ch1 && U0 + U == ChU[size_t(K)];
           K += Cut ? 1 : 0;
-          const bool InW = PartNeeds(*Pp, D.BrickD, I.G->Level, I.G->O);
+          const bool InW = PartNeeds(*Pp, D.BrickD, Ui[size_t(U)].G->Level, Ui[size_t(U)].G->O);
           if (A >= 0 && (!InW || Cut))
           {
-            Rn.push_back({ { uint64_t(A), uint64_t(U), PA } });
+            Ru.push_back({ { A, U } });
             A = -1;
           }
-          if (InW && A < 0)
+          if (InW)
           {
-            A = U;
-            PA = P;
+            LastIn = U;
+            if (A < 0)
+              A = U;
           }
-          const int E = Exps[size_t(U0 + U)];
-          if (!E)
-            continue;
-          if (I.T->Height == 0)
-          { // (a single coefficient: its sign and Pc bits)
-            P += uint64_t(E);
-            continue;
-          }
-          const uint8_t* Lb = LeafB.data() + I.LeafOff;
-          const int N = I.T->NLeaves;
-          int J = 0;
-#if defined(__AVX2__)
-          J = N & ~31;
-          if (J)
-            P += LeafTailBits(Lb, J);
-#endif
-          for (; J < N; ++J)
-            P += Lt.Nb[Lb[J]];
         }
         if (A >= 0)
-          Rn.push_back({ { uint64_t(A), uint64_t(NWu), PA } });
+          Ru.push_back({ { A, NWu } });
+        std::vector<uint64_t> UTv;
+        const uint64_t* UT = nullptr;
+        uint64_t P = 0;
+        if (WHit)
+        {
+          UT = WHit->UTail.data();
+          P = UT[NWu];
+        }
+        else
+        {
+          const bool Put = WKeep;
+          const int UEnd = Put ? NWu : LastIn + 1;
+          UTv.resize(size_t(UEnd) + 1);
+          for (int U = 0; U < UEnd; ++U)
+          {
+            UTv[size_t(U)] = P;
+            const uinfo& I = Ui[size_t(U)];
+            const int E = Exps[size_t(U0 + U)];
+            if (!E)
+              continue;
+            if (I.T->Height == 0)
+            { // (a single coefficient: its sign and Pc bits)
+              P += uint64_t(E);
+              continue;
+            }
+            const uint8_t* Lb = LbBase + I.LeafOff;
+            const int N = I.T->NLeaves;
+            int J = 0;
+#if defined(__AVX2__)
+            J = N & ~31;
+            if (J)
+              P += LeafTailBits(Lb, J);
+#endif
+            for (; J < N; ++J)
+              P += Lt.Nb[Lb[J]];
+          }
+          UTv[size_t(UEnd)] = P;
+          UT = UTv.data();
+          if (Put && P <= uint64_t(TB) * 8)
+            WarpPut(*WStream, W, Exps.data() + U0, NWu, Sg, size_t(SegOff[size_t(W) + 1] - SegOff[size_t(W)]), LeafB.data(),
+                    LeafN, X, std::vector<uint64_t>(UTv));
+        }
         if (P > uint64_t(TB) * 8)
           Bad = 1;
-        else if (Rn.size() == 1)
-          Values(int(Rn[0][0]), int(Rn[0][1]), Rn[0][2]);
-        else if (Rn.size() > 1)
+        else if (Ru.size() == 1)
+          Values(Ru[0][0], Ru[0][1], UT[Ru[0][0]]);
+        else if (Ru.size() > 1)
         {
 #pragma omp taskgroup
           {
-            for (size_t R = 1; R < Rn.size(); ++R)
+            for (size_t R = 1; R < Ru.size(); ++R)
             {
 #pragma omp task default(shared) firstprivate(R)
-              Values(int(Rn[R][0]), int(Rn[R][1]), Rn[R][2]);
+              Values(Ru[R][0], Ru[R][1], UT[Ru[R][0]]);
             }
-            Values(int(Rn[0][0]), int(Rn[0][1]), Rn[0][2]);
+            Values(Ru[0][0], Ru[0][1], UT[Ru[0][0]]);
           }
         }
       }
@@ -5811,7 +5967,7 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
             P += uint64_t(E);
             continue;
           }
-          const uint8_t* Lb = LeafB.data() + I.LeafOff;
+          const uint8_t* Lb = LbBase + I.LeafOff;
           const int N = I.T->NLeaves;
           int J = 0;
 #if defined(__AVX2__)
@@ -6075,6 +6231,20 @@ MinMax(const void* In, bool F64, int64_t I0, int64_t E, double* Lo, double* Hi)
   *Hi = double(H);
 }
 
+std::string
+StreamError(const uint8_t* In, size_t Bytes)
+{
+  stream_header Hd;
+  if (Bytes < sizeof(stream_header))
+    return "truncated stream";
+  memcpy(&Hd, In, sizeof(Hd));
+  if (Hd.Magic != stream_header().Magic)
+    return "not a v7 stream";
+  if (const char* R = StreamRefusal(Hd.Version, Hd.Flags))
+    return R;
+  return Hd.TotalBytes <= Bytes ? "" : "truncated stream";
+}
+
 bool
 Peek(const uint8_t* In, size_t Bytes, int Dims[3], bool* F64Input)
 {
@@ -6216,7 +6386,7 @@ Decompress(const uint8_t* In, size_t Bytes, void* Out, int NThreads, std::string
   memcpy(&Hd, In, sizeof(Hd));
   if (!ValidHeader(Hd, Bytes))
   {
-    *Err = "not a v7 stream";
+    *Err = StreamError(In, Bytes);
     return false;
   }
   prof Pf;
@@ -6245,7 +6415,7 @@ OpenStream(const uint8_t* In, size_t Bytes, stream_header* Hd, std::shared_ptr<c
   memcpy(Hd, In, sizeof(*Hd));
   if (!ValidHeader(*Hd, Bytes))
   {
-    *Err = "not a v7 stream";
+    *Err = StreamError(In, Bytes);
     return false;
   }
   *Ly = SharedLayout(*Hd);
