@@ -176,9 +176,13 @@ def load(path):
 
 
 def cut_warps(nl, col, lv, units, order):
-    """per level: the warps as lists of bricks, with their costs (order "<name>@<k>": k times the warps; "v12a<p>":
-    v1.2's order, each cut at the brick start within p% of a warp's cost from the target whose v1.2 index has the
-    most trailing zero bits (an aligned block of the order), the nearest on a tie)"""
+    """per level: the warps as lists of bricks, with their costs. The encoder's cuts (idx2V7Codec.cpp): per level its
+    share of the warps, the brick (column) starts that make the largest warp the smallest (greedy packing under the
+    least bound). Order "<name>@<k>": k times the warps; "<name>!eq": the older cuts at equal-cost targets (the first
+    brick start past each); "v12a<p>": v1.2's order, equal-cost targets, each cut at the brick start within p% of a
+    warp's cost from the target whose v1.2 index has the most trailing zero bits, the nearest on a tie"""
+    order, _, eq = order.partition("!")
+    eq = eq == "eq"
     order, _, mult = order.partition("@")
     mult = int(mult) if mult else 1
     tol = None
@@ -221,6 +225,28 @@ def cut_warps(nl, col, lv, units, order):
         n = min(max(n, 1), len(bs))
         starts = [u0]
         bcost = [cost[i] for i in bs]
+        if not eq and tol is None:
+            ends = [cost[bs[g + 1]] if g + 1 < len(bs) else c1 for g in range(len(bs))]
+
+            def pack(t, cuts=None):
+                nw, st = 1, c0
+                for g in range(1, len(bs)):
+                    if ends[g] - st > t:
+                        if cuts is not None:
+                            cuts.append(bs[g])
+                        st = cost[bs[g]]
+                        nw += 1
+                return nw
+            lo = max(ends[g] - cost[bs[g]] for g in range(len(bs)))
+            hi = max(lo, c1 - c0)
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if pack(mid) <= n:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            pack(lo, starts)
+            n = 0  # (the cuts are made)
         for k in range(1, n):
             tg = c0 + int((c1 - c0) * k / n)
             j = bisect_left(bcost, tg)

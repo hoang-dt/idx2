@@ -2509,16 +2509,39 @@ CompressT(const void* In, const int Dims[3], bool F64In, const cpu_options& O, l
     const uint64_t C0 = Cost[size_t(U0)], C1 = Cost[size_t(U1)];
     int Nl = int(std::llround(double(NWt) * double(C1 - C0) / double(std::max<uint64_t>(1, Cost[size_t(NU)]))));
     Nl = std::min(std::max(Nl, 1), int(Bs.size()));
-    WarpU.push_back(U0);
-    for (int K = 1; K < Nl; ++K)
+    /* the cuts that make the level's largest warp the smallest (its bricks or columns kept whole): the least bound T
+    for which packing the groups in order, a new warp whenever the next group would pass T, takes at most Nl warps
+    (binary search on T). Cutting at equal-cost targets left warps up to 1.4x the mean on the coarse levels, whose few
+    large bricks fall unevenly between targets (the GPU's KBfs7 and a 16-thread decode wait for the largest warp) */
+    const int NG = int(Bs.size());
+    auto GEnd = [&](int G) { return G + 1 < NG ? Cost[size_t(Bs[size_t(G) + 1])] : C1; };
+    uint64_t Lo = 0;
+    for (int G = 0; G < NG; ++G)
+      Lo = std::max(Lo, GEnd(G) - Cost[size_t(Bs[size_t(G)])]);
+    auto Pack = [&](uint64_t T, std::vector<int>* Cuts) {
+      int N = 1;
+      uint64_t S = C0;
+      for (int G = 1; G < NG; ++G)
+        if (GEnd(G) - S > T)
+        {
+          if (Cuts)
+            Cuts->push_back(Bs[size_t(G)]);
+          S = Cost[size_t(Bs[size_t(G)])];
+          ++N;
+        }
+      return N;
+    };
+    uint64_t Hi = std::max(Lo, C1 - C0);
+    while (Lo < Hi)
     {
-      const uint64_t Tg = C0 + uint64_t((double(C1 - C0) * K) / Nl);
-      int J = int(std::lower_bound(Bs.begin(), Bs.end(), Tg, [&](int U, uint64_t V) { return Cost[size_t(U)] < V; }) -
-                  Bs.begin());
-      J = std::min(std::max(J, 1), int(Bs.size()) - 1);
-      if (Bs[size_t(J)] > WarpU.back())
-        WarpU.push_back(Bs[size_t(J)]);
+      const uint64_t Mid = Lo + (Hi - Lo) / 2;
+      if (Pack(Mid, nullptr) <= Nl)
+        Hi = Mid;
+      else
+        Lo = Mid + 1;
     }
+    WarpU.push_back(U0);
+    Pack(Lo, &WarpU);
   }
   const int NW = int(WarpU.size());
   WarpU.push_back(NU);
@@ -3725,6 +3748,12 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
   std::vector<std::array<int64_t, 2>> LvRow(static_cast<size_t>(NLv));
   std::vector<std::array<int, 3>> WinD(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
   std::vector<std::array<int, 3>> WinO(static_cast<size_t>(NLv), std::array<int, 3>{ { 0, 0, 0 } });
+  /* the levels whose values go to their arrays by streaming stores: all of a whole decode; a part's levels whose window
+  is far larger than the caches (FinishPart reads it back from memory anyway: no reads for ownership; with plain stores
+  the brick order decided how often the lines two neighbour bricks share were read from memory, Hurricane 1e-2 z-slices
+  +5% in v1.2's order) */
+  constexpr size_t StreamWinBytes = size_t(32) << 20;
+  std::vector<char> LvStream(static_cast<size_t>(NLv), Pp ? 0 : 1);
   for (int L = 0; L < NLv; ++L)
     LvRow[size_t(L)] = { int64_t(D.Levels[L].D[0]), int64_t(D.Levels[L].D[0]) * D.Levels[L].D[1] };
   if (Pp)
@@ -3751,7 +3780,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
         Wo[size_t(A)] = A0;
         Wd[size_t(A)] = A1 - A0 + 1;
       }
-      LvS[size_t(L)].reset(new scratch(size_t(Wd[0]) * size_t(Wd[1]) * size_t(Wd[2]) * sizeof(Real)));
+      const size_t WinBytes = size_t(Wd[0]) * size_t(Wd[1]) * size_t(Wd[2]) * sizeof(Real);
+      LvS[size_t(L)].reset(new scratch(WinBytes));
+      LvStream[size_t(L)] = WinBytes >= StreamWinBytes ? 1 : 0;
       LvW[size_t(L)] = LvS[size_t(L)]->As<Real>();
       LvRow[size_t(L)] = { int64_t(Wd[0]), int64_t(Wd[0]) * Wd[1] };
       const int64_t Off = int64_t(Wo[2]) * LvRow[size_t(L)][1] + int64_t(Wo[1]) * Wd[0] + Wo[0];
@@ -5092,8 +5123,9 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
       const leaf_tab& Lt = LeafTab();
       /* the values go to the level array by streaming stores (written once, read again only by the lifting after all
       the warps: no read for ownership, no cache pollution): 1 thread x0.92..0.99, the caller's output buffer on 16-byte
-      alignment too (16-byte streaming stores). A part: plain stores (its windows are read by FinishPart right after) */
-      const bool VStream = !Pp;
+      alignment too (16-byte streaming stores). A part: plain stores (its windows are read by FinishPart right after)
+      unless the level's window is far larger than the caches (LvStream) */
+      const bool VStream = LvStream[size_t(Lev)] != 0;
       auto Values = [&](const int UA, const int UB, const uint64_t Pr0) {
         std::vector<float>& BrickBuf = Dw.BrickBuf; // (the running thread's)
         std::vector<float>& ColBuf = Dw.ColBuf;
