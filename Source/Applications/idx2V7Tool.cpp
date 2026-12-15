@@ -259,7 +259,10 @@ main(int Argc, char** Argv)
     int Dims[3];
     bool F64 = false;
     if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+    {
+      fprintf(stderr, "%s\n", idx2v7::StreamError(S.data(), S.size()).c_str());
       return 1;
+    }
     const int NT = Argc > 3 ? atoi(Argv[3]) : 1, Reps = Argc > 4 ? std::max(1, atoi(Argv[4])) : 5;
     /* (the output: a std::vector, as idx2Bench: malloc's alignment, 16 bytes past a 64-byte line for large sizes) */
     std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));
@@ -288,7 +291,10 @@ main(int Argc, char** Argv)
     int Dims[3];
     bool F64 = false;
     if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+    {
+      fprintf(stderr, "%s\n", idx2v7::StreamError(S.data(), S.size()).c_str());
       return 1;
+    }
     idx2v7::part P;
     for (int A = 0; A < 3; ++A)
     {
@@ -330,7 +336,10 @@ main(int Argc, char** Argv)
     int Dims[3];
     bool F64 = false;
     if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
+    {
+      fprintf(stderr, "%s\n", idx2v7::StreamError(S.data(), S.size()).c_str());
       return 1;
+    }
     const int N = std::max(1, atoi(Argv[12])), NT = Argc > 16 ? atoi(Argv[16]) : 1;
     double T0s = 0, Sum = 0, Last = 0;
     int Done = 0;
@@ -384,7 +393,7 @@ main(int Argc, char** Argv)
     bool F64 = false;
     if (!idx2v7::Peek(S.data(), S.size(), Dims, &F64))
     {
-      fprintf(stderr, "not a v7 stream\n");
+      fprintf(stderr, "%s\n", idx2v7::StreamError(S.data(), S.size()).c_str());
       return 1;
     }
     std::vector<uint8_t> Out(size_t(Dims[0]) * Dims[1] * Dims[2] * (F64 ? 8 : 4));

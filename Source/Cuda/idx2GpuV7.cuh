@@ -1,6 +1,6 @@
 /* Stream v7 on the GPU (included by idx2Gpu.cu). The format is the CPU codec's (Source/Core/idx2V7Codec.cpp; the shared
 pieces in idx2V7Format.h): the plan's transform, weights and quantization, the units in v7 order (levels finest first,
-bricks, the subbands of a brick together), warps of units coded with 32 rANS lanes, symbol set T (one symbol per
+bricks in v1.2's order (BuildLayout), the subbands of a brick together), warps of units coded with 32 rANS lanes, symbol set T (one symbol per
 existing child of a significant node), tails per warp in raster order.
 
 Decoder: the exponent table (KTopTableDec, then KSegTablesDec7), the warp directory and the model (host), the symbols

@@ -12,15 +12,7 @@ namespace idx2
 u64
 GetLinearBrick(const idx2_file& Idx2, int Level, v3i Brick3)
 {
-  u64 LinearBrick = 0;
-  int Size = Idx2.BricksOrderStr[Level].Len;
-  for (int I = Size - 1; I >= 0; --I)
-  {
-    int D = Idx2.BricksOrderStr[Level][I] - 'X';
-    LinearBrick |= (Brick3[D] & u64(1)) << (Size - I - 1);
-    Brick3[D] >>= 1;
-  }
-  return LinearBrick;
+  return GetLinearBrick(Idx2.BricksOrderStr[Level].Data, Idx2.BricksOrderStr[Level].Len, Brick3);
 }
 
 

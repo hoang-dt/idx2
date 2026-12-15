@@ -3,7 +3,7 @@
 /* The idx2 stream, progressive off (version 7: the CPU and the GPU codecs both encode and decode it; symbols, contexts
 and the model: Source/Core/idx2V7Format.h): a fixed header, then the regions it addresses (the stored leaf tails at
 PayloadOffset, the exponent table at TableOffset, the model region at ModelOffset, the rANS segments at SymOffset).
-Only Version 7 with Flags 7 is written and read. */
+Only Version 7 with Flags 15 is written and read (Flags 7, the older brick order, is refused). */
 
 #include <cstddef>
 #include <cstdint>

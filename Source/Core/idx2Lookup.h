@@ -59,6 +59,22 @@ GetFileAddress(const idx2_file& Idx2, u64 Brick, i8 Level, i8 Subband, i16 BpFil
 }
 
 
+/* The linear index of a brick of a level, from the level's brick order (BricksOrderStr: the axes of the index's bits,
+most significant first; the last character takes the lowest bit of its axis' coordinate). Shared by the v1.2 files
+(chunks, files) and stream v7 (the order of its units, idx2V7Codec.cpp BuildLayout). */
+idx2_Inline u64
+GetLinearBrick(const char* Order, int Len, v3i Brick3)
+{
+  u64 LinearBrick = 0;
+  for (int I = Len - 1; I >= 0; --I)
+  {
+    int D = Order[I] - 'X';
+    LinearBrick |= (Brick3[D] & u64(1)) << (Len - I - 1);
+    Brick3[D] >>= 1;
+  }
+  return LinearBrick;
+}
+
 /* Get the linear index of the input brick on the given level */
 u64
 GetLinearBrick(const idx2_file& Idx2, int Level, v3i Brick3);
