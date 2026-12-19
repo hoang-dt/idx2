@@ -34,6 +34,39 @@ const stage FwdSt[NS] = { { 1, Alpha97, 0, 0 }, { 0, Beta97, 0, 0 }, { 1, Gamma9
 const stage InvSt[NS] = { { -1, 0, K97, 1.0 / K97 }, { 0, -Delta97, 0, 0 }, { 1, -Gamma97, 0, 0 }, { 0, -Beta97, 0, 0 },
                           { 1, -Alpha97, 0, 0 } };
 
+/* a thread's lifting scratch on a 4 KB-aligned block of its own, its rows RowLanes apart (64-byte multiples). In a
+std::vector (16-byte aligned, wherever the heap put it: the stream's buffer sizes moved it) the 256-bit loads and stores
+of the lifting could split cache lines: a 1-thread whole decode varied by up to 2% with the heap layout (Lift97XY's
+even / odd halves, Nyx 2^-8: 193.5 or 197.6 ms for two streams of the same data in two brick orders; 193.0 .. 194.1 for
+both with this block at any offset; Lift97ZSep's working rows at 16 / 48 mod 64: SCALE 2^-8 +2%, Hurricane 2^-8 +2.3%,
+progress_v7_scratch.md). Pipe's LE / RE stay in a std::vector: at any offset they changed nothing, and with this block
+gcc left Pipe<Lift97ZSep> out of line (SCALE / Hurricane 2^-8 1 thread +1.4%) */
+struct row_scratch
+{
+  void* P = nullptr;
+  size_t Bytes = 0;
+  ~row_scratch() { free(P); }
+  template <typename Real> Real* Get(size_t N)
+  {
+    const size_t B = (N * sizeof(Real) + 4095) / 4096 * 4096;
+    if (Bytes < B)
+    {
+      free(P);
+      P = aligned_alloc(4096, B);
+      Bytes = B;
+    }
+    return static_cast<Real*>(P);
+  }
+};
+
+/* N lanes rounded up to a multiple of 64 bytes (a scratch row's stride) */
+template <typename Real> constexpr int64_t
+RowLanes(int64_t N)
+{
+  constexpr int64_t L = 64 / int64_t(sizeof(Real));
+  return (N + L - 1) / L * L;
+}
+
 /* C + A B, rounded twice (the arithmetic of idx2BrickCoder's lifting, built without FMA) */
 inline float
 FmaS(float A, float B, float C)
@@ -287,7 +320,7 @@ Pipe(bool Forward, Real* P, int N, int64_t St, int Na, FA&& Arrive, FF&& Final, 
       Final(R);
     return;
   }
-  thread_local std::vector<Real> Buf;
+  thread_local std::vector<Real> Buf; // (the extrapolated rows left / right of the line; see row_scratch)
   if (N < 32)
   { /* stage by stage (short lines: no boundary pre-pass) */
     for (int R = 0; R < N; ++R)
@@ -794,28 +827,6 @@ LoadRow(double* Dst, const void* Src, bool F64, int64_t Off, int N, double C)
   }
 }
 
-/* a thread's row scratch on a 4 KB-aligned block of its own. In a std::vector (16-byte aligned, wherever the heap put
-it: the stream's buffer sizes moved it) the X lifting's 256-bit loads and stores of its even / odd halves could split
-cache lines: a 1-thread whole decode varied by up to 2% with the heap layout (Nyx 2^-8: 193.5 or 197.6 ms for two
-streams of the same data in two brick orders; 193.0 .. 194.1 for both with this block at any offset) */
-struct row_scratch
-{
-  void* P = nullptr;
-  size_t Bytes = 0;
-  ~row_scratch() { free(P); }
-  template <typename Real> Real* Get(size_t N)
-  {
-    const size_t B = (N * sizeof(Real) + 4095) / 4096 * 4096;
-    if (Bytes < B)
-    {
-      free(P);
-      P = aligned_alloc(4096, B);
-      Bytes = B;
-    }
-    return static_cast<Real*>(P);
-  }
-};
-
 } // namespace
 
 /* Row[2 i] = L[i], i < N (the even samples of a row from the next level's low pass) */
@@ -990,9 +1001,9 @@ Tr8x8(__m256* R)
 }
 #endif
 
-/* a plane's NX x NY samples (rows RowStride apart) to / from T[x NY + y] (8 x 8 blocks transposed in registers) */
+/* a plane's NX x NY samples (rows RowStride apart) to / from T[x TS + y] (8 x 8 blocks transposed in registers) */
 template <typename Real> inline void
-PlaneToT(bool Out, Real* P, int NX, int NY, int64_t RowStride, Real* T)
+PlaneToT(bool Out, Real* P, int NX, int NY, int64_t RowStride, Real* T, int64_t TS)
 {
   int Y0 = 0;
 #if defined(__AVX2__)
@@ -1012,12 +1023,12 @@ PlaneToT(bool Out, Real* P, int NX, int NY, int64_t RowStride, Real* T)
             R[I] = _mm256_loadu_ps(Pf + int64_t(Y0 + I) * RowStride + X0);
           Tr8x8(R);
           for (int I = 0; I < 8; ++I)
-            _mm256_storeu_ps(Tf + size_t(X0 + I) * size_t(NY) + size_t(Y0), R[I]);
+            _mm256_storeu_ps(Tf + size_t(X0 + I) * size_t(TS) + size_t(Y0), R[I]);
         }
         else
         {
           for (int I = 0; I < 8; ++I)
-            R[I] = _mm256_loadu_ps(Tf + size_t(X0 + I) * size_t(NY) + size_t(Y0));
+            R[I] = _mm256_loadu_ps(Tf + size_t(X0 + I) * size_t(TS) + size_t(Y0));
           Tr8x8(R);
           for (int I = 0; I < 8; ++I)
             _mm256_storeu_ps(Pf + int64_t(Y0 + I) * RowStride + X0, R[I]);
@@ -1027,7 +1038,7 @@ PlaneToT(bool Out, Real* P, int NX, int NY, int64_t RowStride, Real* T)
         for (int X = X0; X < NX; ++X)
         {
           Real& A = P[int64_t(Y) * RowStride + X];
-          Real& B = T[size_t(X) * size_t(NY) + size_t(Y)];
+          Real& B = T[size_t(X) * size_t(TS) + size_t(Y)];
           if (Out)
             A = B;
           else
@@ -1040,7 +1051,7 @@ PlaneToT(bool Out, Real* P, int NX, int NY, int64_t RowStride, Real* T)
     for (int X = 0; X < NX; ++X)
     {
       Real& A = P[int64_t(Y) * RowStride + X];
-      Real& B = T[size_t(X) * size_t(NY) + size_t(Y)];
+      Real& B = T[size_t(X) * size_t(TS) + size_t(Y)];
       if (Out)
         A = B;
       else
@@ -1053,17 +1064,16 @@ applies LiftRowX's scale, steps and extrapolations in the same order) */
 template <typename Real> void
 Lift97XYThin(Real* A, int NX, int NY, int64_t RowStride, int64_t PlaneStride, int Z0, int Z1, double AddC)
 {
-  thread_local std::vector<Real> TB;
-  if (TB.size() < size_t(NX) * size_t(NY))
-    TB.resize(size_t(NX) * size_t(NY));
-  Real* T = TB.data(); // (x-major: T[x NY + y])
+  thread_local row_scratch TB;
+  const int64_t TS = RowLanes<Real>(NY);
+  Real* T = TB.Get<Real>(size_t(NX) * size_t(TS)); // (x-major: T[x TS + y])
   for (int Z = Z0; Z < Z1; ++Z)
   {
     Real* P = A + int64_t(Z) * PlaneStride;
     Pipe(false, P, NY, RowStride, NX, [](int) {}, [](int) {});
-    PlaneToT(false, P, NX, NY, RowStride, T);
-    Pipe(false, T, NX, NY, NY, [](int) {}, [](int) {});
-    PlaneToT(true, P, NX, NY, RowStride, T);
+    PlaneToT(false, P, NX, NY, RowStride, T, TS);
+    Pipe(false, T, NX, TS, NY, [](int) {}, [](int) {});
+    PlaneToT(true, P, NX, NY, RowStride, T, TS);
     if (AddC != 0)
       for (int Y = 0; Y < NY; ++Y)
         AddRowD(P + int64_t(Y) * RowStride, NX, AddC);
@@ -1163,19 +1173,19 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
   int Nk[32], NP = 0;
   for (int K = 0, N = NZ; K < NPasses && N >= 2 && NP < 32; ++K, N = (N + 1) / 2)
     Nk[NP++] = N;
-  thread_local std::vector<Real> Buf;
-  if (Buf.size() < size_t(2) * size_t(NZ) * size_t(Chunk))
-    Buf.resize(size_t(2) * size_t(NZ) * size_t(Chunk));
+  thread_local row_scratch Buf;
+  Real* const Bd = Buf.Get<Real>(size_t(2) * size_t(NZ) * size_t(RowLanes<Real>(Chunk)));
   const Real C = Real(Center), AddF = Real(AddC);
   const stage& Sc = Forward ? FwdSt[NS - 1] : InvSt[0];
   const Real SE = Real(Sc.SE), SO = Real(Sc.SO);
   for (int64_t C0 = L0; C0 < L1; C0 += Chunk)
   {
     const int Na = int(std::min<int64_t>(Chunk, L1 - C0));
+    const int64_t NaS = RowLanes<Real>(Na); // (the buffers' row stride)
     const size_t RB = size_t(Na) * sizeof(Real);
     Real* P = A + C0;
-    Real* T = Buf.data();                   // (rows Na apart)
-    Real* B = Buf.data() + size_t(NZ) * Na; // (the low band of the next pass)
+    Real* T = Bd;                     // (rows NaS apart)
+    Real* B = Bd + size_t(NZ) * NaS; // (the low band of the next pass)
     auto ARow = [&](int Z) { return P + int64_t(Z) * PlaneStride; };
     if (NP == 0)
     { // (a single plane, or no pass: the data minus the center / plus AddC)
@@ -1198,28 +1208,28 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
           PfRow(Src ? (const char*)Src + (C0 + int64_t(Z + PfD) * PlaneStride) * (SrcF64 ? 8 : 4) : (const char*)ARow(Z + PfD),
                 SrcB, false);
         if (Src)
-          LoadRow(T + size_t(Z) * Na, Src, SrcF64, C0 + int64_t(Z) * PlaneStride, Na, C);
+          LoadRow(T + size_t(Z) * NaS, Src, SrcF64, C0 + int64_t(Z) * PlaneStride, Na, C);
         else
-          memcpy(T + size_t(Z) * Na, ARow(Z), RB);
+          memcpy(T + size_t(Z) * NaS, ARow(Z), RB);
       }
       for (int K = 0; K < NP; ++K)
       {
         const int N = Nk[K], NE = (N + 1) / 2;
         Real* In = K == 0 ? T : B;
         auto Final = [&](int R) {
-          const Real* Rw = In + size_t(R) * Na;
+          const Real* Rw = In + size_t(R) * NaS;
           if (PfD > 0 && (R & 1) && R + 2 * PfD < N)
             PfRow(ARow(NE + (R + 2 * PfD) / 2), RB, true);
           if (R & 1)
             ScaleToV(ARow(NE + R / 2), Rw, Na, SO);
           else
-            ScaleToV(B + size_t(R / 2) * Na, Rw, Na, SE);
+            ScaleToV(B + size_t(R / 2) * NaS, Rw, Na, SE);
         };
-        Pipe(true, In, N, int64_t(Na), Na, [](int) {}, Final, true);
+        Pipe(true, In, N, NaS, Na, [](int) {}, Final, true);
       }
       const int NL = (Nk[NP - 1] + 1) / 2; // (the coarsest low band)
       for (int Z = 0; Z < NL; ++Z)
-        memcpy(ARow(Z), B + size_t(Z) * Na, RB);
+        memcpy(ARow(Z), B + size_t(Z) * NaS, RB);
       continue;
     }
     /* inverse, coarsest pass first: pass k gathers its rows scaled as they arrive into its working buffer (T and B in
@@ -1235,9 +1245,9 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
       const bool LoArray = Coarsest && !Last; // (a single pass writes the array: its low band copied first)
       if (Coarsest && Last)
         for (int Z = 0; Z < NE; ++Z)
-          memcpy(Lo + size_t(Z) * Na, ARow(Z), RB);
+          memcpy(Lo + size_t(Z) * NaS, ARow(Z), RB);
       auto Arrive = [&](int R) {
-        Real* Dst = Wk + size_t(R) * Na;
+        Real* Dst = Wk + size_t(R) * NaS;
         if (PfD > 0)
         { // (the array rows of arrival R + PfD: the odd ones, the even ones of the coarsest pass)
           const int Rp = R + PfD;
@@ -1249,7 +1259,7 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
         if (R & 1)
           ScaleToV(Dst, ARow(NE + R / 2), Na, SO);
         else
-          ScaleToV(Dst, LoArray ? ARow(R / 2) : Lo + size_t(R / 2) * Na, Na, SE);
+          ScaleToV(Dst, LoArray ? ARow(R / 2) : Lo + size_t(R / 2) * NaS, Na, SE);
       };
       auto Final = [&](int R) {
         if (!Last)
@@ -1257,13 +1267,13 @@ Lift97ZSep(bool Forward, Real* A, int NZ, int64_t PlaneStride, int NPasses, int6
         Real* Dst = ARow(R);
         if (PfD > 0 && R + PfD < N)
           PfRow(ARow(R + PfD), RB, true);
-        const Real* Rw = Wk + size_t(R) * Na;
+        const Real* Rw = Wk + size_t(R) * NaS;
         if (AddC != 0)
           AddToV(Dst, Rw, Na, AddF);
         else
           memcpy(Dst, Rw, RB);
       };
-      Pipe(false, Wk, N, int64_t(Na), Na, Arrive, Final, true);
+      Pipe(false, Wk, N, NaS, Na, Arrive, Final, true);
     }
   }
 }

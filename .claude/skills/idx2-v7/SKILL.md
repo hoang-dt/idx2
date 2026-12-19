@@ -118,12 +118,21 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   To tell a stream property (e.g. the brick order) from placement, use ONE binary for both streams: a diagnostic copy
   with an env switch (IDX2V7_DIAG_ORD in Z:/idx2bench/v7tiled/idx2V7Codec_ordenv8.cpp, never committed), same-length
   env values in both runs (the env size moves the stack).
-- Lift97XY's even / odd row scratch (`row_scratch EO`) sits on a 4 KB-aligned block of its own. As a thread_local
-  std::vector it was 16-byte aligned wherever the heap put it, and the heap layout depended on the stream's buffer sizes:
-  Nyx 2^-8 1 thread 193.5 vs 197.6 ms for the same data in two brick orders (one binary), 193.0 .. 194.1 for both with
-  the block at any offset (Z:/idx2bench/v7tiled/oeoff.sh, idx2V7Lift_eooff8.cpp). perf showed it as StepEOV's share
-  rising 1.2% -> 1.7% with equal instructions. Other lifting scratch (Pipe's / PipeInvSeg's LE / RE, the Z lifting's
-  Buf, Lift97XYThin's TB) are still vectors.
+- Lifting scratch on 4 KB-aligned blocks (`row_scratch`, rows `RowLanes` = 64-byte multiples apart): Lift97XY's even
+  / odd halves (EO), Lift97ZSep's working rows T / B, Lift97XYThin's transposed plane; the decoder's column buffer
+  (dec_ws::ColBuf) is rounded up to 64 bytes inside its vector. As thread_local std::vectors they were 16-byte aligned
+  wherever the heap put them (the heap layout depends on the stream's buffer sizes): EO cost Nyx 2^-8 1 thread 193.5 vs
+  197.6 ms (oeoff.sh); Lift97ZSep's rows at 16 / 48 mod 64 (256-bit accesses split lines) cost SCALE 2^-8 +2%,
+  Hurricane 2^-8 +2.3%, 2^-16 +0.5..1.3% at 1 thread, nothing at 16 threads (progress_v7_scratch.md, zoff2.sh).
+  Pipe's / PipeInvSeg's LE / RE stay vectors: no effect at any offset, and moving them to row_scratch made gcc leave
+  Pipe<Lift97ZSep> out of line (SCALE / Hurricane 2^-8 1 thread +1.4%: code, not data).
+  Method for "does this buffer's placement matter": ONE binary with a diagnostic byte offset into the block from the
+  environment (IDX2V7_DIAG_ZOFF / POFF in Z:/idx2bench/v7tiled/idx2V7Lift_offS.cpp, never committed), same-length
+  values ("0016", "0048"), offsets that split lines (16 / 48 mod 64) AND ones that only move the 4 KB position
+  (0 / 32 / 1024 ...): offsets that are multiples of 32 alone say nothing about alignment. Where a buffer sat in a given
+  build: a print of address mod 64 / 4096 per buffer when its pointer changes (idx2V7Lift_diagal.cpp, IDX2V7_DIAG_AL).
+  A build that is slower at every offset than the base is slower by its code (nmdiff: which symbols changed size or
+  went out of line), not its data.
 - Stores of the value placement: whole decodes stream (`VStream`: no read for ownership, the level array is read
   back only by the lifting), parts store plainly (FinishPart reads the window right after) except a level whose
   window is >= 32 MB (`LvStream`, StreamWinBytes): with plain stores into a big window the brick order decided the
@@ -172,7 +181,11 @@ builds (fast/refid.sh, envab-style scripts need a knob, which the codec no longe
   halves; WinO = each array's origin), the window elsewhere: any new writer must stay inside (pair path: box rows and
   halves; brick-buffer interleave: Bx0..Bx1; generic path: columns outside give only tail bits). Check new writers
   with an AddressSanitizer scratch build whose `scratch` allocates exact sizes without the pool (posix_memalign / free):
-  the pool hands out larger buffers that hide overruns.
+  the pool hands out larger buffers that hide overruns. Keep the pool's documented 64 bytes of slack in that copy
+  (posix_memalign(Bytes + 64), Z:/idx2bench/v7tiled/idx2V7Codec_asanS2.cpp): EncodeUnit's 256-bit loads read up to 28
+  bytes past a level array by design, and without the slack ASan aborts the encoder on m2d-s (2D) in master too. Lifting
+  changes: give the ASan copy an exact-size row_scratch as well (idx2V7Lift_asanS5.cpp: posix_memalign(N), a fresh
+  block per size), or the 4 KB rounding hides row overruns.
 - Poison check for any change to what a part writes or reads: a scratch copy with `std::fill_n(LvW[L], ..., NaN)`
   after the window allocation in DecompressT (never committed), then `bench/v7partstress.py` (via stcpu.sh-style
   loops); a box one sample short gives 16-46 DIFF of 72 regions, so a clean run means no unwritten sample is read.

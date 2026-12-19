@@ -5173,9 +5173,11 @@ DecompressT(const uint8_t* In, size_t Bytes, const stream_header& Hd, const layo
           const bool Cols = PerLevelZ && D.Levels[Lev].Passes == 1;
           constexpr int ColLanes = 256;
           const int64_t CRow = BD[0], CPl = int64_t(BD[0]) * BD[1];
-          if (Cols && ColBuf.size() < size_t(CPl) * size_t(LD[2]) + 16)
-            ColBuf.resize(size_t(CPl) * size_t(LD[2]) + 16);
-          float* CB = Cols ? ColBuf.data() : nullptr;
+          if (Cols && ColBuf.size() < size_t(CPl) * size_t(LD[2]) + 32)
+            ColBuf.resize(size_t(CPl) * size_t(LD[2]) + 32);
+          /* (on a 64-byte boundary: the column's Z lifting reads and writes its rows with 256-bit accesses, which the
+          vector's 16-byte alignment split across cache lines in half of the heap layouts) */
+          float* CB = Cols ? ColBuf.data() + ((64 - (uintptr_t(ColBuf.data()) & 63)) & 63) / 4 : nullptr;
           /* split column layout (separable Z in columns, 32 x 32 bricks, the column full in x and y): a plane of the column
           buffer = per row pair 2j, 2j + 1: the even row's odd-x values (16), the odd row (32), at 48 j; then the even rows'
           even-x values (the LL positions: zeros, replaced by the next level during the XY lifting) at 768 + 16 j: the
